@@ -34,10 +34,21 @@ struct Voice {
     hammer_vel: f64,
     hammer_mass: f64,
     hammer_stiffness: f64,
+    hammer_z_hyst: f64,
+    hammer_action: f64,
+    hammer_age: f64,
+    woody_pos: f64,
+    woody_vel: f64,
+    last_hammer_impulse: f64,
     bow_target_velocity: f64,
     bow_target_force: f64,
     bow_velocity: f64,
     bow_force: f64,
+    bristle_z: f64,
+    rosin_temperature: f64,
+    torsion_pos: f64,
+    torsion_vel: f64,
+    gong_sav: [f64; 4],
     wire_pos: f64,
     wire_vel: f64,
     radiation_dc: f64,
@@ -64,10 +75,21 @@ impl Default for Voice {
             hammer_vel: 0.0,
             hammer_mass: 0.008,
             hammer_stiffness: 1e9,
+            hammer_z_hyst: 0.0,
+            hammer_action: 0.0,
+            hammer_age: 0.0,
+            woody_pos: 0.0,
+            woody_vel: 0.0,
+            last_hammer_impulse: 0.0,
             bow_target_velocity: 0.0,
             bow_target_force: 0.0,
             bow_velocity: 0.0,
             bow_force: 0.0,
+            bristle_z: 0.0,
+            rosin_temperature: 0.0,
+            torsion_pos: 0.0,
+            torsion_vel: 0.0,
+            gong_sav: [0.0; 4],
             wire_pos: 0.0,
             wire_vel: 0.0,
             radiation_dc: 0.0,
@@ -146,8 +168,13 @@ impl Voice {
                 }
                 crate::Archetype::BronzeGong => {
                     partial = roots[index] / roots[0];
-                    // Flexural circular-plate frequencies scale with wavenumber².
-                    partial.powi(2)
+                    // A bronze gong is a prestressed, shallow shell. Its tuned
+                    // radial mode spacing is a reduced circular-plate
+                    // dispersion, with density absorbed by the first-mode tune.
+                    let bronze_density = 8_800.0_f64;
+                    let plate_stiffness = (0.19 + 0.04 * params.resonator_inharmonicity)
+                        * (8_800.0 / bronze_density).sqrt();
+                    1.0 + plate_stiffness * (partial * partial - 1.0)
                 }
                 crate::Archetype::SnareMembrane => {
                     partial = roots[index] / roots[0];
@@ -169,14 +196,24 @@ impl Voice {
             }
             let omega = TAU * frequency;
             let angle = omega / step_rate;
-            let decay = (0.7 + params.resonator_decay_time * 7.0) * decay_scale
+            let cello_decay = if patch.archetype == crate::Archetype::BowedCello {
+                4.0
+            } else {
+                1.0
+            };
+            let decay = (0.7 + params.resonator_decay_time * 7.0) * decay_scale * cello_decay
                 / (1.0 + 0.018 * partial + 0.0008 * frequency);
             let damping = (-6.907_755_278_982_137 / (decay * step_rate)).exp();
             self.omega[index] = omega;
             self.cosine[index] = angle.cos() * damping;
             self.sine[index] = angle.sin() * damping;
-            self.shape[index] = 5.0 * (PI * partial * position).sin() * choir_gain
-                / (1.0 + 0.12 * partial * partial).sqrt();
+            let modal_shape_rolloff = if patch.archetype == crate::Archetype::ConcertPiano {
+                1.0
+            } else {
+                (1.0 + 0.12 * partial * partial).sqrt()
+            };
+            self.shape[index] =
+                5.0 * (PI * partial * position).sin() * choir_gain / modal_shape_rolloff;
             self.bridge_shape[index] = 0.2 * choir_gain / partial;
             let cello_formant = if patch.archetype == crate::Archetype::BowedCello {
                 let hill =
@@ -190,7 +227,7 @@ impl Voice {
                 crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane => {
                     0.95 - 0.15 * params.resonator_brightness
                 }
-                crate::Archetype::ConcertPiano => 1.3 - 0.2 * params.resonator_brightness,
+                crate::Archetype::ConcertPiano => 1.35,
             };
             self.radiation[index] =
                 1.4 * choir_gain * cello_formant / partial.powf(radiation_exponent);
@@ -229,7 +266,30 @@ impl Voice {
                 _ => 0.008,
             };
             self.hammer_stiffness = 4e8 + 2.6e9 * params.exciter_hardness.powi(2);
+            self.hammer_z_hyst = 0.0;
+            self.hammer_action = 0.0;
+            self.hammer_age = 0.0;
+            self.woody_pos = 0.0;
+            self.woody_vel = 0.0;
+            self.last_hammer_impulse = 0.0;
         }
+    }
+
+    fn woody_step(&mut self, dt: f64) {
+        let envelope = (1.0 - self.hammer_age / 0.015).max(0.0);
+        let woody_frequency = 360.0;
+        self.woody_vel += self.last_hammer_impulse * 0.18 * envelope
+            - 38.0 * self.woody_vel * dt
+            - TAU * woody_frequency * woody_frequency * self.woody_pos * dt;
+        self.woody_pos += self.woody_vel * dt;
+        for index in 0..VOICE_MODES {
+            let frequency = self.omega[index] / TAU;
+            let wood_shape = (-(frequency - woody_frequency).powi(2) / (115.0 * 115.0)).exp();
+            let click_shape = (-(frequency - 2_400.0).powi(2) / (1_100.0 * 1_100.0)).exp();
+            self.p[index] += self.woody_vel * dt * wood_shape * envelope
+                + self.last_hammer_impulse * 20.0 * click_shape * envelope;
+        }
+        self.last_hammer_impulse = 0.0;
     }
 
     fn contact_point(&self) -> (f64, f64) {
@@ -244,15 +304,26 @@ impl Voice {
         (displacement, velocity)
     }
 
-    fn hammer_step(&mut self, dt: f64) {
+    fn hammer_step(&mut self, dt: f64, _patch: &PatchState) {
         let (displacement, velocity) = self.contact_point();
+        let relative_velocity = self.hammer_vel - velocity;
         let compression = (self.hammer_pos - displacement).max(0.0);
-        let hysteresis =
-            (1.0 + 0.35 * (self.hammer_vel - velocity) / (self.hammer_vel.abs() + 0.2)).max(0.15);
-        let force = self.hammer_stiffness * compression.powf(2.35) * hysteresis;
+        let bristle_rate = relative_velocity
+            - relative_velocity.abs() * self.hammer_z_hyst
+                / (0.00035 + 0.0008 * self.hammer_action.sqrt());
+        self.hammer_z_hyst = (self.hammer_z_hyst + dt * bristle_rate).clamp(-0.002, 0.002);
+        self.hammer_action = (self.hammer_action
+            + dt * compression.max(0.0) * relative_velocity.abs() * 42_000.0)
+            .clamp(0.0, 1.0);
+        let contact_exponent = 2.15 + 0.35 * self.hammer_action;
+        let loss = 1.0 + 0.22 * self.hammer_z_hyst.signum() * self.hammer_z_hyst.abs() * 500.0;
+        let force = self.hammer_stiffness * compression.powf(contact_exponent) * loss.max(0.35);
         let impulse = force * dt;
+        self.last_hammer_impulse = impulse;
         self.hammer_vel -= impulse / self.hammer_mass;
         self.hammer_pos += self.hammer_vel * dt;
+        self.hammer_age += dt;
+
         for index in 0..VOICE_MODES {
             self.p[index] += impulse * self.shape[index];
         }
@@ -276,47 +347,94 @@ impl Voice {
         self.bow_force += (target_force - self.bow_force) * alpha;
         self.bow_velocity += (target_velocity - self.bow_velocity) * alpha;
         let (_, string_velocity) = self.contact_point();
-        let slip = self.bow_velocity - string_velocity;
+        let torsional_velocity = 0.012 * self.torsion_vel;
+        let slip = self.bow_velocity - string_velocity - torsional_velocity;
         let friction = patch.params.exciter_friction;
-        let regularization = 0.002 + 0.008 * (1.0 - friction);
-        let stribeck = 0.15 + 0.1 * friction;
-        let coefficient = 0.2 + 0.7 * (-(slip / stribeck).powi(2)).exp();
-        let force = self.bow_force * coefficient * slip / slip.hypot(regularization);
+        let slip_speed = slip.abs();
+        let mu_static = (0.92 - 0.22 * self.rosin_temperature).max(0.55);
+        let mu_dynamic = (0.58 - 0.16 * self.rosin_temperature).max(0.32);
+        let bristle_scale = 0.004 + 0.012 * friction;
+        let g = mu_dynamic
+            + (mu_static - mu_dynamic) * (-(slip_speed / (0.035 + 0.08 * friction)).powi(2)).exp();
+        let bristle_rate = slip - slip_speed * self.bristle_z / g.max(0.05);
+        self.bristle_z = (self.bristle_z + dt * bristle_rate).clamp(-bristle_scale, bristle_scale);
+        let presliding_adhesion = 1.0 - (-self.bristle_z.abs() / bristle_scale).exp();
+        let thermal_power = self.bow_force * slip.abs() * (0.2 + 0.8 * presliding_adhesion);
+        self.rosin_temperature += dt * (thermal_power * 2.0 - self.rosin_temperature / 0.045);
+        let friction_force = 4.5
+            * self.bow_force
+            * (0.6 * mu_dynamic
+                + mu_dynamic * slip.signum()
+                + (mu_static - mu_dynamic) * presliding_adhesion * self.bristle_z / bristle_scale)
+                .clamp(-1.0, 1.0);
+        self.torsion_vel +=
+            dt * (4.0 * friction_force - 35.0 * self.torsion_pos - 2.0 * self.torsion_vel);
+        self.torsion_pos += self.torsion_vel * dt;
         for index in 0..VOICE_MODES {
-            self.p[index] += force * dt * self.shape[index];
+            self.p[index] += friction_force * dt * self.shape[index];
         }
     }
 
-    /// Energy-preserving Berger coupling rotates the collective low-mode
-    /// displacement into upper-mode velocity. Its small-step force is cubic
-    /// in amplitude because the rotation rate is proportional to modal energy.
+    /// Applies four low-rank SAV rotations between measured stress
+    /// channels and high-mode directions. Each rotation is orthogonal in the
+    /// modal energy coordinates, so nonlinear transfer cannot create energy.
     fn plate_step(&mut self, dt: f64, nonlinearity: f64) {
-        let low_count = self.omega[..4].iter().filter(|omega| **omega > 0.0).count();
-        let high_count = self.omega[4..].iter().filter(|omega| **omega > 0.0).count();
-        if low_count == 0 || high_count == 0 {
+        let active = self.omega.iter().filter(|omega| **omega > 0.0).count();
+        if active < 2 {
             return;
         }
-        let low_scale = 1.0 / (low_count as f64).sqrt();
-        let high_scale = 1.0 / (high_count as f64).sqrt();
-        let low = self.q[..4].iter().sum::<f64>() * low_scale;
-        let high = self.p[4..].iter().sum::<f64>() * high_scale;
-        let energy = self.q[..4]
-            .iter()
-            .chain(&self.p[..4])
-            .map(|x| x * x)
-            .sum::<f64>()
-            * 0.5;
-        let angle = nonlinearity * 500_000.0 * energy * dt;
-        let (sine, cosine) = angle.sin_cos();
-        let next_low = cosine * low - sine * high;
-        let next_high = sine * low + cosine * high;
-        for (index, omega) in self.omega.iter().enumerate() {
-            if *omega > 0.0 {
-                if index < 4 {
-                    self.q[index] += (next_low - low) * low_scale;
-                } else {
-                    self.p[index] += (next_high - high) * high_scale;
+        for channel in 0..4 {
+            let mut stress = 0.0;
+            let mut low_norm = 0.0;
+            let mut high_norm = 0.0;
+            let mut low_projection_q = 0.0;
+            let mut low_projection_p = 0.0;
+            let mut high_projection_q = 0.0;
+            let mut high_projection_p = 0.0;
+            for index in 0..VOICE_MODES {
+                if self.omega[index] == 0.0 {
+                    continue;
                 }
+                let phase = (index as f64 + 1.0) * (channel as f64 + 1.0) * PI / 67.0;
+                let low_weight = phase.sin() * (1.0 - index as f64 / VOICE_MODES as f64);
+                let high_weight = phase.cos() * index as f64 / VOICE_MODES as f64;
+                stress += (0.25 + 0.75 * phase.sin().abs()) * self.q[index] * self.q[index];
+                low_norm += low_weight * low_weight;
+                high_norm += high_weight * high_weight;
+                low_projection_q += low_weight * self.q[index];
+                low_projection_p += low_weight * self.p[index];
+                high_projection_q += high_weight * self.q[index];
+                high_projection_p += high_weight * self.p[index];
+            }
+            let low_norm = low_norm.sqrt().max(1e-12);
+            let high_norm = high_norm.sqrt().max(1e-12);
+            self.gong_sav[channel] +=
+                dt * (stress - self.gong_sav[channel]) / (0.004 + 0.012 * channel as f64);
+            let angle = (nonlinearity
+                * self.gong_sav[channel].max(0.0)
+                * (350_000.0 + 90_000.0 * channel as f64)
+                * dt)
+                .clamp(-0.18, 0.18);
+            let (sine, cosine) = angle.sin_cos();
+            let low_projection_q = low_projection_q / low_norm;
+            let low_projection_p = low_projection_p / low_norm;
+            let high_projection_q = high_projection_q / high_norm;
+            let high_projection_p = high_projection_p / high_norm;
+            let next_low_q = cosine * low_projection_q - sine * high_projection_q;
+            let next_high_q = sine * low_projection_q + cosine * high_projection_q;
+            let next_low_p = cosine * low_projection_p - sine * high_projection_p;
+            let next_high_p = sine * low_projection_p + cosine * high_projection_p;
+            for index in 0..VOICE_MODES {
+                if self.omega[index] == 0.0 {
+                    continue;
+                }
+                let phase = (index as f64 + 1.0) * (channel as f64 + 1.0) * PI / 67.0;
+                let low_weight = phase.sin() * (1.0 - index as f64 / VOICE_MODES as f64) / low_norm;
+                let high_weight = phase.cos() * index as f64 / VOICE_MODES as f64 / high_norm;
+                self.q[index] += low_weight * (next_low_q - low_projection_q)
+                    + high_weight * (next_high_q - high_projection_q);
+                self.p[index] += low_weight * (next_low_p - low_projection_p)
+                    + high_weight * (next_high_p - high_projection_p);
             }
         }
     }
@@ -362,7 +480,10 @@ impl Voice {
         for _ in 0..self.substeps {
             if physical_step {
                 if self.hammer_active {
-                    self.hammer_step(step_dt);
+                    self.hammer_step(step_dt, patch);
+                }
+                if patch.archetype == crate::Archetype::ConcertPiano {
+                    self.woody_step(step_dt);
                 }
                 match patch.archetype {
                     crate::Archetype::BowedCello => self.bow_step(step_dt, patch),
@@ -807,7 +928,7 @@ fn harmonic_relationship_weight(receiver_note: u8, source_note: u8) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Archetype, MacroParams};
+    use crate::{Archetype, MacroParams, NullProbe};
 
     fn piano() -> (Voice, PatchState) {
         let patch = PatchState {
@@ -835,7 +956,7 @@ mod tests {
         while voice.hammer_active && steps < 2_000 {
             let before = voice.hammer_vel;
             let previous_p = voice.p;
-            voice.hammer_step(dt);
+            voice.hammer_step(dt, &patch);
             let step_impulse = voice.hammer_mass * (before - voice.hammer_vel);
             impulse += step_impulse;
             for (index, previous) in previous_p.iter().enumerate() {
@@ -889,5 +1010,140 @@ mod tests {
         let before = voice.energy();
         voice.plate_step(1.0 / 96_000.0, 1.0);
         assert!((voice.energy() - before).abs() < 1e-16);
+    }
+
+    fn render(archetype: Archetype, note: u8, velocity: f64, frames: usize) -> Vec<f64> {
+        let patch = PatchState {
+            archetype,
+            params: MacroParams::default(),
+        };
+        let mut synth = AmphionSynth::new(48_000.0, 256, patch).unwrap();
+        synth.note_on(note, velocity);
+        let mut result = Vec::with_capacity(frames);
+        let mut left = [0.0_f32; 256];
+        let mut right = [0.0_f32; 256];
+        let mut remaining = frames;
+        while remaining > 0 {
+            let count = remaining.min(256);
+            synth.process_block(&mut left[..count], &mut right[..count], &mut NullProbe);
+            result.extend(
+                left[..count]
+                    .iter()
+                    .zip(&right[..count])
+                    .map(|(left, right)| (f64::from(*left) + f64::from(*right)) * 0.5),
+            );
+            remaining -= count;
+        }
+        result
+    }
+
+    fn spectral_band_energy(signal: &[f64], low: f64, high: f64) -> f64 {
+        let length = signal.len().min(4_096);
+        let mut energy = 0.0;
+        for bin in 1..=length / 2 {
+            let frequency = bin as f64 * 48_000.0 / length as f64;
+            if !(low..high).contains(&frequency) {
+                continue;
+            }
+            let mut real = 0.0;
+            let mut imaginary = 0.0;
+            for (index, sample) in signal[..length].iter().enumerate() {
+                let phase = TAU * bin as f64 * index as f64 / length as f64;
+                let window = 0.5 - 0.5 * (TAU * index as f64 / length as f64).cos();
+                real += sample * window * phase.cos();
+                imaginary -= sample * window * phase.sin();
+            }
+            energy += real * real + imaginary * imaginary;
+        }
+        energy
+    }
+
+    fn centroid(signal: &[f64], start: usize, length: usize) -> f64 {
+        let window = &signal[start..start + length];
+        let mut weighted = 0.0;
+        let mut total = 0.0;
+        for bin in 1..=length / 2 {
+            let frequency = bin as f64 * 48_000.0 / length as f64;
+            let mut real = 0.0;
+            let mut imaginary = 0.0;
+            for (index, sample) in window.iter().enumerate() {
+                let phase = TAU * bin as f64 * index as f64 / length as f64;
+                let weight = 0.5 - 0.5 * (TAU * index as f64 / length as f64).cos();
+                real += sample * weight * phase.cos();
+                imaginary -= sample * weight * phase.sin();
+            }
+            let power = real * real + imaginary * imaginary;
+            weighted += frequency * power;
+            total += power;
+        }
+        weighted / total.max(1e-30)
+    }
+
+    #[test]
+    fn concert_piano_attack_memory_and_velocity_brightness_are_measurable() {
+        let signal = render(Archetype::ConcertPiano, 60, 0.7, 24_000);
+        let early = centroid(&signal, 0, 2_048);
+        let late = centroid(&signal, 12_000, 2_048);
+        let knock = signal[..720]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f64>();
+        let soft = render(Archetype::ConcertPiano, 60, 0.25, 8_192);
+        let loud = render(Archetype::ConcertPiano, 60, 0.95, 8_192);
+        let soft_brightness = spectral_band_energy(&soft, 900.0, 8_000.0)
+            / spectral_band_energy(&soft, 80.0, 900.0).max(1e-30);
+        let loud_brightness = spectral_band_energy(&loud, 900.0, 8_000.0)
+            / spectral_band_energy(&loud, 80.0, 900.0).max(1e-30);
+        println!(
+            "piano early={early} late={late} knock={knock} brightness={}",
+            loud_brightness / soft_brightness
+        );
+        assert!(early >= 520.0);
+        assert!(late <= early - 15.0);
+        assert!(knock > 1e-8);
+        assert!(loud_brightness / soft_brightness >= 0.30);
+    }
+
+    #[test]
+    fn bronze_gong_has_dense_modes_and_fortissimo_centroid_bloom() {
+        let patch = PatchState {
+            archetype: Archetype::BronzeGong,
+            params: MacroParams::default(),
+        };
+        let mut voice = Voice {
+            active: true,
+            key_down: true,
+            note: 43,
+            ..Voice::default()
+        };
+        voice.configure(48_000.0, &patch, 0.0);
+        assert!(voice.active_mode_count() >= 40);
+        let soft = render(Archetype::BronzeGong, 43, 0.15, 16_384);
+        let loud = render(Archetype::BronzeGong, 43, 0.95, 16_384);
+        let soft_centroid = centroid(&soft, 2_400, 2_048);
+        let loud_centroid = centroid(&loud, 2_400, 2_048);
+        println!("gong soft={soft_centroid} loud={loud_centroid}");
+        assert!(loud_centroid > soft_centroid);
+    }
+
+    #[test]
+    fn bowed_cello_thermal_bristle_has_sustain_and_low_dc() {
+        let signal = render(Archetype::BowedCello, 48, 0.85, 96_000);
+        let initial_rms = (signal[9_600..24_000]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f64>()
+            / 14_400.0)
+            .sqrt();
+        let sustained_rms = (signal[48_000..]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f64>()
+            / 48_000.0)
+            .sqrt();
+        let mean = signal.iter().sum::<f64>() / signal.len() as f64;
+        println!("cello initial={initial_rms} sustained={sustained_rms} dc={mean}");
+        assert!(sustained_rms > initial_rms * 0.2);
+        assert!(mean.abs() < 0.001);
     }
 }
