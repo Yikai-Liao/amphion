@@ -10,7 +10,7 @@ amphion-core = { path = "../amphion-core" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", default-features = false, features = ["vst3"] }
 
 [dev-dependencies]
-assert_no_alloc = "1.1"
+assert_no_alloc = { version = "1.1", default-features = false }
 
 [lib]
 path = "src/lib.rs"
