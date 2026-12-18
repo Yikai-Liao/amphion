@@ -80,6 +80,8 @@ pub struct SimdBodySolver {
     left_p: [f64; BODY_MODES],
     right_q: [f64; BODY_MODES],
     right_p: [f64; BODY_MODES],
+    direct_left: f64,
+    direct_right: f64,
     nonlinearity: f64,
 }
 
@@ -97,6 +99,8 @@ impl Default for SimdBodySolver {
             left_p: [0.0; BODY_MODES],
             right_q: [0.0; BODY_MODES],
             right_p: [0.0; BODY_MODES],
+            direct_left: 0.0,
+            direct_right: 0.0,
             nonlinearity: 0.0,
         }
     }
@@ -111,7 +115,7 @@ impl BodyCoProcessor for SimdBodySolver {
     ) -> Result<(), &'static str> {
         validate_configuration(sample_rate_hz, max_block_frames)?;
         let params = patch.params.sanitized();
-        let fundamental = match patch.archetype {
+        let base_hz = match patch.archetype {
             Archetype::ConcertPiano => 95.0,
             Archetype::BowedCello => 165.0,
             Archetype::BronzeGong => 73.0,
@@ -119,22 +123,40 @@ impl BodyCoProcessor for SimdBodySolver {
         } / (0.5 + params.body_size * 1.5);
         let distance = 0.2 + params.body_mic_distance * 3.0;
         let width = params.resonator_detune_stereo * 0.3;
+        let direct_gain = (0.42 + 0.28 * params.resonator_brightness) / (0.65 + 0.35 * distance);
+        let direct_pan = 0.14 * width;
         self.max_block_frames = max_block_frames;
         self.nonlinearity = params.body_nonlinearity;
+        self.direct_left = direct_gain * (1.0 + direct_pan);
+        self.direct_right = direct_gain * (1.0 - direct_pan);
         for index in 0..BODY_MODES {
             let mode = index as f64 + 1.0;
-            let frequency = (fundamental * mode.powf(0.7)).min(sample_rate_hz * 0.4);
-            let angle = TAU * frequency / sample_rate_hz;
-            let damping = (-(1.0 + mode * 0.08)
-                / ((0.15 + params.resonator_decay_time * 3.0) * sample_rate_hz))
-                .exp();
+            let frequency = (base_hz * mode.powf(1.22)).min(sample_rate_hz * 0.42);
+            let raw_angle = TAU * frequency / sample_rate_hz;
+            let angle = if raw_angle.is_finite() {
+                raw_angle
+            } else {
+                0.0
+            };
+            let raw_exp = -(1.0 + mode * 0.08)
+                / ((0.15 + params.resonator_decay_time * 3.0) * sample_rate_hz);
+            let damping = if raw_exp.is_finite() {
+                raw_exp.exp().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             self.cosine[index] = angle.cos() * damping;
             self.sine[index] = angle.sin() * damping;
-            let drive_step = (120.0 / sample_rate_hz).min(1.0);
-            self.drive[index] = (0.05 + params.body_coupling) / mode.sqrt() * drive_step;
+            let raw_drive_step = 120.0 / sample_rate_hz;
+            let drive_step = if raw_drive_step.is_finite() {
+                raw_drive_step.min(1.0)
+            } else {
+                1.0
+            };
+            self.drive[index] = (0.08 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
             let direction = if index % 2 == 0 { 0.7 } else { -0.7 };
             let phase = TAU * frequency * width * direction / 343.0;
-            let gain = 0.12 / (distance * mode.powf(1.1 - params.resonator_brightness * 0.6));
+            let gain = 0.14 / (distance * mode.powf(0.95 - params.resonator_brightness * 0.55));
             let dipole = direction / (1.0 + distance);
             self.left_q[index] = gain * (1.0 + dipole) * phase.cos();
             self.right_q[index] = gain * (1.0 - dipole) * phase.cos();
@@ -207,8 +229,8 @@ fn render_body<S: Simd>(
                 + next_q * f64x2::from_slice(simd, &body.right_q[index..index + 2])
                 + next_p * f64x2::from_slice(simd, &body.right_p[index..index + 2]);
         }
-        *left = simd.reduce_sum_f64x2(l) as f32;
-        *right = simd.reduce_sum_f64x2(r) as f32;
+        *left = (body.direct_left * force + simd.reduce_sum_f64x2(l)) as f32;
+        *right = (body.direct_right * force + simd.reduce_sum_f64x2(r)) as f32;
     }
 }
 

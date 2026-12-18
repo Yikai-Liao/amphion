@@ -64,6 +64,10 @@ pub(crate) struct PortHamiltonianSolver {
     nonlinear_stiffness: f64,
     external_work_j: f64,
     dissipated_energy_j: f64,
+    max_nonlinear_iterations: u32,
+    max_nonlinear_residual: f64,
+    contact_stick_samples: u64,
+    contact_samples: u64,
 }
 
 impl PortHamiltonianSolver {
@@ -108,6 +112,10 @@ impl PortHamiltonianSolver {
             },
             external_work_j: 0.0,
             dissipated_energy_j: 0.0,
+            max_nonlinear_iterations: 0,
+            max_nonlinear_residual: 0.0,
+            contact_stick_samples: 0,
+            contact_samples: 0,
         };
         let radius_m = constants.diameter_or_thickness_m * 0.5;
         let (modal_mass_scale, density_scale, bending_rigidity) = if plate {
@@ -189,13 +197,17 @@ impl PortHamiltonianSolver {
             let v0 = old_v[index];
             let mut q1 = q0 + dt * v0;
             let mut converged = false;
-            for _ in 0..32 {
+            let mut iterations = 0_u32;
+            let mut iteration_max_residual = 0.0_f64;
+            for iteration in 0..32 {
+                iterations = iteration + 1;
                 let sum = q1 + q0;
                 let gradient = 0.5 * mode.stiffness * sum
                     + 0.25 * self.nonlinear_stiffness * sum * (q1 * q1 + q0 * q0);
                 let derivative = 0.5 * mode.stiffness
                     + 0.25 * self.nonlinear_stiffness * (q1 * q1 + q0 * q0 + 2.0 * q1 * sum);
                 let residual = q1 - q0 - dt * v0 + 0.5 * dt * dt * gradient / mode.mass;
+                iteration_max_residual = iteration_max_residual.max(residual.abs());
                 let update = residual / (1.0 + 0.5 * dt * dt * derivative / mode.mass);
                 q1 -= relaxation.max(0.05) * update;
                 if !q1.is_finite() {
@@ -206,6 +218,8 @@ impl PortHamiltonianSolver {
                     break;
                 }
             }
+            self.max_nonlinear_iterations = self.max_nonlinear_iterations.max(iterations);
+            self.max_nonlinear_residual = self.max_nonlinear_residual.max(iteration_max_residual);
             if !converged {
                 self.q = old_q;
                 self.v = old_v;
@@ -229,6 +243,47 @@ impl PortHamiltonianSolver {
         self.v.fill(0.0);
         self.external_work_j = 0.0;
         self.dissipated_energy_j = 0.0;
+        self.max_nonlinear_iterations = 0;
+        self.max_nonlinear_residual = 0.0;
+        self.contact_stick_samples = 0;
+        self.contact_samples = 0;
+    }
+
+    /// Starts a fresh telemetry interval without changing physical state.
+    pub fn reset_block_telemetry(&mut self) {
+        self.max_nonlinear_iterations = 0;
+        self.max_nonlinear_residual = 0.0;
+        self.contact_stick_samples = 0;
+        self.contact_samples = 0;
+    }
+
+    /// Records one sample of unilateral contact state for block telemetry.
+    pub fn record_contact_state(&mut self, sticking: bool) {
+        self.contact_samples = self.contact_samples.saturating_add(1);
+        if sticking {
+            self.contact_stick_samples = self.contact_stick_samples.saturating_add(1);
+        }
+    }
+
+    /// Returns the current nonlinear solver telemetry.
+    pub fn nonlinear_telemetry(&self) -> (u32, f64, f64) {
+        let duty = if self.contact_samples == 0 {
+            0.0
+        } else {
+            self.contact_stick_samples as f64 / self.contact_samples as f64
+        };
+        (
+            self.max_nonlinear_iterations,
+            self.max_nonlinear_residual,
+            duty,
+        )
+    }
+
+    /// Returns the current modal displacement projected toward the bridge.
+    pub fn displacement_projection(&self) -> f64 {
+        (0..self.active_modes)
+            .map(|index| self.q[index] * self.modes[index].radiation)
+            .sum()
     }
 
     /// Returns the current energy balance residual in joules.
