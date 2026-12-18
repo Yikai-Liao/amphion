@@ -1,6 +1,7 @@
 //! Standard MIDI File parsing, sample-time conversion, and WAV utilities.
 
 use amphion_core::{AmphionSynth, Archetype, BlockTelemetryFrame, NullProbe};
+use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use std::{error::Error, fs, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -14,6 +15,7 @@ pub enum Kind {
     Program(u8, u8),
     Tempo(u32),
 }
+
 #[derive(Clone, Debug)]
 pub struct Event {
     pub tick: u64,
@@ -22,121 +24,55 @@ pub struct Event {
     pub kind: Kind,
 }
 
-fn var(data: &[u8], pos: &mut usize) -> Result<u32> {
-    let mut value = 0u32;
-    for _ in 0..4 {
-        let b = *data.get(*pos).ok_or("truncated variable-length quantity")?;
-        *pos += 1;
-        value = (value << 7) | u32::from(b & 0x7f);
-        if b & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err("invalid variable-length quantity".into())
-}
-
 pub fn parse_file(path: &str) -> Result<Vec<Event>> {
     parse(&fs::read(path)?)
 }
 
 pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
-    if data.len() < 14 || &data[..4] != b"MThd" {
-        return Err("invalid MIDI header".into());
+    let smf = Smf::parse(data)?;
+    let ppq = match smf.header.timing {
+        Timing::Metrical(value) if value.as_int() > 0 => u64::from(value.as_int()),
+        _ => return Err("only PPQ MIDI files are supported".into()),
+    };
+    if !matches!(
+        smf.header.format,
+        midly::Format::SingleTrack | midly::Format::Parallel
+    ) {
+        return Err("only Format 0 and 1 MIDI files are supported".into());
     }
-    let header_len = u32::from_be_bytes(data[4..8].try_into()?) as usize;
-    if header_len < 6 || data.len() < 8 + header_len {
-        return Err("truncated MIDI header".into());
-    }
-    let format = u16::from_be_bytes(data[8..10].try_into()?);
-    let tracks = u16::from_be_bytes(data[10..12].try_into()?) as usize;
-    let division = u16::from_be_bytes(data[12..14].try_into()?);
-    if format > 1 || division & 0x8000 != 0 || division == 0 {
-        return Err("only PPQ Format 0 and 1 MIDI files are supported".into());
-    }
-    let mut pos = 8 + header_len;
+
     let mut events = Vec::new();
     let mut order = 0u64;
-    for _ in 0..tracks {
-        if data.get(pos..pos + 4) != Some(b"MTrk") {
-            return Err("missing MIDI track chunk".into());
-        }
-        let len = u32::from_be_bytes(data[pos + 4..pos + 8].try_into()?) as usize;
-        pos += 8;
-        let track = data.get(pos..pos + len).ok_or("truncated MIDI track")?;
-        pos += len;
-        let mut p = 0;
+    for track in &smf.tracks {
         let mut tick = 0u64;
-        let mut running = 0u8;
-        while p < track.len() {
-            tick += u64::from(var(track, &mut p)?);
-            let mut status = *track.get(p).ok_or("truncated MIDI event")?;
-            if status & 0x80 != 0 {
-                p += 1;
-                if status < 0xf0 {
-                    running = status;
+        for event in track {
+            tick += u64::from(event.delta.as_int());
+            let kind = match event.kind {
+                TrackEventKind::Midi { channel, message } => {
+                    let channel = channel.as_int();
+                    match message {
+                        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                            Some(Kind::On(channel, key.as_int(), vel.as_int()))
+                        }
+                        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+                            Some(Kind::Off(channel, key.as_int()))
+                        }
+                        MidiMessage::Controller { controller, value } => {
+                            Some(Kind::Control(channel, controller.as_int(), value.as_int()))
+                        }
+                        MidiMessage::PitchBend { bend } => Some(Kind::Bend(
+                            channel,
+                            (f64::from(bend.as_int()) - 8192.0) / 8192.0,
+                        )),
+                        MidiMessage::ProgramChange { program } => {
+                            Some(Kind::Program(channel, program.as_int()))
+                        }
+                        _ => None,
+                    }
                 }
-            } else if running != 0 {
-                status = running;
-            } else {
-                return Err("MIDI running status without status byte".into());
-            }
-            if status == 0xff {
-                let meta = *track.get(p).ok_or("truncated meta event")?;
-                p += 1;
-                let n = var(track, &mut p)? as usize;
-                let bytes = track.get(p..p + n).ok_or("truncated meta payload")?;
-                p += n;
-                if meta == 0x51 && bytes.len() == 3 {
-                    events.push(Event {
-                        tick,
-                        seconds: 0.0,
-                        order,
-                        kind: Kind::Tempo(
-                            (u32::from(bytes[0]) << 16)
-                                | (u32::from(bytes[1]) << 8)
-                                | u32::from(bytes[2]),
-                        ),
-                    });
-                    order += 1;
+                TrackEventKind::Meta(MetaMessage::Tempo(microseconds)) => {
+                    Some(Kind::Tempo(microseconds.as_int()))
                 }
-                if meta == 0x2f {
-                    break;
-                }
-                continue;
-            } else if status == 0xf0 || status == 0xf7 {
-                let n = var(track, &mut p)? as usize;
-                p = p
-                    .checked_add(n)
-                    .filter(|x| *x <= track.len())
-                    .ok_or("truncated sysex payload")?;
-                continue;
-            }
-            let high = status & 0xf0;
-            let channel = status & 0x0f;
-            let a = *track.get(p).ok_or_else(|| {
-                format!("truncated channel message at track position {p}, status {status:#x}")
-            })?;
-            p += 1;
-            let one = matches!(high, 0xc0 | 0xd0);
-            let b = if one {
-                0
-            } else {
-                let v = *track.get(p).ok_or_else(|| {
-                    format!("truncated channel message at track position {p}, status {status:#x}")
-                })?;
-                p += 1;
-                v
-            };
-            let kind = match high {
-                0x80 => Some(Kind::Off(channel, a)),
-                0x90 if b == 0 => Some(Kind::Off(channel, a)),
-                0x90 => Some(Kind::On(channel, a, b)),
-                0xb0 => Some(Kind::Control(channel, a, b)),
-                0xc0 => Some(Kind::Program(channel, a.min(127))),
-                0xe0 => Some(Kind::Bend(
-                    channel,
-                    ((i16::from(b) << 7 | i16::from(a)) - 8192) as f64 / 8192.0,
-                )),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -150,18 +86,18 @@ pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
             }
         }
     }
-    events.sort_by_key(|e| (e.tick, e.order));
+
+    events.sort_by_key(|event| (event.tick, event.order));
     let mut tempo = 500_000u32;
     let mut previous = 0u64;
     let mut seconds = 0.0;
-    for e in &mut events {
-        seconds +=
-            (e.tick - previous) as f64 * f64::from(tempo) / 1_000_000.0 / f64::from(division);
-        previous = e.tick;
-        e.seconds = seconds;
-        if let Kind::Tempo(t) = e.kind {
-            if t > 0 {
-                tempo = t;
+    for event in &mut events {
+        seconds += (event.tick - previous) as f64 * f64::from(tempo) / 1_000_000.0 / ppq as f64;
+        previous = event.tick;
+        event.seconds = seconds;
+        if let Kind::Tempo(value) = event.kind {
+            if value > 0 {
+                tempo = value;
             }
         }
     }
@@ -428,86 +364,6 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
         mono.push(sample);
     }
     Ok((mono, rate))
-}
-
-pub fn read_wav_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32)> {
-    let b = fs::read(path)?;
-    if b.len() < 44 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        return Err("invalid WAV".into());
-    }
-    let mut pos = 12;
-    let mut rate = 0;
-    let mut channels = 0;
-    let mut bits = 0;
-    let mut format = 0;
-    let mut data = None;
-    while pos + 8 <= b.len() {
-        let id = &b[pos..pos + 4];
-        let n = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?) as usize;
-        pos += 8;
-        if pos + n > b.len() {
-            return Err("truncated WAV chunk".into());
-        }
-        if id == b"fmt " {
-            if n < 16 {
-                return Err("truncated WAV fmt chunk".into());
-            }
-            format = u16::from_le_bytes(b[pos..pos + 2].try_into()?);
-            channels = u16::from_le_bytes(b[pos + 2..pos + 4].try_into()?);
-            rate = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?);
-            bits = u16::from_le_bytes(b[pos + 14..pos + 16].try_into()?);
-            if format == 0xfffe {
-                if n < 40 {
-                    return Err("truncated WAV fmt chunk".into());
-                }
-                format = u16::from_le_bytes(b[pos + 24..pos + 26].try_into()?);
-            }
-        }
-        if id == b"data" {
-            data = Some(&b[pos..pos + n]);
-        }
-        pos += n + (n & 1);
-    }
-    let bytes = usize::from(bits / 8);
-    if rate == 0 {
-        return Err("WAV sample rate must be positive".into());
-    }
-    if channels == 0 || !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
-        return Err("WAV must be integer PCM 16, 24, or 32 bit or IEEE float 32 bit".into());
-    }
-    let d = data.ok_or("WAV has no data chunk")?;
-    let frames = d.len() / (bytes * usize::from(channels));
-    let mut left = Vec::with_capacity(frames);
-    let mut right = Vec::with_capacity(frames);
-    for frame in 0..frames {
-        let mut values = [0.0f32; 2];
-        for (channel, value) in values
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(channels).min(2))
-        {
-            let p = (frame * usize::from(channels) + channel) * bytes;
-            *value = match (format, bits) {
-                (3, 32) => f32::from_le_bytes(d[p..p + 4].try_into()?),
-                (1, 16) => i16::from_le_bytes([d[p], d[p + 1]]) as f32 / 32768.0,
-                (1, 24) => {
-                    let raw =
-                        i32::from(d[p]) | i32::from(d[p + 1]) << 8 | i32::from(d[p + 2]) << 16;
-                    ((raw << 8) >> 8) as f32 / 8_388_608.0
-                }
-                _ => i32::from_le_bytes(d[p..p + 4].try_into()?) as f32 / 2_147_483_648.0,
-            };
-            if !value.is_finite() {
-                return Err("WAV contains non-finite PCM samples".into());
-            }
-        }
-        if channels == 1 {
-            values[1] = values[0];
-        }
-        left.push(values[0]);
-        right.push(values[1]);
-    }
-    Ok((left, right, rate))
 }
 
 #[cfg(test)]

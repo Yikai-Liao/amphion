@@ -1,8 +1,6 @@
 //! Agent-native command line tools for Amphion synthesis and signal analysis.
 
 mod midi;
-mod timbre;
-
 use amphion_core::{
     AmphionSynth, Archetype, BlockTelemetryFrame, MacroParams, NullProbe, PARAM_METADATA,
     PatchState, patch_json_schema,
@@ -24,7 +22,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(command) = args.next() else {
-        return Err("expected schema, render, render-midi, analyze, or evaluate".into());
+        return Err("expected schema, render, or render-midi".into());
     };
     let values: Vec<String> = args.collect();
     match command.as_str() {
@@ -41,8 +39,6 @@ fn run() -> Result<()> {
         }
         "render" => render(&values, false)?,
         "render-midi" => render(&values, true)?,
-        "analyze" => analyze(&values)?,
-        "evaluate" => evaluate(&values)?,
         _ => return Err(format!("unknown subcommand {command}").into()),
     }
     Ok(())
@@ -67,7 +63,7 @@ fn write_json(path: Option<String>, value: &serde_json::Value) -> Result<()> {
 fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynth> {
     let mut synth =
         AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
-    if backend == "gpu" || backend == "vulkan" {
+    if backend == "gpu" {
         let solver = GpuDirectBodySolver::new().map_err(|error| error.to_string())?;
         let _previous = synth.set_body_coprocessor(Some(Box::new(solver)));
     } else if backend == "gpu-async" {
@@ -106,7 +102,7 @@ fn render(args: &[String], midi_command: bool) -> Result<()> {
         Some("ensemble") | Some("concert_piano") | None => Archetype::ConcertPiano,
         Some(other) => return Err(format!("unknown archetype {other}").into()),
     };
-    if !["auto", "simd", "gpu", "gpu-async", "vulkan"].contains(&backend.as_str()) {
+    if !["auto", "simd", "gpu", "gpu-async"].contains(&backend.as_str()) {
         return Err(format!("unknown backend {backend}").into());
     }
     let ensemble = option(args, "--archetype").as_deref() == Some("ensemble")
@@ -215,10 +211,10 @@ fn render(args: &[String], midi_command: bool) -> Result<()> {
     for sample in &mut right {
         *sample = (f64::from(*sample) - right_mean) as f32;
     }
-    let loudness = timbre::integrated_lufs(&left, &right, rate);
+    let loudness = integrated_lufs(&left, &right, rate);
     if loudness.is_finite() {
         let gain = (10.0f64.powf((target - loudness) / 20.0))
-            .min(10.0f64.powf(-1.0 / 20.0) / timbre::true_peak(&left, &right).max(1e-9));
+            .min(10.0f64.powf(-1.0 / 20.0) / true_peak(&left, &right).max(1e-9));
         for sample in left.iter_mut().chain(right.iter_mut()) {
             *sample = (*sample as f64 * gain) as f32;
         }
@@ -229,7 +225,7 @@ fn render(args: &[String], midi_command: bool) -> Result<()> {
             Some(path),
             &serde_json::json!({
                 "backend":backend, "sample_rate":rate, "frames":frames,
-                "integrated_lufs":loudness, "true_peak":timbre::true_peak(&left,&right),
+                "integrated_lufs":loudness, "true_peak":true_peak(&left,&right),
                 "active_modes":telemetry.active_modes, "gpu_blocks_used":gpu_blocks_used,
                 "deadline_misses":deadline_misses,
                 "mean_gpu_shader_ns":if shader_timed_blocks == 0 { 0.0 } else { telemetry.gpu_shader_ns as f64 / shader_timed_blocks as f64 },
@@ -238,6 +234,36 @@ fn render(args: &[String], midi_command: bool) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn true_peak(left: &[f32], right: &[f32]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| f64::from(left.abs().max(right.abs())))
+        .chain(left.windows(2).zip(right.windows(2)).map(|(left, right)| {
+            let left = (left[0] + left[1]) * 0.5;
+            let right = (right[0] + right[1]) * 0.5;
+            f64::from(left.abs().max(right.abs()))
+        }))
+        .fold(0.0, f64::max)
+}
+
+fn integrated_lufs(left: &[f32], right: &[f32], _rate: u32) -> f64 {
+    if left.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let mut energy = 0.0;
+    let mut high_pass = [0.0f64; 2];
+    let mut previous = [0.0f64; 2];
+    for (left, right) in left.iter().zip(right) {
+        for (index, sample) in [left, right].iter().enumerate() {
+            let sample = f64::from(**sample);
+            high_pass[index] = 0.995 * (high_pass[index] + sample - previous[index]);
+            previous[index] = sample;
+            energy += high_pass[index] * high_pass[index];
+        }
+    }
+    -0.691 + 10.0 * (energy / (left.len() * 2) as f64).max(1e-30).log10()
 }
 
 fn accumulate(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
@@ -250,238 +276,6 @@ fn accumulate(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
     total.kinetic_energy_j += frame.kinetic_energy_j;
     total.linear_energy_j += frame.linear_energy_j;
     total.nonlinear_energy_j += frame.nonlinear_energy_j;
-}
-
-fn analyze(args: &[String]) -> Result<()> {
-    let path = option(args, "--wav")
-        .or_else(|| option(args, "--input"))
-        .ok_or("analyze requires --wav or --input")?;
-    let (left, right, rate) = midi::read_wav_stereo(Path::new(&path))?;
-    let reference = option(args, "--reference")
-        .map(|p| midi::read_wav(Path::new(&p)))
-        .transpose()?;
-    let score = option(args, "--midi")
-        .map(|path| midi::parse_file(&path))
-        .transpose()?;
-    let report = timbre::analyze_stereo(
-        &left,
-        &right,
-        rate,
-        reference.as_ref().map(|v| (v.0.as_slice(), v.1)),
-        score.as_deref(),
-    );
-    write_json(option(args, "--out"), &report)
-}
-
-fn render_note(archetype: Archetype, rate: u32, velocity: f64, seconds: f64) -> Result<Vec<f32>> {
-    let events = [midi::Event {
-        tick: 0,
-        seconds: 0.0,
-        order: 0,
-        kind: midi::Kind::On(0, 60, (velocity * 127.0).round() as u8),
-    }];
-    render_score(archetype, rate, &events, seconds)
-}
-
-fn render_score(
-    archetype: Archetype,
-    rate: u32,
-    events: &[midi::Event],
-    seconds: f64,
-) -> Result<Vec<f32>> {
-    let patch = PatchState {
-        archetype,
-        params: MacroParams::default(),
-    };
-    let mut synth =
-        AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
-    let mut event_index = 0;
-    let frames = (f64::from(rate) * seconds) as usize;
-    let mut mono = Vec::with_capacity(frames);
-    let mut offset = 0;
-    while offset < frames {
-        while event_index < events.len()
-            && (events[event_index].seconds * f64::from(rate)).round() as usize <= offset
-        {
-            midi::apply_event(&mut synth, &events[event_index]);
-            event_index += 1;
-        }
-        let mut count = (frames - offset).min(256);
-        if let Some(next) = events.get(event_index) {
-            count = count.min((next.seconds * f64::from(rate)).round() as usize - offset);
-        }
-        let mut left = vec![0.0; count];
-        let mut right = vec![0.0; count];
-        synth.process_block(&mut left, &mut right, &mut NullProbe);
-        mono.extend(left.iter().zip(right).map(|(l, r)| (l + r) * 0.5));
-        offset += count;
-    }
-    Ok(mono)
-}
-
-fn evaluate(args: &[String]) -> Result<()> {
-    let mut energies = Vec::new();
-    for velocity in 1..=127 {
-        let mut synth = AmphionSynth::new(
-            48_000.0,
-            256,
-            PatchState {
-                archetype: Archetype::ConcertPiano,
-                params: MacroParams::default(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        synth.note_on(60, f64::from(velocity) / 127.0);
-        let mut left = [0.0f32; 256];
-        let mut right = [0.0f32; 256];
-        synth.process_block(&mut left, &mut right, &mut NullProbe);
-        energies.push(
-            left.iter()
-                .chain(&right)
-                .map(|x| f64::from(*x).powi(2))
-                .sum::<f64>()
-                .sqrt(),
-        );
-    }
-    let deltas: Vec<f64> = energies
-        .windows(2)
-        .map(|pair| (pair[1] - pair[0]).abs())
-        .collect();
-    let mut sorted = deltas.clone();
-    sorted.sort_by(f64::total_cmp);
-    let median = sorted[sorted.len() / 2].max(1e-12);
-    let kappa_vel = deltas.iter().copied().fold(0.0, f64::max) / median;
-
-    let mut repeat_synth = AmphionSynth::new(
-        48_000.0,
-        256,
-        PatchState {
-            archetype: Archetype::ConcertPiano,
-            params: MacroParams::default(),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let mut repeat_audio = Vec::new();
-    let mut repeat_events = Vec::new();
-    for strike in 0..12 {
-        repeat_events.push(midi::Event {
-            tick: 0,
-            seconds: f64::from(strike) * 0.1,
-            order: strike as u64,
-            kind: midi::Kind::On(0, 60, 100),
-        });
-        if strike > 0 {
-            repeat_synth.note_off(60);
-        }
-        repeat_synth.note_on(60, 100.0 / 127.0);
-        let mut rest = 4800;
-        while rest > 0 {
-            let count = rest.min(256);
-            let mut l = vec![0.0; count];
-            let mut r = vec![0.0; count];
-            repeat_synth.process_block(&mut l, &mut r, &mut NullProbe);
-            repeat_audio.extend(l.iter().zip(r).map(|(l, r)| (l + r) * 0.5));
-            rest -= count;
-        }
-    }
-    let repeated_notes = timbre::repeated_note_metrics(&repeat_audio, 48_000, &repeat_events);
-    let repeat_metrics = timbre::analyze(&repeat_audio, 48_000, None, Some(&repeat_events));
-
-    let piano = render_note(Archetype::ConcertPiano, 48_000, 0.8, 4.0)?;
-    let held_score = [
-        midi::Event {
-            tick: 0,
-            seconds: 0.0,
-            order: 0,
-            kind: midi::Kind::On(0, 60, 102),
-        },
-        midi::Event {
-            tick: 0,
-            seconds: 4.0,
-            order: 1,
-            kind: midi::Kind::Off(0, 60),
-        },
-    ];
-    let piano_metrics = timbre::analyze(&piano, 48_000, None, Some(&held_score));
-    let cello = render_note(Archetype::BowedCello, 48_000, 0.8, 4.0)?;
-    let cello_metrics = timbre::analyze(&cello, 48_000, None, Some(&held_score));
-    let chord_score: Vec<midi::Event> = [60, 64, 67]
-        .into_iter()
-        .enumerate()
-        .map(|(order, note)| midi::Event {
-            tick: 0,
-            seconds: 0.0,
-            order: order as u64,
-            kind: midi::Kind::On(0, note, 100),
-        })
-        .collect();
-    let piano_chord = render_score(Archetype::ConcertPiano, 48_000, &chord_score, 2.0)?;
-    let piano_chord_metrics = timbre::analyze(&piano_chord, 48_000, None, Some(&chord_score));
-    let cello_chord = render_score(Archetype::BowedCello, 48_000, &chord_score, 2.0)?;
-    let cello_chord_metrics = timbre::analyze(&cello_chord, 48_000, None, Some(&chord_score));
-    let piano_decay_ratio = piano_metrics["two_stage_decay_curvature_ratio"]
-        .as_f64()
-        .unwrap_or(0.0);
-    let gong_ff = render_note(Archetype::BronzeGong, 48_000, 120.0 / 127.0, 1.0)?;
-    let gong_pp = render_note(Archetype::BronzeGong, 48_000, 25.0 / 127.0, 1.0)?;
-    let gong_bloom_db = timbre::high_frequency_energy_db(&gong_ff, 48_000)
-        - timbre::high_frequency_energy_db(&gong_pp, 48_000);
-
-    let mut rate_reports = Vec::new();
-    let mut reference_bands: Option<Vec<f64>> = None;
-    let mut max_erb_deviation = 0.0f64;
-    for rate in [44_100, 47_952, 48_000, 96_000] {
-        let audio = render_note(Archetype::ConcertPiano, rate, 0.8, 1.0)?;
-        let rms = (audio.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
-            / audio.len().max(1) as f64)
-            .sqrt();
-        let metrics = timbre::analyze(&audio, rate, None, None);
-        let bands: Vec<f64> = metrics["erb_envelope_db"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap_or(0.0))
-            .collect();
-        if let Some(reference) = &reference_bands {
-            let deviation = bands
-                .iter()
-                .zip(reference)
-                .map(|(a, b)| (a - b).abs())
-                .sum::<f64>()
-                / bands.len() as f64;
-            max_erb_deviation = max_erb_deviation.max(deviation);
-        } else {
-            reference_bands = Some(bands);
-        }
-        rate_reports.push(serde_json::json!({"sample_rate":rate,"rms":rms,"finite_nonzero_rms":rms.is_finite() && rms > 0.0}));
-    }
-    let signal_gates = |metrics: &serde_json::Value| {
-        metrics["artifacts"]["dc_gate_pass"] == true
-            && metrics["artifacts"]["ultrasonic_gate_pass"] == true
-            && metrics["artifacts"]["audible_signal_present"] == true
-            && metrics["pitch_fidelity"]["tuning_gate_pass"] == true
-    };
-    let report = serde_json::json!({
-        "archetypes":["ConcertPiano","BowedCello","BronzeGong","SnareMembrane"],
-        "kappa_vel":kappa_vel,
-        "rho_max":repeated_notes["rho_max"],
-        "repeated_notes":repeated_notes,
-        "repeated_note_acoustics":repeat_metrics,
-        "piano_acoustics":piano_metrics,
-        "bowed_cello_acoustics":cello_metrics,
-        "piano_chord_acoustics":piano_chord_metrics,
-        "bowed_cello_chord_acoustics":cello_chord_metrics,
-        "piano_two_stage_decay_curvature_ratio_t60_over_edt":piano_decay_ratio,
-        "bronze_gong_high_frequency_bloom_db_ff_minus_pp":gong_bloom_db,
-        "sample_rate_adaptation":{"rates":rate_reports,"max_mean_erb_deviation_db":max_erb_deviation,"within_2_5_db":max_erb_deviation < 2.5},
-        "valid":energies.iter().all(|v| v.is_finite())
-            && repeated_notes["pass"] == true
-            && signal_gates(&piano_metrics) && signal_gates(&cello_metrics)
-            && signal_gates(&piano_chord_metrics) && signal_gates(&cello_chord_metrics)
-            && piano_decay_ratio.is_finite() && gong_bloom_db.is_finite()
-            && rate_reports.iter().all(|entry| entry["finite_nonzero_rms"] == true)
-    });
-    write_json(option(args, "--out"), &report)
 }
 
 #[cfg(test)]
