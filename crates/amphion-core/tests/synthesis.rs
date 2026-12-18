@@ -65,7 +65,7 @@ fn polyphony_is_bounded_and_probe_gets_returned_telemetry() {
     let mut probe = CaptureProbe::default();
     let stats = synth.process_block(&mut [0.0; 64], &mut [0.0; 64], &mut probe);
     assert!(stats.active_modes > MAX_VOICES as u32);
-    assert!(stats.active_modes <= MAX_VOICES as u32 * 24);
+    assert!(stats.active_modes <= MAX_VOICES as u32 * 64);
     assert_eq!(probe.frames.len(), 1);
     assert_eq!(probe.frames[0].active_modes, stats.active_modes);
     assert_eq!(probe.frames[0].peak_output, stats.peak_output);

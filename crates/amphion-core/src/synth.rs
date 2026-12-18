@@ -2,7 +2,7 @@
 
 use crate::body::validate_configuration;
 use crate::params::sanitize;
-use crate::solver::{HertzContact, PhysicalConstants, PortHamiltonianSolver};
+use crate::solver::circular_roots;
 use crate::{
     BlockTelemetryFrame, BodyBlockStats, BodyCoProcessor, MAX_BLOCK_FRAMES, PatchState,
     PhysicsProbe, SimdBodySolver,
@@ -11,41 +11,12 @@ use std::f64::consts::{PI, TAU};
 
 /// Fixed polyphony capacity, shared by all instrument archetypes.
 pub const MAX_VOICES: usize = 32;
-const VOICE_MODES: usize = 24;
+const VOICE_MODES: usize = 64;
 
-const SNARE_RATIOS: [f64; VOICE_MODES] = [
-    1.000, 1.593, 2.136, 2.295, 2.653, 2.917, 3.155, 3.500, 3.600, 3.652, 4.060, 4.154, 4.512,
-    4.583, 4.889, 5.000, 5.356, 5.429, 5.592, 5.819, 6.050, 6.174, 6.269, 6.364,
-];
-
-const GONG_PAIRS: [(f64, f64); VOICE_MODES] = [
-    (0.0, 1.0),
-    (1.0, 1.0),
-    (0.0, 2.0),
-    (1.0, 2.0),
-    (2.0, 1.0),
-    (2.0, 2.0),
-    (0.0, 3.0),
-    (1.0, 3.0),
-    (3.0, 1.0),
-    (2.0, 3.0),
-    (3.0, 2.0),
-    (1.0, 4.0),
-    (4.0, 1.0),
-    (0.0, 4.0),
-    (2.0, 4.0),
-    (4.0, 2.0),
-    (3.0, 3.0),
-    (1.0, 5.0),
-    (5.0, 1.0),
-    (2.0, 5.0),
-    (5.0, 2.0),
-    (4.0, 3.0),
-    (3.0, 4.0),
-    (0.0, 5.0),
-];
-
-#[derive(Clone, Copy, Debug, Default)]
+/// A modal energy coordinate has units sqrt(kg) m/s. Thus q / omega is
+/// mass-weighted displacement, p is mass-weighted velocity, and (q²+p²)/2
+/// is energy in joules. Contact shapes include inverse square-root mass.
+#[derive(Clone, Copy, Debug)]
 struct Voice {
     active: bool,
     key_down: bool,
@@ -54,156 +25,291 @@ struct Voice {
     p: [f64; VOICE_MODES],
     cosine: [f64; VOICE_MODES],
     sine: [f64; VOICE_MODES],
+    omega: [f64; VOICE_MODES],
+    shape: [f64; VOICE_MODES],
     radiation: [f64; VOICE_MODES],
+    bridge_shape: [f64; VOICE_MODES],
+    hammer_active: bool,
+    hammer_pos: f64,
+    hammer_vel: f64,
+    hammer_mass: f64,
+    hammer_stiffness: f64,
     bow_target_velocity: f64,
     bow_target_force: f64,
+    bow_velocity: f64,
     bow_force: f64,
-    bow_point: f64,
+    wire_pos: f64,
+    wire_vel: f64,
+    radiation_dc: f64,
+    dc_alpha: f64,
+    substeps: usize,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            active: false,
+            key_down: false,
+            note: 0,
+            q: [0.0; VOICE_MODES],
+            p: [0.0; VOICE_MODES],
+            cosine: [0.0; VOICE_MODES],
+            sine: [0.0; VOICE_MODES],
+            omega: [0.0; VOICE_MODES],
+            shape: [0.0; VOICE_MODES],
+            radiation: [0.0; VOICE_MODES],
+            bridge_shape: [0.0; VOICE_MODES],
+            hammer_active: false,
+            hammer_pos: 0.0,
+            hammer_vel: 0.0,
+            hammer_mass: 0.008,
+            hammer_stiffness: 1e9,
+            bow_target_velocity: 0.0,
+            bow_target_force: 0.0,
+            bow_velocity: 0.0,
+            bow_force: 0.0,
+            wire_pos: 0.0,
+            wire_vel: 0.0,
+            radiation_dc: 0.0,
+            dc_alpha: 0.0,
+            substeps: 1,
+        }
+    }
 }
 
 impl Voice {
     fn configure(&mut self, rate: f64, patch: &PatchState, bend: f64) {
         let params = patch.params;
         let fundamental = 440.0 * 2.0_f64.powf((f64::from(self.note) - 69.0 + bend * 2.0) / 12.0);
-        let base_decay = 0.1 + params.resonator_decay_time * 8.0;
+        self.substeps = (96_000.0 / rate).ceil().clamp(1.0, 64.0) as usize;
+        let step_rate = rate * self.substeps as f64;
+        self.dc_alpha = -(-TAU * 12.0 / rate).exp_m1();
+        let position = if patch.archetype == crate::Archetype::BowedCello {
+            0.07 + 0.18 * params.exciter_position
+        } else {
+            0.06 + 0.20 * params.exciter_position
+        };
+        let roots = if matches!(
+            patch.archetype,
+            crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane
+        ) {
+            circular_roots()
+        } else {
+            [0.0; VOICE_MODES]
+        };
         for index in 0..VOICE_MODES {
-            let (ratio, decay_scale, radiation_scale) = match patch.archetype {
+            let mut partial = index as f64 + 1.0;
+            let mut choir_gain = 1.0;
+            let mut decay_scale = 1.0;
+            let ratio = match patch.archetype {
                 crate::Archetype::ConcertPiano | crate::Archetype::BowedCello => {
-                    if index < 16 {
-                        let partial = index as f64 + 1.0;
-                        let dispersion = (0.00004
-                            + 0.0018 * params.resonator_inharmonicity.powi(2))
-                            * (fundamental / 261.63).powf(0.65);
-                        (
-                            partial * (1.0 + dispersion * partial * partial).sqrt(),
-                            1.0,
-                            1.0,
-                        )
+                    let dispersion = (0.00003 + 0.00032 * params.resonator_inharmonicity.powi(2))
+                        * (fundamental / 261.63).powf(0.7);
+                    if index >= 62 {
+                        // Longitudinal wave speed puts these weak precursors well
+                        // above the transverse fundamental in wound bass strings.
+                        partial = 12.4 + 7.1 * (index - 62) as f64;
+                        choir_gain = if self.note < 65
+                            && patch.archetype == crate::Archetype::ConcertPiano
+                        {
+                            0.035
+                        } else {
+                            0.0
+                        };
+                        decay_scale = 0.12;
+                        partial
                     } else {
-                        let partial = index as f64 - 15.0;
-                        let anisotropy = 1.0
-                            + (0.00025 + 0.0014 * params.resonator_detune_stereo)
-                                * ((partial as usize % 2) as f64 * 2.0 - 1.0);
-                        (partial * anisotropy, 3.4, 0.30)
+                        let detune = if index >= 44 {
+                            partial = ((index - 44) / 2 + 1) as f64;
+                            let extra_string = (index - 44) % 2;
+                            choir_gain = if self.note >= 40
+                                && patch.archetype == crate::Archetype::ConcertPiano
+                            {
+                                0.4
+                            } else {
+                                0.0
+                            };
+                            decay_scale = 3.0;
+                            let cents = (0.18 + 0.27 * params.resonator_detune_stereo)
+                                * if extra_string == 0 { -1.0 } else { 1.0 };
+                            2.0_f64.powf(cents / 1200.0)
+                        } else {
+                            1.0
+                        };
+                        // Normalize stiffness so MIDI pitch refers to partial one.
+                        partial
+                            * ((1.0 + dispersion * partial * partial) / (1.0 + dispersion)).sqrt()
+                            * detune
                     }
                 }
                 crate::Archetype::BronzeGong => {
-                    let (m, n) = GONG_PAIRS[index];
-                    let radial = (m * (m + 1.0) + n * (n + 1.0)).sqrt();
-                    (
-                        radial / 2.0_f64.sqrt() + 0.32 + 0.012 * index as f64,
-                        1.25,
-                        1.0,
-                    )
+                    partial = roots[index] / roots[0];
+                    // Flexural circular-plate frequencies scale with wavenumber².
+                    partial.powi(2)
                 }
                 crate::Archetype::SnareMembrane => {
-                    (SNARE_RATIOS[index], 0.8 + 0.018 * index as f64, 1.0)
+                    partial = roots[index] / roots[0];
+                    partial
                 }
             };
             let frequency = fundamental * ratio;
-            if !frequency.is_finite() || frequency >= rate * 0.45 {
+            if !frequency.is_finite()
+                || frequency >= (rate * 0.44).min(16_000.0)
+                || choir_gain == 0.0
+            {
                 self.q[index] = 0.0;
                 self.p[index] = 0.0;
-                self.cosine[index] = 0.0;
-                self.sine[index] = 0.0;
+                self.omega[index] = 0.0;
+                self.shape[index] = 0.0;
+                self.bridge_shape[index] = 0.0;
                 self.radiation[index] = 0.0;
                 continue;
             }
-            let raw_angle = TAU * frequency / rate;
-            let angle = if raw_angle.is_finite() {
-                raw_angle
-            } else {
-                0.0
-            };
-            let loss = (1.0 + index as f64 * 0.03) / ((base_decay * decay_scale.max(0.1)) * rate);
-            let damping = if loss.is_finite() {
-                (-6.907_755_278_982_137 * loss).exp().clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let omega = TAU * frequency;
+            let angle = omega / step_rate;
+            let decay = (0.7 + params.resonator_decay_time * 7.0) * decay_scale
+                / (1.0 + 0.018 * partial + 0.0008 * frequency);
+            let damping = (-6.907_755_278_982_137 / (decay * step_rate)).exp();
+            self.omega[index] = omega;
             self.cosine[index] = angle.cos() * damping;
             self.sine[index] = angle.sin() * damping;
-            let partial = if index < 16 {
-                index as f64 + 1.0
+            self.shape[index] = 5.0 * (PI * partial * position).sin() * choir_gain
+                / (1.0 + 0.12 * partial * partial).sqrt();
+            self.bridge_shape[index] = 0.2 * choir_gain / partial;
+            let cello_formant = if patch.archetype == crate::Archetype::BowedCello {
+                let hill =
+                    |center: f64, width: f64| 1.0 / (1.0 + ((frequency - center) / width).powi(2));
+                0.4 + 1.2 * hill(220.0, 90.0) + hill(480.0, 180.0) + 1.5 * hill(2_400.0, 700.0)
             } else {
-                index as f64 - 15.0
+                1.0
             };
-            self.radiation[index] =
-                radiation_scale * 0.16 / partial.powf(1.5 - params.resonator_brightness * 0.6);
+            self.radiation[index] = 1.4 * choir_gain * cello_formant
+                / partial.powf(0.65 - 0.3 * params.resonator_brightness);
         }
     }
 
-    fn excite(&mut self, velocity: f64, patch: &PatchState) {
+    /// Launches the same SI contact for a new or already vibrating resonator.
+    fn launch(&mut self, velocity: f64, patch: &PatchState) {
         let params = patch.params;
-        let position = 0.05 + params.exciter_position * 0.45;
-        let hardness = 0.35 + 1.65 * params.exciter_hardness.powf(0.72);
-        let effective_stiffness = 0.8 + 5.0 * params.exciter_hardness.powf(1.35);
-        let contact_time = 0.0012
-            * velocity.max(f64::MIN_POSITIVE).powf(-0.43)
-            * (1.3 - 0.35 * params.exciter_hardness);
-        let compression_scale = contact_time * (0.7 + 0.5 * effective_stiffness);
-        let contact = HertzContact {
-            stiffness: effective_stiffness,
-            exponent: 2.5,
-            gap_m: 0.0,
-        };
-        let compression = velocity * compression_scale;
-        let force = contact.secant_force(0.0, compression);
-        let energy = contact.potential_energy(compression);
-        let impact_gain = (1.0 + force + energy).recip();
-        let brightness_exponent = 1.35 - 0.7 * params.exciter_hardness + 0.35 * velocity.powf(0.55);
+        if patch.archetype == crate::Archetype::BowedCello {
+            self.bow_target_velocity = 0.03 + 0.12 * velocity.powf(0.72);
+            self.bow_target_force = velocity.powf(0.8) * (1.0 + 4.0 * params.exciter_friction);
+        } else {
+            self.hammer_active = true;
+            self.hammer_pos = 0.0;
+            self.hammer_vel = 4.0 * velocity.powf(0.72);
+            self.hammer_mass = match patch.archetype {
+                crate::Archetype::BronzeGong => 0.025,
+                crate::Archetype::SnareMembrane => 0.004,
+                _ => 0.008,
+            };
+            self.hammer_stiffness = 4e8 + 2.6e9 * params.exciter_hardness.powi(2);
+        }
+    }
+
+    fn contact_point(&self) -> (f64, f64) {
+        let mut displacement = 0.0;
+        let mut velocity = 0.0;
         for index in 0..VOICE_MODES {
-            if self.radiation[index] == 0.0 {
-                continue;
+            if self.omega[index] > 0.0 {
+                displacement += self.shape[index] * (self.q[index] / self.omega[index]);
+                velocity += self.shape[index] * self.p[index];
             }
-            let partial = if index < 16 {
-                index as f64 + 1.0
-            } else {
-                index as f64 - 15.0
-            };
-            let shape = (PI * partial * position).sin();
-            self.p[index] =
-                velocity.powf(0.82) * (0.65 + 0.7 * params.exciter_friction) * impact_gain * shape
-                    / partial.powf(brightness_exponent + hardness * 0.08);
         }
-        if matches!(patch.archetype, crate::Archetype::BowedCello) {
-            self.bow_target_velocity =
-                0.06 + 0.34 * velocity.powf(0.72) * (0.7 + 0.6 * params.exciter_friction);
-            self.bow_target_force = velocity.powf(0.8)
-                * (0.03 + 0.14 * params.exciter_friction + 0.08 * params.exciter_hardness);
-            self.bow_force = 0.02 * self.bow_target_force;
-            self.bow_point = 0.07 + 0.18 * params.exciter_position;
+        (displacement, velocity)
+    }
+
+    fn hammer_step(&mut self, dt: f64) {
+        let (displacement, velocity) = self.contact_point();
+        let compression = (self.hammer_pos - displacement).max(0.0);
+        let hysteresis =
+            (1.0 + 0.35 * (self.hammer_vel - velocity) / (self.hammer_vel.abs() + 0.2)).max(0.15);
+        let force = self.hammer_stiffness * compression.powf(2.35) * hysteresis;
+        let impulse = force * dt;
+        self.hammer_vel -= impulse / self.hammer_mass;
+        self.hammer_pos += self.hammer_vel * dt;
+        for index in 0..VOICE_MODES {
+            self.p[index] += impulse * self.shape[index];
+        }
+        if self.hammer_pos < -1e-6 && self.hammer_vel < 0.0 {
+            self.hammer_active = false;
         }
     }
 
-    fn restrike(&mut self, velocity: f64, patch: &PatchState) {
-        let params = patch.params;
-        let position = 0.05 + params.exciter_position * 0.45;
-        let local_displacement = self
-            .q
+    fn bow_step(&mut self, dt: f64, patch: &PatchState) {
+        let target_force = if self.key_down {
+            self.bow_target_force
+        } else {
+            0.0
+        };
+        let target_velocity = if self.key_down {
+            self.bow_target_velocity
+        } else {
+            0.0
+        };
+        let alpha = -(-dt / if self.key_down { 0.018 } else { 0.035 }).exp_m1();
+        self.bow_force += (target_force - self.bow_force) * alpha;
+        self.bow_velocity += (target_velocity - self.bow_velocity) * alpha;
+        let (_, string_velocity) = self.contact_point();
+        let slip = self.bow_velocity - string_velocity;
+        let friction = patch.params.exciter_friction;
+        let regularization = 0.002 + 0.008 * (1.0 - friction);
+        let stribeck = 0.15 + 0.1 * friction;
+        let coefficient = 0.2 + 0.7 * (-(slip / stribeck).powi(2)).exp();
+        let force = self.bow_force * coefficient * slip / slip.hypot(regularization);
+        for index in 0..VOICE_MODES {
+            self.p[index] += force * dt * self.shape[index];
+        }
+    }
+
+    /// Energy-preserving Berger coupling rotates the collective low-mode
+    /// displacement into upper-mode velocity. Its small-step force is cubic
+    /// in amplitude because the rotation rate is proportional to modal energy.
+    fn plate_step(&mut self, dt: f64, nonlinearity: f64) {
+        let low_count = self.omega[..4].iter().filter(|omega| **omega > 0.0).count();
+        let high_count = self.omega[4..].iter().filter(|omega| **omega > 0.0).count();
+        if low_count == 0 || high_count == 0 {
+            return;
+        }
+        let low_scale = 1.0 / (low_count as f64).sqrt();
+        let high_scale = 1.0 / (high_count as f64).sqrt();
+        let low = self.q[..4].iter().sum::<f64>() * low_scale;
+        let high = self.p[4..].iter().sum::<f64>() * high_scale;
+        let energy = self.q[..4]
             .iter()
-            .enumerate()
-            .map(|(index, q)| {
-                let partial = index as f64 + 1.0;
-                *q * (PI * partial * position).sin()
-            })
-            .sum::<f64>();
-        let compression =
-            velocity * (0.0006 + 0.0014 * params.exciter_hardness) - local_displacement;
-        let contact = HertzContact {
-            stiffness: 0.9 + 4.0 * params.exciter_hardness.powf(1.3),
-            exponent: 2.5,
-            gap_m: 0.0,
-        };
-        let force = contact.secant_force(0.0, compression);
-        for index in 0..VOICE_MODES {
-            if self.radiation[index] == 0.0 {
-                continue;
+            .chain(&self.p[..4])
+            .map(|x| x * x)
+            .sum::<f64>()
+            * 0.5;
+        let angle = nonlinearity * 500_000.0 * energy * dt;
+        let (sine, cosine) = angle.sin_cos();
+        let next_low = cosine * low - sine * high;
+        let next_high = sine * low + cosine * high;
+        for (index, omega) in self.omega.iter().enumerate() {
+            if *omega > 0.0 {
+                if index < 4 {
+                    self.q[index] += (next_low - low) * low_scale;
+                } else {
+                    self.p[index] += (next_high - high) * high_scale;
+                }
             }
-            let partial = index as f64 + 1.0;
-            let shape = (PI * partial * position).sin();
-            self.p[index] = (self.p[index] * 0.985 + 0.03 * force * shape / partial.sqrt())
-                * (1.0 - 0.015 * params.exciter_friction);
+        }
+    }
+
+    /// A light, spring-mounted wire bed only pushes on a downward membrane.
+    fn snare_step(&mut self, dt: f64, friction: f64) {
+        let (displacement, velocity) = self.contact_point();
+        let compression = (self.wire_pos - displacement - 2e-6).max(0.0);
+        let force = if compression > 0.0 {
+            (8_000.0 * compression + 0.06 * (self.wire_vel - velocity)).max(0.0)
+        } else {
+            0.0
+        };
+        let acceleration = (-force - 12_000.0 * self.wire_pos - 0.08 * self.wire_vel) / 0.0004;
+        self.wire_vel += acceleration * dt;
+        self.wire_pos += self.wire_vel * dt;
+        for index in 0..VOICE_MODES {
+            self.p[index] += force * dt * self.shape[index] * (0.3 + 0.7 * friction);
         }
     }
 
@@ -215,70 +321,58 @@ impl Voice {
         dt: f64,
         patch: &PatchState,
     ) -> f64 {
-        let params = patch.params;
-        let damping = if self.key_down { 1.0 } else { release };
-        if matches!(patch.archetype, crate::Archetype::BowedCello)
-            && dt.is_finite()
-            && dt > 0.0
-            && dt < 0.1
-        {
-            let target = if self.key_down {
-                self.bow_target_force
-            } else {
-                0.0
-            };
-            let time_constant = if self.key_down { 0.022 } else { 0.035 };
-            let alpha = 1.0 - (-dt / time_constant).exp();
-            self.bow_force += (target - self.bow_force) * alpha;
-            let string_velocity = self
-                .p
-                .iter()
-                .enumerate()
-                .map(|(index, p)| {
-                    let partial = index as f64 + 1.0;
-                    *p * (PI * partial * self.bow_point).sin()
-                })
-                .sum::<f64>();
-            let slip = self.bow_target_velocity - string_velocity;
-            let v_reg = 0.001 + 0.012 * (1.0 - params.exciter_friction);
-            let v_str = 0.08 + 0.16 * params.exciter_friction;
-            let ratio = slip / v_str;
-            let mu_s = 0.55 + 0.45 * params.exciter_hardness;
-            let mu_d = 0.25 + 0.35 * params.exciter_friction;
-            let friction = self.bow_force
-                * (slip / (slip * slip + v_reg * v_reg).sqrt())
-                * (mu_d + (mu_s - mu_d) * (-ratio.powi(2)).exp());
-            for index in 0..16 {
-                if self.radiation[index] != 0.0 {
-                    let partial = index as f64 + 1.0;
-                    self.p[index] += friction * (PI * partial * self.bow_point).sin() * 0.08;
+        let physical_step = dt.is_finite() && dt > 0.0 && dt < 0.1;
+        let lifted = self.key_down || patch.params.perf_damping_pedal > 0.25;
+        let damping = if self.key_down {
+            1.0
+        } else {
+            release.powf(1.0 / self.substeps as f64)
+        };
+        let step_dt = dt / self.substeps as f64;
+        for _ in 0..self.substeps {
+            if physical_step {
+                if self.hammer_active {
+                    self.hammer_step(step_dt);
+                }
+                match patch.archetype {
+                    crate::Archetype::BowedCello => self.bow_step(step_dt, patch),
+                    crate::Archetype::BronzeGong => {
+                        self.plate_step(step_dt, patch.params.body_nonlinearity)
+                    }
+                    crate::Archetype::SnareMembrane => {
+                        self.snare_step(step_dt, patch.params.exciter_friction)
+                    }
+                    crate::Archetype::ConcertPiano => {}
                 }
             }
-        }
-        let lifted = self.key_down || params.perf_damping_pedal > 0.25;
-        for index in 0..VOICE_MODES {
-            if self.radiation[index] == 0.0 {
-                continue;
+            for index in 0..VOICE_MODES {
+                if self.omega[index] == 0.0 {
+                    continue;
+                }
+                if lifted && physical_step {
+                    self.p[index] +=
+                        sympathetic_drive * coupling_weight * self.bridge_shape[index] * step_dt;
+                }
+                let q = self.q[index];
+                let p = self.p[index];
+                self.q[index] = (self.cosine[index] * q + self.sine[index] * p) * damping;
+                self.p[index] = (self.cosine[index] * p - self.sine[index] * q) * damping;
             }
-            let partial = if index < 16 {
-                index as f64 + 1.0
-            } else {
-                index as f64 - 15.0
-            };
-            if lifted {
-                let modal_weight = 0.2 / partial.powf(0.65);
-                self.p[index] += sympathetic_drive * coupling_weight * modal_weight;
-            }
-            let q = self.q[index];
-            let p = self.p[index];
-            self.q[index] = (self.cosine[index] * q + self.sine[index] * p) * damping;
-            self.p[index] = (self.cosine[index] * p - self.sine[index] * q) * damping;
         }
-        self.q
+        // Velocity radiation rejects static string sag. The AC coupling also
+        // removes the small DC term from the split friction-force integration.
+        let output = self
+            .p
             .iter()
             .zip(&self.radiation)
-            .map(|(q, radiation)| q * radiation)
-            .sum()
+            .map(|(p, radiation)| p * radiation)
+            .sum();
+        if patch.archetype == crate::Archetype::BowedCello {
+            self.radiation_dc += self.dc_alpha * (output - self.radiation_dc);
+            output - self.radiation_dc
+        } else {
+            output
+        }
     }
 
     fn energy(&self) -> f64 {
@@ -314,13 +408,13 @@ pub struct AmphionSynth {
     voices: [Voice; MAX_VOICES],
     pitch_bend: f64,
     body: SimdBodySolver,
-    mechanics: PortHamiltonianSolver,
     coprocessor: Option<Box<dyn BodyCoProcessor>>,
     coprocessor_ready: bool,
     bridge: [f32; MAX_BLOCK_FRAMES],
     alternate_left: [f32; MAX_BLOCK_FRAMES],
     alternate_right: [f32; MAX_BLOCK_FRAMES],
     prev_bridge_signal: f64,
+    pedal: f64,
 }
 
 impl AmphionSynth {
@@ -337,21 +431,20 @@ impl AmphionSynth {
         patch.params = patch.params.sanitized();
         let mut body = SimdBodySolver::default();
         body.prepare(sample_rate_hz, max_block_frames, &patch)?;
-        let mechanics = compile_mechanics(sample_rate_hz, &patch)?;
         Ok(Self {
             sample_rate_hz,
             max_block_frames,
-            patch,
+            patch: patch.clone(),
             voices: [Voice::default(); MAX_VOICES],
             pitch_bend: 0.0,
             body,
-            mechanics,
             coprocessor: None,
             coprocessor_ready: false,
             bridge: [0.0; MAX_BLOCK_FRAMES],
             alternate_left: [0.0; MAX_BLOCK_FRAMES],
             alternate_right: [0.0; MAX_BLOCK_FRAMES],
             prev_bridge_signal: 0.0,
+            pedal: patch.params.perf_damping_pedal,
         })
     }
 
@@ -414,7 +507,6 @@ impl AmphionSynth {
         self.voices.fill(Voice::default());
         self.pitch_bend = 0.0;
         self.body.reset();
-        self.mechanics.reset();
         if let Some(body) = self.coprocessor.as_mut() {
             body.reset();
         }
@@ -422,6 +514,7 @@ impl AmphionSynth {
         self.alternate_left.fill(0.0);
         self.alternate_right.fill(0.0);
         self.prev_bridge_signal = 0.0;
+        self.pedal = self.patch.params.perf_damping_pedal;
     }
 
     /// Starts a MIDI note with normalized velocity in the unit interval.
@@ -448,16 +541,7 @@ impl AmphionSynth {
             .find(|voice| voice.active && voice.note == note)
         {
             voice.key_down = true;
-            voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
-            voice.restrike(velocity, &self.patch);
-            if matches!(self.patch.archetype, crate::Archetype::BowedCello) {
-                voice.bow_target_velocity = 0.06
-                    + 0.34 * velocity.powf(0.72) * (0.7 + 0.6 * self.patch.params.exciter_friction);
-                voice.bow_target_force = velocity.powf(0.8)
-                    * (0.03
-                        + 0.14 * self.patch.params.exciter_friction
-                        + 0.08 * self.patch.params.exciter_hardness);
-            }
+            voice.launch(velocity, &self.patch);
             return;
         }
         let index = self
@@ -479,7 +563,7 @@ impl AmphionSynth {
             ..Voice::default()
         };
         voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
-        voice.excite(velocity, &self.patch);
+        voice.launch(velocity, &self.patch);
     }
 
     /// Releases all held instances of a MIDI note, respecting pedal damping.
@@ -498,7 +582,6 @@ impl AmphionSynth {
         match controller {
             64 => {
                 self.patch.params.perf_damping_pedal = f64::from(value.min(127)) / 127.0;
-                self.configure();
             }
             120 => self.reset(),
             123 => {
@@ -542,58 +625,47 @@ impl AmphionSynth {
         assert_eq!(out_left.len(), out_right.len());
         assert!(out_left.len() <= self.max_block_frames);
         let count = out_left.len();
-        let release =
-            (-60.0 * self.patch.params.pedal_impedance_scale() / self.sample_rate_hz).exp();
         let dt = 1.0 / self.sample_rate_hz;
-        self.mechanics.reset_block_telemetry();
-        let sympathetic_coeff = (0.012 + 0.08 * self.patch.params.body_coupling)
+        let sympathetic_coeff = (0.04 * self.patch.params.body_coupling)
             * (0.5 + 0.5 * self.patch.params.resonator_decay_time);
         self.bridge[..count].fill(0.0);
 
+        let coupling_weights: [f64; MAX_VOICES] = std::array::from_fn(|index| {
+            let receiver = &self.voices[index];
+            self.voices
+                .iter()
+                .filter(|source| source.active && source.key_down && source.note != receiver.note)
+                .map(|source| harmonic_relationship_weight(receiver.note, source.note))
+                .fold(0.0, f64::max)
+        });
+        let pedal_alpha = -(-dt / 0.008).exp_m1();
         for sample_idx in 0..count {
+            self.pedal += (self.patch.params.perf_damping_pedal - self.pedal) * pedal_alpha;
+            let release = (-60.0 * (1.0 - self.pedal).powi(4) / self.sample_rate_hz).exp();
             let sympathetic_drive = self.prev_bridge_signal * sympathetic_coeff;
             let mut voice_sum = 0.0_f64;
-            for voice_index in 0..MAX_VOICES {
+            for (voice_index, harmonic_weight) in coupling_weights.iter().enumerate() {
                 if !self.voices[voice_index].active {
                     continue;
                 }
-                let receiver_note = self.voices[voice_index].note;
-                let mut harmonic_weight = 0.0_f64;
-                for source in &self.voices {
-                    if source.active && source.key_down && source.note != receiver_note {
-                        harmonic_weight = harmonic_weight
-                            .max(harmonic_relationship_weight(receiver_note, source.note));
-                    }
-                }
                 let voice = &mut self.voices[voice_index];
-                voice_sum +=
-                    voice.step(release, sympathetic_drive, harmonic_weight, dt, &self.patch);
-            }
-            let mut bridge_signal = voice_sum;
-            if dt.is_finite() && dt > 0.0 && dt < 0.1 {
-                self.mechanics.apply_force(voice_sum, dt);
-                let _ = self.mechanics.step(dt, 1.0);
-                let nonlinear_output = self.mechanics.displacement_projection();
-                match self.patch.archetype {
-                    crate::Archetype::BronzeGong => {
-                        bridge_signal += nonlinear_output
-                            * (0.004 + 0.025 * self.patch.params.body_nonlinearity);
-                    }
-                    crate::Archetype::SnareMembrane => {
-                        let wire = HertzContact {
-                            stiffness: 0.04 + 0.18 * self.patch.params.exciter_friction,
-                            exponent: 2.5,
-                            gap_m: 0.0001,
-                        };
-                        let wire_force = wire.secant_force(0.0, nonlinear_output);
-                        let sticking = nonlinear_output > wire.gap_m && voice_sum.abs() < 0.08;
-                        self.mechanics.record_contact_state(sticking);
-                        bridge_signal +=
-                            wire_force * (0.002 + 0.018 * self.patch.params.exciter_friction);
-                    }
-                    crate::Archetype::ConcertPiano | crate::Archetype::BowedCello => {}
+                if !voice.key_down
+                    && !voice.hammer_active
+                    && self.pedal < 0.001
+                    && voice.energy() < 1e-18
+                {
+                    *voice = Voice::default();
+                    continue;
                 }
+                voice_sum += voice.step(
+                    release,
+                    sympathetic_drive,
+                    *harmonic_weight,
+                    dt,
+                    &self.patch,
+                );
             }
+            let bridge_signal = voice_sum;
             self.bridge[sample_idx] = bridge_signal as f32;
             self.prev_bridge_signal = bridge_signal;
             if !voice_sum.is_finite() {
@@ -601,22 +673,11 @@ impl AmphionSynth {
                 self.prev_bridge_signal = 0.0;
             }
         }
-        for voice in &mut self.voices {
-            if voice.active
-                && !voice.key_down
-                && self.patch.params.perf_damping_pedal <= 0.25
-                && voice.energy() < 1e-12
-            {
-                *voice = Voice::default();
-            }
-        }
 
         let cpu_stats = self
             .body
             .process_block(&self.bridge[..count], out_left, out_right);
         let stats = self.process_body(count, out_left, out_right, cpu_stats);
-        let (max_iterations, max_residual, contact_stick_duty) =
-            self.mechanics.nonlinear_telemetry();
         let mut frame = BlockTelemetryFrame {
             gpu_shader_ns: stats.shader_duration_ns,
             gpu_wakeup_ns: stats.wakeup_duration_ns,
@@ -624,15 +685,17 @@ impl AmphionSynth {
             used_gpu: stats.used_gpu,
             deadline_missed: stats.deadline_missed,
             body_energy_j: stats.hamiltonian_energy_j,
-            nonlinear_energy_j: self.mechanics.energy_j(),
-            power_balance_residual_j: self.mechanics.energy_balance_residual_j(),
-            max_nonlinear_iterations: max_iterations,
-            max_nonlinear_residual: max_residual,
-            contact_stick_duty,
             ..BlockTelemetryFrame::default()
         };
         for voice in &self.voices {
             if voice.active {
+                if voice.hammer_active {
+                    let (displacement, _) = voice.contact_point();
+                    let compression = (voice.hammer_pos - displacement).max(0.0);
+                    frame.nonlinear_energy_j +=
+                        voice.hammer_stiffness * compression.powf(3.35) / 3.35;
+                    frame.kinetic_energy_j += 0.5 * voice.hammer_mass * voice.hammer_vel.powi(2);
+                }
                 frame.active_modes += voice.active_mode_count();
                 for index in 0..VOICE_MODES {
                     frame.kinetic_energy_j += voice.p[index] * voice.p[index] * 0.5;
@@ -653,8 +716,6 @@ impl AmphionSynth {
         self.body
             .prepare(self.sample_rate_hz, self.max_block_frames, &self.patch)
             .expect("validated built-in body configuration");
-        self.mechanics = compile_mechanics(self.sample_rate_hz, &self.patch)
-            .expect("validated built-in physical model configuration");
         for voice in &mut self.voices {
             if voice.active {
                 voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
@@ -713,35 +774,90 @@ fn harmonic_relationship_weight(receiver_note: u8, source_note: u8) -> f64 {
     (-4_000.0 * relative_error * relative_error).exp()
 }
 
-fn compile_mechanics(
-    sample_rate_hz: f64,
-    patch: &PatchState,
-) -> Result<PortHamiltonianSolver, &'static str> {
-    let plate = matches!(
-        patch.archetype,
-        crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane
-    );
-    let (length_x_m, length_y_m, thickness_m, density, tension, youngs_modulus) =
-        match patch.archetype {
-            crate::Archetype::ConcertPiano => (1.2, 0.02, 0.001, 7_850.0, 700.0, 2.0e11),
-            crate::Archetype::BowedCello => (0.69, 0.02, 0.0008, 7_850.0, 160.0, 2.0e11),
-            crate::Archetype::BronzeGong => (0.6, 0.6, 0.004, 8_800.0, 2_000.0, 1.1e11),
-            crate::Archetype::SnareMembrane => (0.36, 0.36, 0.00012, 1_400.0, 1_800.0, 1.0e9),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Archetype, MacroParams};
+
+    fn piano() -> (Voice, PatchState) {
+        let patch = PatchState {
+            archetype: Archetype::ConcertPiano,
+            params: MacroParams::default(),
         };
-    PortHamiltonianSolver::compile(
-        PhysicalConstants {
-            length_x_m,
-            length_y_m,
-            diameter_or_thickness_m: thickness_m,
-            density_kg_m3: density,
-            tension_n_m: tension,
-            youngs_modulus_pa: youngs_modulus,
-            poisson_ratio: 0.3,
-            loss_sigma0_s: 0.1 + patch.params.resonator_decay_time * 2.0,
-            loss_sigma1_m2_s: 1e-7,
-        },
-        plate,
-        sample_rate_hz,
-        12,
-    )
+        let mut voice = Voice {
+            active: true,
+            key_down: true,
+            note: 60,
+            ..Voice::default()
+        };
+        voice.configure(48_000.0, &patch, 0.0);
+        (voice, patch)
+    }
+
+    #[test]
+    fn hammer_impulse_matches_reaction_and_has_finite_contact_duration() {
+        let (mut voice, patch) = piano();
+        voice.launch(0.8, &patch);
+        let initial_velocity = voice.hammer_vel;
+        let mut impulse = 0.0;
+        let dt = 1.0 / 96_000.0;
+        let mut steps = 0;
+        while voice.hammer_active && steps < 2_000 {
+            let before = voice.hammer_vel;
+            let previous_p = voice.p;
+            voice.hammer_step(dt);
+            let step_impulse = voice.hammer_mass * (before - voice.hammer_vel);
+            impulse += step_impulse;
+            for (index, previous) in previous_p.iter().enumerate() {
+                assert!(
+                    (voice.p[index] - previous - step_impulse * voice.shape[index]).abs() < 1e-14
+                );
+            }
+            for index in 0..VOICE_MODES {
+                let q = voice.q[index];
+                let p = voice.p[index];
+                voice.q[index] = voice.cosine[index] * q + voice.sine[index] * p;
+                voice.p[index] = voice.cosine[index] * p - voice.sine[index] * q;
+            }
+            steps += 1;
+        }
+        let duration = steps as f64 * dt;
+        println!("hammer duration {duration:.6}s, impulse {impulse:.6} Ns");
+        assert!(!voice.hammer_active);
+        assert!((0.0012..0.0035).contains(&duration));
+        assert!(impulse > voice.hammer_mass * initial_velocity);
+        assert!(
+            (impulse - voice.hammer_mass * (initial_velocity - voice.hammer_vel)).abs() < 1e-14
+        );
+    }
+
+    #[test]
+    fn unison_choir_begins_in_phase_and_has_slower_decay() {
+        let (voice, _) = piano();
+        for primary in 0..9 {
+            let left = 44 + 2 * primary;
+            let right = left + 1;
+            assert!(voice.shape[primary] * voice.shape[left] > 0.0);
+            assert!(voice.shape[primary] * voice.shape[right] > 0.0);
+            assert!(voice.omega[left] < voice.omega[primary]);
+            assert!(voice.omega[right] > voice.omega[primary]);
+            let primary_loss = voice.cosine[primary].hypot(voice.sine[primary]);
+            let choir_loss = voice.cosine[left].hypot(voice.sine[left]);
+            assert!(choir_loss > primary_loss);
+        }
+    }
+
+    #[test]
+    fn cubic_plate_transfer_preserves_modal_energy() {
+        let (mut voice, _) = piano();
+        for index in 0..VOICE_MODES {
+            if voice.omega[index] > 0.0 {
+                voice.q[index] = 0.003 * (index as f64).cos();
+                voice.p[index] = 0.002 * (index as f64).sin();
+            }
+        }
+        let before = voice.energy();
+        voice.plate_step(1.0 / 96_000.0, 1.0);
+        assert!((voice.energy() - before).abs() < 1e-16);
+    }
 }

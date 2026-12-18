@@ -163,3 +163,28 @@ fn accelerator_installation_rendering_fallback_and_removal_do_not_touch_the_heap
     });
     assert!(removed.is_some());
 }
+
+#[test]
+fn circular_plate_geometry_and_hammer_launch_are_allocation_free_on_note_on() {
+    without_heap_operations(|| {
+        for archetype in [
+            Archetype::ConcertPiano,
+            Archetype::BronzeGong,
+            Archetype::SnareMembrane,
+        ] {
+            let mut synth = AmphionSynth::new(
+                48_000.0,
+                256,
+                PatchState {
+                    archetype,
+                    params: MacroParams::default(),
+                },
+            )
+            .unwrap();
+            for _ in 0..16 {
+                synth.note_on(48, 0.8);
+                synth.process_block(&mut [0.0; 256], &mut [0.0; 256], &mut NullProbe);
+            }
+        }
+    });
+}

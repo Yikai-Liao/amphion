@@ -12,7 +12,8 @@ use wgpu_types::{
 };
 
 const UPLOAD_SIZE: u64 = std::mem::size_of::<GpuUploadFrame>() as u64;
-const STATE_SIZE: u64 = 512;
+// Private WGSL storage holds 256 vec4 modal states. Public frame sizes stay fixed.
+const STATE_SIZE: u64 = 256 * 16;
 const READBACK_SIZE: u64 = std::mem::size_of::<GpuReadbackFrame>() as u64;
 
 enum BufferKind {

@@ -5,7 +5,7 @@ use fearless_simd::{Level, dispatch, f64x2, prelude::*};
 use fearless_simd_macros::simd;
 use std::f64::consts::TAU;
 
-const BODY_MODES: usize = 32;
+const BODY_MODES: usize = 256;
 
 /// Physical and scheduling summary of one body-processing block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,6 +66,9 @@ pub trait BodyCoProcessor: Send {
 /// Each pair of unit-mass modal energy coordinates advances by an exact damped
 /// rotation. This remains stable across supported rates. Spaced microphones
 /// project monopole and signed dipole components with mode-dependent phase.
+/// A 192-mode orthotropic spruce plate and 64 passive spatial air modes have
+/// T60 values below 110 ms. Both banks use the same recurrence, mirrored in
+/// amphion-gpu/src/shader.wgsl and checked by CPU/Vulkan parity tests.
 /// All methods, including preparation, are allocation-free.
 #[derive(Clone, Debug)]
 pub struct SimdBodySolver {
@@ -115,12 +118,12 @@ impl BodyCoProcessor for SimdBodySolver {
     ) -> Result<(), &'static str> {
         validate_configuration(sample_rate_hz, max_block_frames)?;
         let params = patch.params.sanitized();
-        let base_hz = match patch.archetype {
-            Archetype::ConcertPiano => 95.0,
-            Archetype::BowedCello => 165.0,
-            Archetype::BronzeGong => 73.0,
-            Archetype::SnareMembrane => 185.0,
-        } / (0.5 + params.body_size * 1.5);
+        let material_scale = match patch.archetype {
+            Archetype::ConcertPiano => 1.0,
+            Archetype::BowedCello => 1.15,
+            Archetype::BronzeGong => 0.9,
+            Archetype::SnareMembrane => 1.3,
+        } / (0.75 + 0.5 * params.body_size);
         let distance = 0.2 + params.body_mic_distance * 3.0;
         let width = params.resonator_detune_stereo * 0.3;
         let direct_gain = (0.42 + 0.28 * params.resonator_brightness) / (0.65 + 0.35 * distance);
@@ -131,20 +134,34 @@ impl BodyCoProcessor for SimdBodySolver {
         self.direct_right = direct_gain * (1.0 - direct_pan);
         for index in 0..BODY_MODES {
             let mode = index as f64 + 1.0;
-            let frequency = (base_hz * mode.powf(1.22)).min(sample_rate_hz * 0.42);
-            let raw_angle = TAU * frequency / sample_rate_hz;
-            let angle = if raw_angle.is_finite() {
-                raw_angle
+            // Orthotropic Kirchhoff plate dispersion on a 16 by 12 grid.
+            // The remaining 64 short-lived air modes diffuse stereo radiation.
+            let air = index >= 192;
+            let (x, y) = if air {
+                (
+                    ((index - 192) % 8 + 1) as f64,
+                    ((index - 192) / 8 + 1) as f64,
+                )
             } else {
-                0.0
+                ((index % 16 + 1) as f64, (index / 16 + 1) as f64)
             };
-            let raw_exp = -(1.0 + mode * 0.08)
-                / ((0.15 + params.resonator_decay_time * 3.0) * sample_rate_hz);
-            let damping = if raw_exp.is_finite() {
-                raw_exp.exp().clamp(0.0, 1.0)
+            let raw_frequency = if air {
+                200.0 * (x * x + 1.7 * y * y).sqrt()
             } else {
-                0.0
+                55.0 * ((x.powi(4) + 0.18 * y.powi(4) + 0.35 * x * x * y * y) / 1.53).sqrt()
             };
+            let frequency = (raw_frequency * material_scale)
+                .min(12_000.0)
+                .min(sample_rate_hz * 0.42);
+            let angle = TAU * (frequency / sample_rate_hz);
+            let t60 = if air {
+                0.025 + 0.05 * params.body_mic_distance
+            } else {
+                0.035
+                    + 0.075 * (0.6 + 0.4 * params.resonator_decay_time)
+                        / (1.0 + frequency / 1_500.0)
+            };
+            let damping = (-6.907_755_278_982_137 / (t60 * sample_rate_hz)).exp();
             self.cosine[index] = angle.cos() * damping;
             self.sine[index] = angle.sin() * damping;
             let raw_drive_step = 120.0 / sample_rate_hz;
@@ -153,7 +170,13 @@ impl BodyCoProcessor for SimdBodySolver {
             } else {
                 1.0
             };
-            self.drive[index] = (0.08 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
+            let spatial_gain = if air {
+                0.12 * params.body_mic_distance
+            } else {
+                1.0
+            };
+            self.drive[index] =
+                spatial_gain * (0.08 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
             let direction = if index % 2 == 0 { 0.7 } else { -0.7 };
             let phase = TAU * frequency * width * direction / 343.0;
             let gain = 0.14 / (distance * mode.powf(0.95 - params.resonator_brightness * 0.55));
@@ -242,4 +265,51 @@ pub(crate) fn validate_configuration(rate: f64, frames: usize) -> Result<(), &'s
         return Err("block capacity must be between one and MAX_BLOCK_FRAMES");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_body_has_only_short_passive_wood_and_air_decays() {
+        for archetype in [
+            Archetype::ConcertPiano,
+            Archetype::BowedCello,
+            Archetype::BronzeGong,
+            Archetype::SnareMembrane,
+        ] {
+            for distance in [0.0, 0.5, 1.0] {
+                let mut patch = PatchState {
+                    archetype,
+                    params: Default::default(),
+                };
+                patch.params.body_mic_distance = distance;
+                let mut body = SimdBodySolver::default();
+                body.prepare(48_000.0, 256, &patch).unwrap();
+                assert_eq!(body.q.len(), 256);
+                for index in 0..BODY_MODES {
+                    let damping = body.cosine[index].hypot(body.sine[index]);
+                    let t60 = -6.907_755_278_982_137 / (48_000.0 * damping.ln());
+                    if index < 192 {
+                        assert!((0.035..=0.11).contains(&t60));
+                    } else {
+                        assert!(t60 < 0.09);
+                    }
+                }
+                let mut input = [0.0; 256];
+                input[0] = 1.0;
+                let initial = body
+                    .process_block(&input, &mut [0.0; 256], &mut [0.0; 256])
+                    .hamiltonian_energy_j;
+                let mut final_energy = initial;
+                for _ in 0..24 {
+                    final_energy = body
+                        .process_block(&[0.0; 256], &mut [0.0; 256], &mut [0.0; 256])
+                        .hamiltonian_energy_j;
+                }
+                assert!(final_energy < initial * 1e-6);
+            }
+        }
+    }
 }

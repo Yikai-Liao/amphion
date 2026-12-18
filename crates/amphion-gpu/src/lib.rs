@@ -381,14 +381,15 @@ pub fn make_upload_frame(
         sequence_lo: sequence as u32,
         sequence_hi: (sequence >> 32) as u32,
         frame_count: drive.len().min(MAX_BLOCK_FRAMES) as u32,
-        active_modes: 32,
+        active_modes: 256,
         sample_rate_hz,
         archetype_id: patch.archetype as u32,
         ..GpuUploadFrame::default()
     };
-    frame.bridge_excitation[..frame.frame_count as usize]
-        .copy_from_slice(&drive[..frame.frame_count as usize]);
-    let params = &patch.params;
+    for (output, input) in frame.bridge_excitation.iter_mut().zip(drive) {
+        *output = if input.is_finite() { *input } else { 0.0 };
+    }
+    let params = patch.params.sanitized();
     frame.body_params = [
         params.resonator_decay_time as f32,
         params.resonator_brightness as f32,
@@ -442,7 +443,7 @@ mod tests {
         assert_eq!(frame.sequence_lo, 0x9abc_def0);
         assert_eq!(frame.sequence_hi, 0x1234_5678);
         assert_eq!(frame.frame_count, 2);
-        assert_eq!(frame.active_modes, 32);
+        assert_eq!(frame.active_modes, 256);
         assert_eq!(&frame.bridge_excitation[..2], &[0.25, -0.5]);
     }
 
@@ -586,5 +587,70 @@ mod tests {
             sleep(Duration::from_millis(3));
         }
         assert!(gpu_blocks > 0);
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn dense_body_parity_covers_control_extremes_reset_impulses_and_tails() {
+        let mut gpu = GpuDirectBodySolver::new().expect("Vulkan GPU is available");
+        for rate in [48_000.0, 47_952.0] {
+            for archetype in [
+                Archetype::ConcertPiano,
+                Archetype::BowedCello,
+                Archetype::BronzeGong,
+                Archetype::SnareMembrane,
+            ] {
+                for value in [0.0, 0.5, 1.0] {
+                    let mut patch = default_patch();
+                    patch.archetype = archetype;
+                    patch.params.resonator_decay_time = value;
+                    patch.params.resonator_brightness = value;
+                    patch.params.resonator_detune_stereo = value;
+                    patch.params.body_coupling = value;
+                    patch.params.body_size = value;
+                    patch.params.body_nonlinearity = value;
+                    patch.params.body_mic_distance = value;
+                    let mut cpu = SimdBodySolver::default();
+                    cpu.prepare(rate, 256, &patch).unwrap();
+                    gpu.prepare(rate, 256, &patch).unwrap();
+                    gpu.reset();
+                    // Reset must render this impulse, including after a prior
+                    // nonzero readback. Silent tail blocks cover state persistence.
+                    for (block, count) in [1, 31, 256, 17, 128, 0, 256].into_iter().enumerate() {
+                        let mut drive = [0.0; 256];
+                        if block == 0 {
+                            drive[0] = 0.7;
+                        }
+                        if block == 2 {
+                            for (index, sample) in drive.iter_mut().enumerate() {
+                                *sample = 0.3 * (index as f32 * 0.07).sin();
+                            }
+                            drive[100] = f32::NAN;
+                            drive[200] = f32::INFINITY;
+                        }
+                        let (mut cl, mut cr, mut gl, mut gr) =
+                            ([0.0; 256], [0.0; 256], [0.0; 256], [0.0; 256]);
+                        let expected =
+                            cpu.process_block(&drive[..count], &mut cl[..count], &mut cr[..count]);
+                        let actual =
+                            gpu.process_block(&drive[..count], &mut gl[..count], &mut gr[..count]);
+                        assert!(actual.used_gpu && !actual.deadline_missed);
+                        let error = cl[..count]
+                            .iter()
+                            .chain(&cr[..count])
+                            .zip(gl[..count].iter().chain(&gr[..count]))
+                            .map(|(cpu, gpu)| (cpu - gpu).abs())
+                            .fold(0.0_f32, f32::max);
+                        assert!(
+                            error < 1.5e-3,
+                            "{archetype:?} rate {rate} controls {value} block {block}, error {error}"
+                        );
+                        assert!(
+                            (expected.hamiltonian_energy_j - actual.hamiltonian_energy_j).abs()
+                                < 1.5e-3
+                        );
+                    }
+                }
+            }
+        }
     }
 }
