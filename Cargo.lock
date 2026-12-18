@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "amphion-cli"
 version = "0.1.0"
+dependencies = [
+ "amphion-core",
+]
 
 [[package]]
 name = "amphion-core"
@@ -19,10 +22,16 @@ dependencies = [
 [[package]]
 name = "amphion-gpu"
 version = "0.1.0"
+dependencies = [
+ "amphion-core",
+]
 
 [[package]]
 name = "amphion-vst3"
 version = "0.1.0"
+dependencies = [
+ "amphion-core",
+]
 
 [[package]]
 name = "fearless_simd"

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+amphion-core = { path = "../amphion-core" }
+
 [[bin]]
 name = "amphion"
 path = "src/main.rs"
