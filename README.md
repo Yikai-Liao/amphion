@@ -23,7 +23,7 @@ BlockTelemetryFrame and PhysicsProbe provide Day-0 observability for active mode
 The `amphion` executable provides four commands.
 
 - `amphion schema` prints the patch JSON Schema and parameter metadata.
-- `amphion render --midi input.mid --out output.wav` renders a Standard MIDI File. Choose an instrument with `--archetype concert_piano|bowed_cello|bronze_gong|snare_membrane|ensemble`. Choose `--backend auto|simd|gpu|naive-waveguide`. Optional settings include `--sample-rate`, `--max-seconds`, `--tail-seconds`, `--target-lufs`, `--patch`, and `--telemetry`.
+- `amphion render --midi input.mid --out output.wav` renders a Standard MIDI File. Choose an instrument with `--archetype concert_piano|bowed_cello|bronze_gong|snare_membrane|ensemble`. Choose `--backend auto|simd|gpu|gpu-async|naive-waveguide`. Optional settings include `--sample-rate`, `--max-seconds`, `--tail-seconds`, `--target-lufs`, `--patch`, and `--telemetry`.
 - `amphion analyze --wav output.wav` reports signal, Welch ERB-spectrum, transient, and decay metrics. Use `--reference reference.wav` for an ERB-envelope comparison and `--out report.json` to save JSON.
 - `amphion evaluate` produces deterministic metrics for velocity continuity, repeated-note diversity, piano decay curvature, gong spectral bloom, and sample-rate adaptation.
 

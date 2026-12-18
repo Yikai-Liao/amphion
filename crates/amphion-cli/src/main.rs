@@ -7,7 +7,7 @@ use amphion_core::{
     AmphionSynth, Archetype, BlockTelemetryFrame, MacroParams, NullProbe, PARAM_METADATA,
     PatchState, patch_json_schema,
 };
-use amphion_gpu::GpuBodyCoProcessor;
+use amphion_gpu::{GpuBodyCoProcessor, GpuDirectBodySolver};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -67,6 +67,9 @@ fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynt
     let mut synth =
         AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
     if backend == "gpu" {
+        let solver = GpuDirectBodySolver::new().map_err(|error| error.to_string())?;
+        let _previous = synth.set_body_coprocessor(Some(Box::new(solver)));
+    } else if backend == "gpu-async" {
         let _previous = synth.set_body_coprocessor(Some(Box::new(GpuBodyCoProcessor::new())));
     }
     Ok(synth)
@@ -99,7 +102,7 @@ fn render(args: &[String]) -> Result<()> {
         Some("ensemble") | Some("concert_piano") | None => Archetype::ConcertPiano,
         Some(other) => return Err(format!("unknown archetype {other}").into()),
     };
-    if !["auto", "simd", "gpu", "naive-waveguide"].contains(&backend.as_str()) {
+    if !["auto", "simd", "gpu", "gpu-async", "naive-waveguide"].contains(&backend.as_str()) {
         return Err(format!("unknown backend {backend}").into());
     }
     let ensemble = option(args, "--archetype").as_deref() == Some("ensemble");

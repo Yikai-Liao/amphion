@@ -497,6 +497,76 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
+    fn cpu_and_vulkan_body_solvers_match_for_musical_excitation() {
+        use amphion_core::BodyCoProcessor;
+
+        let archetypes = [
+            Archetype::ConcertPiano,
+            Archetype::BowedCello,
+            Archetype::BronzeGong,
+            Archetype::SnareMembrane,
+        ];
+        let rates = [48_000.0, 47_952.0];
+
+        for rate in rates {
+            for archetype in archetypes {
+                let patch = PatchState {
+                    archetype,
+                    params: Default::default(),
+                };
+                let mut cpu = SimdBodySolver::default();
+                cpu.prepare(rate, 128, &patch)
+                    .expect("valid CPU configuration");
+                let mut gpu = GpuDirectBodySolver::new().expect("Vulkan GPU is available");
+                gpu.prepare(rate, 128, &patch)
+                    .expect("valid GPU configuration");
+
+                for block_index in 0..3 {
+                    let drive: [f32; 128] = std::array::from_fn(|sample| {
+                        let phase = (block_index * 128 + sample) as f32;
+                        0.19 * (phase * 0.071).sin() + 0.07 * (phase * 0.113).sin()
+                    });
+                    let mut cpu_left = [0.0_f32; 128];
+                    let mut cpu_right = [0.0_f32; 128];
+                    let mut gpu_left = [0.0_f32; 128];
+                    let mut gpu_right = [0.0_f32; 128];
+                    let cpu_stats = cpu.process_block(&drive, &mut cpu_left, &mut cpu_right);
+                    let gpu_stats = gpu.process_block(&drive, &mut gpu_left, &mut gpu_right);
+
+                    assert!(gpu_stats.used_gpu);
+                    assert!(!gpu_stats.deadline_missed);
+                    let max_left = cpu_left
+                        .iter()
+                        .zip(gpu_left)
+                        .map(|(cpu, gpu)| (*cpu - gpu).abs())
+                        .fold(0.0_f32, f32::max);
+                    let max_right = cpu_right
+                        .iter()
+                        .zip(gpu_right)
+                        .map(|(cpu, gpu)| (*cpu - gpu).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_left <= 1e-3,
+                        "left parity failed at {rate} Hz, {archetype:?}, block {block_index}: {max_left}"
+                    );
+                    assert!(
+                        max_right <= 1e-3,
+                        "right parity failed at {rate} Hz, {archetype:?}, block {block_index}: {max_right}"
+                    );
+                    assert!(
+                        (cpu_stats.hamiltonian_energy_j - gpu_stats.hamiltonian_energy_j).abs()
+                            <= 1e-3,
+                        "energy parity failed at {rate} Hz, {archetype:?}, block {block_index}: CPU {}, GPU {}",
+                        cpu_stats.hamiltonian_energy_j,
+                        gpu_stats.hamiltonian_energy_j
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
     fn pipelined_coprocessor_consumes_real_gpu_frames_when_paced() {
         use amphion_core::{AmphionSynth, NullProbe};
         use std::thread::sleep;
