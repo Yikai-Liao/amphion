@@ -2,6 +2,7 @@
 
 use crate::body::validate_configuration;
 use crate::params::sanitize;
+use crate::solver::{HertzContact, PhysicalConstants, PortHamiltonianSolver};
 use crate::{
     BlockTelemetryFrame, BodyBlockStats, BodyCoProcessor, MAX_BLOCK_FRAMES, PatchState,
     PhysicsProbe, SimdBodySolver,
@@ -60,11 +61,20 @@ impl Voice {
         let position = 0.05 + patch.params.exciter_position * 0.45;
         let hardness = 2.0 - patch.params.exciter_hardness * 1.5;
         let contact = 0.75 + patch.params.exciter_friction * 0.5;
+        let hertz = HertzContact {
+            stiffness: 1.0 + hardness,
+            exponent: 2.5,
+            gap_m: 0.0,
+        };
+        let compression = velocity * 1e-3;
+        let contact_force = hertz.secant_force(0.0, compression);
+        let contact_energy = hertz.potential_energy(compression);
+        let impact_gain = (1.0 + contact_force + contact_energy).recip();
         for index in 0..VOICE_MODES {
             let partial = index as f64 + 1.0;
             if self.radiation[index] != 0.0 {
-                self.p[index] =
-                    velocity * contact * (PI * partial * position).sin() / partial.powf(hardness);
+                self.p[index] = velocity * contact * impact_gain * (PI * partial * position).sin()
+                    / partial.powf(hardness);
             }
         }
     }
@@ -111,6 +121,7 @@ pub struct AmphionSynth {
     voices: [Voice; MAX_VOICES],
     pitch_bend: f64,
     body: SimdBodySolver,
+    mechanics: PortHamiltonianSolver,
     coprocessor: Option<Box<dyn BodyCoProcessor>>,
     coprocessor_ready: bool,
     bridge: [f32; MAX_BLOCK_FRAMES],
@@ -132,6 +143,7 @@ impl AmphionSynth {
         patch.params = patch.params.sanitized();
         let mut body = SimdBodySolver::default();
         body.prepare(sample_rate_hz, max_block_frames, &patch)?;
+        let mechanics = compile_mechanics(sample_rate_hz, &patch)?;
         Ok(Self {
             sample_rate_hz,
             max_block_frames,
@@ -139,6 +151,7 @@ impl AmphionSynth {
             voices: [Voice::default(); MAX_VOICES],
             pitch_bend: 0.0,
             body,
+            mechanics,
             coprocessor: None,
             coprocessor_ready: false,
             bridge: [0.0; MAX_BLOCK_FRAMES],
@@ -206,6 +219,7 @@ impl AmphionSynth {
         self.voices.fill(Voice::default());
         self.pitch_bend = 0.0;
         self.body.reset();
+        self.mechanics.reset();
         if let Some(body) = self.coprocessor.as_mut() {
             body.reset();
         }
@@ -328,6 +342,12 @@ impl AmphionSynth {
                 *voice = Voice::default();
             }
         }
+        let dt = 1.0 / self.sample_rate_hz;
+        for input in &self.bridge[..count] {
+            self.mechanics.apply_force(f64::from(*input), dt);
+            // Failed nonlinear steps roll back and leave the last valid state.
+            let _ = self.mechanics.step(dt, 1.0);
+        }
         let cpu_stats = self
             .body
             .process_block(&self.bridge[..count], out_left, out_right);
@@ -339,6 +359,8 @@ impl AmphionSynth {
             used_gpu: stats.used_gpu,
             deadline_missed: stats.deadline_missed,
             body_energy_j: stats.hamiltonian_energy_j,
+            nonlinear_energy_j: self.mechanics.energy_j(),
+            power_balance_residual_j: self.mechanics.energy_balance_residual_j(),
             ..BlockTelemetryFrame::default()
         };
         for voice in &self.voices {
@@ -366,6 +388,8 @@ impl AmphionSynth {
         self.body
             .prepare(self.sample_rate_hz, self.max_block_frames, &self.patch)
             .expect("validated built-in body configuration");
+        self.mechanics = compile_mechanics(self.sample_rate_hz, &self.patch)
+            .expect("validated built-in physical model configuration");
         for voice in &mut self.voices {
             if voice.active {
                 voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
@@ -416,4 +440,37 @@ impl AmphionSynth {
             }
         }
     }
+}
+
+fn compile_mechanics(
+    sample_rate_hz: f64,
+    patch: &PatchState,
+) -> Result<PortHamiltonianSolver, &'static str> {
+    let plate = matches!(
+        patch.archetype,
+        crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane
+    );
+    let (length_x_m, length_y_m, thickness_m, density, tension, youngs_modulus) =
+        match patch.archetype {
+            crate::Archetype::ConcertPiano => (1.2, 0.02, 0.001, 7_850.0, 700.0, 2.0e11),
+            crate::Archetype::BowedCello => (0.69, 0.02, 0.0008, 7_850.0, 160.0, 2.0e11),
+            crate::Archetype::BronzeGong => (0.6, 0.6, 0.004, 8_800.0, 2_000.0, 1.1e11),
+            crate::Archetype::SnareMembrane => (0.36, 0.36, 0.00012, 1_400.0, 1_800.0, 1.0e9),
+        };
+    PortHamiltonianSolver::compile(
+        PhysicalConstants {
+            length_x_m,
+            length_y_m,
+            diameter_or_thickness_m: thickness_m,
+            density_kg_m3: density,
+            tension_n_m: tension,
+            youngs_modulus_pa: youngs_modulus,
+            poisson_ratio: 0.3,
+            loss_sigma0_s: 0.1 + patch.params.resonator_decay_time * 2.0,
+            loss_sigma1_m2_s: 1e-7,
+        },
+        plate,
+        sample_rate_hz,
+        12,
+    )
 }

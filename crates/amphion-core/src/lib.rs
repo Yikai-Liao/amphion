@@ -33,6 +33,7 @@ use std::f64::consts::PI;
 mod body;
 mod gpu;
 mod params;
+mod solver;
 mod synth;
 
 pub use body::{BodyBlockStats, BodyCoProcessor, SimdBodySolver};
