@@ -7,6 +7,23 @@ rust-version.workspace = true
 
 [dependencies]
 amphion-core = { path = "../amphion-core" }
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+naga = { version = "31.0", features = ["wgsl-in"] }
+rtrb = "0.4"
+wgpu-types = "31.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu-hal = { version = "31.0", features = ["vulkan"] }
+naga = { version = "31.0", features = ["spv-out"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu-hal = { version = "31.0", features = ["dx12", "vulkan"] }
+naga = { version = "31.0", features = ["spv-out", "hlsl-out"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu-hal = { version = "31.0", features = ["metal"] }
+naga = { version = "31.0", features = ["msl-out"] }
 
 [lib]
 path = "src/lib.rs"
