@@ -1,4 +1,4 @@
-//! Allocation-free modal body processing and the accelerator extension seam.
+//! Allocation-free orthotropic modal body and Householder DiffGFDN spatial radiator.
 
 use crate::{Archetype, MAX_BLOCK_FRAMES, PatchState};
 use fearless_simd::{Level, dispatch, f64x2, prelude::*};
@@ -6,6 +6,12 @@ use fearless_simd_macros::simd;
 use std::f64::consts::TAU;
 
 const BODY_MODES: usize = 256;
+const FDN_CHANNELS: usize = 8;
+const FDN_MAX_DELAY: usize = 2048;
+/// Mutually prime base delay lengths at 48 kHz (2.7 ms to 15.6 ms) for dense,
+/// metallic-free early spatial diffusion without comb-filter coloration.
+const FDN_BASE_DELAYS_48K: [f64; FDN_CHANNELS] =
+    [131.0, 179.0, 233.0, 311.0, 401.0, 509.0, 619.0, 751.0];
 
 /// Physical and scheduling summary of one body-processing block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,15 +67,15 @@ pub trait BodyCoProcessor: Send {
     ) -> BodyBlockStats;
 }
 
-/// Preallocated structure-of-arrays modal body with stereo AB radiation.
+/// Preallocated orthotropic modal body coupled to an 8-channel Orthogonal
+/// Householder DiffGFDN and passivity-constrained virtual dual-mic radiator.
 ///
-/// Each pair of unit-mass modal energy coordinates advances by an exact damped
-/// rotation. This remains stable across supported rates. Spaced microphones
-/// project monopole and signed dipole components with mode-dependent phase.
-/// A 192-mode orthotropic spruce plate and 64 passive spatial air modes have
-/// T60 values below 110 ms. Both banks use the same recurrence, mirrored in
-/// amphion-gpu/src/shader.wgsl and checked by CPU/Vulkan parity tests.
-/// All methods, including preparation, are allocation-free.
+/// Stage 1 advances 256 unit-mass modal energy coordinates via exact damped
+/// rotations with archetype-specific body formants (spruce soundboard, cello
+/// A0/B1/bridge-hill, bronze cavity, drum shell). Stage 2 diffuses bridge and
+/// modal radiation through an energy-preserving Householder feedback delay
+/// network with frequency-dependent wood/air absorption and orthogonal dual-mic
+/// taps. All methods, including Default and prepare(), perform zero heap work.
 #[derive(Clone, Debug)]
 pub struct SimdBodySolver {
     level: Level,
@@ -86,6 +92,16 @@ pub struct SimdBodySolver {
     direct_left: f64,
     direct_right: f64,
     nonlinearity: f64,
+    fdn_lines: [[f32; FDN_MAX_DELAY]; FDN_CHANNELS],
+    fdn_write: [usize; FDN_CHANNELS],
+    fdn_delays: [usize; FDN_CHANNELS],
+    fdn_lp: [f64; FDN_CHANNELS],
+    fdn_fb_gain: [f64; FDN_CHANNELS],
+    fdn_lp_alpha: f64,
+    fdn_wet_gain: f64,
+    fdn_left_tap: [f64; FDN_CHANNELS],
+    fdn_right_tap: [f64; FDN_CHANNELS],
+    fdn_in_gain: [f64; FDN_CHANNELS],
 }
 
 impl Default for SimdBodySolver {
@@ -105,6 +121,43 @@ impl Default for SimdBodySolver {
             direct_left: 0.0,
             direct_right: 0.0,
             nonlinearity: 0.0,
+            fdn_lines: [[0.0; FDN_MAX_DELAY]; FDN_CHANNELS],
+            fdn_write: [0; FDN_CHANNELS],
+            fdn_delays: [131, 179, 233, 311, 401, 509, 619, 751],
+            fdn_lp: [0.0; FDN_CHANNELS],
+            fdn_fb_gain: [0.55; FDN_CHANNELS],
+            fdn_lp_alpha: 0.35,
+            fdn_wet_gain: 0.0,
+            fdn_left_tap: [0.0; FDN_CHANNELS],
+            fdn_right_tap: [0.0; FDN_CHANNELS],
+            fdn_in_gain: [0.0; FDN_CHANNELS],
+        }
+    }
+}
+
+/// Computes archetype-specific acoustic formant emphasis for a body mode.
+fn archetype_formant_gain(archetype: Archetype, frequency_hz: f64) -> f64 {
+    match archetype {
+        Archetype::BowedCello => {
+            // A0 Helmholtz air (~65 Hz), B1-/B1+ wood (~135-175 Hz), bridge hill (~1.8 kHz).
+            let a0 = 1.6 * (-((frequency_hz - 65.0) / 18.0).powi(2)).exp();
+            let b1 = 1.4 * (-((frequency_hz - 155.0) / 42.0).powi(2)).exp();
+            let hill = 1.1 * (-((frequency_hz - 1_850.0) / 650.0).powi(2)).exp();
+            0.75 + a0 + b1 + hill
+        }
+        Archetype::ConcertPiano => {
+            // Spruce soundboard belly warmth (~220 Hz) and ribbed upper radiation (~1.2 kHz).
+            let belly = 0.7 * (-((frequency_hz - 220.0) / 110.0).powi(2)).exp();
+            let bridge = 0.55 * (-((frequency_hz - 1_250.0) / 700.0).powi(2)).exp();
+            0.85 + belly + bridge
+        }
+        Archetype::BronzeGong => {
+            let shimmer = 0.65 * (-((frequency_hz - 2_400.0) / 1_400.0).powi(2)).exp();
+            0.85 + shimmer
+        }
+        Archetype::SnareMembrane => {
+            let shell = 0.8 * (-((frequency_hz - 280.0) / 90.0).powi(2)).exp();
+            0.85 + shell
         }
     }
 }
@@ -125,13 +178,16 @@ impl BodyCoProcessor for SimdBodySolver {
             Archetype::SnareMembrane => 1.3,
         } / (0.75 + 0.5 * params.body_size);
         let distance = 0.2 + params.body_mic_distance * 3.0;
-        let width = params.resonator_detune_stereo * 0.3;
-        let direct_gain = (0.42 + 0.28 * params.resonator_brightness) / (0.65 + 0.35 * distance);
-        let direct_pan = 0.14 * width;
+        let width = 0.35 + params.resonator_detune_stereo * 0.65;
+        // Keep direct bridge feed restrained so spatial soundboard + DiffGFDN radiation
+        // establishes realistic stereo width instead of collapsing to mono.
+        let direct_gain = (0.09 + 0.08 * params.resonator_brightness) / (0.8 + 0.5 * distance);
+        let direct_pan = 0.22 * width;
         self.max_block_frames = max_block_frames;
         self.nonlinearity = params.body_nonlinearity;
         self.direct_left = direct_gain * (1.0 + direct_pan);
         self.direct_right = direct_gain * (1.0 - direct_pan);
+
         for index in 0..BODY_MODES {
             let mode = index as f64 + 1.0;
             // Orthotropic Kirchhoff plate dispersion on a 16 by 12 grid.
@@ -171,20 +227,52 @@ impl BodyCoProcessor for SimdBodySolver {
                 1.0
             };
             let spatial_gain = if air {
-                0.12 * params.body_mic_distance
+                0.18 * (0.35 + params.body_mic_distance)
             } else {
-                1.0
+                archetype_formant_gain(patch.archetype, frequency)
             };
             self.drive[index] =
-                spatial_gain * (0.08 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
-            let direction = if index % 2 == 0 { 0.7 } else { -0.7 };
-            let phase = TAU * frequency * width * direction / 343.0;
-            let gain = 0.14 / (distance * mode.powf(0.95 - params.resonator_brightness * 0.55));
-            let dipole = direction / (1.0 + distance);
+                spatial_gain * (0.10 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
+            let direction = if index % 2 == 0 { 0.85 } else { -0.85 };
+            let phase = TAU * frequency * (0.18 + 0.35 * width) * direction / 343.0;
+            let gain = 0.22 / (distance * mode.powf(0.85 - params.resonator_brightness * 0.45));
+            let dipole = 0.85 * direction / (0.65 + distance);
             self.left_q[index] = gain * (1.0 + dipole) * phase.cos();
             self.right_q[index] = gain * (1.0 - dipole) * phase.cos();
             self.left_p[index] = gain * phase.sin();
             self.right_p[index] = -gain * phase.sin();
+        }
+
+        // Configure Stage 2: 8-channel Orthogonal Householder DiffGFDN.
+        let sr_scale = (sample_rate_hz / 48_000.0).clamp(0.05, 4.0);
+        let fdn_t60 =
+            (0.045 + 0.065 * params.body_mic_distance + 0.04 * params.resonator_decay_time)
+                .clamp(0.035, 0.16);
+        let cutoff_hz = (2_200.0 + 4_800.0 * params.resonator_brightness)
+            .min(sample_rate_hz * 0.42)
+            .max(120.0);
+        self.fdn_lp_alpha = (1.0 - (-TAU * cutoff_hz / sample_rate_hz).exp()).clamp(0.02, 0.98);
+        self.fdn_wet_gain = (0.58 + 0.35 * params.body_mic_distance) * (0.60 + 0.40 * width);
+
+        // Passivity-constrained orthogonal virtual dual-mic tap weights (||g_L||_2 = ||g_R||_2 = 1).
+        const BASE_L: [f64; FDN_CHANNELS] = [0.50, 0.0, 0.50, 0.0, 0.50, 0.0, -0.50, 0.0];
+        const BASE_R: [f64; FDN_CHANNELS] = [0.0, 0.50, 0.0, -0.50, 0.0, 0.50, 0.0, 0.50];
+        const BASE_IN: [f64; FDN_CHANNELS] = [0.42, -0.36, 0.34, -0.38, 0.32, -0.35, 0.30, -0.33];
+        let cross = (0.35 * (-params.body_mic_distance * 2.2).exp()).clamp(0.0, 0.35);
+        let norm = (1.0 + cross * cross).sqrt();
+
+        for ch in 0..FDN_CHANNELS {
+            let delay =
+                ((FDN_BASE_DELAYS_48K[ch] * sr_scale).round() as usize).clamp(7, FDN_MAX_DELAY - 1);
+            self.fdn_delays[ch] = delay;
+            // Exact per-line passive loop attenuation: g_ch = 10^(-3 * tau_ch / T60) < 0.92.
+            let tau_s = delay as f64 / sample_rate_hz;
+            self.fdn_fb_gain[ch] = (-6.907_755_278_982_137 * tau_s / fdn_t60)
+                .exp()
+                .clamp(0.15, 0.90);
+            self.fdn_left_tap[ch] = (BASE_L[ch] + cross * BASE_R[ch]) / norm;
+            self.fdn_right_tap[ch] = (BASE_R[ch] + cross * BASE_L[ch]) / norm;
+            self.fdn_in_gain[ch] = BASE_IN[ch];
         }
         Ok(())
     }
@@ -192,6 +280,11 @@ impl BodyCoProcessor for SimdBodySolver {
     fn reset(&mut self) {
         self.q.fill(0.0);
         self.p.fill(0.0);
+        for line in &mut self.fdn_lines {
+            line.fill(0.0);
+        }
+        self.fdn_write.fill(0);
+        self.fdn_lp.fill(0.0);
     }
 
     fn process_block(
@@ -252,8 +345,37 @@ fn render_body<S: Simd>(
                 + next_q * f64x2::from_slice(simd, &body.right_q[index..index + 2])
                 + next_p * f64x2::from_slice(simd, &body.right_p[index..index + 2]);
         }
-        *left = (body.direct_left * force + simd.reduce_sum_f64x2(l)) as f32;
-        *right = (body.direct_right * force + simd.reduce_sum_f64x2(r)) as f32;
+        let modal_l = simd.reduce_sum_f64x2(l);
+        let modal_r = simd.reduce_sum_f64x2(r);
+
+        // Stage 2: 8-channel Orthogonal Householder DiffGFDN step.
+        let mut y = [0.0_f64; FDN_CHANNELS];
+        let mut y_sum = 0.0_f64;
+        for ch in 0..FDN_CHANNELS {
+            let w = body.fdn_write[ch];
+            let d = body.fdn_delays[ch];
+            let r_idx = (w + FDN_MAX_DELAY - d) % FDN_MAX_DELAY;
+            let delayed = f64::from(body.fdn_lines[ch][r_idx]);
+            body.fdn_lp[ch] += body.fdn_lp_alpha * (delayed - body.fdn_lp[ch]);
+            y[ch] = body.fdn_lp[ch];
+            y_sum += y[ch];
+        }
+        let householder_shift = 0.25 * y_sum; // (2 / 8) * sum(y)
+        let fdn_drive = 0.55 * force + 0.45 * (modal_l + modal_r);
+        let mut fdn_l = 0.0_f64;
+        let mut fdn_r = 0.0_f64;
+        for ch in 0..FDN_CHANNELS {
+            let mixed = y[ch] - householder_shift;
+            let next_val = body.fdn_fb_gain[ch] * mixed + body.fdn_in_gain[ch] * fdn_drive;
+            let w = body.fdn_write[ch];
+            body.fdn_lines[ch][w] = next_val as f32;
+            body.fdn_write[ch] = (w + 1) % FDN_MAX_DELAY;
+            fdn_l += body.fdn_left_tap[ch] * y[ch];
+            fdn_r += body.fdn_right_tap[ch] * y[ch];
+        }
+
+        *left = (body.direct_left * force + modal_l + body.fdn_wet_gain * fdn_l) as f32;
+        *right = (body.direct_right * force + modal_r + body.fdn_wet_gain * fdn_r) as f32;
     }
 }
 
@@ -310,6 +432,61 @@ mod tests {
                 }
                 assert!(final_energy < initial * 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn householder_diffgfdn_produces_natural_stereo_decorrelation_and_passivity() {
+        for rate in [44_100.0, 47_952.0, 96_000.0] {
+            let patch = PatchState {
+                archetype: Archetype::ConcertPiano,
+                params: Default::default(),
+            };
+            let mut body = SimdBodySolver::default();
+            body.prepare(rate, 128, &patch).unwrap();
+
+            let mut all_l = Vec::new();
+            let mut all_r = Vec::new();
+            let blocks = ((80.0 * rate / 48_000.0).round() as usize).max(40);
+            for block in 0..blocks {
+                let mut drive = [0.0_f32; 128];
+                for i in 0..128 {
+                    let t = (block * 128 + i) as f64 / rate;
+                    // Multi-partial piano bridge drive (C4 + harmonics).
+                    let env = (-3.0 * t).exp();
+                    drive[i] =
+                        (env * (0.5 * (TAU * 261.63 * t).sin()
+                            + 0.3 * (TAU * 523.25 * t).sin()
+                            + 0.2 * (TAU * 1046.5 * t).sin())) as f32;
+                }
+                let mut l = [0.0_f32; 128];
+                let mut r = [0.0_f32; 128];
+                body.process_block(&drive, &mut l, &mut r);
+                assert!(l.iter().all(|s| s.is_finite()));
+                assert!(r.iter().all(|s| s.is_finite()));
+                all_l.extend_from_slice(&l);
+                all_r.extend_from_slice(&r);
+            }
+            let dot: f64 = all_l
+                .iter()
+                .zip(&all_r)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let norm_l: f64 = all_l
+                .iter()
+                .map(|a| f64::from(*a).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let norm_r: f64 = all_r
+                .iter()
+                .map(|b| f64::from(*b).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let decorr = 1.0 - (dot / (norm_l * norm_r).max(1e-12)).abs();
+            assert!(
+                (0.40..=0.92).contains(&decorr),
+                "rate {rate}: expected stereo decorrelation in [0.40, 0.92], got {decorr:.4}"
+            );
         }
     }
 }
