@@ -82,6 +82,9 @@ fn render(args: &[String]) -> Result<()> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(48_000u32);
+    if rate == 0 {
+        return Err("sample rate must be positive".into());
+    }
     let max_seconds: f64 = option(args, "--max-seconds")
         .map(|v| v.parse())
         .transpose()?
@@ -225,27 +228,55 @@ fn analyze(args: &[String]) -> Result<()> {
     let reference = option(args, "--reference")
         .map(|p| midi::read_wav(Path::new(&p)))
         .transpose()?;
+    let score = option(args, "--midi")
+        .map(|path| midi::parse_file(&path))
+        .transpose()?;
     let report = timbre::analyze(
         &samples,
         rate,
         reference.as_ref().map(|v| (v.0.as_slice(), v.1)),
+        score.as_deref(),
     );
     write_json(option(args, "--out"), &report)
 }
 
 fn render_note(archetype: Archetype, rate: u32, velocity: f64, seconds: f64) -> Result<Vec<f32>> {
+    let events = [midi::Event {
+        tick: 0,
+        seconds: 0.0,
+        order: 0,
+        kind: midi::Kind::On(0, 60, (velocity * 127.0).round() as u8),
+    }];
+    render_score(archetype, rate, &events, seconds)
+}
+
+fn render_score(
+    archetype: Archetype,
+    rate: u32,
+    events: &[midi::Event],
+    seconds: f64,
+) -> Result<Vec<f32>> {
     let patch = PatchState {
         archetype,
         params: MacroParams::default(),
     };
     let mut synth =
         AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
-    synth.note_on(60, velocity);
+    let mut event_index = 0;
     let frames = (f64::from(rate) * seconds) as usize;
     let mut mono = Vec::with_capacity(frames);
     let mut offset = 0;
     while offset < frames {
-        let count = (frames - offset).min(256);
+        while event_index < events.len()
+            && (events[event_index].seconds * f64::from(rate)).round() as usize <= offset
+        {
+            midi::apply_event(&mut synth, &events[event_index]);
+            event_index += 1;
+        }
+        let mut count = (frames - offset).min(256);
+        if let Some(next) = events.get(event_index) {
+            count = count.min((next.seconds * f64::from(rate)).round() as usize - offset);
+        }
         let mut left = vec![0.0; count];
         let mut right = vec![0.0; count];
         synth.process_block(&mut left, &mut right, &mut NullProbe);
@@ -297,44 +328,64 @@ fn evaluate(args: &[String]) -> Result<()> {
         },
     )
     .map_err(|error| error.to_string())?;
-    let mut strikes = Vec::new();
+    let mut repeat_audio = Vec::new();
+    let mut repeat_events = Vec::new();
     for strike in 0..12 {
+        repeat_events.push(midi::Event {
+            tick: 0,
+            seconds: f64::from(strike) * 0.1,
+            order: strike as u64,
+            kind: midi::Kind::On(0, 60, 100),
+        });
         if strike > 0 {
             repeat_synth.note_off(60);
         }
         repeat_synth.note_on(60, 100.0 / 127.0);
-        let mut segment = Vec::with_capacity(1024);
-        for _ in 0..4 {
-            let mut l = [0.0f32; 256];
-            let mut r = [0.0f32; 256];
-            repeat_synth.process_block(&mut l, &mut r, &mut NullProbe);
-            segment.extend(l);
-        }
-        strikes.push(segment);
-        let mut rest = 4800 - 1024;
+        let mut rest = 4800;
         while rest > 0 {
             let count = rest.min(256);
             let mut l = vec![0.0; count];
             let mut r = vec![0.0; count];
             repeat_synth.process_block(&mut l, &mut r, &mut NullProbe);
+            repeat_audio.extend(l.iter().zip(r).map(|(l, r)| (l + r) * 0.5));
             rest -= count;
         }
     }
-    let rho_max = strikes
-        .windows(2)
-        .map(|pair| {
-            let (mut cross, mut a_energy, mut b_energy) = (0.0, 0.0, 0.0);
-            for (a, b) in pair[0].iter().zip(&pair[1]) {
-                cross += f64::from(*a) * f64::from(*b);
-                a_energy += f64::from(*a).powi(2);
-                b_energy += f64::from(*b).powi(2);
-            }
-            cross.abs() / (a_energy * b_energy).sqrt().max(1e-30)
-        })
-        .fold(0.0, f64::max);
+    let repeated_notes = timbre::repeated_note_metrics(&repeat_audio, 48_000, &repeat_events);
+    let repeat_metrics = timbre::analyze(&repeat_audio, 48_000, None, Some(&repeat_events));
 
     let piano = render_note(Archetype::ConcertPiano, 48_000, 0.8, 4.0)?;
-    let piano_metrics = timbre::analyze(&piano, 48_000, None);
+    let held_score = [
+        midi::Event {
+            tick: 0,
+            seconds: 0.0,
+            order: 0,
+            kind: midi::Kind::On(0, 60, 102),
+        },
+        midi::Event {
+            tick: 0,
+            seconds: 4.0,
+            order: 1,
+            kind: midi::Kind::Off(0, 60),
+        },
+    ];
+    let piano_metrics = timbre::analyze(&piano, 48_000, None, Some(&held_score));
+    let cello = render_note(Archetype::BowedCello, 48_000, 0.8, 4.0)?;
+    let cello_metrics = timbre::analyze(&cello, 48_000, None, Some(&held_score));
+    let chord_score: Vec<midi::Event> = [60, 64, 67]
+        .into_iter()
+        .enumerate()
+        .map(|(order, note)| midi::Event {
+            tick: 0,
+            seconds: 0.0,
+            order: order as u64,
+            kind: midi::Kind::On(0, note, 100),
+        })
+        .collect();
+    let piano_chord = render_score(Archetype::ConcertPiano, 48_000, &chord_score, 2.0)?;
+    let piano_chord_metrics = timbre::analyze(&piano_chord, 48_000, None, Some(&chord_score));
+    let cello_chord = render_score(Archetype::BowedCello, 48_000, &chord_score, 2.0)?;
+    let cello_chord_metrics = timbre::analyze(&cello_chord, 48_000, None, Some(&chord_score));
     let piano_decay_ratio = piano_metrics["two_stage_decay_curvature_ratio"]
         .as_f64()
         .unwrap_or(0.0);
@@ -351,7 +402,7 @@ fn evaluate(args: &[String]) -> Result<()> {
         let rms = (audio.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
             / audio.len().max(1) as f64)
             .sqrt();
-        let metrics = timbre::analyze(&audio, rate, None);
+        let metrics = timbre::analyze(&audio, rate, None, None);
         let bands: Vec<f64> = metrics["erb_envelope_db"]
             .as_array()
             .unwrap()
@@ -371,14 +422,50 @@ fn evaluate(args: &[String]) -> Result<()> {
         }
         rate_reports.push(serde_json::json!({"sample_rate":rate,"rms":rms,"finite_nonzero_rms":rms.is_finite() && rms > 0.0}));
     }
+    let mut baseline_left = vec![0.0; repeat_audio.len()];
+    let mut baseline_right = vec![0.0; repeat_audio.len()];
+    midi::render_naive(
+        &repeat_events,
+        &mut baseline_left,
+        &mut baseline_right,
+        48_000,
+        &PatchState {
+            archetype: Archetype::ConcertPiano,
+            params: MacroParams::default(),
+        },
+    );
+    let baseline: Vec<f32> = baseline_left
+        .iter()
+        .zip(baseline_right)
+        .map(|(l, r)| (l + r) * 0.5)
+        .collect();
+    let baseline_metrics = timbre::analyze(&baseline, 48_000, None, Some(&repeat_events));
+    let signal_gates = |metrics: &serde_json::Value| {
+        metrics["artifacts"]["dc_gate_pass"] == true
+            && metrics["artifacts"]["ultrasonic_gate_pass"] == true
+            && metrics["artifacts"]["audible_signal_present"] == true
+            && metrics["pitch_fidelity"]["tuning_gate_pass"] == true
+    };
     let report = serde_json::json!({
         "archetypes":["ConcertPiano","BowedCello","BronzeGong","SnareMembrane"],
         "kappa_vel":kappa_vel,
-        "rho_max":rho_max,
+        "rho_max":repeated_notes["rho_max"],
+        "repeated_notes":repeated_notes,
+        "repeated_note_acoustics":repeat_metrics,
+        "piano_acoustics":piano_metrics,
+        "bowed_cello_acoustics":cello_metrics,
+        "piano_chord_acoustics":piano_chord_metrics,
+        "bowed_cello_chord_acoustics":cello_chord_metrics,
+        "naive_waveguide_acoustics":baseline_metrics,
         "piano_two_stage_decay_curvature_ratio_t60_over_edt":piano_decay_ratio,
         "bronze_gong_high_frequency_bloom_db_ff_minus_pp":gong_bloom_db,
         "sample_rate_adaptation":{"rates":rate_reports,"max_mean_erb_deviation_db":max_erb_deviation,"within_2_5_db":max_erb_deviation < 2.5},
-        "valid":energies.iter().all(|v| v.is_finite()) && rho_max.is_finite() && piano_decay_ratio.is_finite() && gong_bloom_db.is_finite() && rate_reports.iter().all(|entry| entry["finite_nonzero_rms"] == true)
+        "valid":energies.iter().all(|v| v.is_finite())
+            && repeated_notes["pass"] == true
+            && signal_gates(&piano_metrics) && signal_gates(&cello_metrics)
+            && signal_gates(&piano_chord_metrics) && signal_gates(&cello_chord_metrics)
+            && piano_decay_ratio.is_finite() && gong_bloom_db.is_finite()
+            && rate_reports.iter().all(|entry| entry["finite_nonzero_rms"] == true)
     });
     write_json(option(args, "--out"), &report)
 }

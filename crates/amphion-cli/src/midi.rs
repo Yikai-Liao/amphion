@@ -194,7 +194,10 @@ pub fn apply_event(synth: &mut AmphionSynth, event: &Event) {
 struct WaveguideVoice {
     buffer: Vec<f32>,
     cursor: usize,
-    delay: f64,
+    fractional_coefficient: f32,
+    fractional_input: f32,
+    fractional_output: f32,
+    excitation_seed: u64,
     note: u8,
     channel: u8,
     gain: f32,
@@ -208,7 +211,10 @@ impl WaveguideVoice {
         Self {
             buffer: vec![0.0; capacity],
             cursor: 0,
-            delay: 2.0,
+            fractional_coefficient: 1.0,
+            fractional_input: 0.0,
+            fractional_output: 0.0,
+            excitation_seed: 0x9e37_79b9_7f4a_7c15,
             note: 60,
             channel: 0,
             gain: 0.0,
@@ -223,30 +229,67 @@ impl WaveguideVoice {
         self.note = note;
         self.gain = f32::from(velocity) / 127.0;
         let fundamental = 440.0 * 2.0f64.powf((f64::from(note) - 69.0) / 12.0);
-        self.delay = (f64::from(rate) / fundamental).clamp(2.0, self.buffer.len() as f64 - 1.0);
+        // The two-point loop lowpass contributes exactly half a sample of delay.
+        // Tune the fractional allpass at the fundamental, including its phase.
+        let delay = (f64::from(rate) / fundamental - 0.5).max(2.0);
+        let integer = delay.floor() as usize;
+        let fraction = delay - integer as f64;
+        let omega = std::f64::consts::TAU * fundamental / f64::from(rate);
+        let tangent = (omega * 0.5).tan();
+        let fractional_tangent = (omega * fraction * 0.5).tan();
+        self.fractional_coefficient =
+            ((tangent - fractional_tangent) / (tangent + fractional_tangent)) as f32;
+        self.buffer.resize(integer, 0.0);
         self.pan = (f32::from(note) / 127.0 * 0.8 + 0.1).clamp(0.0, 1.0);
         self.cursor = 0;
         self.filter = 0.0;
         self.active = true;
         self.key_down = true;
-        for (index, sample) in self.buffer.iter_mut().enumerate() {
-            *sample = if (index + usize::from(note)) % 2 == 0 {
-                self.gain
-            } else {
-                -self.gain
-            };
+        let length = self.buffer.len();
+        let mut noise = vec![0.0; length];
+        for sample in &mut noise {
+            self.excitation_seed ^= self.excitation_seed << 13;
+            self.excitation_seed ^= self.excitation_seed >> 7;
+            self.excitation_seed ^= self.excitation_seed << 17;
+            *sample = (self.excitation_seed >> 40) as f32 / 8_388_608.0 - 1.0;
         }
+        let pick = (length / 5).max(1);
+        for (index, sample) in self.buffer.iter_mut().enumerate() {
+            *sample = noise[index] - noise[(index + length - pick) % length];
+        }
+        // Circular smoothing avoids an excitation discontinuity at the loop seam.
+        // Softer velocities use a wider lowpass and therefore a rounder attack.
+        let width = ((length as f32 * (0.06 + 0.08 * (1.0 - self.gain))) as usize).max(2);
+        for _ in 0..3 {
+            noise.copy_from_slice(&self.buffer);
+            for (index, sample) in self.buffer.iter_mut().enumerate() {
+                *sample = (0..width)
+                    .map(|tap| noise[(index + tap) % length])
+                    .sum::<f32>()
+                    / width as f32;
+            }
+        }
+        let mean = self.buffer.iter().sum::<f32>() / length as f32;
+        let rms = (self.buffer.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / length as f32)
+            .sqrt()
+            .max(1e-9);
+        for sample in &mut self.buffer {
+            *sample = (*sample - mean) * 0.35 / rms;
+        }
+        self.fractional_input = self.buffer[length - 1];
+        self.fractional_output = self.fractional_input;
+        self.filter = self.fractional_input;
     }
     fn step(&mut self, damping: f32, sustained: bool) -> (f32, f32) {
         if !self.active {
             return (0.0, 0.0);
         }
         let length = self.buffer.len();
-        let position = (self.cursor as f64 - self.delay).rem_euclid(length as f64);
-        let lower = position.floor() as usize;
-        let upper = (lower + 1) % length;
-        let fraction = (position - lower as f64) as f32;
-        let sample = self.buffer[lower] * (1.0 - fraction) + self.buffer[upper] * fraction;
+        let input = self.buffer[self.cursor];
+        let sample = self.fractional_coefficient * input + self.fractional_input
+            - self.fractional_coefficient * self.fractional_output;
+        self.fractional_input = input;
+        self.fractional_output = sample;
         let coefficient = if self.key_down || sustained {
             damping
         } else {
@@ -256,7 +299,12 @@ impl WaveguideVoice {
         self.filter = sample;
         self.buffer[self.cursor] = feedback;
         self.cursor = (self.cursor + 1) % length;
-        if !self.key_down && !sustained && feedback.abs() < 1e-5 {
+        // A zero crossing cannot establish that the entire delay line is silent.
+        if !self.key_down
+            && !sustained
+            && self.cursor == 0
+            && self.buffer.iter().all(|value| value.abs() < 1e-5)
+        {
             self.active = false;
         }
         let out = sample * self.gain * 0.12;
@@ -286,7 +334,10 @@ pub fn render_naive(
                     if velocity > 0 {
                         let slot = voices
                             .iter()
-                            .position(|voice| !voice.active)
+                            .position(|voice| {
+                                voice.active && voice.channel == channel && voice.note == note
+                            })
+                            .or_else(|| voices.iter().position(|voice| !voice.active))
                             .unwrap_or_else(|| {
                                 voices
                                     .iter()
@@ -305,21 +356,22 @@ pub fn render_naive(
                     }
                 }
                 Kind::Control(channel, 64, value) => {
-                    let held = value >= 64;
-                    if channel < 16 && sustain[channel as usize] && !held {
-                        for voice in &mut voices {
-                            if voice.channel == channel {
-                                voice.key_down = false;
-                            }
-                        }
-                    }
                     if channel < 16 {
-                        sustain[channel as usize] = held;
+                        sustain[channel as usize] = value >= 64;
                     }
                 }
-                Kind::Control(_, 120, _) => {
+                Kind::Control(channel, 120, _) => {
                     for voice in &mut voices {
-                        voice.active = false;
+                        if voice.channel == channel {
+                            voice.active = false;
+                        }
+                    }
+                }
+                Kind::Control(channel, 123, _) => {
+                    for voice in &mut voices {
+                        if voice.channel == channel {
+                            voice.key_down = false;
+                        }
                     }
                 }
                 _ => {}
@@ -540,6 +592,9 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
         pos += n + (n & 1);
     }
     let bytes = usize::from(bits / 8);
+    if rate == 0 {
+        return Err("WAV sample rate must be positive".into());
+    }
     if channels == 0 || !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
         return Err("WAV must be integer PCM 16, 24, or 32 bit or IEEE float 32 bit".into());
     }
@@ -560,9 +615,16 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
                 }
                 _ => i32::from_le_bytes(d[p..p + 4].try_into()?) as f32 / 2_147_483_648.0,
             };
+            if !val.is_finite() {
+                return Err("WAV contains non-finite PCM samples".into());
+            }
             sum += val;
         }
-        mono.push(sum / f32::from(channels));
+        let sample = sum / f32::from(channels);
+        if !sample.is_finite() {
+            return Err("WAV channel mix is non-finite".into());
+        }
+        mono.push(sample);
     }
     Ok((mono, rate))
 }
@@ -651,6 +713,17 @@ mod tests {
             let fmt = wav_format(format, bits, subformat);
             assert!(decode_wav_fixture(&fmt, &[0; 12], "unsupported").is_err());
         }
+    }
+
+    #[test]
+    fn rejects_zero_rate_and_non_finite_float_pcm() {
+        let mut fmt = wav_format(3, 32, 3);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let samples = [value.to_le_bytes(), 0.0f32.to_le_bytes()].concat();
+            assert!(decode_wav_fixture(&fmt, &samples, "non-finite").is_err());
+        }
+        fmt[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_wav_fixture(&fmt, &[0; 8], "zero-rate").is_err());
     }
 
     #[test]
