@@ -13,6 +13,7 @@ name = "amphion-cli"
 version = "0.1.0"
 dependencies = [
  "amphion-core",
+ "serde_json",
 ]
 
 [[package]]
