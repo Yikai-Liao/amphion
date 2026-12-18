@@ -1,120 +1,169 @@
-use amphion_vst3::{
-    BundlePlatform, COMPONENT_CLASS_ID, CONTROLLER_CLASS_ID, format_parameter, package_bundle,
-    parse_parameter,
-};
-use std::fs;
-use std::path::PathBuf;
-use vst3::ComRef;
-use vst3::Steinberg::Vst::*;
-use vst3::Steinberg::*;
+#![forbid(unsafe_code)]
+
+use amphion_core::{MAX_BLOCK_FRAMES, PARAM_METADATA};
+use amphion_vst3::{AmphionPlugin, BundlePlatform, package_bundle};
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use nih_plug::prelude::*;
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+struct Host;
+impl InitContext<AmphionPlugin> for Host {
+    fn plugin_api(&self) -> PluginApi {
+        PluginApi::Clap
+    }
+    fn execute(&self, _: ()) {}
+    fn set_latency_samples(&self, _: u32) {}
+    fn set_current_voice_capacity(&self, _: u32) {}
+}
+
+fn initialize(plugin: &mut AmphionPlugin, sample_rate_hz: f64) -> bool {
+    plugin.initialize(
+        &AmphionPlugin::AUDIO_IO_LAYOUTS[0],
+        &BufferConfig {
+            sample_rate: sample_rate_hz as f32,
+            min_buffer_size: None,
+            max_buffer_size: 128,
+            process_mode: ProcessMode::Realtime,
+        },
+        &mut Host,
+    )
+}
 
 #[test]
-fn exported_factory_creates_processor_and_controller_interfaces() {
-    unsafe {
-        let factory_pointer = amphion_vst3::GetPluginFactory();
-        let factory = ComRef::from_raw(factory_pointer).expect("factory pointer");
-        assert_eq!(factory.countClasses(), 2);
+fn parameter_count_and_metadata_match_core() {
+    let plugin = AmphionPlugin::default();
+    let params = plugin.params();
+    let map = params.param_map();
+    assert_eq!(map.len(), 13);
+    for ((id, _, group), metadata) in map.iter().zip(PARAM_METADATA) {
+        assert_eq!(id, metadata.slug);
+        assert_eq!(group, metadata.group);
+    }
+    assert_eq!(map[12].0, "instrument.archetype");
+    assert_eq!(AmphionPlugin::NAME, "Amphion");
+    assert_eq!(AmphionPlugin::MIDI_INPUT, MidiConfig::MidiCCs);
+    assert_eq!(AmphionPlugin::AUDIO_IO_LAYOUTS[0].main_input_channels, None);
+    assert_eq!(
+        AmphionPlugin::AUDIO_IO_LAYOUTS[0]
+            .main_output_channels
+            .unwrap()
+            .get(),
+        2
+    );
+    assert!(!AmphionPlugin::CLAP_ID.is_empty());
+    assert_eq!(AmphionPlugin::VST3_CLASS_ID.len(), 16);
+}
 
-        let mut component_pointer = std::ptr::null_mut();
-        assert_eq!(
-            factory.createInstance(
-                COMPONENT_CLASS_ID.as_ptr().cast(),
-                IComponent_iid.as_ptr().cast(),
-                &mut component_pointer,
-            ),
-            kResultOk
-        );
-        let component =
-            ComRef::from_raw(component_pointer.cast::<IComponent>()).expect("component interface");
-        assert_eq!(component.initialize(std::ptr::null_mut()), kResultOk);
-        assert_eq!(component.setActive(1), kResultOk);
-
-        let mut processor_pointer = std::ptr::null_mut();
-        assert_eq!(
-            factory.createInstance(
-                COMPONENT_CLASS_ID.as_ptr().cast(),
-                IAudioProcessor_iid.as_ptr().cast(),
-                &mut processor_pointer,
-            ),
-            kResultOk
-        );
-        let processor = ComRef::from_raw(processor_pointer.cast::<IAudioProcessor>())
-            .expect("processor interface");
-        for rate in [48_000.0, 47_952.0] {
-            let mut setup = ProcessSetup {
-                processMode: 0,
-                symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
-                maxSamplesPerBlock: 128,
-                sampleRate: rate,
-            };
-            assert_eq!(processor.setupProcessing(&mut setup), kResultOk);
+#[test]
+fn arbitrary_sample_rates_render_timed_notes_without_allocating() {
+    let mut plugin = AmphionPlugin::default();
+    for rate in [48_000.0, 47_952.0] {
+        assert!(initialize(&mut plugin, rate));
+        assert_no_alloc(|| plugin.reset());
+        let mut left = [f32::NAN; 128];
+        let mut right = [f32::NAN; 128];
+        let mut events = [
+            NoteEvent::NoteOn {
+                timing: 16,
+                voice_id: None,
+                channel: 0,
+                note: 60,
+                velocity: 0.8,
+            },
+            NoteEvent::PolyPressure {
+                timing: 48,
+                voice_id: None,
+                channel: 0,
+                note: 60,
+                pressure: 0.7,
+            },
+            NoteEvent::MidiCC {
+                timing: 64,
+                channel: 0,
+                cc: 64,
+                value: 1.0,
+            },
+            NoteEvent::MidiPitchBend {
+                timing: 80,
+                channel: 0,
+                value: 0.6,
+            },
+            NoteEvent::NoteOff {
+                timing: 96,
+                voice_id: None,
+                channel: 0,
+                note: 60,
+                velocity: 0.0,
+            },
+        ]
+        .into_iter();
+        let status = assert_no_alloc(|| plugin.render(&mut left, &mut right, || events.next()));
+        assert_eq!(status, ProcessStatus::KeepAlive);
+        assert!(left[..16].iter().chain(&right[..16]).all(|&x| x == 0.0));
+        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+        assert!(left.iter().chain(&right).any(|&x| x.abs() > 0.0));
+        for _ in 0..8 {
+            assert_no_alloc(|| plugin.render(&mut left, &mut right, || None));
+            assert!(left.iter().chain(&right).all(|x| x.is_finite()));
         }
-
-        let mut controller_pointer = std::ptr::null_mut();
-        assert_eq!(
-            factory.createInstance(
-                CONTROLLER_CLASS_ID.as_ptr().cast(),
-                IEditController_iid.as_ptr().cast(),
-                &mut controller_pointer,
-            ),
-            kResultOk
-        );
-        let controller = ComRef::from_raw(controller_pointer.cast::<IEditController>())
-            .expect("controller interface");
-        assert_eq!(controller.getParameterCount(), 13);
-        let mut unit_pointer = std::ptr::null_mut();
-        assert_eq!(
-            factory.createInstance(
-                CONTROLLER_CLASS_ID.as_ptr().cast(),
-                IUnitInfo_iid.as_ptr().cast(),
-                &mut unit_pointer,
-            ),
-            kResultOk
-        );
-        let units =
-            ComRef::from_raw(unit_pointer.cast::<IUnitInfo>()).expect("unit info interface");
-        assert_eq!(units.getUnitCount(), 5);
-        let mut unit = std::mem::MaybeUninit::<UnitInfo>::zeroed();
-        assert_eq!(units.getUnitInfo(1, unit.as_mut_ptr()), kResultOk);
-        assert_eq!(unit.assume_init().id, 1);
-        let mut info = std::mem::MaybeUninit::<ParameterInfo>::zeroed();
-        assert_eq!(controller.getParameterInfo(0, info.as_mut_ptr()), kResultOk);
-        let info = info.assume_init();
-        assert_eq!(info.id, amphion_core::param_id("exciter.hardness"));
-        let text = format_parameter(info.id, 0.5).unwrap();
-        assert_eq!(parse_parameter(info.id, &text), Some(0.5));
     }
 }
 
 #[test]
-fn bundle_packager_writes_linux_and_macos_layouts() {
-    let root = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .expect("task TMPDIR is configured")
-        .join(format!("amphion-host-test-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let library = root.join("Amphion.so");
-    fs::write(&library, b"module bytes").unwrap();
+fn invalid_rates_are_rejected_and_large_buffers_are_chunked() {
+    let mut plugin = AmphionPlugin::default();
+    for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(!initialize(&mut plugin, rate));
+    }
+    assert!(initialize(&mut plugin, 47_952.0));
+    let mut left = vec![f32::NAN; MAX_BLOCK_FRAMES + 17];
+    let mut right = left.clone();
+    let mut events = Some(NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: None,
+        channel: 0,
+        note: 60,
+        velocity: 0.8,
+    });
+    assert_no_alloc(|| plugin.render(&mut left, &mut right, || events.take()));
+    assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+    assert!(left.iter().chain(&right).any(|&x| x != 0.0));
+}
 
-    let linux = package_bundle(&library, root.join("linux"), BundlePlatform::LinuxX86_64).unwrap();
-    assert_eq!(
-        fs::read(linux.join("Contents/x86_64-linux/Amphion.so")).unwrap(),
-        b"module bytes"
-    );
-    let windows = package_bundle(
-        &library,
-        root.join("windows"),
-        BundlePlatform::WindowsX86_64,
-    )
-    .unwrap();
-    assert_eq!(
-        fs::read(windows.join("Contents/x86_64-win/Amphion.vst3")).unwrap(),
-        b"module bytes"
-    );
-    let mac = package_bundle(&library, root.join("mac"), BundlePlatform::MacOS).unwrap();
-    assert!(mac.join("Contents/MacOS/Amphion").is_file());
-    assert_eq!(fs::read(mac.join("Contents/PkgInfo")).unwrap(), b"BNDL????");
-    let plist = fs::read_to_string(mac.join("Contents/Info.plist")).unwrap();
-    assert!(plist.contains("<string>BNDL</string>"));
-    let _ = fs::remove_dir_all(root);
+#[test]
+fn bundle_packager_writes_platform_layouts() {
+    let root = std::env::temp_dir().join(format!("amphion-host-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let library = root.join("Amphion.so");
+    std::fs::write(&library, b"module bytes").unwrap();
+    for (platform, directory, module) in [
+        (
+            BundlePlatform::LinuxX86_64,
+            "linux",
+            "Contents/x86_64-linux/Amphion.so",
+        ),
+        (
+            BundlePlatform::WindowsX86_64,
+            "windows",
+            "Contents/x86_64-win/Amphion.vst3",
+        ),
+        (BundlePlatform::MacOS, "mac", "Contents/MacOS/Amphion"),
+    ] {
+        let bundle = package_bundle(&library, root.join(directory), platform).unwrap();
+        assert_eq!(std::fs::read(bundle.join(module)).unwrap(), b"module bytes");
+        if platform == BundlePlatform::MacOS {
+            assert_eq!(
+                std::fs::read(bundle.join("Contents/PkgInfo")).unwrap(),
+                b"BNDL????"
+            );
+            assert!(
+                std::fs::read_to_string(bundle.join("Contents/Info.plist"))
+                    .unwrap()
+                    .contains("<string>BNDL</string>")
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
