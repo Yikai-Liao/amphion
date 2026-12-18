@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/amphion-core",
+    "crates/amphion-gpu",
+    "crates/amphion-vst3",
+    "crates/amphion-cli",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
