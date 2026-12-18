@@ -520,10 +520,19 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
             return Err("truncated WAV chunk".into());
         }
         if id == b"fmt " {
+            if n < 16 {
+                return Err("truncated WAV fmt chunk".into());
+            }
             format = u16::from_le_bytes(b[pos..pos + 2].try_into()?);
             channels = u16::from_le_bytes(b[pos + 2..pos + 4].try_into()?);
             rate = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?);
             bits = u16::from_le_bytes(b[pos + 14..pos + 16].try_into()?);
+            if format == 0xfffe {
+                if n < 40 {
+                    return Err("truncated extensible WAV fmt chunk".into());
+                }
+                format = u16::from_le_bytes(b[pos + 24..pos + 26].try_into()?);
+            }
         }
         if id == b"data" {
             data = Some(&b[pos..pos + n]);
@@ -531,8 +540,8 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
         pos += n + (n & 1);
     }
     let bytes = usize::from(bits / 8);
-    if format != 1 || channels == 0 || !matches!(bits, 16 | 24 | 32) {
-        return Err("WAV must be integer PCM 16, 24, or 32 bit".into());
+    if channels == 0 || !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
+        return Err("WAV must be integer PCM 16, 24, or 32 bit or IEEE float 32 bit".into());
     }
     let d = data.ok_or("WAV has no data chunk")?;
     let frames = d.len() / (bytes * usize::from(channels));
@@ -541,9 +550,10 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
         let mut sum = 0.0;
         for ch in 0..usize::from(channels) {
             let p = (frame * usize::from(channels) + ch) * bytes;
-            let val = match bits {
-                16 => i16::from_le_bytes([d[p], d[p + 1]]) as f32 / 32768.0,
-                24 => {
+            let val = match (format, bits) {
+                (3, 32) => f32::from_le_bytes(d[p..p + 4].try_into()?),
+                (1, 16) => i16::from_le_bytes([d[p], d[p + 1]]) as f32 / 32768.0,
+                (1, 24) => {
                     let raw =
                         i32::from(d[p]) | i32::from(d[p + 1]) << 8 | i32::from(d[p + 2]) << 16;
                     ((raw << 8) >> 8) as f32 / 8_388_608.0
@@ -560,6 +570,88 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_wav_fixture(fmt: &[u8], samples: &[u8], name: &str) -> Result<(Vec<f32>, u32)> {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        let riff_len = 20 + fmt.len() + (fmt.len() & 1) + samples.len() + (samples.len() & 1);
+        wav.extend_from_slice(&(riff_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        wav.extend_from_slice(fmt);
+        if fmt.len() & 1 != 0 {
+            wav.push(0);
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(samples);
+        if samples.len() & 1 != 0 {
+            wav.push(0);
+        }
+        let path =
+            std::env::temp_dir().join(format!("amphion-wav-{}-{name}.wav", std::process::id()));
+        fs::write(&path, wav)?;
+        let result = read_wav(&path);
+        fs::remove_file(path)?;
+        result
+    }
+
+    fn wav_format(format: u16, bits: u16, subformat: u16) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&format.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&48_000u32.to_le_bytes());
+        fmt.extend_from_slice(&(48_000 * 2 * u32::from(bits / 8)).to_le_bytes());
+        fmt.extend_from_slice(&(2 * (bits / 8)).to_le_bytes());
+        fmt.extend_from_slice(&bits.to_le_bytes());
+        if format == 0xfffe {
+            fmt.extend_from_slice(&22u16.to_le_bytes());
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            fmt.extend_from_slice(&3u32.to_le_bytes());
+            fmt.extend_from_slice(&u32::from(subformat).to_le_bytes());
+            fmt.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+        }
+        fmt
+    }
+
+    #[test]
+    fn reads_extensible_pcm_and_ieee_float_wav() {
+        for (format, subformat) in [(1, 1), (3, 3), (0xfffe, 1), (0xfffe, 3)] {
+            let widths: &[u16] = if subformat == 1 { &[16, 24, 32] } else { &[32] };
+            for &bits in widths {
+                let mut samples = Vec::new();
+                for value in [-1.0f32, 0.5, 0.5, 0.0] {
+                    if subformat == 3 {
+                        samples.extend_from_slice(&value.to_le_bytes());
+                    } else {
+                        let integer = (f64::from(value) * 2.0f64.powi(i32::from(bits) - 1)) as i32;
+                        samples.extend_from_slice(&integer.to_le_bytes()[..usize::from(bits / 8)]);
+                    }
+                }
+                let fmt = wav_format(format, bits, subformat);
+                let (mono, rate) = decode_wav_fixture(&fmt, &samples, "supported").unwrap();
+                assert_eq!(rate, 48_000);
+                assert_eq!(
+                    mono,
+                    [-0.25, 0.25],
+                    "format {format}, subformat {subformat}, bits {bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_or_unsupported_wav_formats() {
+        let fmt = wav_format(0xfffe, 24, 1);
+        for len in [0, 15, 16, 24, 26, 39] {
+            assert!(decode_wav_fixture(&fmt[..len], &[0; 12], "truncated").is_err());
+        }
+        for (format, bits, subformat) in [(3, 16, 3), (0xfffe, 24, 3), (0xfffe, 32, 6), (6, 32, 6)]
+        {
+            let fmt = wav_format(format, bits, subformat);
+            assert!(decode_wav_fixture(&fmt, &[0; 12], "unsupported").is_err());
+        }
+    }
 
     #[test]
     fn parses_running_status_channel_messages() {
