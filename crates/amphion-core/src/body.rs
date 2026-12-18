@@ -181,7 +181,7 @@ impl BodyCoProcessor for SimdBodySolver {
         let width = 0.35 + params.resonator_detune_stereo * 0.65;
         // Keep direct bridge feed restrained so spatial soundboard + DiffGFDN radiation
         // establishes realistic stereo width instead of collapsing to mono.
-        let direct_gain = (0.16 + 0.14 * params.resonator_brightness) / (0.8 + 0.5 * distance);
+        let direct_gain = (0.36 + 0.30 * params.resonator_brightness) / (0.8 + 0.5 * distance);
         let direct_pan = 0.22 * width;
         self.max_block_frames = max_block_frames;
         self.nonlinearity = params.body_nonlinearity;
@@ -235,7 +235,7 @@ impl BodyCoProcessor for SimdBodySolver {
                 spatial_gain * (0.10 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
             let direction = if index % 2 == 0 { 0.85 } else { -0.85 };
             let phase = TAU * frequency * (0.18 + 0.35 * width) * direction / 343.0;
-            let gain = 0.22 / (distance * mode.powf(0.85 - params.resonator_brightness * 0.45));
+            let gain = 0.44 / (distance * mode.powf(0.85 - params.resonator_brightness * 0.45));
             let dipole = 0.85 * direction / (0.65 + distance);
             self.left_q[index] = gain * (1.0 + dipole) * phase.cos();
             self.right_q[index] = gain * (1.0 - dipole) * phase.cos();
@@ -252,7 +252,7 @@ impl BodyCoProcessor for SimdBodySolver {
             .min(sample_rate_hz * 0.42)
             .max(120.0);
         self.fdn_lp_alpha = (1.0 - (-TAU * cutoff_hz / sample_rate_hz).exp()).clamp(0.02, 0.98);
-        self.fdn_wet_gain = (0.58 + 0.35 * params.body_mic_distance) * (0.60 + 0.40 * width);
+        self.fdn_wet_gain = (0.95 + 0.55 * params.body_mic_distance) * (0.60 + 0.40 * width);
 
         // Passivity-constrained orthogonal virtual dual-mic tap weights (||g_L||_2 = ||g_R||_2 = 1).
         const BASE_L: [f64; FDN_CHANNELS] = [0.50, 0.0, 0.50, 0.0, 0.50, 0.0, -0.50, 0.0];
