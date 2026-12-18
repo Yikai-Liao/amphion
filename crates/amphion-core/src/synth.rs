@@ -83,7 +83,13 @@ impl Voice {
         let fundamental = 440.0 * 2.0_f64.powf((f64::from(self.note) - 69.0 + bend * 2.0) / 12.0);
         self.substeps = (96_000.0 / rate).ceil().clamp(1.0, 64.0) as usize;
         let step_rate = rate * self.substeps as f64;
-        self.dc_alpha = -(-TAU * 12.0 / rate).exp_m1();
+        // The bowed-string bridge pickup is AC-coupled. Its higher pole rejects
+        // static and subsonic contact displacement below the cello register.
+        self.dc_alpha = if patch.archetype == crate::Archetype::BowedCello {
+            -(-TAU * 120.0 / rate).exp_m1()
+        } else {
+            0.0
+        };
         let position = if patch.archetype == crate::Archetype::BowedCello {
             0.07 + 0.18 * params.exciter_position
         } else {
@@ -109,10 +115,8 @@ impl Voice {
                         // Longitudinal wave speed puts these weak precursors well
                         // above the transverse fundamental in wound bass strings.
                         partial = 12.4 + 7.1 * (index - 62) as f64;
-                        choir_gain = if self.note < 65
-                            && patch.archetype == crate::Archetype::ConcertPiano
-                        {
-                            0.035
+                        choir_gain = if patch.archetype == crate::Archetype::ConcertPiano {
+                            0.035 * ((523.25 - fundamental) / 261.63).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
@@ -122,10 +126,8 @@ impl Voice {
                         let detune = if index >= 44 {
                             partial = ((index - 44) / 2 + 1) as f64;
                             let extra_string = (index - 44) % 2;
-                            choir_gain = if self.note >= 40
-                                && patch.archetype == crate::Archetype::ConcertPiano
-                            {
-                                0.4
+                            choir_gain = if patch.archetype == crate::Archetype::ConcertPiano {
+                                0.4 * ((fundamental - 70.0) / 30.0).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
@@ -183,8 +185,15 @@ impl Voice {
             } else {
                 1.0
             };
-            self.radiation[index] = 1.4 * choir_gain * cello_formant
-                / partial.powf(0.65 - 0.3 * params.resonator_brightness);
+            let radiation_exponent = match patch.archetype {
+                crate::Archetype::BowedCello => 1.1 - 0.2 * params.resonator_brightness,
+                crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane => {
+                    0.95 - 0.15 * params.resonator_brightness
+                }
+                crate::Archetype::ConcertPiano => 1.3 - 0.2 * params.resonator_brightness,
+            };
+            self.radiation[index] =
+                1.4 * choir_gain * cello_formant / partial.powf(radiation_exponent);
         }
     }
 
@@ -194,10 +203,26 @@ impl Voice {
         if patch.archetype == crate::Archetype::BowedCello {
             self.bow_target_velocity = 0.03 + 0.12 * velocity.powf(0.72);
             self.bow_target_force = velocity.powf(0.8) * (1.0 + 4.0 * params.exciter_friction);
+            // A fresh bow catch has a short, finite transient before the
+            // friction loop settles into its sustained regime.
+            self.bow_force = 0.0;
+            self.bow_velocity = 0.0;
+            let catch_impulse = 0.12 * velocity.powf(0.72);
+            for index in 0..VOICE_MODES {
+                self.p[index] += catch_impulse * self.shape[index];
+            }
         } else {
             self.hammer_active = true;
-            self.hammer_pos = 0.0;
-            self.hammer_vel = 4.0 * velocity.powf(0.72);
+            self.hammer_pos = if patch.archetype == crate::Archetype::SnareMembrane {
+                self.contact_point().0 + 0.0005 * velocity
+            } else {
+                0.0
+            };
+            self.hammer_vel = if patch.archetype == crate::Archetype::SnareMembrane {
+                8.0 * velocity.powf(0.72)
+            } else {
+                4.0 * velocity.powf(0.72)
+            };
             self.hammer_mass = match patch.archetype {
                 crate::Archetype::BronzeGong => 0.025,
                 crate::Archetype::SnareMembrane => 0.004,
@@ -323,10 +348,15 @@ impl Voice {
     ) -> f64 {
         let physical_step = dt.is_finite() && dt > 0.0 && dt < 0.1;
         let lifted = self.key_down || patch.params.perf_damping_pedal > 0.25;
+        let release_rate = if patch.archetype == crate::Archetype::SnareMembrane {
+            180.0
+        } else {
+            60.0
+        };
         let damping = if self.key_down {
             1.0
         } else {
-            release.powf(1.0 / self.substeps as f64)
+            release.powf(release_rate / 60.0 / self.substeps as f64)
         };
         let step_dt = dt / self.substeps as f64;
         for _ in 0..self.substeps {
@@ -361,13 +391,13 @@ impl Voice {
         }
         // Velocity radiation rejects static string sag. The AC coupling also
         // removes the small DC term from the split friction-force integration.
-        let output = self
+        let output: f64 = self
             .p
             .iter()
             .zip(&self.radiation)
             .map(|(p, radiation)| p * radiation)
             .sum();
-        if patch.archetype == crate::Archetype::BowedCello {
+        if self.dc_alpha > 0.0 {
             self.radiation_dc += self.dc_alpha * (output - self.radiation_dc);
             output - self.radiation_dc
         } else {

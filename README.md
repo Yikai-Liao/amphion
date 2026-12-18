@@ -20,20 +20,18 @@ BlockTelemetryFrame and PhysicsProbe provide Day-0 observability for active mode
 
 ## Command-line tools
 
-The `amphion` executable provides four commands.
+The `amphion` executable provides five commands.
 
 - `amphion schema` prints the patch JSON Schema and parameter metadata.
-- `amphion render --midi input.mid --out output.wav` renders a Standard MIDI File. Choose an instrument with `--archetype concert_piano|bowed_cello|bronze_gong|snare_membrane|ensemble`. Choose `--backend auto|simd|gpu|gpu-async|naive-waveguide`. Optional settings include `--sample-rate`, `--max-seconds`, `--tail-seconds`, `--target-lufs`, `--patch`, and `--telemetry`.
+- `amphion render-midi --midi input.mid --out output.wav` renders a Standard MIDI File. Choose an instrument with `--archetype concert_piano|bowed_cello|bronze_gong|snare_membrane|ensemble`. Choose `--backend auto|simd|gpu|gpu-async`. Optional settings include `--sample-rate`, `--max-seconds`, `--tail-seconds`, `--target-lufs`, `--patch`, and `--telemetry`.
 - `amphion analyze --wav output.wav` reports signal, artifact, tuning, transient, and decay metrics. Add `--midi input.mid` for scored onset recall, velocity tracking, frame-aligned chroma, and per-note harmonic evolution. Add `--reference reference.wav` for time-aligned chroma, multi-resolution STFT, and ERB distances. Both options can be combined. Use `--out report.json` to save JSON.
-- `amphion evaluate` produces deterministic metrics for velocity continuity, energy-gated repeated-note diversity, scored piano and cello notes and chords, piano decay curvature, gong spectral bloom, and sample-rate adaptation. It also measures the waveguide baseline against the repeated-note score. Use `--out report.json` to save the results.
-
-The naive-waveguide backend is a 32-voice, first-generation Karplus–Strong reference renderer with damping, sustain pedal handling, and stereo panning. Its excitation uses deterministic xorshift64 noise, a pick-position comb, circular velocity-dependent lowpass smoothing, DC removal, and RMS normalization. Same-key re-plucks replace the previous excitation and advance its random state. A fractional allpass compensates the two-point loop filter's half-sample phase delay. Regression tests verify tuning within two cents for C2, C3, C4, A4, and C6 at 44.1, 48, and 96 kHz.
+- `amphion evaluate` produces deterministic metrics for velocity continuity, energy-gated repeated-note diversity, scored piano and cello notes and chords, piano decay curvature, gong spectral bloom, and sample-rate adaptation. Use `--out report.json` to save the results.
 
 ## Time-aligned objective evaluation
 
 ```sh
-amphion render --midi input.mid --backend naive-waveguide --out baseline.wav
-amphion analyze --wav baseline.wav --midi input.mid --reference reference.wav --out metrics.json
+amphion render-midi --midi input.mid --out candidate.wav
+amphion analyze --wav candidate.wav --midi input.mid --reference reference.wav --out metrics.json
 amphion evaluate --out evaluation.json
 ```
 
@@ -53,11 +51,11 @@ The JSON separates complementary measurements.
 | `harmonic_richness_and_centroid_evolution` | Per-note early-to-late centroid ratio, steady harmonic-energy retention, harmonic-to-residual-noise ratio, and count of significant harmonics among the first eight. Notes shorter than 100 ms are marked unmeasurable. A struck tone should lose high-frequency energy over time. A held bowed tone should retain harmonic energy. |
 | `repeated_notes` in evaluate | All twelve 10 Hz strikes must pass onset recall before diversity is computed. Maximum absolute normalized correlation is measured over the first 1024 samples at 48 kHz across every pair of strikes. Passing diversity requires 0.10 through 0.94. Failed onset admission produces `null` diversity values. Copied waveforms and dead re-strikes fail independent gates. |
 
-`evaluate.valid` requires repeated-note admission and diversity, audible piano/cello note and chord signals, DC/ultrasonic and tuning gates, and finite legacy measurements. A failed physical synthesizer remains a failed evaluation even when the metrics run successfully. The baseline is reported independently.
+`evaluate.valid` requires repeated-note admission and diversity, audible piano/cello note and chord signals, DC/ultrasonic and tuning gates, and finite legacy measurements. A failed physical synthesizer remains a failed evaluation even when the metrics run successfully.
 
 These measurements are diagnostics with explicit falsification coverage. They cannot certify perceptual realism or prevent every adversarial construction. Peak chroma contains harmonic pitch classes, which can lower score similarity for overtone-rich sounds. The pitch window is a power of two spanning at least 170 ms, so rapid re-plucks and close low-register partials can blur frequency estimates. Centroid and harmonic measurements of polyphonic audio include neighboring notes. Percussion, pitch bends, and intentionally inharmonic instruments require musical interpretation. Loudness remains an approximate K-weighted readout, and the legacy peak estimate uses sample and midpoint peaks.
 
-The deterministic tests include complete versus eleven-note-omitted arpeggios with identical global pitch sets, truncated recordings, Nyquist contamination, DC and slow sag, 35-cent chord detuning, 20-cent flat tuning, wrong pitch classes, reversed dynamics, copied samples, dead re-strikes, audible varied strikes, harmonic sustain/decay, fast passages, and repaired-waveguide recall and tuning.
+The deterministic tests include complete versus eleven-note-omitted arpeggios with identical global pitch sets, truncated recordings, Nyquist contamination, DC and slow sag, 35-cent chord detuning, 20-cent flat tuning, wrong pitch classes, reversed dynamics, copied samples, dead re-strikes, audible varied strikes, harmonic sustain/decay, and fast passages.
 
 ## Build and test
 

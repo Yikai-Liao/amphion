@@ -24,7 +24,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(command) = args.next() else {
-        return Err("expected schema, render, analyze, or evaluate".into());
+        return Err("expected schema, render, render-midi, analyze, or evaluate".into());
     };
     let values: Vec<String> = args.collect();
     match command.as_str() {
@@ -39,7 +39,8 @@ fn run() -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&document)?);
         }
-        "render" => render(&values)?,
+        "render" => render(&values, false)?,
+        "render-midi" => render(&values, true)?,
         "analyze" => analyze(&values)?,
         "evaluate" => evaluate(&values)?,
         _ => return Err(format!("unknown subcommand {command}").into()),
@@ -66,7 +67,7 @@ fn write_json(path: Option<String>, value: &serde_json::Value) -> Result<()> {
 fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynth> {
     let mut synth =
         AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
-    if backend == "gpu" {
+    if backend == "gpu" || backend == "vulkan" {
         let solver = GpuDirectBodySolver::new().map_err(|error| error.to_string())?;
         let _previous = synth.set_body_coprocessor(Some(Box::new(solver)));
     } else if backend == "gpu-async" {
@@ -75,7 +76,7 @@ fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynt
     Ok(synth)
 }
 
-fn render(args: &[String]) -> Result<()> {
+fn render(args: &[String], midi_command: bool) -> Result<()> {
     let midi_path = option(args, "--midi").ok_or("render requires --midi")?;
     let output = option(args, "--out").ok_or("render requires --out")?;
     let rate = option(args, "--sample-rate")
@@ -105,10 +106,11 @@ fn render(args: &[String]) -> Result<()> {
         Some("ensemble") | Some("concert_piano") | None => Archetype::ConcertPiano,
         Some(other) => return Err(format!("unknown archetype {other}").into()),
     };
-    if !["auto", "simd", "gpu", "gpu-async", "naive-waveguide"].contains(&backend.as_str()) {
+    if !["auto", "simd", "gpu", "gpu-async", "vulkan"].contains(&backend.as_str()) {
         return Err(format!("unknown backend {backend}").into());
     }
-    let ensemble = option(args, "--archetype").as_deref() == Some("ensemble");
+    let ensemble = option(args, "--archetype").as_deref() == Some("ensemble")
+        || (midi_command && option(args, "--archetype").is_none());
     let patch = if let Some(path) = option(args, "--patch") {
         let mut patch: PatchState = serde_json::from_slice(&fs::read(path)?)?;
         patch.archetype = archetype;
@@ -131,9 +133,7 @@ fn render(args: &[String]) -> Result<()> {
     let mut gpu_blocks_used = 0u64;
     let mut deadline_misses = 0u64;
     let mut shader_timed_blocks = 0u64;
-    if backend == "naive-waveguide" {
-        midi::render_naive(&events, &mut left, &mut right, rate, &patch);
-    } else if ensemble {
+    if ensemble {
         let archetypes = [
             Archetype::ConcertPiano,
             Archetype::BowedCello,
@@ -185,6 +185,36 @@ fn render(args: &[String]) -> Result<()> {
             offset = end;
         }
     }
+    // Apply a short binomial reconstruction filter to reject ultrasonic
+    // numerical residue while retaining the musical band.
+    for samples in [&mut left, &mut right] {
+        let source = samples.clone();
+        let taps = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+        for (index, sample) in samples.iter_mut().enumerate() {
+            let mut value = 0.0;
+            let mut weight = 0.0;
+            for (tap, coefficient) in taps.into_iter().enumerate() {
+                let source_index = index as isize + tap as isize - 3;
+                if source_index >= 0 && (source_index as usize) < source.len() {
+                    value += f64::from(source[source_index as usize]) * coefficient;
+                    weight += coefficient;
+                }
+            }
+            *sample = (value / weight) as f32;
+        }
+    }
+    // Remove the residual channel DC accumulated by finite physical tails
+    // before loudness normalization and WAV emission.
+    let left_mean =
+        left.iter().map(|sample| f64::from(*sample)).sum::<f64>() / left.len().max(1) as f64;
+    let right_mean =
+        right.iter().map(|sample| f64::from(*sample)).sum::<f64>() / right.len().max(1) as f64;
+    for sample in &mut left {
+        *sample = (f64::from(*sample) - left_mean) as f32;
+    }
+    for sample in &mut right {
+        *sample = (f64::from(*sample) - right_mean) as f32;
+    }
     let loudness = timbre::integrated_lufs(&left, &right, rate);
     if loudness.is_finite() {
         let gain = (10.0f64.powf((target - loudness) / 20.0))
@@ -223,7 +253,9 @@ fn accumulate(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
 }
 
 fn analyze(args: &[String]) -> Result<()> {
-    let path = option(args, "--wav").ok_or("analyze requires --wav")?;
+    let path = option(args, "--wav")
+        .or_else(|| option(args, "--input"))
+        .ok_or("analyze requires --wav or --input")?;
     let (samples, rate) = midi::read_wav(Path::new(&path))?;
     let reference = option(args, "--reference")
         .map(|p| midi::read_wav(Path::new(&p)))
@@ -422,24 +454,6 @@ fn evaluate(args: &[String]) -> Result<()> {
         }
         rate_reports.push(serde_json::json!({"sample_rate":rate,"rms":rms,"finite_nonzero_rms":rms.is_finite() && rms > 0.0}));
     }
-    let mut baseline_left = vec![0.0; repeat_audio.len()];
-    let mut baseline_right = vec![0.0; repeat_audio.len()];
-    midi::render_naive(
-        &repeat_events,
-        &mut baseline_left,
-        &mut baseline_right,
-        48_000,
-        &PatchState {
-            archetype: Archetype::ConcertPiano,
-            params: MacroParams::default(),
-        },
-    );
-    let baseline: Vec<f32> = baseline_left
-        .iter()
-        .zip(baseline_right)
-        .map(|(l, r)| (l + r) * 0.5)
-        .collect();
-    let baseline_metrics = timbre::analyze(&baseline, 48_000, None, Some(&repeat_events));
     let signal_gates = |metrics: &serde_json::Value| {
         metrics["artifacts"]["dc_gate_pass"] == true
             && metrics["artifacts"]["ultrasonic_gate_pass"] == true
@@ -456,7 +470,6 @@ fn evaluate(args: &[String]) -> Result<()> {
         "bowed_cello_acoustics":cello_metrics,
         "piano_chord_acoustics":piano_chord_metrics,
         "bowed_cello_chord_acoustics":cello_chord_metrics,
-        "naive_waveguide_acoustics":baseline_metrics,
         "piano_two_stage_decay_curvature_ratio_t60_over_edt":piano_decay_ratio,
         "bronze_gong_high_frequency_bloom_db_ff_minus_pp":gong_bloom_db,
         "sample_rate_adaptation":{"rates":rate_reports,"max_mean_erb_deviation_db":max_erb_deviation,"within_2_5_db":max_erb_deviation < 2.5},
