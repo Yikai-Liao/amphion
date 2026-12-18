@@ -43,16 +43,59 @@ fn fft(real: &mut [f64], imag: &mut [f64]) {
     }
 }
 fn spectrum(samples: &[f32]) -> Vec<f64> {
-    let n = samples.len().next_power_of_two().clamp(2, 65536);
-    let mut re = vec![0.0; n];
-    let mut im = vec![0.0; n];
-    for (i, s) in samples.iter().take(n).enumerate() {
-        let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / (n - 1) as f64).cos();
-        re[i] = f64::from(*s) * w;
+    const FRAME: usize = 4096;
+    const HOP: usize = 2048;
+    let starts: Vec<usize> = if samples.is_empty() {
+        vec![0]
+    } else {
+        (0..samples.len()).step_by(HOP).collect()
+    };
+    let rms_for = |start: usize| {
+        let end = (start + FRAME).min(samples.len());
+        (samples[start..end]
+            .iter()
+            .map(|sample| f64::from(*sample).powi(2))
+            .sum::<f64>()
+            / FRAME as f64)
+            .sqrt()
+    };
+    let active: Vec<usize> = starts
+        .iter()
+        .copied()
+        .filter(|start| rms_for(*start) > 1e-4)
+        .collect();
+    let frames = if active.is_empty() { &starts } else { &active };
+    let mut average = vec![0.0; FRAME / 2];
+    for &start in frames {
+        let mut re = vec![0.0; FRAME];
+        let mut im = vec![0.0; FRAME];
+        for (index, value) in re.iter_mut().enumerate() {
+            let sample = samples.get(start + index).copied().unwrap_or(0.0);
+            let window = 0.5 - 0.5 * (2.0 * PI * index as f64 / (FRAME - 1) as f64).cos();
+            *value = f64::from(sample) * window;
+        }
+        fft(&mut re, &mut im);
+        for (power, (real, imag)) in average.iter_mut().zip(re.into_iter().zip(im)) {
+            *power += real * real + imag * imag;
+        }
     }
-    fft(&mut re, &mut im);
-    (0..n / 2).map(|i| re[i] * re[i] + im[i] * im[i]).collect()
+    for power in &mut average {
+        *power /= frames.len().max(1) as f64;
+    }
+    average
 }
+pub fn high_frequency_energy_db(samples: &[f32], rate: u32) -> f64 {
+    let powers = spectrum(samples);
+    let bin_hz = f64::from(rate) / (powers.len() * 2) as f64;
+    let energy = powers
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index as f64 * bin_hz >= 2_000.0)
+        .map(|(_, power)| *power)
+        .sum::<f64>();
+    10.0 * energy.max(1e-30).log10()
+}
+
 fn erb_bands(samples: &[f32], rate: u32) -> Vec<f64> {
     let p = spectrum(samples);
     let n = p.len() * 2;
@@ -88,13 +131,22 @@ fn decay(samples: &[f32], rate: u32) -> Vec<Value> {
         .iter()
         .map(|f| {
             let mut filtered = Vec::with_capacity(samples.len());
-            let alpha = (-2.0 * PI * f / rate as f64).exp();
-            let (mut low, mut prev) = (0.0, 0.0);
-            for x in samples {
-                let x = f64::from(*x);
-                low = (1.0 - alpha) * x + alpha * low;
-                filtered.push(x - low + prev * 0.0);
-                prev = x;
+            let omega = 2.0 * PI * f / rate as f64;
+            let alpha = omega.sin() / 1.414;
+            let a0 = 1.0 + alpha;
+            let b0 = alpha / a0;
+            let b2 = -b0;
+            let a1 = -2.0 * omega.cos() / a0;
+            let a2 = (1.0 - alpha) / a0;
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+            for sample in samples {
+                let x = f64::from(*sample);
+                let y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
+                filtered.push(y);
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
             }
             let mut energy: Vec<f64> = filtered.iter().map(|x| x * x).collect();
             let total = energy.iter().sum::<f64>().max(1e-30);
@@ -190,7 +242,7 @@ pub fn analyze(samples: &[f32], rate: u32, reference: Option<(&[f32], u32)>) -> 
     let ratio = decay
         .first()
         .map(|d| {
-            d["t30_seconds"].as_f64().unwrap_or(0.0)
+            d["t60_seconds"].as_f64().unwrap_or(0.0)
                 / d["edt_seconds"].as_f64().unwrap_or(1.0).max(1e-12)
         })
         .unwrap_or(0.0);
@@ -199,6 +251,21 @@ pub fn analyze(samples: &[f32], rate: u32, reference: Option<(&[f32], u32)>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn welch_spectrum_includes_late_track_frames() {
+        let mut samples = vec![0.0f32; 8192];
+        for (index, sample) in samples[..4096].iter_mut().enumerate() {
+            *sample = (2.0 * PI * 220.0 * index as f64 / 48_000.0).sin() as f32;
+        }
+        for (index, sample) in samples[4096..].iter_mut().enumerate() {
+            *sample = (2.0 * PI * 6_000.0 * index as f64 / 48_000.0).sin() as f32;
+        }
+        let powers = spectrum(&samples);
+        let high_bin = (6_000.0_f64 * 4096.0 / 48_000.0).round() as usize;
+        let low_bin = (220.0_f64 * 4096.0 / 48_000.0).round() as usize;
+        assert!(powers[high_bin] > powers[low_bin] * 0.1);
+    }
+
     #[test]
     fn fft_and_erb_are_finite() {
         let s = vec![0.25f32; 4096];
