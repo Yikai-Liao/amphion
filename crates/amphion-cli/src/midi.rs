@@ -77,7 +77,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
                 }
             } else if running != 0 {
                 status = running;
-                p += 1;
             } else {
                 return Err("MIDI running status without status byte".into());
             }
@@ -561,6 +560,51 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_running_status_channel_messages() {
+        let track = [
+            0, 0x90, 60, 100, // NoteOn with explicit status
+            1, 61, 90, // running-status NoteOn
+            1, 61, 0, // velocity-zero NoteOn becomes NoteOff
+            1, 0xb0, 7, 100, // ControlChange with explicit status
+            1, 10, 64, // running-status ControlChange
+            0, 0xff, 0x2f, 0,
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"MThd");
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&480u16.to_be_bytes());
+        bytes.extend_from_slice(b"MTrk");
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+
+        let events = parse(&bytes).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, Kind::On(0, 60, 100)))
+        );
+        assert!(events.iter().any(|e| matches!(e.kind, Kind::On(0, 61, 90))));
+        assert!(events.iter().any(|e| matches!(e.kind, Kind::Off(0, 61))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, Kind::Control(0, 7, 100)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, Kind::Control(0, 10, 64)))
+        );
+
+        let fixture = "/home/lyk/gdrive/10_code/amphion/fixtures/maestro_concert_piano.mid";
+        if Path::new(fixture).exists() {
+            assert!(!parse_file(fixture).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn parses_format_one_tempo_changes_and_velocity_zero() {
