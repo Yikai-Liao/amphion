@@ -1,544 +1,226 @@
-//! Standard MIDI File parsing, sample-time conversion, and WAV utilities.
+//! MIDI tempo conversion, synthesis scheduling, and WAV I/O.
+use crate::Result;
+use amphion_core::{AmphionSynth, BlockTelemetryFrame, NullProbe};
+use midly::{
+    MetaMessage::Tempo,
+    MidiMessage::*,
+    Smf, Timing,
+    TrackEventKind::{self as Kind, Meta, Midi},
+};
+use std::{fs, path::Path};
 
-use amphion_core::{AmphionSynth, Archetype, BlockTelemetryFrame, NullProbe};
-use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
-use std::{error::Error, fs, path::Path};
-
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-#[derive(Clone, Debug)]
-pub enum Kind {
-    On(u8, u8, u8),
-    Off(u8, u8),
-    Control(u8, u8, u8),
-    Bend(u8, f64),
-    Program(u8, u8),
-    Tempo(u32),
-}
-
-#[derive(Clone, Debug)]
 pub struct Event {
-    pub tick: u64,
     pub seconds: f64,
-    pub order: u64,
-    pub kind: Kind,
+    pub kind: Kind<'static>,
 }
-
 pub fn parse_file(path: &str) -> Result<Vec<Event>> {
     parse(&fs::read(path)?)
 }
-
 pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
     let smf = Smf::parse(data)?;
-    let ppq = match smf.header.timing {
-        Timing::Metrical(value) if value.as_int() > 0 => u64::from(value.as_int()),
-        _ => return Err("only PPQ MIDI files are supported".into()),
+    let Timing::Metrical(ppq) = smf.header.timing else {
+        return Err("only PPQ MIDI files are supported".into());
     };
-    if !matches!(
-        smf.header.format,
-        midly::Format::SingleTrack | midly::Format::Parallel
-    ) {
-        return Err("only Format 0 and 1 MIDI files are supported".into());
+    if ppq.as_int() == 0 || smf.header.format == midly::Format::Sequential {
+        return Err("only Format 0 and 1 MIDI files with positive PPQ are supported".into());
     }
-
-    let mut events = Vec::new();
-    let mut order = 0u64;
-    for track in &smf.tracks {
+    let mut timed = Vec::new();
+    for track in smf.tracks {
         let mut tick = 0u64;
         for event in track {
             tick += u64::from(event.delta.as_int());
-            let kind = match event.kind {
-                TrackEventKind::Midi { channel, message } => {
-                    let channel = channel.as_int();
-                    match message {
-                        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
-                            Some(Kind::On(channel, key.as_int(), vel.as_int()))
-                        }
-                        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
-                            Some(Kind::Off(channel, key.as_int()))
-                        }
-                        MidiMessage::Controller { controller, value } => {
-                            Some(Kind::Control(channel, controller.as_int(), value.as_int()))
-                        }
-                        MidiMessage::PitchBend { bend } => Some(Kind::Bend(
-                            channel,
-                            (f64::from(bend.as_int()) - 8192.0) / 8192.0,
-                        )),
-                        MidiMessage::ProgramChange { program } => {
-                            Some(Kind::Program(channel, program.as_int()))
-                        }
-                        _ => None,
-                    }
-                }
-                TrackEventKind::Meta(MetaMessage::Tempo(microseconds)) => {
-                    Some(Kind::Tempo(microseconds.as_int()))
-                }
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                events.push(Event {
-                    tick,
-                    seconds: 0.0,
-                    order,
-                    kind,
-                });
-                order += 1;
+            if matches!(
+                event.kind,
+                Midi {
+                    message: NoteOn { .. }
+                        | NoteOff { .. }
+                        | Controller { .. }
+                        | PitchBend { .. }
+                        | ProgramChange { .. },
+                    ..
+                } | Meta(Tempo(_))
+            ) {
+                timed.push((tick, event.kind.to_static()));
             }
         }
     }
-
-    events.sort_by_key(|event| (event.tick, event.order));
-    let mut tempo = 500_000u32;
-    let mut previous = 0u64;
-    let mut seconds = 0.0;
-    for event in &mut events {
-        seconds += (event.tick - previous) as f64 * f64::from(tempo) / 1_000_000.0 / ppq as f64;
-        previous = event.tick;
-        event.seconds = seconds;
-        if let Kind::Tempo(value) = event.kind {
-            if value > 0 {
-                tempo = value;
+    timed.sort_by_key(|(tick, _)| *tick);
+    let (mut previous, mut seconds, mut tempo) = (0, 0.0, 500_000);
+    Ok(timed
+        .into_iter()
+        .map(|(tick, kind)| {
+            seconds +=
+                (tick - previous) as f64 * f64::from(tempo) / 1_000_000.0 / f64::from(ppq.as_int());
+            previous = tick;
+            if let Meta(Tempo(value)) = kind {
+                if value.as_int() > 0 {
+                    tempo = value.as_int();
+                }
             }
-        }
-    }
-    Ok(events)
+            Event { seconds, kind }
+        })
+        .collect())
 }
-
-pub fn apply_event(synth: &mut AmphionSynth, event: &Event) {
-    match event.kind {
-        Kind::On(channel, n, v) => {
-            let _ = channel;
-            synth.note_on(n, f64::from(v) / 127.0);
-        }
-        Kind::Off(channel, n) => {
-            let _ = channel;
-            synth.note_off(n);
-        }
-        Kind::Control(channel, c, v) => {
-            let _ = channel;
-            synth.control_change(c, v);
-        }
-        Kind::Bend(channel, v) => {
-            let _ = channel;
-            synth.set_pitch_bend(v);
-        }
-        Kind::Program(_, _) | Kind::Tempo(_) => {}
+fn route(channel: u8, note: u8, programs: &[Option<u8>; 16], any_program: bool) -> usize {
+    if channel == 9 {
+        return 3 - usize::from(matches!(note, 49 | 51 | 52 | 53 | 55 | 57 | 59));
+    }
+    if !any_program {
+        return usize::from(matches!(channel, 1..=3));
+    }
+    match programs[channel as usize].unwrap_or(0) {
+        40..=79 => 1,
+        14 | 112..=115 | 119 => 2,
+        116..=118 => 3,
+        _ => 0,
     }
 }
-
-fn percussion_archetype(note: u8) -> Archetype {
-    if matches!(note, 49 | 51 | 52 | 53 | 55 | 57 | 59) {
-        Archetype::BronzeGong
-    } else {
-        Archetype::SnareMembrane
-    }
-}
-fn program_archetype(program: u8) -> Archetype {
-    match program {
-        40..=79 => Archetype::BowedCello,
-        14 | 112..=115 | 119 => Archetype::BronzeGong,
-        116..=118 => Archetype::SnareMembrane,
-        _ => Archetype::ConcertPiano,
-    }
-}
-fn route(channel: u8, note: u8, programs: &[Option<u8>; 17], any_program: bool) -> usize {
-    let archetype = if channel == 9 {
-        percussion_archetype(note)
-    } else if !any_program {
-        match channel {
-            1..=3 => Archetype::BowedCello,
-            _ => Archetype::ConcertPiano,
-        }
-    } else {
-        programs[channel as usize]
-            .map(program_archetype)
-            .unwrap_or(Archetype::ConcertPiano)
-    };
-    match archetype {
-        Archetype::ConcertPiano => 0,
-        Archetype::BowedCello => 1,
-        Archetype::BronzeGong => 2,
-        Archetype::SnareMembrane => 3,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 pub struct RenderStats {
     pub frame: BlockTelemetryFrame,
     pub gpu_blocks_used: u64,
     pub deadline_misses: u64,
     pub shader_timed_blocks: u64,
 }
-
-pub fn render_ensemble(
+pub fn render(
     events: &[Event],
     left: &mut [f32],
     right: &mut [f32],
     rate: u32,
-    synths: &mut [AmphionSynth; 4],
+    synths: &mut [AmphionSynth],
 ) -> RenderStats {
-    let any_program = events
-        .iter()
-        .any(|event| matches!(event.kind, Kind::Program(_, _)));
-    let mut programs = [None; 17];
-    let mut event_index = 0;
+    let any_program = events.iter().any(|event| {
+        matches!(
+            event.kind,
+            Midi {
+                message: ProgramChange { .. },
+                ..
+            }
+        )
+    });
+    let single = synths.len() == 1;
+    let mut programs = [None; 16];
+    let mut pending = events.iter().peekable();
     let mut stats = RenderStats::default();
     let mut offset = 0;
-    while offset < left.len().min(right.len()) {
-        while event_index < events.len()
-            && (events[event_index].seconds * f64::from(rate)) as usize <= offset
+    while offset < left.len() {
+        while pending
+            .peek()
+            .is_some_and(|event| (event.seconds * f64::from(rate)) as usize <= offset)
         {
-            let event = &events[event_index];
-            match event.kind {
-                Kind::Program(channel, program) if channel < 17 => {
-                    programs[channel as usize] = Some(program)
+            if let Midi { channel, message } = pending.next().unwrap().kind {
+                let channel = channel.as_int();
+                if let ProgramChange { program } = message {
+                    programs[channel as usize] = Some(program.as_int());
                 }
-                Kind::On(channel, note, _) | Kind::Off(channel, note) => {
-                    let target = route(channel, note, &programs, any_program);
-                    apply_event(&mut synths[target], event);
-                }
-                Kind::Control(channel, controller, value) => {
-                    for (index, synth) in synths.iter_mut().enumerate() {
-                        if (0..128)
-                            .any(|note| route(channel, note, &programs, any_program) == index)
-                        {
-                            synth.control_change(controller, value);
+                for (index, synth) in synths.iter_mut().enumerate() {
+                    let selected = |note| route(channel, note, &programs, any_program) == index;
+                    match message {
+                        NoteOn { key, vel } if single || selected(key.as_int()) => {
+                            if vel.as_int() == 0 {
+                                synth.note_off(key.as_int());
+                            } else {
+                                synth.note_on(key.as_int(), f64::from(vel.as_int()) / 127.0);
+                            }
                         }
+                        NoteOff { key, .. } if single || selected(key.as_int()) => {
+                            synth.note_off(key.as_int())
+                        }
+                        Controller { controller, value } if single || (0..128).any(selected) => {
+                            synth.control_change(controller.as_int(), value.as_int())
+                        }
+                        PitchBend { bend } if single || (0..128).any(selected) => {
+                            synth.set_pitch_bend((f64::from(bend.as_int()) - 8192.0) / 8192.0)
+                        }
+                        _ => {}
                     }
                 }
-                Kind::Bend(channel, bend) => {
-                    for (index, synth) in synths.iter_mut().enumerate() {
-                        if (0..128)
-                            .any(|note| route(channel, note, &programs, any_program) == index)
-                        {
-                            synth.set_pitch_bend(bend);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            event_index += 1;
-        }
-        let mut end = (offset + 256).min(left.len()).min(right.len());
-        if event_index < events.len() {
-            let next = (events[event_index].seconds * f64::from(rate)) as usize;
-            if next > offset {
-                end = end.min(next);
             }
         }
+        let next = pending.peek().map_or(left.len(), |event| {
+            (event.seconds * f64::from(rate)) as usize
+        });
+        let end = (offset + 256).min(left.len()).min(next);
         for synth in synths.iter_mut() {
-            let mut l = vec![0.0; end - offset];
-            let mut r = vec![0.0; end - offset];
-            let frame = synth.process_block(&mut l, &mut r, &mut NullProbe);
-            for sample in 0..l.len() {
-                left[offset + sample] += l[sample];
-                right[offset + sample] += r[sample];
+            let (mut l, mut r) = ([0.0; 256], [0.0; 256]);
+            let frame = synth.process_block(
+                &mut l[..end - offset],
+                &mut r[..end - offset],
+                &mut NullProbe,
+            );
+            for sample in offset..end {
+                left[sample] += l[sample - offset];
+                right[sample] += r[sample - offset];
             }
-            accumulate_frame(&mut stats.frame, frame);
+            stats.frame.active_modes = stats.frame.active_modes.saturating_add(frame.active_modes);
+            stats.frame.gpu_shader_ns = stats
+                .frame
+                .gpu_shader_ns
+                .saturating_add(frame.gpu_shader_ns);
+            stats.frame.body_energy_j += frame.body_energy_j;
+            stats.frame.kinetic_energy_j += frame.kinetic_energy_j;
+            stats.frame.linear_energy_j += frame.linear_energy_j;
+            stats.frame.nonlinear_energy_j += frame.nonlinear_energy_j;
             stats.gpu_blocks_used += u64::from(frame.used_gpu);
             stats.deadline_misses += u64::from(frame.deadline_missed);
             stats.shader_timed_blocks += u64::from(frame.gpu_shader_ns > 0);
         }
-        stats.frame.peak_output = stats.frame.peak_output.max(
-            left[offset..end]
-                .iter()
-                .chain(&right[offset..end])
-                .map(|sample| f64::from(sample.abs()))
-                .fold(0.0, f64::max),
-        );
         offset = end;
     }
     stats
 }
-
-fn accumulate_frame(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
-    total.active_modes = total.active_modes.saturating_add(frame.active_modes);
-    total.peak_output = total.peak_output.max(frame.peak_output);
-    total.used_gpu |= frame.used_gpu;
-    total.deadline_missed |= frame.deadline_missed;
-    total.gpu_shader_ns = total.gpu_shader_ns.saturating_add(frame.gpu_shader_ns);
-    total.body_energy_j += frame.body_energy_j;
-    total.kinetic_energy_j += frame.kinetic_energy_j;
-    total.linear_energy_j += frame.linear_energy_j;
-    total.nonlinear_energy_j += frame.nonlinear_energy_j;
-}
-
 pub fn write_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) -> Result<()> {
-    let frames = left.len().min(right.len());
-    let data_len = frames.checked_mul(6).ok_or("WAV too large")? as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 6).to_le_bytes());
-    out.extend_from_slice(&6u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for i in 0..frames {
-        for sample in [left[i], right[i]] {
-            let v = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-            let b = v.to_le_bytes();
-            out.extend_from_slice(&b[..3]);
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: 24,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for (&left, &right) in left.iter().zip(right) {
+        for sample in [left, right] {
+            writer.write_sample((sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32)?;
         }
     }
-    fs::write(path, out)?;
-    Ok(())
+    Ok(writer.finalize()?)
 }
-
+#[allow(dead_code)]
 pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let b = fs::read(path)?;
-    if b.len() < 44 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        return Err("invalid WAV".into());
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0
+        || !matches!(
+            (spec.sample_format, spec.bits_per_sample),
+            (hound::SampleFormat::Int, 16 | 24 | 32) | (hound::SampleFormat::Float, 32)
+        )
+    {
+        return Err("unsupported WAV format or sample rate".into());
     }
-    let mut pos = 12;
-    let mut rate = 0;
-    let mut channels = 0;
-    let mut bits = 0;
-    let mut format = 0;
-    let mut data = None;
-    while pos + 8 <= b.len() {
-        let id = &b[pos..pos + 4];
-        let n = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?) as usize;
-        pos += 8;
-        if pos + n > b.len() {
-            return Err("truncated WAV chunk".into());
+    let scale = 2.0f32.powi(i32::from(spec.bits_per_sample) - 1);
+    let samples: Box<dyn Iterator<Item = hound::Result<f32>> + '_> = match spec.sample_format {
+        hound::SampleFormat::Float => Box::new(reader.samples::<f32>()),
+        hound::SampleFormat::Int => {
+            Box::new(reader.samples::<i32>().map(|s| s.map(|s| s as f32 / scale)))
         }
-        if id == b"fmt " {
-            if n < 16 {
-                return Err("truncated WAV fmt chunk".into());
-            }
-            format = u16::from_le_bytes(b[pos..pos + 2].try_into()?);
-            channels = u16::from_le_bytes(b[pos + 2..pos + 4].try_into()?);
-            rate = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?);
-            bits = u16::from_le_bytes(b[pos + 14..pos + 16].try_into()?);
-            if format == 0xfffe {
-                if n < 40 {
-                    return Err("truncated extensible WAV fmt chunk".into());
-                }
-                format = u16::from_le_bytes(b[pos + 24..pos + 26].try_into()?);
-            }
-        }
-        if id == b"data" {
-            data = Some(&b[pos..pos + n]);
-        }
-        pos += n + (n & 1);
-    }
-    let bytes = usize::from(bits / 8);
-    if rate == 0 {
-        return Err("WAV sample rate must be positive".into());
-    }
-    if channels == 0 || !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
-        return Err("WAV must be integer PCM 16, 24, or 32 bit or IEEE float 32 bit".into());
-    }
-    let d = data.ok_or("WAV has no data chunk")?;
-    let frames = d.len() / (bytes * usize::from(channels));
-    let mut mono = Vec::with_capacity(frames);
-    for frame in 0..frames {
-        let mut sum = 0.0;
-        for ch in 0..usize::from(channels) {
-            let p = (frame * usize::from(channels) + ch) * bytes;
-            let val = match (format, bits) {
-                (3, 32) => f32::from_le_bytes(d[p..p + 4].try_into()?),
-                (1, 16) => i16::from_le_bytes([d[p], d[p + 1]]) as f32 / 32768.0,
-                (1, 24) => {
-                    let raw =
-                        i32::from(d[p]) | i32::from(d[p + 1]) << 8 | i32::from(d[p + 2]) << 16;
-                    ((raw << 8) >> 8) as f32 / 8_388_608.0
-                }
-                _ => i32::from_le_bytes(d[p..p + 4].try_into()?) as f32 / 2_147_483_648.0,
-            };
-            if !val.is_finite() {
-                return Err("WAV contains non-finite PCM samples".into());
-            }
-            sum += val;
-        }
-        let sample = sum / f32::from(channels);
+    };
+    let mut mono = Vec::new();
+    let mut sum = 0.0;
+    for (index, sample) in samples.enumerate() {
+        let sample = sample?;
         if !sample.is_finite() {
-            return Err("WAV channel mix is non-finite".into());
+            return Err("WAV contains non-finite PCM samples".into());
         }
-        mono.push(sample);
+        sum += sample;
+        if (index + 1) % usize::from(spec.channels) == 0 {
+            mono.push(sum / f32::from(spec.channels));
+            sum = 0.0;
+        }
     }
-    Ok((mono, rate))
+    if mono.iter().any(|sample| !sample.is_finite()) {
+        return Err("WAV channel mix is non-finite".into());
+    }
+    Ok((mono, spec.sample_rate))
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decode_wav_fixture(fmt: &[u8], samples: &[u8], name: &str) -> Result<(Vec<f32>, u32)> {
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        let riff_len = 20 + fmt.len() + (fmt.len() & 1) + samples.len() + (samples.len() & 1);
-        wav.extend_from_slice(&(riff_len as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
-        wav.extend_from_slice(fmt);
-        if fmt.len() & 1 != 0 {
-            wav.push(0);
-        }
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-        wav.extend_from_slice(samples);
-        if samples.len() & 1 != 0 {
-            wav.push(0);
-        }
-        let path =
-            std::env::temp_dir().join(format!("amphion-wav-{}-{name}.wav", std::process::id()));
-        fs::write(&path, wav)?;
-        let result = read_wav(&path);
-        fs::remove_file(path)?;
-        result
-    }
-
-    fn wav_format(format: u16, bits: u16, subformat: u16) -> Vec<u8> {
-        let mut fmt = Vec::new();
-        fmt.extend_from_slice(&format.to_le_bytes());
-        fmt.extend_from_slice(&2u16.to_le_bytes());
-        fmt.extend_from_slice(&48_000u32.to_le_bytes());
-        fmt.extend_from_slice(&(48_000 * 2 * u32::from(bits / 8)).to_le_bytes());
-        fmt.extend_from_slice(&(2 * (bits / 8)).to_le_bytes());
-        fmt.extend_from_slice(&bits.to_le_bytes());
-        if format == 0xfffe {
-            fmt.extend_from_slice(&22u16.to_le_bytes());
-            fmt.extend_from_slice(&bits.to_le_bytes());
-            fmt.extend_from_slice(&3u32.to_le_bytes());
-            fmt.extend_from_slice(&u32::from(subformat).to_le_bytes());
-            fmt.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
-        }
-        fmt
-    }
-
-    #[test]
-    fn reads_extensible_pcm_and_ieee_float_wav() {
-        for (format, subformat) in [(1, 1), (3, 3), (0xfffe, 1), (0xfffe, 3)] {
-            let widths: &[u16] = if subformat == 1 { &[16, 24, 32] } else { &[32] };
-            for &bits in widths {
-                let mut samples = Vec::new();
-                for value in [-1.0f32, 0.5, 0.5, 0.0] {
-                    if subformat == 3 {
-                        samples.extend_from_slice(&value.to_le_bytes());
-                    } else {
-                        let integer = (f64::from(value) * 2.0f64.powi(i32::from(bits) - 1)) as i32;
-                        samples.extend_from_slice(&integer.to_le_bytes()[..usize::from(bits / 8)]);
-                    }
-                }
-                let fmt = wav_format(format, bits, subformat);
-                let (mono, rate) = decode_wav_fixture(&fmt, &samples, "supported").unwrap();
-                assert_eq!(rate, 48_000);
-                assert_eq!(
-                    mono,
-                    [-0.25, 0.25],
-                    "format {format}, subformat {subformat}, bits {bits}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_truncated_or_unsupported_wav_formats() {
-        let fmt = wav_format(0xfffe, 24, 1);
-        for len in [0, 15, 16, 24, 26, 39] {
-            assert!(decode_wav_fixture(&fmt[..len], &[0; 12], "truncated").is_err());
-        }
-        for (format, bits, subformat) in [(3, 16, 3), (0xfffe, 24, 3), (0xfffe, 32, 6), (6, 32, 6)]
-        {
-            let fmt = wav_format(format, bits, subformat);
-            assert!(decode_wav_fixture(&fmt, &[0; 12], "unsupported").is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_zero_rate_and_non_finite_float_pcm() {
-        let mut fmt = wav_format(3, 32, 3);
-        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let samples = [value.to_le_bytes(), 0.0f32.to_le_bytes()].concat();
-            assert!(decode_wav_fixture(&fmt, &samples, "non-finite").is_err());
-        }
-        fmt[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(decode_wav_fixture(&fmt, &[0; 8], "zero-rate").is_err());
-    }
-
-    #[test]
-    fn parses_running_status_channel_messages() {
-        let track = [
-            0, 0x90, 60, 100, // NoteOn with explicit status
-            1, 61, 90, // running-status NoteOn
-            1, 61, 0, // velocity-zero NoteOn becomes NoteOff
-            1, 0xb0, 7, 100, // ControlChange with explicit status
-            1, 10, 64, // running-status ControlChange
-            0, 0xff, 0x2f, 0,
-        ];
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"MThd");
-        bytes.extend_from_slice(&6u32.to_be_bytes());
-        bytes.extend_from_slice(&0u16.to_be_bytes());
-        bytes.extend_from_slice(&1u16.to_be_bytes());
-        bytes.extend_from_slice(&480u16.to_be_bytes());
-        bytes.extend_from_slice(b"MTrk");
-        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(&track);
-
-        let events = parse(&bytes).unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e.kind, Kind::On(0, 60, 100)))
-        );
-        assert!(events.iter().any(|e| matches!(e.kind, Kind::On(0, 61, 90))));
-        assert!(events.iter().any(|e| matches!(e.kind, Kind::Off(0, 61))));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e.kind, Kind::Control(0, 7, 100)))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e.kind, Kind::Control(0, 10, 64)))
-        );
-
-        let fixture = "/home/lyk/gdrive/10_code/amphion/fixtures/maestro_concert_piano.mid";
-        if Path::new(fixture).exists() {
-            assert!(!parse_file(fixture).unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn parses_format_one_tempo_changes_and_velocity_zero() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"MThd");
-        bytes.extend_from_slice(&6u32.to_be_bytes());
-        bytes.extend_from_slice(&1u16.to_be_bytes());
-        bytes.extend_from_slice(&2u16.to_be_bytes());
-        bytes.extend_from_slice(&480u16.to_be_bytes());
-        let first = [
-            0, 0xc0, 42, 0, 0xff, 0x51, 3, 7, 0xa1, 0x20, 0, 0x90, 60, 100, 0x83, 0x60, 0x90, 60,
-            0, 0x83, 0x60, 0x90, 62, 80, 0, 0xff, 0x2f, 0,
-        ];
-        let second = [
-            0x83, 0x60, 0xff, 0x51, 3, 3, 0xd0, 0x90, 0x83, 0x60, 0xff, 0x2f, 0,
-        ];
-        for track in [&first[..], &second[..]] {
-            bytes.extend_from_slice(b"MTrk");
-            bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(track);
-        }
-        let events = parse(&bytes).unwrap();
-        let note62 = events
-            .iter()
-            .find(|e| matches!(e.kind, Kind::On(_, 62, _)))
-            .unwrap();
-        assert!((note62.seconds - 0.75).abs() < 1e-9);
-        assert!(events.iter().any(|e| matches!(e.kind, Kind::Off(_, 60))));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e.kind, Kind::Program(0, 42)))
-        );
-    }
-}
+#[path = "../tests/support/midi.rs"]
+mod tests;

@@ -1,32 +1,55 @@
-//! Agent-native command line tools for Amphion synthesis and signal analysis.
-
+//! Command line tools for Amphion synthesis.
+mod audio;
 mod midi;
-use amphion_core::{
-    AmphionSynth, Archetype, BlockTelemetryFrame, MacroParams, NullProbe, PARAM_METADATA,
-    PatchState, patch_json_schema,
-};
-use amphion_gpu::{GpuBodyCoProcessor, GpuDirectBodySolver};
-use std::error::Error;
-use std::fs;
-use std::path::Path;
-
+use amphion_core::{Archetype, MacroParams, PARAM_METADATA, PatchState, patch_json_schema};
+use clap::{Args, Parser, Subcommand};
+use std::{error::Error, fs, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Parser)]
+#[command(name = "amphion")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Schema,
+    Render(Render),
+    RenderMidi(Render),
+}
+#[derive(Args)]
+struct Render {
+    #[arg(long)]
+    midi: String,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 48_000, value_parser = clap::value_parser!(u32).range(1..))]
+    sample_rate: u32,
+    #[arg(long, default_value_t = 120.0)]
+    max_seconds: f64,
+    #[arg(long, default_value_t = 2.0)]
+    tail_seconds: f64,
+    #[arg(long, default_value_t = -16.0, allow_hyphen_values = true)]
+    target_lufs: f64,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "simd", "gpu", "gpu-async"])]
+    backend: String,
+    #[arg(long, value_parser = ["concert_piano", "bowed_cello", "bronze_gong", "snare_membrane", "ensemble"])]
+    archetype: Option<String>,
+    #[arg(long)]
+    patch: Option<PathBuf>,
+    #[arg(long)]
+    telemetry: Option<PathBuf>,
+}
 fn main() {
-    if let Err(error) = run() {
+    if let Err(error) = run(Cli::parse()) {
         eprintln!("amphion: {error}");
         std::process::exit(2);
     }
 }
-
-fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let Some(command) = args.next() else {
-        return Err("expected schema, render, or render-midi".into());
-    };
-    let values: Vec<String> = args.collect();
-    match command.as_str() {
-        "schema" => {
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Schema => {
             let document = serde_json::json!({
                 "patch": patch_json_schema(),
                 "parameters": PARAM_METADATA.iter().map(|p| serde_json::json!({
@@ -36,262 +59,57 @@ fn run() -> Result<()> {
                 })).collect::<Vec<_>>()
             });
             println!("{}", serde_json::to_string_pretty(&document)?);
+            Ok(())
         }
-        "render" => render(&values, false)?,
-        "render-midi" => render(&values, true)?,
-        _ => return Err(format!("unknown subcommand {command}").into()),
+        Command::Render(args) => render(args, false),
+        Command::RenderMidi(args) => render(args, true),
     }
-    Ok(())
 }
-
-fn option(args: &[String], key: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == key)
-        .map(|pair| pair[1].clone())
-}
-
-fn write_json(path: Option<String>, value: &serde_json::Value) -> Result<()> {
-    let text = serde_json::to_string_pretty(value)?;
-    if let Some(path) = path {
-        fs::write(path, text)?;
-    } else {
-        println!("{text}");
-    }
-    Ok(())
-}
-
-fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynth> {
-    let mut synth =
-        AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
-    if backend == "gpu" {
-        let solver = GpuDirectBodySolver::new().map_err(|error| error.to_string())?;
-        let _previous = synth.set_body_coprocessor(Some(Box::new(solver)));
-    } else if backend == "gpu-async" {
-        let _previous = synth.set_body_coprocessor(Some(Box::new(GpuBodyCoProcessor::new())));
-    }
-    Ok(synth)
-}
-
-fn render(args: &[String], midi_command: bool) -> Result<()> {
-    let midi_path = option(args, "--midi").ok_or("render requires --midi")?;
-    let output = option(args, "--out").ok_or("render requires --out")?;
-    let rate = option(args, "--sample-rate")
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(48_000u32);
-    if rate == 0 {
-        return Err("sample rate must be positive".into());
-    }
-    let max_seconds: f64 = option(args, "--max-seconds")
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(120.0);
-    let tail: f64 = option(args, "--tail-seconds")
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(2.0);
-    let target: f64 = option(args, "--target-lufs")
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(-16.0);
-    let backend = option(args, "--backend").unwrap_or_else(|| "auto".into());
-    let archetype = match option(args, "--archetype").as_deref() {
+fn render(args: Render, midi_command: bool) -> Result<()> {
+    let rate = args.sample_rate;
+    let ensemble =
+        args.archetype.as_deref() == Some("ensemble") || (midi_command && args.archetype.is_none());
+    let archetype = match args.archetype.as_deref() {
         Some("bowed_cello") => Archetype::BowedCello,
         Some("bronze_gong") => Archetype::BronzeGong,
         Some("snare_membrane") => Archetype::SnareMembrane,
-        Some("ensemble") | Some("concert_piano") | None => Archetype::ConcertPiano,
-        Some(other) => return Err(format!("unknown archetype {other}").into()),
+        _ => Archetype::ConcertPiano,
     };
-    if !["auto", "simd", "gpu", "gpu-async"].contains(&backend.as_str()) {
-        return Err(format!("unknown backend {backend}").into());
-    }
-    let ensemble = option(args, "--archetype").as_deref() == Some("ensemble")
-        || (midi_command && option(args, "--archetype").is_none());
-    let patch = if let Some(path) = option(args, "--patch") {
-        let mut patch: PatchState = serde_json::from_slice(&fs::read(path)?)?;
-        patch.archetype = archetype;
-        patch
-    } else {
-        PatchState {
+    let mut patch = match args.patch {
+        Some(path) => serde_json::from_slice(&fs::read(path)?)?,
+        None => PatchState {
             archetype,
             params: MacroParams::default(),
-        }
+        },
     };
-    let events = midi::parse_file(&midi_path)?;
+    patch.archetype = archetype;
+    let mut synths = audio::synths(rate, patch, ensemble, &args.backend)?;
+    let events = midi::parse_file(&args.midi)?;
     let duration = events
         .last()
         .map_or(0.0, |event| event.seconds)
-        .min(max_seconds);
-    let frames = ((duration + tail).min(max_seconds + tail) * f64::from(rate)) as usize;
-    let mut left = vec![0.0f32; frames];
-    let mut right = vec![0.0f32; frames];
-    let mut telemetry = BlockTelemetryFrame::default();
-    let mut gpu_blocks_used = 0u64;
-    let mut deadline_misses = 0u64;
-    let mut shader_timed_blocks = 0u64;
-    if ensemble {
-        let archetypes = [
-            Archetype::ConcertPiano,
-            Archetype::BowedCello,
-            Archetype::BronzeGong,
-            Archetype::SnareMembrane,
-        ];
-        let patches = archetypes.map(|kind| PatchState {
-            archetype: kind,
-            params: patch.params,
+        .min(args.max_seconds);
+    let frames = ((duration + args.tail_seconds).min(args.max_seconds + args.tail_seconds)
+        * f64::from(rate)) as usize;
+    let mut left = vec![0.0; frames];
+    let mut right = vec![0.0; frames];
+    let stats = midi::render(&events, &mut left, &mut right, rate, &mut synths);
+    let loudness = audio::condition(&mut left, &mut right, args.target_lufs);
+    midi::write_wav(&args.out, &left, &right, rate)?;
+    if let Some(path) = args.telemetry {
+        let telemetry = stats.frame;
+        let document = serde_json::json!({
+            "backend":args.backend, "sample_rate":rate, "frames":frames,
+            "integrated_lufs":loudness, "true_peak":audio::true_peak(&left,&right),
+            "active_modes":telemetry.active_modes, "gpu_blocks_used":stats.gpu_blocks_used,
+            "deadline_misses":stats.deadline_misses,
+            "mean_gpu_shader_ns":if stats.shader_timed_blocks == 0 { 0.0 } else { telemetry.gpu_shader_ns as f64 / stats.shader_timed_blocks as f64 },
+            "total_hamiltonian_energy_j":telemetry.body_energy_j + telemetry.kinetic_energy_j + telemetry.linear_energy_j + telemetry.nonlinear_energy_j
         });
-        let mut synths = [
-            make_synth(rate, patches[0].clone(), &backend)?,
-            make_synth(rate, patches[1].clone(), &backend)?,
-            make_synth(rate, patches[2].clone(), &backend)?,
-            make_synth(rate, patches[3].clone(), &backend)?,
-        ];
-        let stats = midi::render_ensemble(&events, &mut left, &mut right, rate, &mut synths);
-        telemetry = stats.frame;
-        gpu_blocks_used = stats.gpu_blocks_used;
-        deadline_misses = stats.deadline_misses;
-        shader_timed_blocks = stats.shader_timed_blocks;
-    } else {
-        let mut synth = make_synth(rate, patch, &backend)?;
-        let mut event_index = 0;
-        let mut offset = 0;
-        while offset < frames {
-            while event_index < events.len()
-                && (events[event_index].seconds * f64::from(rate)) as usize <= offset
-            {
-                midi::apply_event(&mut synth, &events[event_index]);
-                event_index += 1;
-            }
-            let mut end = (offset + 256).min(frames);
-            if event_index < events.len() {
-                let next_event = (events[event_index].seconds * f64::from(rate)) as usize;
-                if next_event > offset {
-                    end = end.min(next_event);
-                }
-            }
-            let frame = synth.process_block(
-                &mut left[offset..end],
-                &mut right[offset..end],
-                &mut NullProbe,
-            );
-            accumulate(&mut telemetry, frame);
-            gpu_blocks_used += u64::from(frame.used_gpu);
-            deadline_misses += u64::from(frame.deadline_missed);
-            shader_timed_blocks += u64::from(frame.gpu_shader_ns > 0);
-            offset = end;
-        }
-    }
-    // Apply a short binomial reconstruction filter to reject ultrasonic
-    // numerical residue while retaining the musical band.
-    for samples in [&mut left, &mut right] {
-        let source = samples.clone();
-        let taps = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
-        for (index, sample) in samples.iter_mut().enumerate() {
-            let mut value = 0.0;
-            let mut weight = 0.0;
-            for (tap, coefficient) in taps.into_iter().enumerate() {
-                let source_index = index as isize + tap as isize - 3;
-                if source_index >= 0 && (source_index as usize) < source.len() {
-                    value += f64::from(source[source_index as usize]) * coefficient;
-                    weight += coefficient;
-                }
-            }
-            *sample = (value / weight) as f32;
-        }
-    }
-    // Remove the residual channel DC accumulated by finite physical tails
-    // before loudness normalization and WAV emission.
-    let left_mean =
-        left.iter().map(|sample| f64::from(*sample)).sum::<f64>() / left.len().max(1) as f64;
-    let right_mean =
-        right.iter().map(|sample| f64::from(*sample)).sum::<f64>() / right.len().max(1) as f64;
-    for sample in &mut left {
-        *sample = (f64::from(*sample) - left_mean) as f32;
-    }
-    for sample in &mut right {
-        *sample = (f64::from(*sample) - right_mean) as f32;
-    }
-    let loudness = integrated_lufs(&left, &right, rate);
-    if loudness.is_finite() {
-        let gain = (10.0f64.powf((target - loudness) / 20.0))
-            .min(10.0f64.powf(-1.0 / 20.0) / true_peak(&left, &right).max(1e-9));
-        for sample in left.iter_mut().chain(right.iter_mut()) {
-            *sample = (*sample as f64 * gain) as f32;
-        }
-    }
-    midi::write_wav(Path::new(&output), &left, &right, rate)?;
-    if let Some(path) = option(args, "--telemetry") {
-        write_json(
-            Some(path),
-            &serde_json::json!({
-                "backend":backend, "sample_rate":rate, "frames":frames,
-                "integrated_lufs":loudness, "true_peak":true_peak(&left,&right),
-                "active_modes":telemetry.active_modes, "gpu_blocks_used":gpu_blocks_used,
-                "deadline_misses":deadline_misses,
-                "mean_gpu_shader_ns":if shader_timed_blocks == 0 { 0.0 } else { telemetry.gpu_shader_ns as f64 / shader_timed_blocks as f64 },
-                "total_hamiltonian_energy_j":telemetry.body_energy_j + telemetry.kinetic_energy_j + telemetry.linear_energy_j + telemetry.nonlinear_energy_j
-            }),
-        )?;
+        fs::write(path, serde_json::to_string_pretty(&document)?)?;
     }
     Ok(())
 }
-
-fn true_peak(left: &[f32], right: &[f32]) -> f64 {
-    left.iter()
-        .zip(right)
-        .map(|(left, right)| f64::from(left.abs().max(right.abs())))
-        .chain(left.windows(2).zip(right.windows(2)).map(|(left, right)| {
-            let left = (left[0] + left[1]) * 0.5;
-            let right = (right[0] + right[1]) * 0.5;
-            f64::from(left.abs().max(right.abs()))
-        }))
-        .fold(0.0, f64::max)
-}
-
-fn integrated_lufs(left: &[f32], right: &[f32], _rate: u32) -> f64 {
-    if left.is_empty() {
-        return f64::NEG_INFINITY;
-    }
-    let mut energy = 0.0;
-    let mut high_pass = [0.0f64; 2];
-    let mut previous = [0.0f64; 2];
-    for (left, right) in left.iter().zip(right) {
-        for (index, sample) in [left, right].iter().enumerate() {
-            let sample = f64::from(**sample);
-            high_pass[index] = 0.995 * (high_pass[index] + sample - previous[index]);
-            previous[index] = sample;
-            energy += high_pass[index] * high_pass[index];
-        }
-    }
-    -0.691 + 10.0 * (energy / (left.len() * 2) as f64).max(1e-30).log10()
-}
-
-fn accumulate(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
-    total.active_modes = total.active_modes.saturating_add(frame.active_modes);
-    total.peak_output = total.peak_output.max(frame.peak_output);
-    total.used_gpu |= frame.used_gpu;
-    total.deadline_missed |= frame.deadline_missed;
-    total.gpu_shader_ns = total.gpu_shader_ns.saturating_add(frame.gpu_shader_ns);
-    total.body_energy_j += frame.body_energy_j;
-    total.kinetic_energy_j += frame.kinetic_energy_j;
-    total.linear_energy_j += frame.linear_energy_j;
-    total.nonlinear_energy_j += frame.nonlinear_energy_j;
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn schema_includes_parameter_jacobian_hints() {
-        assert_eq!(patch_json_schema()["type"], "object");
-        assert!(
-            !amphion_core::canonical_patch_json(&PatchState {
-                archetype: Archetype::ConcertPiano,
-                params: MacroParams::default()
-            })
-            .unwrap()
-            .is_empty()
-        );
-        assert_eq!(PARAM_METADATA.len(), 12);
-    }
-}
+#[path = "../tests/support/schema.rs"]
+mod tests;
