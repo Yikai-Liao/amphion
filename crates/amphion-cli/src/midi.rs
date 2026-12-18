@@ -430,6 +430,86 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((mono, rate))
 }
 
+pub fn read_wav_stereo(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32)> {
+    let b = fs::read(path)?;
+    if b.len() < 44 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return Err("invalid WAV".into());
+    }
+    let mut pos = 12;
+    let mut rate = 0;
+    let mut channels = 0;
+    let mut bits = 0;
+    let mut format = 0;
+    let mut data = None;
+    while pos + 8 <= b.len() {
+        let id = &b[pos..pos + 4];
+        let n = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?) as usize;
+        pos += 8;
+        if pos + n > b.len() {
+            return Err("truncated WAV chunk".into());
+        }
+        if id == b"fmt " {
+            if n < 16 {
+                return Err("truncated WAV fmt chunk".into());
+            }
+            format = u16::from_le_bytes(b[pos..pos + 2].try_into()?);
+            channels = u16::from_le_bytes(b[pos + 2..pos + 4].try_into()?);
+            rate = u32::from_le_bytes(b[pos + 4..pos + 8].try_into()?);
+            bits = u16::from_le_bytes(b[pos + 14..pos + 16].try_into()?);
+            if format == 0xfffe {
+                if n < 40 {
+                    return Err("truncated WAV fmt chunk".into());
+                }
+                format = u16::from_le_bytes(b[pos + 24..pos + 26].try_into()?);
+            }
+        }
+        if id == b"data" {
+            data = Some(&b[pos..pos + n]);
+        }
+        pos += n + (n & 1);
+    }
+    let bytes = usize::from(bits / 8);
+    if rate == 0 {
+        return Err("WAV sample rate must be positive".into());
+    }
+    if channels == 0 || !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
+        return Err("WAV must be integer PCM 16, 24, or 32 bit or IEEE float 32 bit".into());
+    }
+    let d = data.ok_or("WAV has no data chunk")?;
+    let frames = d.len() / (bytes * usize::from(channels));
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let mut values = [0.0f32; 2];
+        for (channel, value) in values
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(channels).min(2))
+        {
+            let p = (frame * usize::from(channels) + channel) * bytes;
+            *value = match (format, bits) {
+                (3, 32) => f32::from_le_bytes(d[p..p + 4].try_into()?),
+                (1, 16) => i16::from_le_bytes([d[p], d[p + 1]]) as f32 / 32768.0,
+                (1, 24) => {
+                    let raw =
+                        i32::from(d[p]) | i32::from(d[p + 1]) << 8 | i32::from(d[p + 2]) << 16;
+                    ((raw << 8) >> 8) as f32 / 8_388_608.0
+                }
+                _ => i32::from_le_bytes(d[p..p + 4].try_into()?) as f32 / 2_147_483_648.0,
+            };
+            if !value.is_finite() {
+                return Err("WAV contains non-finite PCM samples".into());
+            }
+        }
+        if channels == 1 {
+            values[1] = values[0];
+        }
+        left.push(values[0]);
+        right.push(values[1]);
+    }
+    Ok((left, right, rate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -251,7 +251,7 @@ pub fn analyze(
                 / d["edt_seconds"].as_f64().unwrap_or(1.0).max(1e-12)
         })
         .unwrap_or(0.0);
-    json!({
+    let mut report = json!({
         "sample_rate":rate,
         "frames":samples.len(),
         "integrated_lufs":integrated_lufs(samples,samples,rate),
@@ -268,7 +268,10 @@ pub fn analyze(
         "early_to_steady_high_frequency_ratio":early_steady_high_frequency_ratio(samples,rate),
         "decay_bands":decay,
         "two_stage_decay_curvature_ratio":ratio
-    })
+    });
+    report["reference_free_timbre_realism"] =
+        reference_free_timbre_realism(samples, samples, rate, score).to_json();
+    report
 }
 const POWER_FLOOR: f64 = 1e-12;
 const ONSET_POWER_FLOOR: f64 = 1e-9;
@@ -899,6 +902,317 @@ pub fn repeated_note_metrics(samples: &[f32], rate: u32, events: &[Event]) -> Va
         "pass":onset_pass && (0.10..=0.94).contains(&rho_max)})
 }
 
+#[derive(Clone, Debug)]
+pub struct ReferenceFreeTimbreRealism {
+    pub velocity_spectral_slope_cents_or_hz: Option<f64>,
+    pub velocity_brightness_coupling: Option<f64>,
+    pub sustain_micro_modulation_index: f64,
+    pub modal_comb_hollowness_db: f64,
+    pub partial_damping_monotonicity: f64,
+    pub prompt_to_aftersound_ratio: f64,
+    pub stereo_spatial_decorrelation: f64,
+    pub acoustic_manifold_distance: f64,
+    pub realism_score: f64,
+}
+
+impl ReferenceFreeTimbreRealism {
+    fn to_json(&self) -> Value {
+        json!({
+            "velocity_spectral_slope_cents_or_hz": self.velocity_spectral_slope_cents_or_hz,
+            "velocity_brightness_coupling": self.velocity_brightness_coupling,
+            "sustain_micro_modulation_index": self.sustain_micro_modulation_index,
+            "modal_comb_hollowness_db": self.modal_comb_hollowness_db,
+            "partial_damping_monotonicity": self.partial_damping_monotonicity,
+            "prompt_to_aftersound_ratio": self.prompt_to_aftersound_ratio,
+            "stereo_spatial_decorrelation": self.stereo_spatial_decorrelation,
+            "acoustic_manifold_distance": self.acoustic_manifold_distance,
+            "realism_score": self.realism_score,
+        })
+    }
+}
+
+fn centroid(power: &[f64], rate: u32, low: f64, high: f64) -> f64 {
+    let bin_hz = f64::from(rate) / ((power.len() - 1) * 2) as f64;
+    let mut weighted = 0.0;
+    let mut energy = 0.0;
+    for (index, value) in power.iter().enumerate() {
+        let hz = index as f64 * bin_hz;
+        if (low..=high).contains(&hz) {
+            weighted += hz * value;
+            energy += value;
+        }
+    }
+    weighted / energy.max(POWER_FLOOR)
+}
+
+fn linear_slope(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() != y.len() || x.len() < 2 {
+        return 0.0;
+    }
+    let mean_x = x.iter().sum::<f64>() / x.len() as f64;
+    let mean_y = y.iter().sum::<f64>() / y.len() as f64;
+    let denominator = x.iter().map(|value| (value - mean_x).powi(2)).sum::<f64>();
+    if denominator < 1e-12 {
+        0.0
+    } else {
+        x.iter()
+            .zip(y)
+            .map(|(a, b)| (a - mean_x) * (b - mean_y))
+            .sum::<f64>()
+            / denominator
+    }
+}
+
+fn attack_brightness(samples: &[f32], rate: u32, note: &ScoreNote) -> f64 {
+    let start = (note.seconds * f64::from(rate)).round() as usize;
+    let end = (start + (0.035 * f64::from(rate)) as usize).min(samples.len());
+    if start >= end {
+        return 0.0;
+    }
+    let power = frame_power(
+        &samples[start..end],
+        (end - start) as isize / 2,
+        (end - start).next_power_of_two().clamp(256, 4096),
+    );
+    centroid(&power, rate, 80.0, f64::from(rate) * 0.49) / frequency(note.note).max(1.0)
+}
+
+fn sustain_micro_modulation(samples: &[f32], rate: u32, notes: &[ScoreNote]) -> f64 {
+    let mut values = Vec::new();
+    for note in notes {
+        let start = ((note.seconds + 0.25) * f64::from(rate)).round() as usize;
+        let end_time = note.end.min(note.seconds + 4.5);
+        let end = (end_time * f64::from(rate)).round() as usize;
+        if end <= start + (rate as usize / 10).max(1) {
+            continue;
+        }
+        let hop = (rate as usize / 20).max(1);
+        for center in (start..end).step_by(hop) {
+            let power = frame_power(samples, center as isize, 1024);
+            let energy = power.iter().sum::<f64>().max(POWER_FLOOR);
+            let high = energy_between(&power, rate, 600.0, 6_000.0);
+            values.push((high / energy).max(POWER_FLOOR).ln());
+        }
+    }
+    if values.len() < 3 {
+        return 0.0;
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let variance = values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / values.len() as f64;
+    let sign_changes = values
+        .windows(3)
+        .filter(|window| (window[1] - window[0]).signum() != (window[2] - window[1]).signum())
+        .count() as f64
+        / (values.len() - 2) as f64;
+    (variance.sqrt() * (0.5 + sign_changes)).min(1.0)
+}
+
+fn modal_comb_hollowness(samples: &[f32], rate: u32) -> f64 {
+    let power = frame_power(samples, samples.len() as isize / 2, 4096);
+    let bin_hz = f64::from(rate) / ((power.len() - 1) * 2) as f64;
+    let mut ripple = Vec::new();
+    for index in 2..power.len().saturating_sub(2) {
+        let hz = index as f64 * bin_hz;
+        if !(500.0..=6_000.0).contains(&hz) {
+            continue;
+        }
+        let local = [
+            power[index - 2],
+            power[index - 1],
+            power[index],
+            power[index + 1],
+            power[index + 2],
+        ];
+        let peak = local.iter().copied().fold(0.0, f64::max);
+        let valley = local.iter().copied().fold(f64::INFINITY, f64::min);
+        ripple.push(10.0 * (peak / valley.max(POWER_FLOOR)).log10());
+    }
+    if ripple.is_empty() {
+        0.0
+    } else {
+        ripple.sort_by(f64::total_cmp);
+        ripple[ripple.len() * 3 / 4].min(60.0)
+    }
+}
+
+fn partial_damping(samples: &[f32], rate: u32, note: Option<&ScoreNote>) -> (f64, f64) {
+    let (start, f0) = if let Some(note) = note {
+        (
+            (note.seconds * f64::from(rate)).round() as usize,
+            frequency(note.note),
+        )
+    } else {
+        (0, 440.0)
+    };
+    let early = frame_power(
+        samples,
+        (start + (0.08 * f64::from(rate)) as usize) as isize,
+        4096,
+    );
+    let late = frame_power(
+        samples,
+        (start + (0.6 * f64::from(rate)) as usize).min(samples.len()) as isize,
+        4096,
+    );
+    let bin_hz = f64::from(rate) / ((early.len() - 1) * 2) as f64;
+    let mut damping = Vec::new();
+    for harmonic in 1..=8 {
+        let target = f0 * harmonic as f64;
+        let index = (target / bin_hz).round() as usize;
+        if index < early.len() && index < late.len() {
+            damping.push(db_ratio(early[index], late[index]));
+        }
+    }
+    let monotonicity = if damping.len() < 2 {
+        0.0
+    } else {
+        let ranks: Vec<f64> = damping
+            .iter()
+            .enumerate()
+            .map(|(index, _)| index as f64)
+            .collect();
+        correlation(&ranks, &damping)
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0)
+            .max(0.0)
+    };
+    let prompt = energy_between(&early, rate, 50.0, 12_000.0);
+    let aftersound = energy_between(&late, rate, 50.0, 12_000.0);
+    (monotonicity, db_ratio(prompt, aftersound))
+}
+
+fn stereo_decorrelation(left: &[f32], right: &[f32], rate: u32) -> f64 {
+    let length = left.len().min(right.len());
+    if length < 4 {
+        return 0.0;
+    }
+    let low_len = length.min(rate as usize);
+    let low_left: Vec<f64> = left[..low_len]
+        .iter()
+        .map(|value| f64::from(*value))
+        .collect();
+    let low_right: Vec<f64> = right[..low_len]
+        .iter()
+        .map(|value| f64::from(*value))
+        .collect();
+    let low_corr = correlation(&low_left, &low_right).unwrap_or(1.0).abs();
+    let mut left_high = Vec::with_capacity(length);
+    let mut right_high = Vec::with_capacity(length);
+    let mut previous_left = 0.0;
+    let mut previous_right = 0.0;
+    for (l, r) in left[..length].iter().zip(&right[..length]) {
+        let l = f64::from(*l);
+        let r = f64::from(*r);
+        left_high.push(l - previous_left);
+        right_high.push(r - previous_right);
+        previous_left = l;
+        previous_right = r;
+    }
+    let high_corr = correlation(&left_high, &right_high).unwrap_or(1.0).abs();
+    ((1.0 - high_corr) - 0.25 * (1.0 - low_corr)).clamp(0.0, 1.0)
+}
+
+fn acoustic_manifold_distance(
+    brightness: f64,
+    modulation: f64,
+    hollowness: f64,
+    damping: f64,
+    spatial: f64,
+) -> f64 {
+    let observed = [brightness, modulation, hollowness / 20.0, damping, spatial];
+    // Empirical envelope centers and scales are dimensionless calibration
+    // constants. They encode instrument-family ranges without embedding audio.
+    let center = [2.8, 0.015, 0.75, 0.65, 0.18];
+    let scale = [1.8, 0.02, 0.65, 0.4, 0.18];
+    observed
+        .iter()
+        .zip(center.iter().zip(scale))
+        .map(|(value, (mean, width))| ((value - mean) / width).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+pub fn reference_free_timbre_realism(
+    left: &[f32],
+    right: &[f32],
+    rate: u32,
+    score: Option<&[Event]>,
+) -> ReferenceFreeTimbreRealism {
+    let duration = left.len() as f64 / f64::from(rate.max(1));
+    let notes = score
+        .map(|events| score_notes(events, duration))
+        .unwrap_or_default();
+    let velocity_pairs: Vec<(f64, f64)> = notes
+        .iter()
+        .filter(|note| note.velocity > 0)
+        .map(|note| {
+            (
+                f64::from(note.velocity),
+                attack_brightness(left, rate, note),
+            )
+        })
+        .filter(|(_, brightness)| brightness.is_finite() && *brightness > 0.0)
+        .collect();
+    let velocities: Vec<f64> = velocity_pairs.iter().map(|(v, _)| *v).collect();
+    let brightness: Vec<f64> = velocity_pairs.iter().map(|(_, b)| *b).collect();
+    let brightness_cents: Vec<f64> = brightness
+        .iter()
+        .map(|value| 1200.0 * value.max(1e-9).log2())
+        .collect();
+    let velocity_spectral_slope =
+        (velocity_pairs.len() >= 2).then(|| linear_slope(&velocities, &brightness_cents));
+    let velocity_coupling =
+        (velocity_pairs.len() >= 2).then(|| correlation(&velocities, &brightness).unwrap_or(0.0));
+    let modulation = sustain_micro_modulation(left, rate, &notes);
+    let hollowness = modal_comb_hollowness(left, rate);
+    let (damping, prompt_ratio) = partial_damping(left, rate, notes.first());
+    let spatial = stereo_decorrelation(left, right, rate);
+    let mean_brightness = brightness.iter().sum::<f64>() / brightness.len().max(1) as f64;
+    let manifold =
+        acoustic_manifold_distance(mean_brightness, modulation, hollowness, damping, spatial);
+    let velocity_quality =
+        velocity_coupling.map_or(0.5, |value| ((value + 1.0) * 0.5).clamp(0.0, 1.0));
+    let modulation_quality = (modulation * 12.0).clamp(0.0, 1.0);
+    let comb_quality = (1.0 - hollowness / 30.0).clamp(0.0, 1.0);
+    let prompt_quality = (prompt_ratio / 24.0).clamp(0.0, 1.0);
+    let realism_score = (0.2 * velocity_quality
+        + 0.18 * modulation_quality
+        + 0.18 * comb_quality
+        + 0.16 * damping
+        + 0.12 * prompt_quality
+        + 0.08 * spatial
+        + 0.08 * (1.0 / (1.0 + manifold)))
+        .clamp(0.0, 1.0);
+    ReferenceFreeTimbreRealism {
+        velocity_spectral_slope_cents_or_hz: velocity_spectral_slope,
+        velocity_brightness_coupling: velocity_coupling,
+        sustain_micro_modulation_index: modulation,
+        modal_comb_hollowness_db: hollowness,
+        partial_damping_monotonicity: damping,
+        prompt_to_aftersound_ratio: prompt_ratio,
+        stereo_spatial_decorrelation: spatial,
+        acoustic_manifold_distance: manifold,
+        realism_score,
+    }
+}
+
+pub fn analyze_stereo(
+    left: &[f32],
+    right: &[f32],
+    rate: u32,
+    reference: Option<(&[f32], u32)>,
+    score: Option<&[Event]>,
+) -> Value {
+    let mut report = analyze(left, rate, reference, score);
+    report["reference_free_timbre_realism"] =
+        reference_free_timbre_realism(left, right, rate, score).to_json();
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1616,101 @@ mod tests {
         assert!(v.iter().all(|x| x.is_finite()));
         let d = decay(&s, 48000);
         assert_eq!(d.len(), 6);
+    }
+
+    #[test]
+    fn reference_free_realism_rejects_frozen_invariant_and_mono_comb_tones() {
+        let rate = 48_000u32;
+        let events: Vec<Event> = (0..5)
+            .map(|index| Event {
+                tick: 0,
+                seconds: index as f64 * 0.55,
+                order: index,
+                kind: Kind::On(0, 60, 22 + index as u8 * 25),
+            })
+            .collect();
+        let frames = (3.0 * f64::from(rate)) as usize;
+        let physical_left: Vec<f32> = (0..frames)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                let stage = (seconds / 0.55).floor() as usize;
+                let velocity = f64::from(22 + stage.min(4) as u8 * 25) / 127.0;
+                let local = seconds - stage.min(4) as f64 * 0.55;
+                (1..=8)
+                    .map(|harmonic| {
+                        let phase = 2.0 * PI * frequency(60) * harmonic as f64 * seconds;
+                        let amplitude = 0.08 / harmonic as f64
+                            * (1.0 + velocity * harmonic as f64 / 8.0)
+                            * (-local * (0.35 + harmonic as f64 * 0.8)).exp()
+                            * (1.0
+                                + 0.04
+                                    * (2.0 * PI * (1.7 + harmonic as f64 * 0.13) * seconds).sin());
+                        amplitude * phase.sin()
+                    })
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let physical_right: Vec<f32> = (0..frames)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                let stage = (seconds / 0.55).floor() as usize;
+                let velocity = f64::from(22 + stage.min(4) as u8 * 25) / 127.0;
+                let local = seconds - stage.min(4) as f64 * 0.55;
+                (1..=8)
+                    .map(|harmonic| {
+                        let phase = 2.0 * PI * frequency(60) * harmonic as f64 * seconds
+                            + harmonic as f64 * 0.37;
+                        let amplitude = 0.075 / harmonic as f64
+                            * (1.0 + velocity * harmonic as f64 / 8.0)
+                            * (-local * (0.35 + harmonic as f64 * 0.8)).exp()
+                            * (1.0
+                                + 0.04
+                                    * (2.0 * PI * (1.9 + harmonic as f64 * 0.11) * seconds).sin());
+                        amplitude * phase.sin()
+                    })
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let frozen: Vec<f32> = (0..frames)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                (2.0 * PI * frequency(60) * seconds).sin() as f32 * 0.12
+            })
+            .collect();
+        let invariant = frozen.clone();
+        let comb: Vec<f32> = (0..frames)
+            .map(|index| {
+                let seconds = index as f64 / f64::from(rate);
+                ((2.0 * PI * 440.0 * seconds).sin() + 0.8 * (2.0 * PI * 1760.0 * seconds).sin())
+                    as f32
+                    * 0.1
+            })
+            .collect();
+
+        let physical =
+            reference_free_timbre_realism(&physical_left, &physical_right, rate, Some(&events));
+        let frozen_metrics = reference_free_timbre_realism(&frozen, &frozen, rate, Some(&events));
+        let invariant_metrics =
+            reference_free_timbre_realism(&invariant, &invariant, rate, Some(&events));
+        let comb_metrics = reference_free_timbre_realism(&comb, &comb, rate, Some(&events));
+        assert!(
+            physical.realism_score > frozen_metrics.realism_score,
+            "{physical:?} vs {frozen_metrics:?}"
+        );
+        assert!(
+            physical.realism_score > invariant_metrics.realism_score,
+            "{physical:?} vs {invariant_metrics:?}"
+        );
+        assert!(
+            physical.realism_score > comb_metrics.realism_score,
+            "{physical:?} vs {comb_metrics:?}"
+        );
+        assert!(
+            physical.velocity_brightness_coupling.unwrap_or(0.0)
+                > invariant_metrics
+                    .velocity_brightness_coupling
+                    .unwrap_or(1.0)
+        );
+        assert!(physical.stereo_spatial_decorrelation > comb_metrics.stereo_spatial_decorrelation);
     }
 }

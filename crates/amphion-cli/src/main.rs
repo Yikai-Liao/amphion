@@ -256,15 +256,16 @@ fn analyze(args: &[String]) -> Result<()> {
     let path = option(args, "--wav")
         .or_else(|| option(args, "--input"))
         .ok_or("analyze requires --wav or --input")?;
-    let (samples, rate) = midi::read_wav(Path::new(&path))?;
+    let (left, right, rate) = midi::read_wav_stereo(Path::new(&path))?;
     let reference = option(args, "--reference")
         .map(|p| midi::read_wav(Path::new(&p)))
         .transpose()?;
     let score = option(args, "--midi")
         .map(|path| midi::parse_file(&path))
         .transpose()?;
-    let report = timbre::analyze(
-        &samples,
+    let report = timbre::analyze_stereo(
+        &left,
+        &right,
         rate,
         reference.as_ref().map(|v| (v.0.as_slice(), v.1)),
         score.as_deref(),
