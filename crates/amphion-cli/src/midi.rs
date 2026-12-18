@@ -1,6 +1,6 @@
 //! Standard MIDI File parsing, sample-time conversion, and WAV utilities.
 
-use amphion_core::{AmphionSynth, PatchState};
+use amphion_core::{AmphionSynth, Archetype, BlockTelemetryFrame, NullProbe, PatchState};
 use std::{error::Error, fs, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -11,6 +11,7 @@ pub enum Kind {
     Off(u8, u8),
     Control(u8, u8, u8),
     Bend(u8, f64),
+    Program(u8, u8),
     Tempo(u32),
 }
 #[derive(Clone, Debug)]
@@ -132,6 +133,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
                 0x90 if b == 0 => Some(Kind::Off(channel, a)),
                 0x90 => Some(Kind::On(channel, a, b)),
                 0xb0 => Some(Kind::Control(channel, a, b)),
+                0xc0 => Some(Kind::Program(channel, a.min(127))),
                 0xe0 => Some(Kind::Bend(
                     channel,
                     ((i16::from(b) << 7 | i16::from(a)) - 8192) as f64 / 8192.0,
@@ -185,7 +187,81 @@ pub fn apply_event(synth: &mut AmphionSynth, event: &Event) {
             let _ = channel;
             synth.set_pitch_bend(v);
         }
-        Kind::Tempo(_) => {}
+        Kind::Program(_, _) | Kind::Tempo(_) => {}
+    }
+}
+
+#[derive(Clone)]
+struct WaveguideVoice {
+    buffer: Vec<f32>,
+    cursor: usize,
+    delay: f64,
+    note: u8,
+    channel: u8,
+    gain: f32,
+    filter: f32,
+    active: bool,
+    key_down: bool,
+    pan: f32,
+}
+impl WaveguideVoice {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buffer: vec![0.0; capacity],
+            cursor: 0,
+            delay: 2.0,
+            note: 60,
+            channel: 0,
+            gain: 0.0,
+            filter: 0.0,
+            active: false,
+            key_down: false,
+            pan: 0.5,
+        }
+    }
+    fn excite(&mut self, channel: u8, note: u8, velocity: u8, rate: u32) {
+        self.channel = channel;
+        self.note = note;
+        self.gain = f32::from(velocity) / 127.0;
+        let fundamental = 440.0 * 2.0f64.powf((f64::from(note) - 69.0) / 12.0);
+        self.delay = (f64::from(rate) / fundamental).clamp(2.0, self.buffer.len() as f64 - 1.0);
+        self.pan = (f32::from(note) / 127.0 * 0.8 + 0.1).clamp(0.0, 1.0);
+        self.cursor = 0;
+        self.filter = 0.0;
+        self.active = true;
+        self.key_down = true;
+        for (index, sample) in self.buffer.iter_mut().enumerate() {
+            *sample = if (index + usize::from(note)) % 2 == 0 {
+                self.gain
+            } else {
+                -self.gain
+            };
+        }
+    }
+    fn step(&mut self, damping: f32, sustained: bool) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 0.0);
+        }
+        let length = self.buffer.len();
+        let position = (self.cursor as f64 - self.delay).rem_euclid(length as f64);
+        let lower = position.floor() as usize;
+        let upper = (lower + 1) % length;
+        let fraction = (position - lower as f64) as f32;
+        let sample = self.buffer[lower] * (1.0 - fraction) + self.buffer[upper] * fraction;
+        let coefficient = if self.key_down || sustained {
+            damping
+        } else {
+            damping * 0.992
+        };
+        let feedback = (sample + self.filter) * 0.5 * coefficient;
+        self.filter = sample;
+        self.buffer[self.cursor] = feedback;
+        self.cursor = (self.cursor + 1) % length;
+        if !self.key_down && !sustained && feedback.abs() < 1e-5 {
+            self.active = false;
+        }
+        let out = sample * self.gain * 0.12;
+        (out * (1.0 - self.pan), out * self.pan)
     }
 }
 
@@ -196,45 +272,207 @@ pub fn render_naive(
     rate: u32,
     patch: &PatchState,
 ) {
-    let mut delay = vec![0.0f32; (rate / 440).max(2) as usize];
-    let mut cursor = 0usize;
-    let mut note = 60u8;
-    let mut held = false;
-    let mut gain = 0.0f32;
-    let mut idx = 0;
-    for i in 0..left.len() {
-        while idx < events.len() && (events[idx].seconds * f64::from(rate)) as usize <= i {
-            match events[idx].kind {
-                Kind::On(_, n, v) => {
-                    note = n;
-                    held = true;
-                    gain = f32::from(v) / 127.0;
-                    for (j, x) in delay.iter_mut().enumerate() {
-                        *x = if (j + usize::from(n)) % 2 == 0 {
-                            gain
-                        } else {
-                            -gain
-                        };
+    let mut voices: Vec<_> = (0..32)
+        .map(|_| WaveguideVoice::new((rate / 20).max(64) as usize))
+        .collect();
+    let mut sustain = [false; 16];
+    let mut event_index = 0;
+    let damping = (0.999 - 0.03 * patch.params.resonator_brightness as f32).clamp(0.9, 0.9999);
+    for frame in 0..left.len().min(right.len()) {
+        while event_index < events.len()
+            && (events[event_index].seconds * f64::from(rate)) as usize <= frame
+        {
+            match events[event_index].kind {
+                Kind::On(channel, note, velocity) => {
+                    if velocity > 0 {
+                        let slot = voices
+                            .iter()
+                            .position(|voice| !voice.active)
+                            .unwrap_or_else(|| {
+                                voices
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, a), (_, b)| a.gain.total_cmp(&b.gain))
+                                    .map_or(0, |(index, _)| index)
+                            });
+                        voices[slot].excite(channel, note, velocity, rate);
                     }
                 }
-                Kind::Off(_, _) => held = false,
+                Kind::Off(channel, note) => {
+                    for voice in &mut voices {
+                        if voice.active && voice.channel == channel && voice.note == note {
+                            voice.key_down = false;
+                        }
+                    }
+                }
+                Kind::Control(channel, 64, value) => {
+                    let held = value >= 64;
+                    if channel < 16 && sustain[channel as usize] && !held {
+                        for voice in &mut voices {
+                            if voice.channel == channel {
+                                voice.key_down = false;
+                            }
+                        }
+                    }
+                    if channel < 16 {
+                        sustain[channel as usize] = held;
+                    }
+                }
+                Kind::Control(_, 120, _) => {
+                    for voice in &mut voices {
+                        voice.active = false;
+                    }
+                }
                 _ => {}
             }
-            idx += 1;
+            event_index += 1;
         }
-        let period = ((f64::from(rate) / (440.0 * 2.0f64.powf((f64::from(note) - 69.0) / 12.0)))
-            as usize)
-            .clamp(2, delay.len());
-        let a = delay[cursor];
-        let b = delay[(cursor + 1) % period];
-        let damping = 0.996 - 0.03 * patch.params.resonator_brightness as f32;
-        let value = (a + b) * 0.5 * damping;
-        delay[cursor] = value;
-        cursor = (cursor + 1) % period;
-        let out = if held { a * gain } else { a * 0.2 };
-        left[i] = out;
-        right[i] = out;
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for voice in &mut voices {
+            let (vl, vr) = voice.step(damping, sustain[voice.channel as usize]);
+            l += vl;
+            r += vr;
+        }
+        left[frame] = l;
+        right[frame] = r;
     }
+}
+
+fn percussion_archetype(note: u8) -> Archetype {
+    if matches!(note, 49 | 51 | 52 | 53 | 55 | 57 | 59) {
+        Archetype::BronzeGong
+    } else {
+        Archetype::SnareMembrane
+    }
+}
+fn program_archetype(program: u8) -> Archetype {
+    match program {
+        40..=79 => Archetype::BowedCello,
+        14 | 112..=115 | 119 => Archetype::BronzeGong,
+        116..=118 => Archetype::SnareMembrane,
+        _ => Archetype::ConcertPiano,
+    }
+}
+fn route(channel: u8, note: u8, programs: &[Option<u8>; 17], any_program: bool) -> usize {
+    let archetype = if channel == 9 {
+        percussion_archetype(note)
+    } else if !any_program {
+        match channel {
+            1..=3 => Archetype::BowedCello,
+            _ => Archetype::ConcertPiano,
+        }
+    } else {
+        programs[channel as usize]
+            .map(program_archetype)
+            .unwrap_or(Archetype::ConcertPiano)
+    };
+    match archetype {
+        Archetype::ConcertPiano => 0,
+        Archetype::BowedCello => 1,
+        Archetype::BronzeGong => 2,
+        Archetype::SnareMembrane => 3,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub frame: BlockTelemetryFrame,
+    pub gpu_blocks_used: u64,
+    pub deadline_misses: u64,
+    pub shader_timed_blocks: u64,
+}
+
+pub fn render_ensemble(
+    events: &[Event],
+    left: &mut [f32],
+    right: &mut [f32],
+    rate: u32,
+    synths: &mut [AmphionSynth; 4],
+) -> RenderStats {
+    let any_program = events
+        .iter()
+        .any(|event| matches!(event.kind, Kind::Program(_, _)));
+    let mut programs = [None; 17];
+    let mut event_index = 0;
+    let mut stats = RenderStats::default();
+    let mut offset = 0;
+    while offset < left.len().min(right.len()) {
+        while event_index < events.len()
+            && (events[event_index].seconds * f64::from(rate)) as usize <= offset
+        {
+            let event = &events[event_index];
+            match event.kind {
+                Kind::Program(channel, program) if channel < 17 => {
+                    programs[channel as usize] = Some(program)
+                }
+                Kind::On(channel, note, _) | Kind::Off(channel, note) => {
+                    let target = route(channel, note, &programs, any_program);
+                    apply_event(&mut synths[target], event);
+                }
+                Kind::Control(channel, controller, value) => {
+                    for (index, synth) in synths.iter_mut().enumerate() {
+                        if (0..128)
+                            .any(|note| route(channel, note, &programs, any_program) == index)
+                        {
+                            synth.control_change(controller, value);
+                        }
+                    }
+                }
+                Kind::Bend(channel, bend) => {
+                    for (index, synth) in synths.iter_mut().enumerate() {
+                        if (0..128)
+                            .any(|note| route(channel, note, &programs, any_program) == index)
+                        {
+                            synth.set_pitch_bend(bend);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            event_index += 1;
+        }
+        let mut end = (offset + 256).min(left.len()).min(right.len());
+        if event_index < events.len() {
+            let next = (events[event_index].seconds * f64::from(rate)) as usize;
+            if next > offset {
+                end = end.min(next);
+            }
+        }
+        for synth in synths.iter_mut() {
+            let mut l = vec![0.0; end - offset];
+            let mut r = vec![0.0; end - offset];
+            let frame = synth.process_block(&mut l, &mut r, &mut NullProbe);
+            for sample in 0..l.len() {
+                left[offset + sample] += l[sample];
+                right[offset + sample] += r[sample];
+            }
+            accumulate_frame(&mut stats.frame, frame);
+            stats.gpu_blocks_used += u64::from(frame.used_gpu);
+            stats.deadline_misses += u64::from(frame.deadline_missed);
+            stats.shader_timed_blocks += u64::from(frame.gpu_shader_ns > 0);
+        }
+        stats.frame.peak_output = stats.frame.peak_output.max(
+            left[offset..end]
+                .iter()
+                .chain(&right[offset..end])
+                .map(|sample| f64::from(sample.abs()))
+                .fold(0.0, f64::max),
+        );
+        offset = end;
+    }
+    stats
+}
+
+fn accumulate_frame(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
+    total.active_modes = total.active_modes.saturating_add(frame.active_modes);
+    total.peak_output = total.peak_output.max(frame.peak_output);
+    total.used_gpu |= frame.used_gpu;
+    total.deadline_missed |= frame.deadline_missed;
+    total.gpu_shader_ns = total.gpu_shader_ns.saturating_add(frame.gpu_shader_ns);
+    total.body_energy_j += frame.body_energy_j;
+    total.kinetic_energy_j += frame.kinetic_energy_j;
+    total.linear_energy_j += frame.linear_energy_j;
+    total.nonlinear_energy_j += frame.nonlinear_energy_j;
 }
 
 pub fn write_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) -> Result<()> {
@@ -333,8 +571,8 @@ mod tests {
         bytes.extend_from_slice(&2u16.to_be_bytes());
         bytes.extend_from_slice(&480u16.to_be_bytes());
         let first = [
-            0, 0xff, 0x51, 3, 7, 0xa1, 0x20, 0, 0x90, 60, 100, 0x83, 0x60, 0x90, 60, 0, 0x83, 0x60,
-            0x90, 62, 80, 0, 0xff, 0x2f, 0,
+            0, 0xc0, 42, 0, 0xff, 0x51, 3, 7, 0xa1, 0x20, 0, 0x90, 60, 100, 0x83, 0x60, 0x90, 60,
+            0, 0x83, 0x60, 0x90, 62, 80, 0, 0xff, 0x2f, 0,
         ];
         let second = [
             0x83, 0x60, 0xff, 0x51, 3, 3, 0xd0, 0x90, 0x83, 0x60, 0xff, 0x2f, 0,
@@ -351,5 +589,10 @@ mod tests {
             .unwrap();
         assert!((note62.seconds - 0.75).abs() < 1e-9);
         assert!(events.iter().any(|e| matches!(e.kind, Kind::Off(_, 60))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, Kind::Program(0, 42)))
+        );
     }
 }

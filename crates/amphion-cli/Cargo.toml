@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 amphion-core = { path = "../amphion-core" }
+amphion-gpu = { path = "../amphion-gpu" }
 serde_json = "1.0"
 
 [[bin]]

@@ -4,8 +4,10 @@ mod midi;
 mod timbre;
 
 use amphion_core::{
-    AmphionSynth, Archetype, MacroParams, NullProbe, PARAM_METADATA, PatchState, patch_json_schema,
+    AmphionSynth, Archetype, BlockTelemetryFrame, MacroParams, NullProbe, PARAM_METADATA,
+    PatchState, patch_json_schema,
 };
+use amphion_gpu::GpuBodyCoProcessor;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -61,6 +63,15 @@ fn write_json(path: Option<String>, value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn make_synth(rate: u32, patch: PatchState, backend: &str) -> Result<AmphionSynth> {
+    let mut synth =
+        AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
+    if backend == "gpu" {
+        let _previous = synth.set_body_coprocessor(Some(Box::new(GpuBodyCoProcessor::new())));
+    }
+    Ok(synth)
+}
+
 fn render(args: &[String]) -> Result<()> {
     let midi_path = option(args, "--midi").ok_or("render requires --midi")?;
     let output = option(args, "--out").ok_or("render requires --out")?;
@@ -88,9 +99,10 @@ fn render(args: &[String]) -> Result<()> {
         Some("ensemble") | Some("concert_piano") | None => Archetype::ConcertPiano,
         Some(other) => return Err(format!("unknown archetype {other}").into()),
     };
-    if !["auto", "simd", "naive-waveguide"].contains(&backend.as_str()) {
+    if !["auto", "simd", "gpu", "naive-waveguide"].contains(&backend.as_str()) {
         return Err(format!("unknown backend {backend}").into());
     }
+    let ensemble = option(args, "--archetype").as_deref() == Some("ensemble");
     let patch = if let Some(path) = option(args, "--patch") {
         let mut patch: PatchState = serde_json::from_slice(&fs::read(path)?)?;
         patch.archetype = archetype;
@@ -109,12 +121,36 @@ fn render(args: &[String]) -> Result<()> {
     let frames = ((duration + tail).min(max_seconds + tail) * f64::from(rate)) as usize;
     let mut left = vec![0.0f32; frames];
     let mut right = vec![0.0f32; frames];
+    let mut telemetry = BlockTelemetryFrame::default();
+    let mut gpu_blocks_used = 0u64;
+    let mut deadline_misses = 0u64;
+    let mut shader_timed_blocks = 0u64;
     if backend == "naive-waveguide" {
         midi::render_naive(&events, &mut left, &mut right, rate, &patch);
+    } else if ensemble {
+        let archetypes = [
+            Archetype::ConcertPiano,
+            Archetype::BowedCello,
+            Archetype::BronzeGong,
+            Archetype::SnareMembrane,
+        ];
+        let patches = archetypes.map(|kind| PatchState {
+            archetype: kind,
+            params: patch.params,
+        });
+        let mut synths = [
+            make_synth(rate, patches[0].clone(), &backend)?,
+            make_synth(rate, patches[1].clone(), &backend)?,
+            make_synth(rate, patches[2].clone(), &backend)?,
+            make_synth(rate, patches[3].clone(), &backend)?,
+        ];
+        let stats = midi::render_ensemble(&events, &mut left, &mut right, rate, &mut synths);
+        telemetry = stats.frame;
+        gpu_blocks_used = stats.gpu_blocks_used;
+        deadline_misses = stats.deadline_misses;
+        shader_timed_blocks = stats.shader_timed_blocks;
     } else {
-        let mut synth =
-            AmphionSynth::new(f64::from(rate), 256, patch.clone()).map_err(|e| e.to_string())?;
-        let mut probe = NullProbe;
+        let mut synth = make_synth(rate, patch, &backend)?;
         let mut event_index = 0;
         let mut offset = 0;
         while offset < frames {
@@ -131,7 +167,15 @@ fn render(args: &[String]) -> Result<()> {
                     end = end.min(next_event);
                 }
             }
-            synth.process_block(&mut left[offset..end], &mut right[offset..end], &mut probe);
+            let frame = synth.process_block(
+                &mut left[offset..end],
+                &mut right[offset..end],
+                &mut NullProbe,
+            );
+            accumulate(&mut telemetry, frame);
+            gpu_blocks_used += u64::from(frame.used_gpu);
+            deadline_misses += u64::from(frame.deadline_missed);
+            shader_timed_blocks += u64::from(frame.gpu_shader_ns > 0);
             offset = end;
         }
     }
@@ -147,10 +191,29 @@ fn render(args: &[String]) -> Result<()> {
     if let Some(path) = option(args, "--telemetry") {
         write_json(
             Some(path),
-            &serde_json::json!({"backend":backend,"sample_rate":rate,"frames":frames,"integrated_lufs":loudness,"true_peak":timbre::true_peak(&left,&right)}),
+            &serde_json::json!({
+                "backend":backend, "sample_rate":rate, "frames":frames,
+                "integrated_lufs":loudness, "true_peak":timbre::true_peak(&left,&right),
+                "active_modes":telemetry.active_modes, "gpu_blocks_used":gpu_blocks_used,
+                "deadline_misses":deadline_misses,
+                "mean_gpu_shader_ns":if shader_timed_blocks == 0 { 0.0 } else { telemetry.gpu_shader_ns as f64 / shader_timed_blocks as f64 },
+                "total_hamiltonian_energy_j":telemetry.body_energy_j + telemetry.kinetic_energy_j + telemetry.linear_energy_j + telemetry.nonlinear_energy_j
+            }),
         )?;
     }
     Ok(())
+}
+
+fn accumulate(total: &mut BlockTelemetryFrame, frame: BlockTelemetryFrame) {
+    total.active_modes = total.active_modes.saturating_add(frame.active_modes);
+    total.peak_output = total.peak_output.max(frame.peak_output);
+    total.used_gpu |= frame.used_gpu;
+    total.deadline_missed |= frame.deadline_missed;
+    total.gpu_shader_ns = total.gpu_shader_ns.saturating_add(frame.gpu_shader_ns);
+    total.body_energy_j += frame.body_energy_j;
+    total.kinetic_energy_j += frame.kinetic_energy_j;
+    total.linear_energy_j += frame.linear_energy_j;
+    total.nonlinear_energy_j += frame.nonlinear_energy_j;
 }
 
 fn analyze(args: &[String]) -> Result<()> {
@@ -167,32 +230,61 @@ fn analyze(args: &[String]) -> Result<()> {
     write_json(option(args, "--out"), &report)
 }
 
+fn render_note(archetype: Archetype, rate: u32, velocity: f64, seconds: f64) -> Result<Vec<f32>> {
+    let patch = PatchState {
+        archetype,
+        params: MacroParams::default(),
+    };
+    let mut synth =
+        AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
+    synth.note_on(60, velocity);
+    let frames = (f64::from(rate) * seconds) as usize;
+    let mut mono = Vec::with_capacity(frames);
+    let mut offset = 0;
+    while offset < frames {
+        let count = (frames - offset).min(256);
+        let mut left = vec![0.0; count];
+        let mut right = vec![0.0; count];
+        synth.process_block(&mut left, &mut right, &mut NullProbe);
+        mono.extend(left.iter().zip(right).map(|(l, r)| (l + r) * 0.5));
+        offset += count;
+    }
+    Ok(mono)
+}
+
 fn evaluate(args: &[String]) -> Result<()> {
-    // Small deterministic instrument sweep. The report contains comparable, finite metrics.
     let mut energies = Vec::new();
     for velocity in 1..=127 {
-        let patch = PatchState {
-            archetype: Archetype::ConcertPiano,
-            params: MacroParams::default(),
-        };
-        let mut synth = AmphionSynth::new(48_000.0, 256, patch)?;
+        let mut synth = AmphionSynth::new(
+            48_000.0,
+            256,
+            PatchState {
+                archetype: Archetype::ConcertPiano,
+                params: MacroParams::default(),
+            },
+        )
+        .map_err(|error| error.to_string())?;
         synth.note_on(60, f64::from(velocity) / 127.0);
-        let mut l = [0.0f32; 256];
-        let mut r = [0.0f32; 256];
-        synth.process_block(&mut l, &mut r, &mut NullProbe);
+        let mut left = [0.0f32; 256];
+        let mut right = [0.0f32; 256];
+        synth.process_block(&mut left, &mut right, &mut NullProbe);
         energies.push(
-            l.iter()
-                .chain(r.iter())
+            left.iter()
+                .chain(&right)
                 .map(|x| f64::from(*x).powi(2))
                 .sum::<f64>()
                 .sqrt(),
         );
     }
-    let deltas: Vec<f64> = energies.windows(2).map(|p| (p[1] - p[0]).abs()).collect();
+    let deltas: Vec<f64> = energies
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .collect();
     let mut sorted = deltas.clone();
     sorted.sort_by(f64::total_cmp);
     let median = sorted[sorted.len() / 2].max(1e-12);
-    let kappa = deltas.iter().copied().fold(0.0, f64::max) / median;
+    let kappa_vel = deltas.iter().copied().fold(0.0, f64::max) / median;
+
     let mut repeat_synth = AmphionSynth::new(
         48_000.0,
         256,
@@ -200,7 +292,8 @@ fn evaluate(args: &[String]) -> Result<()> {
             archetype: Archetype::ConcertPiano,
             params: MacroParams::default(),
         },
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     let mut strikes = Vec::new();
     for strike in 0..12 {
         if strike > 0 {
@@ -218,8 +311,8 @@ fn evaluate(args: &[String]) -> Result<()> {
         let mut rest = 4800 - 1024;
         while rest > 0 {
             let count = rest.min(256);
-            let mut l = vec![0.0f32; count];
-            let mut r = vec![0.0f32; count];
+            let mut l = vec![0.0; count];
+            let mut r = vec![0.0; count];
             repeat_synth.process_block(&mut l, &mut r, &mut NullProbe);
             rest -= count;
         }
@@ -236,13 +329,53 @@ fn evaluate(args: &[String]) -> Result<()> {
             cross.abs() / (a_energy * b_energy).sqrt().max(1e-30)
         })
         .fold(0.0, f64::max);
-    let report = serde_json::json!({
-        "velocity_continuity_kappa": kappa,
-        "repeated_note_rho_max": rho_max,
-        "discriminative_validity": {
-            "finite": energies.iter().all(|v| v.is_finite()) && rho_max.is_finite(),
-            "baseline": "naive-waveguide renderer"
+
+    let piano = render_note(Archetype::ConcertPiano, 48_000, 0.8, 4.0)?;
+    let piano_metrics = timbre::analyze(&piano, 48_000, None);
+    let piano_decay_ratio = piano_metrics["two_stage_decay_curvature_ratio"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let gong_ff = render_note(Archetype::BronzeGong, 48_000, 120.0 / 127.0, 1.0)?;
+    let gong_pp = render_note(Archetype::BronzeGong, 48_000, 25.0 / 127.0, 1.0)?;
+    let gong_bloom_db = timbre::high_frequency_energy_db(&gong_ff, 48_000)
+        - timbre::high_frequency_energy_db(&gong_pp, 48_000);
+
+    let mut rate_reports = Vec::new();
+    let mut reference_bands: Option<Vec<f64>> = None;
+    let mut max_erb_deviation = 0.0f64;
+    for rate in [44_100, 47_952, 48_000, 96_000] {
+        let audio = render_note(Archetype::ConcertPiano, rate, 0.8, 1.0)?;
+        let rms = (audio.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+            / audio.len().max(1) as f64)
+            .sqrt();
+        let metrics = timbre::analyze(&audio, rate, None);
+        let bands: Vec<f64> = metrics["erb_envelope_db"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap_or(0.0))
+            .collect();
+        if let Some(reference) = &reference_bands {
+            let deviation = bands
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>()
+                / bands.len() as f64;
+            max_erb_deviation = max_erb_deviation.max(deviation);
+        } else {
+            reference_bands = Some(bands);
         }
+        rate_reports.push(serde_json::json!({"sample_rate":rate,"rms":rms,"finite_nonzero_rms":rms.is_finite() && rms > 0.0}));
+    }
+    let report = serde_json::json!({
+        "archetypes":["ConcertPiano","BowedCello","BronzeGong","SnareMembrane"],
+        "kappa_vel":kappa_vel,
+        "rho_max":rho_max,
+        "piano_two_stage_decay_curvature_ratio_t60_over_edt":piano_decay_ratio,
+        "bronze_gong_high_frequency_bloom_db_ff_minus_pp":gong_bloom_db,
+        "sample_rate_adaptation":{"rates":rate_reports,"max_mean_erb_deviation_db":max_erb_deviation,"within_2_5_db":max_erb_deviation < 2.5},
+        "valid":energies.iter().all(|v| v.is_finite()) && rho_max.is_finite() && piano_decay_ratio.is_finite() && gong_bloom_db.is_finite() && rate_reports.iter().all(|entry| entry["finite_nonzero_rms"] == true)
     });
     write_json(option(args, "--out"), &report)
 }
