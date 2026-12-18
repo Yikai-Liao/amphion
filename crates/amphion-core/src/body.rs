@@ -181,7 +181,7 @@ impl BodyCoProcessor for SimdBodySolver {
         let width = 0.35 + params.resonator_detune_stereo * 0.65;
         // Keep direct bridge feed restrained so spatial soundboard + DiffGFDN radiation
         // establishes realistic stereo width instead of collapsing to mono.
-        let direct_gain = (0.09 + 0.08 * params.resonator_brightness) / (0.8 + 0.5 * distance);
+        let direct_gain = (0.16 + 0.14 * params.resonator_brightness) / (0.8 + 0.5 * distance);
         let direct_pan = 0.22 * width;
         self.max_block_frames = max_block_frames;
         self.nonlinearity = params.body_nonlinearity;
@@ -248,7 +248,7 @@ impl BodyCoProcessor for SimdBodySolver {
         let fdn_t60 =
             (0.045 + 0.065 * params.body_mic_distance + 0.04 * params.resonator_decay_time)
                 .clamp(0.035, 0.16);
-        let cutoff_hz = (2_200.0 + 4_800.0 * params.resonator_brightness)
+        let cutoff_hz = (1_100.0 + 1_500.0 * params.resonator_brightness)
             .min(sample_rate_hz * 0.42)
             .max(120.0);
         self.fdn_lp_alpha = (1.0 - (-TAU * cutoff_hz / sample_rate_hz).exp()).clamp(0.02, 0.98);
