@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 amphion-core = { path = "../amphion-core" }
+vst3 = "0.3"
+serde_json = "1"
 
 [lib]
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
