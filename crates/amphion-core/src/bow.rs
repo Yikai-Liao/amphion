@@ -36,6 +36,7 @@ impl Default for Bow {
 }
 
 impl Bow {
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
         fundamental: f64,

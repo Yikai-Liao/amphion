@@ -186,15 +186,14 @@ impl CoupledDiffGfdn {
     /// A(alpha) = (Phi(alpha) otimes I_4) * diag(H_4, H_4).
     #[inline]
     pub fn step(&mut self, force: f64, modal_l: f64, modal_r: f64) -> (f64, f64) {
-        let mut y = [0.0_f64; FDN_CHANNELS];
         for ch in 0..FDN_CHANNELS {
             let w = self.write[ch];
             let d = self.delays[ch];
             let r_idx = (w + FDN_MAX_DELAY - d) % FDN_MAX_DELAY;
             let delayed = f64::from(self.lines[ch][r_idx]);
             self.lp[ch] += self.lp_alpha * (delayed - self.lp[ch]);
-            y[ch] = self.lp[ch];
         }
+        let y = self.lp;
 
         let mixed = mix_coupled_groups(y, self.couple_cos, self.couple_sin);
 
@@ -235,18 +234,19 @@ pub struct SimdBodySolver {
 
 impl Default for SimdBodySolver {
     fn default() -> Self {
+        let z = [0.0; BODY_MODES];
         Self {
             level: Level::new(),
             max_block_frames: 0,
-            q: [0.0; BODY_MODES],
-            p: [0.0; BODY_MODES],
-            cosine: [0.0; BODY_MODES],
-            sine: [0.0; BODY_MODES],
-            drive: [0.0; BODY_MODES],
-            left_q: [0.0; BODY_MODES],
-            left_p: [0.0; BODY_MODES],
-            right_q: [0.0; BODY_MODES],
-            right_p: [0.0; BODY_MODES],
+            q: z,
+            p: z,
+            cosine: z,
+            sine: z,
+            drive: z,
+            left_q: z,
+            left_p: z,
+            right_q: z,
+            right_p: z,
             direct_left: 0.0,
             direct_right: 0.0,
             nonlinearity: 0.0,

@@ -184,7 +184,7 @@ pub fn write_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) -> Result<
     }
     Ok(writer.finalize()?)
 }
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();

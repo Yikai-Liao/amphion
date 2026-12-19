@@ -52,18 +52,19 @@ struct Voice {
 
 impl Default for Voice {
     fn default() -> Self {
+        let z = [0.0; VOICE_MODES];
         Self {
             active: false,
             key_down: false,
             note: 0,
-            q: [0.0; VOICE_MODES],
-            p: [0.0; VOICE_MODES],
-            cosine: [0.0; VOICE_MODES],
-            sine: [0.0; VOICE_MODES],
-            omega: [0.0; VOICE_MODES],
-            shape: [0.0; VOICE_MODES],
-            radiation: [0.0; VOICE_MODES],
-            bridge_shape: [0.0; VOICE_MODES],
+            q: z,
+            p: z,
+            cosine: z,
+            sine: z,
+            omega: z,
+            shape: z,
+            radiation: z,
+            bridge_shape: z,
             hammer_active: false,
             hammer_pos: 0.0,
             hammer_vel: 0.0,
@@ -319,6 +320,7 @@ impl Voice {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         rate: f64,
@@ -333,81 +335,75 @@ impl Voice {
         let step_dt = dt / self.substeps as f64;
         let step_rate = rate * self.substeps as f64;
 
+        if !physical_step && patch.archetype != Archetype::ConcertPiano {
+            let output: f64 = self.p.iter().zip(&self.radiation).map(|(p, r)| p * r).sum();
+            if self.dc_alpha > 0.0 {
+                self.radiation_dc += self.dc_alpha * (output - self.radiation_dc);
+                return output - self.radiation_dc;
+            }
+            return output;
+        }
         match patch.archetype {
             Archetype::BowedCello => {
                 let held = self.key_down || pedal > 0.25;
                 let mut output = 0.0;
-                if physical_step {
-                    for _ in 0..self.substeps {
-                        if held && coupling_weight > 0.0 {
-                            for i in 0..VOICE_MODES {
-                                if self.omega[i] > 0.0 {
-                                    self.p[i] += sympathetic_drive
-                                        * coupling_weight
-                                        * self.bridge_shape[i]
-                                        * step_dt;
-                                }
+                for _ in 0..self.substeps {
+                    if held && coupling_weight > 0.0 {
+                        for i in 0..VOICE_MODES {
+                            if self.omega[i] > 0.0 {
+                                self.p[i] += sympathetic_drive
+                                    * coupling_weight
+                                    * self.bridge_shape[i]
+                                    * step_dt;
                             }
                         }
-                        output = self.bow.step(
-                            step_dt,
-                            held,
-                            &mut self.q,
-                            &mut self.p,
-                            &self.omega,
-                            &self.cosine,
-                            &self.shape,
-                            &self.radiation,
-                        );
                     }
-                } else {
-                    output = self.p.iter().zip(&self.radiation).map(|(p, r)| p * r).sum();
+                    output = self.bow.step(
+                        step_dt,
+                        held,
+                        &mut self.q,
+                        &mut self.p,
+                        &self.omega,
+                        &self.cosine,
+                        &self.shape,
+                        &self.radiation,
+                    );
                 }
                 self.radiation_dc += self.dc_alpha * (output - self.radiation_dc);
                 return output - self.radiation_dc;
             }
             Archetype::BronzeGong => {
-                // Struck gongs ring freely and ignore NoteOff keyboard dampers.
                 let mut output = 0.0;
-                if physical_step {
-                    for _ in 0..self.substeps {
-                        output = self.gong.step(
-                            step_dt,
-                            patch.params,
-                            &mut self.q,
-                            &mut self.p,
-                            &self.omega,
-                            &self.cosine,
-                            &self.sine,
-                            &self.shape,
-                            &self.bridge_shape,
-                            &self.radiation,
-                        );
-                    }
-                } else {
-                    output = self.p.iter().zip(&self.radiation).map(|(p, r)| p * r).sum();
+                for _ in 0..self.substeps {
+                    output = self.gong.step(
+                        step_dt,
+                        patch.params,
+                        &mut self.q,
+                        &mut self.p,
+                        &self.omega,
+                        &self.cosine,
+                        &self.sine,
+                        &self.shape,
+                        &self.bridge_shape,
+                        &self.radiation,
+                    );
                 }
                 return output;
             }
             Archetype::SnareMembrane => {
-                // Struck snare drums ring freely through their air-loaded head + wire decay.
                 let mut output = 0.0;
-                if physical_step {
-                    for _ in 0..self.substeps {
-                        output = self.snare.step(
-                            step_dt,
-                            step_rate,
-                            patch.params,
-                            &mut self.q,
-                            &mut self.p,
-                            &self.omega,
-                            &self.sine,
-                            &self.shape,
-                            &self.radiation,
-                        );
-                    }
-                } else {
-                    output = self.p.iter().zip(&self.radiation).map(|(p, r)| p * r).sum();
+                for _ in 0..self.substeps {
+                    output = self.snare.step(
+                        step_dt,
+                        step_rate,
+                        patch.params,
+                        &mut self.q,
+                        &mut self.p,
+                        &self.omega,
+                        &self.sine,
+                        &self.shape,
+                        &self.radiation,
+                    );
                 }
                 return output;
             }

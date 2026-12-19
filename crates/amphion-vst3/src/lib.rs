@@ -2,25 +2,14 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::{
-    AmphionSynth, Archetype, BodyCoProcessor, MAX_BLOCK_FRAMES, MacroParams, NullProbe,
-    PARAM_METADATA, PatchState,
+    AmphionSynth, Archetype, MAX_BLOCK_FRAMES, MacroParams, NullProbe, PARAM_METADATA, PatchState,
 };
+use amphion_gpu::GpuBodyCoProcessor;
 use nih_plug::prelude::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 mod bundle;
 pub use bundle::{BundlePlatform, package_bundle};
-
-type BodyFactory = fn() -> Box<dyn BodyCoProcessor>;
-static BODY_FACTORY: OnceLock<Mutex<Option<BodyFactory>>> = OnceLock::new();
-
-/// Sets the body factory invoked during initialization, outside audio processing.
-pub fn set_body_coprocessor_factory(factory: Option<BodyFactory>) {
-    *BODY_FACTORY
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .expect("body factory lock") = factory;
-}
 
 #[derive(Enum, PartialEq, Debug)]
 enum Instrument {
@@ -104,14 +93,44 @@ parameters! {
 
 /// Owns synthesis state and snapshots host parameters at each automation boundary.
 /// Initialization must succeed before rendering. Events use block-relative sample offsets.
-#[derive(Default)]
 pub struct AmphionPlugin {
     params: Arc<AmphionParams>,
     synth: Option<AmphionSynth>,
     host_patch: Option<PatchState>,
+    gpu_enabled: bool,
+    gpu_blocks_used: u64,
+    cpu_blocks_used: u64,
+}
+
+impl Default for AmphionPlugin {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(AmphionParams::default()),
+            synth: None,
+            host_patch: None,
+            gpu_enabled: true,
+            gpu_blocks_used: 0,
+            cpu_blocks_used: 0,
+        }
+    }
 }
 
 impl AmphionPlugin {
+    /// Enables or bypasses GPU body coprocessor installation on the next initialize().
+    pub fn set_gpu_enabled(&mut self, enabled: bool) {
+        self.gpu_enabled = enabled;
+    }
+
+    /// Returns the number of audio sub-blocks rendered by the GPU body coprocessor.
+    pub fn gpu_blocks_used(&self) -> u64 {
+        self.gpu_blocks_used
+    }
+
+    /// Returns the number of audio sub-blocks rendered by the SIMD CPU fallback.
+    pub fn cpu_blocks_used(&self) -> u64 {
+        self.cpu_blocks_used
+    }
+
     /// Renders stereo slices using the same event path as the plugin wrapper.
     /// Lengths must match. Events must be ordered and lie within this block.
     pub fn render(
@@ -145,9 +164,8 @@ impl AmphionPlugin {
                     NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => {
                         synth.note_off(note)
                     }
-                    // Pressure controls the model's contact friction.
-                    NoteEvent::PolyPressure { pressure, .. } => {
-                        synth.set_macro_param(PARAM_METADATA[2].param_id(), f64::from(pressure));
+                    NoteEvent::PolyPressure { note, pressure, .. } => {
+                        synth.set_note_pressure(note, f64::from(pressure));
                     }
                     NoteEvent::MidiCC { cc, value, .. } => {
                         synth.control_change(cc, (value.clamp(0.0, 1.0) * 127.0).round() as u8)
@@ -164,11 +182,18 @@ impl AmphionPlugin {
                 .map_or(left.len(), |e| e.timing() as usize)
                 .min(left.len())
                 .min(cursor + MAX_BLOCK_FRAMES);
-            synth.process_block(
+            let telemetry = synth.process_block(
                 &mut left[cursor..end],
                 &mut right[cursor..end],
                 &mut NullProbe,
             );
+            if end > cursor {
+                if telemetry.used_gpu {
+                    self.gpu_blocks_used = self.gpu_blocks_used.saturating_add(1);
+                } else {
+                    self.cpu_blocks_used = self.cpu_blocks_used.saturating_add(1);
+                }
+            }
             cursor = end;
         }
         ProcessStatus::KeepAlive
@@ -201,23 +226,28 @@ impl Plugin for AmphionPlugin {
         _: &mut impl InitContext<Self>,
     ) -> bool {
         let patch = self.params.patch();
+        let existing_coproc = self
+            .synth
+            .as_mut()
+            .and_then(|prev| prev.set_body_coprocessor(None));
         let Ok(mut synth) = AmphionSynth::new(
             f64::from(config.sample_rate),
             MAX_BLOCK_FRAMES,
             patch.clone(),
         ) else {
+            if let Some(prev) = self.synth.as_mut() {
+                prev.set_body_coprocessor(existing_coproc);
+            }
             return false;
         };
-        let factory = BODY_FACTORY
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .and_then(|slot| *slot);
-        if let Some(factory) = factory {
-            synth.set_body_coprocessor(Some(factory()));
+        if self.gpu_enabled {
+            let coproc = existing_coproc.unwrap_or_else(|| Box::new(GpuBodyCoProcessor::new()));
+            synth.set_body_coprocessor(Some(coproc));
         }
         self.synth = Some(synth);
         self.host_patch = Some(patch);
+        self.gpu_blocks_used = 0;
+        self.cpu_blocks_used = 0;
         true
     }
 
@@ -256,5 +286,10 @@ impl ClapPlugin for AmphionPlugin {
     ];
 }
 
-nih_export_vst3!(AmphionPlugin);
-nih_export_clap!(AmphionPlugin);
+#[allow(semicolon_in_expressions_from_non_local_macros)]
+mod plugin_exports {
+    use super::*;
+    nih_export_vst3!(AmphionPlugin);
+    nih_export_clap!(AmphionPlugin);
+}
+pub use plugin_exports::*;

@@ -67,6 +67,11 @@ pub fn synths(
         let mut synth =
             AmphionSynth::new(f64::from(rate), 256, patch).map_err(|error| error.to_string())?;
         match backend {
+            "auto" => {
+                if let Ok(gpu) = GpuDirectBodySolver::new() {
+                    synth.set_body_coprocessor(Some(Box::new(gpu)));
+                }
+            }
             "gpu" => {
                 synth.set_body_coprocessor(Some(Box::new(
                     GpuDirectBodySolver::new().map_err(|error| error.to_string())?,

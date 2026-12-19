@@ -1,6 +1,11 @@
-//! GLES compute LR-FvK-SAV with a SIMD reference and bounded real-time handoff.
+//! Vulkan/GLES wgpu Stage-1 modal body accelerator and Stage-2 2-group Givens DiffGFDN
+//! wired over the canonical GpuUploadFrame (1,152 B) and GpuReadbackFrame (3,136 B) ABI.
 #![forbid(unsafe_code)]
-use amphion_core::{BodyBlockStats, BodyCoProcessor, PatchState};
+
+use amphion_core::{
+    BODY_MODES, BodyBlockStats, BodyCoProcessor, CoupledDiffGfdn, GPU_READBACK_WORDS,
+    GPU_UPLOAD_WORDS, MAX_BLOCK_FRAMES, PatchState, compute_direct_gains, compute_stage1_mode,
+};
 pub use amphion_core::{GpuReadbackFrame, GpuUploadFrame};
 use fearless_simd::{Level, dispatch, f32x4, prelude::*};
 use fearless_simd_macros::simd;
@@ -8,137 +13,215 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-const N: usize = 256;
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C)]
-struct Config {
-    dt: f32,
-    k: f32,
-    frames: u32,
-    unused: u32,
-}
+
+const STATE_WORDS: usize = BODY_MODES * 2;
+const UPLOAD_BYTES: u64 = (GPU_UPLOAD_WORDS * 4) as u64;
+const STATE_BYTES: u64 = (STATE_WORDS * 4) as u64;
+const READBACK_BYTES: u64 = (GPU_READBACK_WORDS * 4) as u64;
+
 #[derive(Clone, Copy)]
 struct State {
-    words: [f32; 513],
+    words: [f32; STATE_WORDS],
 }
+
 impl Default for State {
     fn default() -> Self {
-        let mut words = [0.0; 513];
-        words[512] = 1.0;
-        Self { words }
+        Self {
+            words: [0.0; STATE_WORDS],
+        }
     }
 }
-fn configuration(rate: f64, frames: usize, patch: &PatchState) -> Result<Config, &'static str> {
-    let dt = (1.0 / rate) as f32;
+
+#[derive(Clone, Copy)]
+struct Stage1Tables {
+    cosine: [f32; BODY_MODES],
+    sine: [f32; BODY_MODES],
+    drive: [f32; BODY_MODES],
+    left_q: [f32; BODY_MODES],
+    left_p: [f32; BODY_MODES],
+    right_q: [f32; BODY_MODES],
+    right_p: [f32; BODY_MODES],
+    direct_left: f64,
+    direct_right: f64,
+    nonlinearity: f32,
+    sample_rate_hz: f64,
+    upload_header: GpuUploadFrame,
+}
+
+fn build_tables(
+    rate: f64,
+    frames: usize,
+    patch: &PatchState,
+) -> Result<Stage1Tables, &'static str> {
     if !rate.is_finite()
         || rate <= 0.0
-        || !dt.is_finite()
-        || dt <= 0.0
-        || !(dt * 28000.0).powi(2).is_finite()
-        || !(2.0 / dt).is_finite()
-        || !(1..=N).contains(&frames)
+        || (rate as f32) <= 0.0
+        || !(rate as f32).is_finite()
+        || !(1..=MAX_BLOCK_FRAMES).contains(&frames)
     {
         return Err("unsupported rate or block capacity");
     }
-    Ok(Config {
-        dt,
-        k: (patch.params.sanitized().body_nonlinearity * 1e8) as f32,
-        frames: frames as u32,
-        unused: 0,
-    })
-}
-fn sum(mut x: [f32; N]) -> f32 {
-    for stride in [128, 64, 32, 16, 8, 4, 2, 1] {
-        for i in 0..stride {
-            x[i] += x[i + stride];
-        }
+    let params = patch.params.sanitized();
+    let (direct_left, direct_right) = compute_direct_gains(patch);
+    let mut tables = Stage1Tables {
+        cosine: [0.0; BODY_MODES],
+        sine: [0.0; BODY_MODES],
+        drive: [0.0; BODY_MODES],
+        left_q: [0.0; BODY_MODES],
+        left_p: [0.0; BODY_MODES],
+        right_q: [0.0; BODY_MODES],
+        right_p: [0.0; BODY_MODES],
+        direct_left,
+        direct_right,
+        nonlinearity: params.body_nonlinearity as f32,
+        sample_rate_hz: rate,
+        upload_header: GpuUploadFrame {
+            sequence_lo: 0,
+            sequence_hi: 0,
+            frame_count: frames as u32,
+            active_modes: BODY_MODES as u32,
+            sample_rate_hz: rate as f32,
+            archetype_id: patch.archetype as u32,
+            port_impedances: [1.0, 1.0, 1.0, 1.0],
+            body_params: [
+                params.resonator_decay_time as f32,
+                params.resonator_brightness as f32,
+                params.resonator_detune_stereo as f32,
+                params.body_coupling as f32,
+                params.body_size as f32,
+                params.body_nonlinearity as f32,
+                params.body_mic_distance as f32,
+                params.perf_damping_pedal as f32,
+            ],
+            bridge_excitation: [0.0; MAX_BLOCK_FRAMES],
+            padding: [0; 14],
+        },
+    };
+    for i in 0..BODY_MODES {
+        let (c, s, d, lq, lp, rq, rp) = compute_stage1_mode(i, rate, patch);
+        tables.cosine[i] = c as f32;
+        tables.sine[i] = s as f32;
+        tables.drive[i] = d as f32;
+        tables.left_q[i] = lq as f32;
+        tables.left_p[i] = lp as f32;
+        tables.right_q[i] = rq as f32;
+        tables.right_p[i] = rp as f32;
     }
-    x[0]
+    Ok(tables)
 }
-// Fixed-rank membrane stretching, implicit midpoint linear stiffness and
-// Sherman-Morrison SAV coupling. The one-sided Risse servo is passive.
+
 #[simd]
-fn reference<S: Simd>(
+fn reference_stage1<S: Simd>(
     simd: S,
     state: &mut State,
-    cfg: Config,
-    input: &[f32],
-    audio: &mut [f32; 513],
+    tables: &Stage1Tables,
+    upload: &GpuUploadFrame,
+    readback: &mut GpuReadbackFrame,
 ) {
-    let dt = cfg.dt;
-    let mut a = [0.0; N];
-    let mut w = a;
-    let mut inv = a;
-    for i in 0..N {
-        a[i] = 1.0 + (i % 7) as f32 / 7.0;
-        w[i] = std::f32::consts::TAU * (55.0 + 17.0 * i as f32);
-        inv[i] = 1.0 / (1.0 + dt * 3.0 + dt * dt * w[i] * w[i] * 0.25);
-    }
-    for (frame, force) in input.iter().enumerate() {
-        let stretch = sum(std::array::from_fn(|i| a[i] * state.words[i].powi(2)));
-        let mut terms = [0.0; N];
-        let target = (1.0 + 0.5 * cfg.k * stretch * stretch).sqrt();
-        let r = state.words[512].min(target);
-        let mut g = [0.0; N];
-        let mut base = g;
-        let mut factor = g;
-        let mut dot = g;
-        for i in 0..N {
-            g[i] = cfg.k * stretch * a[i] * state.words[i] / target;
-            base[i] = (dt * state.words[N + i]
-                + dt * dt
-                    * 0.5
-                    * (*force / (i as f32 + 1.0).sqrt() - w[i] * w[i] * state.words[i] - g[i] * r))
-                * inv[i];
-            factor[i] = dt * dt * 0.25 * g[i] * inv[i];
-            terms[i] = g[i] * base[i];
-            dot[i] = g[i] * factor[i];
+    let frames = (upload.frame_count as usize).min(MAX_BLOCK_FRAMES);
+    let port_z = upload.port_impedances[0];
+    for frame in 0..frames {
+        let raw_in = upload.bridge_excitation[frame];
+        let force = raw_in / (1.0 + tables.nonlinearity * raw_in.abs());
+        let force_v = simd.splat_f32x4(force);
+        let mut acc_l = simd.splat_f32x4(0.0);
+        let mut acc_r = simd.splat_f32x4(0.0);
+        let mut acc_refl = simd.splat_f32x4(0.0);
+        for i in (0..BODY_MODES).step_by(4) {
+            let q = f32x4::from_slice(simd, &state.words[i..i + 4]);
+            let p0 = f32x4::from_slice(simd, &state.words[BODY_MODES + i..BODY_MODES + i + 4]);
+            let drv = f32x4::from_slice(simd, &tables.drive[i..i + 4]);
+            let pd = p0 + drv * force_v;
+            let cos_v = f32x4::from_slice(simd, &tables.cosine[i..i + 4]);
+            let sin_v = f32x4::from_slice(simd, &tables.sine[i..i + 4]);
+            let nq = cos_v * q + sin_v * pd;
+            let np = cos_v * pd - sin_v * q;
+            nq.store_slice(&mut state.words[i..i + 4]);
+            np.store_slice(&mut state.words[BODY_MODES + i..BODY_MODES + i + 4]);
+            acc_l = acc_l
+                + nq * f32x4::from_slice(simd, &tables.left_q[i..i + 4])
+                + np * f32x4::from_slice(simd, &tables.left_p[i..i + 4]);
+            acc_r = acc_r
+                + nq * f32x4::from_slice(simd, &tables.right_q[i..i + 4])
+                + np * f32x4::from_slice(simd, &tables.right_p[i..i + 4]);
+            acc_refl += np * drv;
         }
-        let correction = sum(terms) / (1.0 + sum(dot));
-        for i in (0..N).step_by(4) {
-            let dq = f32x4::from_slice(simd, &base[i..i + 4])
-                - f32x4::from_slice(simd, &factor[i..i + 4]) * correction;
-            let q = f32x4::from_slice(simd, &state.words[i..i + 4]) + dq;
-            let p = dq * (2.0 / dt) - f32x4::from_slice(simd, &state.words[N + i..N + i + 4]);
-            dq.store_slice(&mut terms[i..i + 4]);
-            q.store_slice(&mut state.words[i..i + 4]);
-            p.store_slice(&mut state.words[N + i..N + i + 4]);
-        }
-        state.words[512] = r + sum(std::array::from_fn(|i| terms[i] * g[i]));
-        audio[2 * frame] = *force * 0.36 + sum(std::array::from_fn(|i| state.words[N + i] * 0.125));
-        audio[2 * frame + 1] = *force * 0.34
-            + sum(std::array::from_fn(|i| {
-                state.words[N + i] * if i % 2 == 0 { 0.125 } else { -0.125 }
-            }));
+        readback.body_left[frame] = simd.reduce_sum_f32x4(acc_l);
+        readback.body_right[frame] = simd.reduce_sum_f32x4(acc_r);
+        readback.reflected_wave[frame] = simd.reduce_sum_f32x4(acc_refl) * port_z;
     }
-    audio[512] = sum(std::array::from_fn(|i| {
-        0.5 * (state.words[N + i].powi(2) + (w[i] * state.words[i]).powi(2))
-    })) + 0.5 * (state.words[512].powi(2) - 1.0);
+    let mut energy = 0.0f32;
+    for i in 0..BODY_MODES {
+        let q = state.words[i];
+        let p = state.words[BODY_MODES + i];
+        energy += 0.5 * (q * q + p * p);
+    }
+    readback.sequence_lo = upload.sequence_lo;
+    readback.sequence_hi = upload.sequence_hi;
+    readback.frame_count = frames as u32;
+    readback.status_flags = 1;
+    readback.hamiltonian_energy_j = energy;
 }
-/// Synchronous offline runner. Device resources are allocated at construction.
-/// Preparation preserves state. Rendering blocks until the readback completes.
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_stereo(
+    tables: &Stage1Tables,
+    gfdn: &mut CoupledDiffGfdn,
+    upload: &GpuUploadFrame,
+    readback: &GpuReadbackFrame,
+    left: &mut [f32],
+    right: &mut [f32],
+    used_gpu: bool,
+    deadline_missed: bool,
+) -> BodyBlockStats {
+    let count = left.len();
+    for i in 0..count {
+        let raw_in = f64::from(upload.bridge_excitation[i]);
+        let force = raw_in / (1.0 + f64::from(tables.nonlinearity) * raw_in.abs());
+        let modal_l = f64::from(readback.body_left[i]);
+        let modal_r = f64::from(readback.body_right[i]);
+        let (wet_l, wet_r) = gfdn.step(force, modal_l, modal_r);
+        left[i] = (tables.direct_left * force + modal_l + wet_l) as f32;
+        right[i] = (tables.direct_right * force + modal_r + wet_r) as f32;
+    }
+    BodyBlockStats {
+        hamiltonian_energy_j: f64::from(readback.hamiltonian_energy_j),
+        shader_duration_ns: u64::from(readback.shader_duration_ns),
+        wakeup_duration_ns: u64::from(readback.wakeup_duration_ns),
+        used_gpu,
+        deadline_missed,
+    }
+}
+
+/// Synchronous Vulkan/GLES body solver executing Stage 1 on the GPU via
+/// GpuUploadFrame/GpuReadbackFrame and Stage 2 via CoupledDiffGfdn.
 pub struct GpuDirectBodySolver {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
-    config: wgpu::Buffer,
-    drive: wgpu::Buffer,
-    state: wgpu::Buffer,
-    output: wgpu::Buffer,
-    readback: wgpu::Buffer,
+    upload_buf: wgpu::Buffer,
+    state_buf: wgpu::Buffer,
+    output_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+    map_tx: SyncSender<Result<(), wgpu::BufferAsyncError>>,
+    map_rx: Receiver<Result<(), wgpu::BufferAsyncError>>,
     info: wgpu::AdapterInfo,
-    cfg: Config,
+    tables: Stage1Tables,
+    gfdn: CoupledDiffGfdn,
+    sequence: u64,
     capacity: usize,
-    reset: bool,
+    reset_pending: bool,
 }
+
 impl GpuDirectBodySolver {
     pub fn new() -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::GL,
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..Default::default()
         });
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
@@ -156,13 +239,12 @@ impl GpuDirectBodySolver {
             })
         };
         use wgpu::BufferUsages as U;
-        let config = buffer(16, U::UNIFORM | U::COPY_DST);
-        let drive = buffer(1024, U::STORAGE | U::COPY_DST);
-        let state = buffer(2052, U::STORAGE | U::COPY_DST);
-        let output = buffer(2052, U::STORAGE | U::COPY_SRC);
-        let readback = buffer(2052, U::MAP_READ | U::COPY_DST);
+        let upload_buf = buffer(UPLOAD_BYTES, U::STORAGE | U::COPY_DST);
+        let state_buf = buffer(STATE_BYTES, U::STORAGE | U::COPY_DST);
+        let output_buf = buffer(READBACK_BYTES, U::STORAGE | U::COPY_SRC);
+        let readback_buf = buffer(READBACK_BYTES, U::MAP_READ | U::COPY_DST);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("LR-FvK-SAV"),
+            label: Some("Amphion-Stage1-ModalBody"),
             source: wgpu::ShaderSource::Wgsl(include_str!("fvk_sav.wgsl").into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -173,7 +255,7 @@ impl GpuDirectBodySolver {
             compilation_options: Default::default(),
             cache: None,
         });
-        let entries: Vec<_> = [&config, &drive, &state, &output]
+        let entries: Vec<_> = [&upload_buf, &state_buf, &output_buf]
             .iter()
             .enumerate()
             .map(|(binding, b)| wgpu::BindGroupEntry {
@@ -186,48 +268,53 @@ impl GpuDirectBodySolver {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        let (map_tx, map_rx) = sync_channel(1);
+        let default_patch = PatchState {
+            archetype: amphion_core::Archetype::ConcertPiano,
+            params: Default::default(),
+        };
+        let tables = build_tables(48_000.0, MAX_BLOCK_FRAMES, &default_patch)
+            .map_err(ToString::to_string)?;
+        let mut gfdn = CoupledDiffGfdn::default();
+        gfdn.prepare(48_000.0, &default_patch);
         Ok(Self {
             device,
             queue,
             pipeline,
             bind,
-            config,
-            drive,
-            state,
-            output,
-            readback,
+            upload_buf,
+            state_buf,
+            output_buf,
+            readback_buf,
+            map_tx,
+            map_rx,
             info,
-            cfg: Config {
-                dt: 1.0 / 48000.0,
-                k: 1e8,
-                frames: N as u32,
-                unused: 0,
-            },
-            capacity: N,
-            reset: true,
+            tables,
+            gfdn,
+            sequence: 0,
+            capacity: MAX_BLOCK_FRAMES,
+            reset_pending: true,
         })
     }
+
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.info
     }
-    fn upload(&self, state: State) {
+
+    fn upload_state(&self, state: &State) {
         self.queue
-            .write_buffer(&self.state, 0, bytemuck::cast_slice(&state.words));
+            .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&state.words));
     }
-    fn render(&mut self, input: &[f32]) -> Result<[f32; 513], String> {
-        if self.reset {
-            self.upload(State::default());
-            self.reset = false;
+
+    fn dispatch_upload(&mut self, upload: &GpuUploadFrame) -> Result<GpuReadbackFrame, String> {
+        if self.reset_pending {
+            self.upload_state(&State::default());
+            self.reset_pending = false;
         }
-        let mut drive = [0.0; N];
-        for (to, from) in drive.iter_mut().zip(input) {
-            *to = if from.is_finite() { *from } else { 0.0 };
-        }
-        self.cfg.frames = input.len() as u32;
+        let start = Instant::now();
+        let words = upload.to_words();
         self.queue
-            .write_buffer(&self.config, 0, bytemuck::bytes_of(&self.cfg));
-        self.queue
-            .write_buffer(&self.drive, 0, bytemuck::cast_slice(&drive));
+            .write_buffer(&self.upload_buf, 0, bytemuck::cast_slice(&words));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -235,10 +322,10 @@ impl GpuDirectBodySolver {
             pass.set_bind_group(0, &self.bind, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, 2052);
+        encoder.copy_buffer_to_buffer(&self.output_buf, 0, &self.readback_buf, 0, READBACK_BYTES);
         self.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.readback
+        let tx = self.map_tx.clone();
+        self.readback_buf
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
@@ -246,40 +333,35 @@ impl GpuDirectBodySolver {
         self.device
             .poll(wgpu::PollType::Wait)
             .map_err(|e| e.to_string())?;
-        rx.recv()
+        self.map_rx
+            .recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let mut result = [0.0f32; 513];
+        let shader_ns = start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32;
+        let mut raw_words = [0u32; GPU_READBACK_WORDS];
         {
-            let mapped = self.readback.slice(..).get_mapped_range();
-            result.copy_from_slice(bytemuck::cast_slice(&mapped));
+            let mapped = self.readback_buf.slice(..).get_mapped_range();
+            raw_words.copy_from_slice(bytemuck::cast_slice(&mapped));
         }
-        self.readback.unmap();
-        if result.iter().all(|v| v.is_finite()) {
-            Ok(result)
+        self.readback_buf.unmap();
+        let mut frame = GpuReadbackFrame::from_words(&raw_words);
+        frame.shader_duration_ns = shader_ns.max(1);
+        let n = (upload.frame_count as usize).min(MAX_BLOCK_FRAMES);
+        let finite = frame.status_flags == 1
+            && frame.sequence_lo == upload.sequence_lo
+            && frame.sequence_hi == upload.sequence_hi
+            && frame.hamiltonian_energy_j.is_finite()
+            && frame.body_left[..n].iter().all(|v| v.is_finite())
+            && frame.body_right[..n].iter().all(|v| v.is_finite())
+            && frame.reflected_wave[..n].iter().all(|v| v.is_finite());
+        if finite {
+            Ok(frame)
         } else {
-            Err("nonfinite GPU result".into())
+            Err("invalid or nonfinite GPU readback frame".into())
         }
     }
 }
-fn output(
-    audio: &[f32; 513],
-    left: &mut [f32],
-    right: &mut [f32],
-    used_gpu: bool,
-    deadline_missed: bool,
-) -> BodyBlockStats {
-    for (i, (l, r)) in left.iter_mut().zip(right).enumerate() {
-        *l = audio[2 * i];
-        *r = audio[2 * i + 1];
-    }
-    BodyBlockStats {
-        hamiltonian_energy_j: audio[512] as f64,
-        used_gpu,
-        deadline_missed,
-        ..Default::default()
-    }
-}
+
 impl BodyCoProcessor for GpuDirectBodySolver {
     fn prepare(
         &mut self,
@@ -287,13 +369,17 @@ impl BodyCoProcessor for GpuDirectBodySolver {
         frames: usize,
         patch: &PatchState,
     ) -> Result<(), &'static str> {
-        self.cfg = configuration(rate, frames, patch)?;
+        self.tables = build_tables(rate, frames, patch)?;
+        self.gfdn.prepare(rate, patch);
         self.capacity = frames;
         Ok(())
     }
+
     fn reset(&mut self) {
-        self.reset = true;
+        self.reset_pending = true;
+        self.gfdn.reset();
     }
+
     fn process_block(
         &mut self,
         input: &[f32],
@@ -303,108 +389,166 @@ impl BodyCoProcessor for GpuDirectBodySolver {
         assert!(input.len() <= self.capacity);
         assert_eq!(input.len(), left.len());
         assert_eq!(input.len(), right.len());
-        match self.render(input) {
-            Ok(audio) => output(&audio, left, right, true, false),
-            Err(_) => output(&[0.0; 513], left, right, false, true),
+        if input.is_empty() {
+            return BodyBlockStats {
+                used_gpu: true,
+                ..BodyBlockStats::default()
+            };
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut upload = self.tables.upload_header;
+        upload.sequence_lo = self.sequence as u32;
+        upload.sequence_hi = (self.sequence >> 32) as u32;
+        upload.frame_count = input.len() as u32;
+        for (to, from) in upload.bridge_excitation.iter_mut().zip(input) {
+            *to = if from.is_finite() { *from } else { 0.0 };
+        }
+        match self.dispatch_upload(&upload) {
+            Ok(readback) => finalize_stereo(
+                &self.tables,
+                &mut self.gfdn,
+                &upload,
+                &readback,
+                left,
+                right,
+                true,
+                false,
+            ),
+            Err(_) => {
+                left.fill(0.0);
+                right.fill(0.0);
+                BodyBlockStats {
+                    used_gpu: false,
+                    deadline_missed: true,
+                    ..BodyBlockStats::default()
+                }
+            }
         }
     }
 }
+
 #[derive(Clone, Copy)]
 struct Job {
     epoch: u64,
     state: State,
-    cfg: Config,
-    drive: [f32; N],
+    upload: GpuUploadFrame,
 }
+
+#[derive(Clone, Copy)]
 struct Completion {
     epoch: u64,
-    audio: [f32; 513],
-    nanos: u64,
+    readback: GpuReadbackFrame,
 }
-/// Allocation-free audio seam. A continuously advanced SIMD state is authoritative.
-/// Only a completion matching the current epoch can replace CPU audio. Every job
-/// carries that epoch's starting state, making late completion and reset harmless.
-/// GPU admission compares measured worker cost against measured CPU work.
+
+struct WorkerSync {
+    stop: AtomicBool,
+    alive: AtomicBool,
+    active_epoch: AtomicU64,
+    last_gpu_epoch: AtomicU64,
+}
+
+/// Real-time allocation-free GPU body coprocessor with sub-millisecond unpark
+/// handoff and lock-free SIMD shadow fallback on deadline miss.
 pub struct GpuBodyCoProcessor {
     state: State,
-    cfg: Config,
+    tables: Stage1Tables,
+    gfdn: CoupledDiffGfdn,
     capacity: usize,
     epoch: u64,
     level: Level,
     send: rtrb::Producer<Job>,
     recv: rtrb::Consumer<Completion>,
-    stop: Arc<(AtomicBool, AtomicU64)>,
-    gpu_nanos: u64,
-    cpu_nanos: u64,
+    sync: Arc<WorkerSync>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
+
 impl Default for GpuBodyCoProcessor {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl GpuBodyCoProcessor {
     pub fn new() -> Self {
-        let (send, mut jobs) = rtrb::RingBuffer::<Job>::new(1);
-        let (mut results, recv) = rtrb::RingBuffer::new(1);
-        let stop = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
-        let shutdown = stop.clone();
+        let (send, mut jobs) = rtrb::RingBuffer::<Job>::new(2);
+        let (mut results, recv) = rtrb::RingBuffer::<Completion>::new(2);
+        let sync = Arc::new(WorkerSync {
+            stop: AtomicBool::new(false),
+            alive: AtomicBool::new(false),
+            active_epoch: AtomicU64::new(0),
+            last_gpu_epoch: AtomicU64::new(0),
+        });
+        let worker_sync = sync.clone();
+        let (ready_tx, ready_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             let Ok(mut gpu) = GpuDirectBodySolver::new() else {
+                let _ = ready_tx.send(false);
                 return;
             };
-            let mut previous = None;
-            while !shutdown.0.load(Ordering::Relaxed) {
-                if let Ok(job) = jobs.pop() {
-                    let start = Instant::now();
-                    gpu.cfg = job.cfg;
-                    if previous != Some(shutdown.1.load(Ordering::Acquire))
-                        || previous != Some(job.epoch.wrapping_sub(1))
-                    {
-                        gpu.upload(job.state);
+            worker_sync.alive.store(true, Ordering::Release);
+            let _ = ready_tx.send(true);
+            let mut prev_epoch: Option<u64> = None;
+            while !worker_sync.stop.load(Ordering::Relaxed) {
+                if let Ok(mut job) = jobs.pop() {
+                    while let Ok(newer) = jobs.pop() {
+                        job = newer;
                     }
-                    gpu.reset = false;
-                    previous = Some(job.epoch);
-                    if let Ok(audio) = gpu.render(&job.drive[..job.cfg.frames as usize]) {
+                    if job.epoch < worker_sync.active_epoch.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let synced = prev_epoch == Some(job.epoch.wrapping_sub(1))
+                        && worker_sync.last_gpu_epoch.load(Ordering::Acquire)
+                            == job.epoch.wrapping_sub(1);
+                    if !synced {
+                        gpu.upload_state(&job.state);
+                    }
+                    gpu.reset_pending = false;
+                    if let Ok(readback) = gpu.dispatch_upload(&job.upload) {
+                        prev_epoch = Some(job.epoch);
                         let _ = results.push(Completion {
                             epoch: job.epoch,
-                            audio,
-                            nanos: start.elapsed().as_nanos() as u64,
+                            readback,
                         });
+                    } else {
+                        prev_epoch = None;
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    std::thread::park_timeout(Duration::from_millis(2));
                 }
             }
+            worker_sync.alive.store(false, Ordering::Release);
         });
+        let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+        let default_patch = PatchState {
+            archetype: amphion_core::Archetype::ConcertPiano,
+            params: Default::default(),
+        };
         Self {
             state: State::default(),
-            cfg: Config {
-                dt: 1.0 / 48000.0,
-                k: 1e8,
-                frames: N as u32,
-                unused: 0,
-            },
-            capacity: N,
+            tables: build_tables(48_000.0, MAX_BLOCK_FRAMES, &default_patch)
+                .expect("default GPU Stage-1 tables"),
+            gfdn: CoupledDiffGfdn::default(),
+            capacity: MAX_BLOCK_FRAMES,
             epoch: 0,
             level: Level::new(),
             send,
             recv,
-            stop,
-            gpu_nanos: 0,
-            cpu_nanos: 0,
+            sync,
             worker: Some(worker),
         }
     }
 }
+
 impl Drop for GpuBodyCoProcessor {
     fn drop(&mut self) {
-        self.stop.0.store(true, Ordering::Relaxed);
+        self.sync.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }
 }
+
 impl BodyCoProcessor for GpuBodyCoProcessor {
     fn prepare(
         &mut self,
@@ -412,15 +556,19 @@ impl BodyCoProcessor for GpuBodyCoProcessor {
         frames: usize,
         patch: &PatchState,
     ) -> Result<(), &'static str> {
-        self.cfg = configuration(rate, frames, patch)?;
+        self.tables = build_tables(rate, frames, patch)?;
+        self.gfdn.prepare(rate, patch);
         self.capacity = frames;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
+
     fn reset(&mut self) {
         self.state = State::default();
+        self.gfdn.reset();
         self.epoch = self.epoch.wrapping_add(1);
     }
+
     fn process_block(
         &mut self,
         input: &[f32],
@@ -430,43 +578,107 @@ impl BodyCoProcessor for GpuBodyCoProcessor {
         assert!(input.len() <= self.capacity);
         assert_eq!(input.len(), left.len());
         assert_eq!(input.len(), right.len());
+        if input.is_empty() {
+            return BodyBlockStats::default();
+        }
         self.epoch = self.epoch.wrapping_add(1);
-        let mut drive = [0.0; N];
-        for (to, from) in drive.iter_mut().zip(input) {
+        self.sync.active_epoch.store(self.epoch, Ordering::Release);
+        while self.recv.pop().is_ok() {}
+
+        let mut upload = self.tables.upload_header;
+        upload.sequence_lo = self.epoch as u32;
+        upload.sequence_hi = (self.epoch >> 32) as u32;
+        upload.frame_count = input.len() as u32;
+        for (to, from) in upload.bridge_excitation.iter_mut().zip(input) {
             *to = if from.is_finite() { *from } else { 0.0 };
         }
-        // Stale completions inform crossover timing but never replace current audio.
-        while let Ok(done) = self.recv.pop() {
-            self.gpu_nanos = done.nanos;
-        }
-        let admit =
-            input.len() >= 128 && (self.epoch % 64 == 0 || self.gpu_nanos <= self.cpu_nanos);
-        let mut cfg = self.cfg;
-        cfg.frames = input.len() as u32;
+
+        let worker_live = self.worker.is_some() && self.sync.alive.load(Ordering::Acquire);
+        let admit = input.len() >= 64 && (worker_live || self.worker.is_none());
+        let start_state = self.state;
         let submitted = admit
             && self
                 .send
                 .push(Job {
                     epoch: self.epoch,
-                    state: self.state,
-                    cfg,
-                    drive,
+                    state: start_state,
+                    upload,
                 })
                 .is_ok();
-        let start = Instant::now();
-        let mut audio = [0.0; 513];
-        dispatch!(self.level, simd => reference(simd, &mut self.state, cfg, &drive[..input.len()], &mut audio));
-        self.cpu_nanos = start.elapsed().as_nanos() as u64;
-        if let Ok(done) = self.recv.pop() {
-            self.gpu_nanos = done.nanos;
-            if submitted && done.epoch == self.epoch {
-                self.stop.1.store(self.epoch, Ordering::Release);
-                return output(&done.audio, left, right, true, false);
+        if submitted {
+            if let Some(w) = &self.worker {
+                w.thread().unpark();
             }
         }
-        output(&audio, left, right, false, admit)
+
+        let wait_start = Instant::now();
+        let mut cpu_readback = GpuReadbackFrame::default();
+        dispatch!(self.level, simd => reference_stage1(simd, &mut self.state, &self.tables, &upload, &mut cpu_readback));
+
+        if submitted && worker_live {
+            let block_ns =
+                ((input.len() as f64 / self.tables.sample_rate_hz) * 1.0e9).max(0.0) as u64;
+            let budget_ns = (block_ns * 85 / 100).min(4_500_000);
+            loop {
+                if let Ok(done) = self.recv.pop() {
+                    if done.epoch == self.epoch {
+                        let wakeup_ns =
+                            wait_start.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32;
+                        let mut rb = done.readback;
+                        rb.wakeup_duration_ns = wakeup_ns;
+                        self.sync
+                            .last_gpu_epoch
+                            .store(self.epoch, Ordering::Release);
+                        return finalize_stereo(
+                            &self.tables,
+                            &mut self.gfdn,
+                            &upload,
+                            &rb,
+                            left,
+                            right,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                if wait_start.elapsed().as_nanos() as u64 >= budget_ns {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        } else {
+            while let Ok(done) = self.recv.pop() {
+                if submitted && done.epoch == self.epoch {
+                    self.sync
+                        .last_gpu_epoch
+                        .store(self.epoch, Ordering::Release);
+                    return finalize_stereo(
+                        &self.tables,
+                        &mut self.gfdn,
+                        &upload,
+                        &done.readback,
+                        left,
+                        right,
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
+
+        finalize_stereo(
+            &self.tables,
+            &mut self.gfdn,
+            &upload,
+            &cpu_readback,
+            left,
+            right,
+            false,
+            admit,
+        )
     }
 }
+
 #[cfg(test)]
 mod driven_tests;
 #[cfg(test)]

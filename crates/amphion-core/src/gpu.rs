@@ -3,6 +3,12 @@
 /// Largest bridge or audio block carried by the accelerator ABI.
 pub const MAX_BLOCK_FRAMES: usize = 256;
 
+/// Number of 32-bit scalar words in GpuUploadFrame (1,152 bytes).
+pub const GPU_UPLOAD_WORDS: usize = 288;
+
+/// Number of 32-bit scalar words in GpuReadbackFrame (3,136 bytes).
+pub const GPU_READBACK_WORDS: usize = 784;
+
 /// Write-combined host upload using only WGSL-compatible scalar storage.
 ///
 /// Words are in native byte order. Sequence words form a little-word-order u64.
@@ -48,6 +54,30 @@ impl Default for GpuUploadFrame {
             bridge_excitation: [0.0; MAX_BLOCK_FRAMES],
             padding: [0; 14],
         }
+    }
+}
+
+impl GpuUploadFrame {
+    /// Packs the upload frame into its exact 288-word WGSL storage representation.
+    pub fn to_words(&self) -> [u32; GPU_UPLOAD_WORDS] {
+        let mut w = [0u32; GPU_UPLOAD_WORDS];
+        w[0] = self.sequence_lo;
+        w[1] = self.sequence_hi;
+        w[2] = self.frame_count;
+        w[3] = self.active_modes;
+        w[4] = self.sample_rate_hz.to_bits();
+        w[5] = self.archetype_id;
+        for (i, v) in self.port_impedances.iter().enumerate() {
+            w[6 + i] = v.to_bits();
+        }
+        for (i, v) in self.body_params.iter().enumerate() {
+            w[10 + i] = v.to_bits();
+        }
+        for (i, v) in self.bridge_excitation.iter().enumerate() {
+            w[18 + i] = v.to_bits();
+        }
+        w[274..288].copy_from_slice(&self.padding);
+        w
     }
 }
 
@@ -97,6 +127,35 @@ impl Default for GpuReadbackFrame {
             body_left: [0.0; MAX_BLOCK_FRAMES],
             body_right: [0.0; MAX_BLOCK_FRAMES],
             padding: [0; 9],
+        }
+    }
+}
+
+impl GpuReadbackFrame {
+    /// Unpacks a 784-word WGSL storage buffer into a typed readback frame.
+    pub fn from_words(w: &[u32; GPU_READBACK_WORDS]) -> Self {
+        let mut reflected_wave = [0.0f32; MAX_BLOCK_FRAMES];
+        let mut body_left = [0.0f32; MAX_BLOCK_FRAMES];
+        let mut body_right = [0.0f32; MAX_BLOCK_FRAMES];
+        let mut padding = [0u32; 9];
+        for i in 0..MAX_BLOCK_FRAMES {
+            reflected_wave[i] = f32::from_bits(w[7 + i]);
+            body_left[i] = f32::from_bits(w[263 + i]);
+            body_right[i] = f32::from_bits(w[519 + i]);
+        }
+        padding.copy_from_slice(&w[775..784]);
+        Self {
+            sequence_lo: w[0],
+            sequence_hi: w[1],
+            frame_count: w[2],
+            status_flags: w[3],
+            hamiltonian_energy_j: f32::from_bits(w[4]),
+            shader_duration_ns: w[5],
+            wakeup_duration_ns: w[6],
+            reflected_wave,
+            body_left,
+            body_right,
+            padding,
         }
     }
 }

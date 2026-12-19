@@ -167,3 +167,63 @@ fn bundle_packager_writes_platform_layouts() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn vst3_plugin_executes_gpu_coprocessor_with_zero_alloc_and_controlled_disable_parity() {
+    let has_gpu = amphion_gpu::GpuDirectBodySolver::new().is_ok();
+
+    let mut gpu_plugin = AmphionPlugin::default();
+    let mut cpu_plugin = AmphionPlugin::default();
+    cpu_plugin.set_gpu_enabled(false);
+
+    assert!(initialize(&mut gpu_plugin, 48_000.0));
+    assert!(initialize(&mut cpu_plugin, 48_000.0));
+
+    let mut max_rms = 0.0f64;
+    for block in 0..24 {
+        let mut gl = [0.0f32; 256];
+        let mut gr = [0.0f32; 256];
+        let mut cl = [0.0f32; 256];
+        let mut cr = [0.0f32; 256];
+        let mut g_ev = (block == 0).then_some(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 60,
+            velocity: 0.8,
+        });
+        let mut c_ev = (block == 0).then_some(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 60,
+            velocity: 0.8,
+        });
+        assert_no_alloc(|| gpu_plugin.render(&mut gl, &mut gr, || g_ev.take()));
+        assert_no_alloc(|| cpu_plugin.render(&mut cl, &mut cr, || c_ev.take()));
+        let rms = (gl
+            .iter()
+            .zip(&cl)
+            .chain(gr.iter().zip(&cr))
+            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+            .sum::<f64>()
+            / 512.0)
+            .sqrt();
+        max_rms = max_rms.max(rms);
+    }
+    println!(
+        "VST3 GPU blocks={} CPU blocks={} disabled_gpu={} parity_rms={max_rms:.6e}",
+        gpu_plugin.gpu_blocks_used(),
+        gpu_plugin.cpu_blocks_used(),
+        cpu_plugin.gpu_blocks_used()
+    );
+    assert_eq!(cpu_plugin.gpu_blocks_used(), 0);
+    assert!(max_rms < 1e-4, "VST3 GPU vs CPU parity drift {max_rms}");
+    if has_gpu {
+        assert!(
+            gpu_plugin.gpu_blocks_used() >= 20,
+            "VST3 expected >= 20/24 GPU blocks, got {}",
+            gpu_plugin.gpu_blocks_used()
+        );
+    }
+}

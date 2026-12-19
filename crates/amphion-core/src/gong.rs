@@ -2,7 +2,7 @@
 
 use crate::MacroParams;
 use crate::solver::circular_roots;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{PI, SQRT_2, TAU};
 
 pub(crate) const GONG_MODES: usize = 64;
 const BANDS: usize = 8;
@@ -86,9 +86,9 @@ impl Gong {
         self.env_coef = -(-1.0 / (0.020 * step_rate)).exp_m1();
         self.gamma_slew = -(-1.0 / (0.002_988 * step_rate)).exp_m1();
         self.deplete_per_step = -(-1.0 / (0.0694 * step_rate)).exp_m1();
-        for b in 0..BANDS {
+        for (b, coef) in self.attack_coef.iter_mut().enumerate() {
             let tau_att = 0.032 * (b.max(1) as f64);
-            self.attack_coef[b] = -(-1.0 / (tau_att * step_rate)).exp_m1();
+            *coef = -(-1.0 / (tau_att * step_rate)).exp_m1();
         }
         self.release_coef = -(-1.0 / (0.420 * step_rate)).exp_m1();
 
@@ -120,7 +120,7 @@ impl Gong {
             hit_weight[k] = spatial * mallet_patch;
             let inj_gain = (zeta / 0.01).sqrt().clamp(1.0 / 32.0, 2.0);
             self.casc_inj_w[k] = if k >= GONG_MODES / BANDS {
-                (1.414_213_56 * inj_gain * det_phase_cos(k)) as f32
+                (SQRT_2 * inj_gain * det_phase_cos(k)) as f32
             } else {
                 0.0
             };
@@ -130,12 +130,9 @@ impl Gong {
 
         let per_band = GONG_MODES / BANDS;
         for b in 0..BANDS {
-            let start = b * per_band;
-            let end = (start + per_band).min(self.active_modes);
-            let mut norm = 0.0;
-            for k in start..end {
-                norm += 1.0 / nu_out[k].max(1e-6);
-            }
+            let start = (b * per_band).min(self.active_modes);
+            let end = (b * per_band + per_band).min(self.active_modes);
+            let norm: f64 = nu_out[start..end].iter().map(|nu| 1.0 / nu.max(1e-6)).sum();
             let scale = if norm > 0.0 { 3.0 / norm } else { 0.0 };
             for k in start..end {
                 casc_src_w[k] = scale / nu_out[k].max(1.0);
@@ -191,10 +188,7 @@ impl Gong {
             let drive = 4.5 + 5.5 * nonlin;
             for b in 1..BANDS {
                 let low = b.saturating_sub(CASC_WINDOW);
-                let mut src = 0.0;
-                for c in low..b {
-                    src += self.prev_band_vel[c];
-                }
+                let src: f64 = self.prev_band_vel[low..b].iter().sum();
                 let t = (drive * src).tanh();
                 let carrier = t * t * t;
                 let target_gate = (10.0 * carrier.abs()).min(1.0);
@@ -212,16 +206,14 @@ impl Gong {
 
         let mut band_decay = [1.0; BANDS];
         if nonlin > 0.0 {
-            for b in 0..BANDS {
-                let mut act = 0.0;
-                let mut count = 0usize;
-                for t in (b + 1)..BANDS.min(b + 1 + CASC_WINDOW) {
-                    act += self.gate_env[t];
-                    count += 1;
-                }
-                if count > 0 {
-                    let drop = 0.55 * nonlin * self.deplete_per_step * (act / count as f64);
-                    band_decay[b] = (1.0 - drop).clamp(0.92, 1.0);
+            for (b, decay) in band_decay.iter_mut().enumerate() {
+                let hi_start = (b + 1).min(BANDS);
+                let hi_end = (b + 1 + CASC_WINDOW).min(BANDS);
+                let upper = &self.gate_env[hi_start..hi_end];
+                if !upper.is_empty() {
+                    let act: f64 = upper.iter().sum();
+                    let drop = 0.55 * nonlin * self.deplete_per_step * (act / upper.len() as f64);
+                    *decay = (1.0 - drop).clamp(0.92, 1.0);
                 }
             }
         }

@@ -39,7 +39,9 @@ pub use body::{
     BODY_MODES, BodyBlockStats, BodyCoProcessor, CoupledDiffGfdn, SimdBodySolver,
     archetype_formant_gain, compute_direct_gains, compute_stage1_mode,
 };
-pub use gpu::{GpuReadbackFrame, GpuUploadFrame, MAX_BLOCK_FRAMES};
+pub use gpu::{
+    GPU_READBACK_WORDS, GPU_UPLOAD_WORDS, GpuReadbackFrame, GpuUploadFrame, MAX_BLOCK_FRAMES,
+};
 pub use params::{ARCHETYPE_PARAM_ID, MacroParams, PARAM_METADATA, ParamMetadata, param_id};
 pub use synth::{AmphionSynth, MAX_VOICES};
 

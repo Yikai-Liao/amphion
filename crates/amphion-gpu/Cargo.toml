@@ -7,9 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 amphion-core = { path = "../amphion-core" }
-wgpu = { version = "26", default-features = false, features = ["std", "gles", "wgsl"] }
+wgpu = { version = "26", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 pollster = "0.4"
 rtrb = "0.4"
 fearless_simd = "1.3"
 fearless_simd_macros = "0.1"
+
+[dev-dependencies]
+assert_no_alloc = { version = "1.1", default-features = false }

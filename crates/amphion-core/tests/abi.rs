@@ -127,3 +127,53 @@ fn patch_serialization_retains_existing_field_names() {
     assert!(json.contains("\"perf_damping_pedal\":0.0"));
     assert!(json.contains("\"resonator_inharmonicity\":0.5"));
 }
+
+#[test]
+fn gpu_frame_word_packing_round_trips_all_fields() {
+    let mut up = GpuUploadFrame {
+        sequence_lo: 0x1234_5678,
+        sequence_hi: 0x9abc_def0,
+        frame_count: 128,
+        active_modes: 256,
+        sample_rate_hz: 48_000.0,
+        archetype_id: Archetype::BowedCello as u32,
+        port_impedances: [1.0, 2.0, 3.0, 4.0],
+        body_params: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+        bridge_excitation: [0.0; MAX_BLOCK_FRAMES],
+        padding: [0; 14],
+    };
+    up.bridge_excitation[0] = 0.75;
+    up.bridge_excitation[127] = -0.25;
+    let words = up.to_words();
+    assert_eq!(words[0], 0x1234_5678);
+    assert_eq!(words[1], 0x9abc_def0);
+    assert_eq!(words[2], 128);
+    assert_eq!(words[3], 256);
+    assert_eq!(f32::from_bits(words[4]), 48_000.0);
+    assert_eq!(words[5], 1);
+    assert_eq!(f32::from_bits(words[18]), 0.75);
+    assert_eq!(f32::from_bits(words[18 + 127]), -0.25);
+
+    let mut rw = [0u32; amphion_core::GPU_READBACK_WORDS];
+    rw[0] = 42;
+    rw[1] = 7;
+    rw[2] = 64;
+    rw[3] = 1;
+    rw[4] = 0.125f32.to_bits();
+    rw[5] = 95_000;
+    rw[6] = 110_000;
+    rw[7] = (-0.5f32).to_bits();
+    rw[263] = 0.25f32.to_bits();
+    rw[519] = (-0.25f32).to_bits();
+    let rb = GpuReadbackFrame::from_words(&rw);
+    assert_eq!(rb.sequence_lo, 42);
+    assert_eq!(rb.sequence_hi, 7);
+    assert_eq!(rb.frame_count, 64);
+    assert_eq!(rb.status_flags, 1);
+    assert_eq!(rb.hamiltonian_energy_j, 0.125);
+    assert_eq!(rb.shader_duration_ns, 95_000);
+    assert_eq!(rb.wakeup_duration_ns, 110_000);
+    assert_eq!(rb.reflected_wave[0], -0.5);
+    assert_eq!(rb.body_left[0], 0.25);
+    assert_eq!(rb.body_right[0], -0.25);
+}
