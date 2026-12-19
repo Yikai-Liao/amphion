@@ -13,6 +13,35 @@ use std::f64::consts::{PI, TAU};
 pub const MAX_VOICES: usize = 32;
 const VOICE_MODES: usize = 64;
 
+struct PlateBasis {
+    low_w: [[f64; VOICE_MODES]; 4],
+    high_w: [[f64; VOICE_MODES]; 4],
+    stress_w: [[f64; VOICE_MODES]; 4],
+}
+
+fn plate_basis() -> &'static PlateBasis {
+    static BASIS: std::sync::OnceLock<PlateBasis> = std::sync::OnceLock::new();
+    BASIS.get_or_init(|| {
+        let mut low_w = [[0.0; VOICE_MODES]; 4];
+        let mut high_w = [[0.0; VOICE_MODES]; 4];
+        let mut stress_w = [[0.0; VOICE_MODES]; 4];
+        for channel in 0..4 {
+            for index in 0..VOICE_MODES {
+                let phase = (index as f64 + 1.0) * (channel as f64 + 1.0) * PI / 67.0;
+                let (sin_p, cos_p) = phase.sin_cos();
+                low_w[channel][index] = sin_p * (1.0 - index as f64 / VOICE_MODES as f64);
+                high_w[channel][index] = cos_p * index as f64 / VOICE_MODES as f64;
+                stress_w[channel][index] = 0.25 + 0.75 * sin_p.abs();
+            }
+        }
+        PlateBasis {
+            low_w,
+            high_w,
+            stress_w,
+        }
+    })
+}
+
 /// A modal energy coordinate has units sqrt(kg) m/s. Thus q / omega is
 /// mass-weighted displacement, p is mass-weighted velocity, and (q²+p²)/2
 /// is energy in joules. Contact shapes include inverse square-root mass.
@@ -277,6 +306,10 @@ impl Voice {
 
     fn woody_step(&mut self, dt: f64) {
         let envelope = (1.0 - self.hammer_age / 0.015).max(0.0);
+        if envelope == 0.0 {
+            self.last_hammer_impulse = 0.0;
+            return;
+        }
         let woody_frequency = 360.0;
         self.woody_vel += self.last_hammer_impulse * 0.18 * envelope
             - 38.0 * self.woody_vel * dt
@@ -383,7 +416,11 @@ impl Voice {
         if active < 2 {
             return;
         }
+        let basis = plate_basis();
         for channel in 0..4 {
+            let low_w = &basis.low_w[channel];
+            let high_w = &basis.high_w[channel];
+            let stress_w = &basis.stress_w[channel];
             let mut stress = 0.0;
             let mut low_norm = 0.0;
             let mut high_norm = 0.0;
@@ -395,19 +432,20 @@ impl Voice {
                 if self.omega[index] == 0.0 {
                     continue;
                 }
-                let phase = (index as f64 + 1.0) * (channel as f64 + 1.0) * PI / 67.0;
-                let low_weight = phase.sin() * (1.0 - index as f64 / VOICE_MODES as f64);
-                let high_weight = phase.cos() * index as f64 / VOICE_MODES as f64;
-                stress += (0.25 + 0.75 * phase.sin().abs()) * self.q[index] * self.q[index];
-                low_norm += low_weight * low_weight;
-                high_norm += high_weight * high_weight;
-                low_projection_q += low_weight * self.q[index];
-                low_projection_p += low_weight * self.p[index];
-                high_projection_q += high_weight * self.q[index];
-                high_projection_p += high_weight * self.p[index];
+                let lw = low_w[index];
+                let hw = high_w[index];
+                let q = self.q[index];
+                let p = self.p[index];
+                stress += stress_w[index] * q * q;
+                low_norm += lw * lw;
+                high_norm += hw * hw;
+                low_projection_q += lw * q;
+                low_projection_p += lw * p;
+                high_projection_q += hw * q;
+                high_projection_p += hw * p;
             }
-            let low_norm = low_norm.sqrt().max(1e-12);
-            let high_norm = high_norm.sqrt().max(1e-12);
+            let inv_low = 1.0 / low_norm.sqrt().max(1e-12);
+            let inv_high = 1.0 / high_norm.sqrt().max(1e-12);
             self.gong_sav[channel] +=
                 dt * (stress - self.gong_sav[channel]) / (0.004 + 0.012 * channel as f64);
             let angle = (nonlinearity
@@ -416,25 +454,22 @@ impl Voice {
                 * dt)
                 .clamp(-0.18, 0.18);
             let (sine, cosine) = angle.sin_cos();
-            let low_projection_q = low_projection_q / low_norm;
-            let low_projection_p = low_projection_p / low_norm;
-            let high_projection_q = high_projection_q / high_norm;
-            let high_projection_p = high_projection_p / high_norm;
-            let next_low_q = cosine * low_projection_q - sine * high_projection_q;
-            let next_high_q = sine * low_projection_q + cosine * high_projection_q;
-            let next_low_p = cosine * low_projection_p - sine * high_projection_p;
-            let next_high_p = sine * low_projection_p + cosine * high_projection_p;
+            let lq = low_projection_q * inv_low;
+            let lp = low_projection_p * inv_low;
+            let hq = high_projection_q * inv_high;
+            let hp = high_projection_p * inv_high;
+            let dlq = (cosine * lq - sine * hq - lq) * inv_low;
+            let dhq = (sine * lq + cosine * hq - hq) * inv_high;
+            let dlp = (cosine * lp - sine * hp - lp) * inv_low;
+            let dhp = (sine * lp + cosine * hp - hp) * inv_high;
             for index in 0..VOICE_MODES {
                 if self.omega[index] == 0.0 {
                     continue;
                 }
-                let phase = (index as f64 + 1.0) * (channel as f64 + 1.0) * PI / 67.0;
-                let low_weight = phase.sin() * (1.0 - index as f64 / VOICE_MODES as f64) / low_norm;
-                let high_weight = phase.cos() * index as f64 / VOICE_MODES as f64 / high_norm;
-                self.q[index] += low_weight * (next_low_q - low_projection_q)
-                    + high_weight * (next_high_q - high_projection_q);
-                self.p[index] += low_weight * (next_low_p - low_projection_p)
-                    + high_weight * (next_high_p - high_projection_p);
+                let lw = low_w[index];
+                let hw = high_w[index];
+                self.q[index] += lw * dlq + hw * dhq;
+                self.p[index] += lw * dlp + hw * dhp;
             }
         }
     }
