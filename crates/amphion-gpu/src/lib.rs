@@ -108,10 +108,11 @@ fn reference<S: Simd>(
             p.store_slice(&mut state.words[N + i..N + i + 4]);
         }
         state.words[512] = r + sum(std::array::from_fn(|i| terms[i] * g[i]));
-        audio[2 * frame] = sum(std::array::from_fn(|i| state.words[N + i] / 256.0));
-        audio[2 * frame + 1] = sum(std::array::from_fn(|i| {
-            state.words[N + i] * if i % 2 == 0 { 1.0 } else { -1.0 } / 256.0
-        }));
+        audio[2 * frame] = *force * 0.36 + sum(std::array::from_fn(|i| state.words[N + i] * 0.125));
+        audio[2 * frame + 1] = *force * 0.34
+            + sum(std::array::from_fn(|i| {
+                state.words[N + i] * if i % 2 == 0 { 0.125 } else { -0.125 }
+            }));
     }
     audio[512] = sum(std::array::from_fn(|i| {
         0.5 * (state.words[N + i].powi(2) + (w[i] * state.words[i]).powi(2))

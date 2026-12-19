@@ -43,12 +43,12 @@ fn main(@builtin(local_invocation_index) i: u32) {
         let dq = base-factor*sums[0].x/(1.0+sums[0].y);
         q_next[i] = q+dq;
         p = 2.0*dq/dt-p;
-        sums[i] = vec4<f32>(g*dq,p/256.0,p*select(-1.0,1.0,i%2u==0u)/256.0,0.0);
+        sums[i] = vec4<f32>(g*dq,p*0.125,p*select(-0.125,0.125,i%2u==0u),0.0);
         reduce(i);
         if (i == 0u) {
             auxiliary += sums[0].x;
-            audio[frame*2u] = sums[0].y;
-            audio[frame*2u+1u] = sums[0].z;
+            audio[frame*2u] = drive[frame]*0.36 + sums[0].y;
+            audio[frame*2u+1u] = drive[frame]*0.34 + sums[0].z;
         }
         workgroupBarrier();
         q_curr[i] = q_next[i];
