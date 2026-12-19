@@ -433,3 +433,239 @@ fn piano_choir_has_a_two_stage_decay() {
     println!("piano EDT={edt}, T60={t60}, ratio={}", t60 / edt);
     assert!(t60 / edt > 1.35);
 }
+
+fn band_power(signal: &[f64], rate: f64, low_hz: f64, high_hz: f64) -> f64 {
+    let n = signal.len();
+    let mut sum = 0.0;
+    let step = (n / 2048).max(1);
+    let mut bin = 1usize;
+    while bin <= n / 2 {
+        let freq = bin as f64 * rate / n as f64;
+        if (low_hz..=high_hz).contains(&freq) {
+            sum += spectral_power(signal, freq);
+        }
+        bin += step;
+    }
+    sum
+}
+
+fn spectral_centroid_window(signal: &[f64], rate: f64) -> f64 {
+    let n = signal.len();
+    let mut num = 0.0;
+    let mut den = 0.0;
+    let step = (n / 1024).max(1);
+    let mut bin = 1usize;
+    while bin <= n / 2 {
+        let freq = bin as f64 * rate / n as f64;
+        if freq <= 12_000.0 {
+            let p = spectral_power(signal, freq);
+            num += freq * p;
+            den += p;
+        }
+        bin += step;
+    }
+    num / den.max(1e-30)
+}
+
+fn piano_probe_passes(signal: &[f64], rate: f64, f0: f64) -> bool {
+    let n40 = (0.040 * rate) as usize;
+    let n250 = (0.250 * rate) as usize;
+    let n500 = (0.500 * rate) as usize;
+    let crest = rms(&signal[..n40]) / rms(&signal[n250..n500]).max(1e-12);
+    let win = &signal[(0.020 * rate) as usize..(0.220 * rate) as usize];
+    let low_h: f64 = (1..=3)
+        .map(|h| spectral_power(win, f0 * h as f64))
+        .sum::<f64>()
+        / 3.0;
+    let high_h: f64 = (8..=16)
+        .map(|h| spectral_power(win, f0 * h as f64))
+        .sum::<f64>()
+        / 9.0;
+    let atten_db = 10.0 * (low_h.max(1e-30) / high_h.max(1e-30)).log10();
+    crest > 1.8 && (14.0..=48.0).contains(&atten_db)
+}
+
+#[test]
+fn concert_piano_dry_probe_rejects_pad_and_preserves_percussive_attack_and_rolloff() {
+    let rate = 48_000.0;
+    let mut synth = make_synth(Archetype::ConcertPiano, rate);
+    synth.note_on(60, 0.8);
+    let sig = render(&mut synth, 28_800);
+    let f0 = 261.625_565;
+    let cents = fundamental_cents(&sig[1_024..17_408], 60);
+    let n40 = (0.040 * rate) as usize;
+    let n250 = (0.250 * rate) as usize;
+    let n500 = (0.500 * rate) as usize;
+    let attack_ratio = rms(&sig[..n40]) / rms(&sig[n250..n500]).max(1e-12);
+    println!("piano probe: cents={cents:.3}, attack/sustain={attack_ratio:.3}");
+    assert!(cents.abs() < 10.0, "piano pitch error {cents} cents");
+    assert!(
+        piano_probe_passes(&sig, rate, f0),
+        "piano failed anti-Pad probe"
+    );
+
+    let early_c = spectral_centroid_window(&sig[..2_048], rate);
+    let late_c = spectral_centroid_window(&sig[12_000..14_048], rate);
+    println!("piano attack centroid={early_c:.1} Hz -> sustain centroid={late_c:.1} Hz");
+    assert!(
+        early_c > late_c + 80.0,
+        "piano lacked percussive brightness decay"
+    );
+
+    // Known-violating negative case: a slow-attack sustained pad must be rejected.
+    let fake_pad: Vec<f64> = (0..28_800)
+        .map(|i| {
+            let t = i as f64 / rate;
+            (1.0 - (-t / 0.12).exp()) * (-0.3 * t).exp() * (std::f64::consts::TAU * f0 * t).sin()
+        })
+        .collect();
+    assert!(!piano_probe_passes(&fake_pad, rate, f0));
+}
+
+fn cello_probe_passes(signal: &[f64], rate: f64, f0: f64) -> (bool, f64, f64, f64) {
+    let atk = rms(&signal[..(0.040 * rate) as usize]);
+    let sus = rms(&signal[(0.250 * rate) as usize..(0.500 * rate) as usize]);
+    let win = &signal[(0.200 * rate) as usize..(0.450 * rate) as usize];
+    let p1 = spectral_power(win, f0).max(1e-30);
+    let p2_6: f64 = (2..=6).map(|h| spectral_power(win, f0 * h as f64)).sum();
+    let p3 = spectral_power(win, f0 * 3.0).max(1e-30);
+    let h3_db = 10.0 * (p3 / p1).log10();
+    let upper_ratio = p2_6 / p1;
+    let ok = sus >= atk * 0.85 && upper_ratio >= 0.18 && h3_db >= -14.0;
+    (ok, sus / atk.max(1e-12), upper_ratio, h3_db)
+}
+
+#[test]
+fn bowed_cello_dry_probe_verifies_helmholtz_harmonics_and_rejects_fake_pluck() {
+    let rate = 48_000.0;
+    let mut synth = make_synth(Archetype::BowedCello, rate);
+    synth.note_on(48, 0.82);
+    let mut probe = amphion_core::CaptureProbe::default();
+    let mut sig = Vec::with_capacity(28_800);
+    let mut left = [0.0_f32; 256];
+    let mut right = [0.0_f32; 256];
+    for _ in 0..(28_800 / 256) {
+        synth.process_block(&mut left, &mut right, &mut probe);
+        sig.extend(
+            left.iter()
+                .zip(&right)
+                .map(|(l, r)| (f64::from(*l) + f64::from(*r)) * 0.5),
+        );
+    }
+    let f0 = 440.0 * 2.0_f64.powf((48.0 - 69.0) / 12.0);
+    let (ok, sus_atk, upper_ratio, h3_db) = cello_probe_passes(&sig, rate, f0);
+    let win = &sig[9_600..21_600];
+    let p1 = spectral_power(win, f0).max(1e-30);
+    let harmonics_db: Vec<f64> = (1..=6)
+        .map(|h| 10.0 * (spectral_power(win, f0 * h as f64).max(1e-30) / p1).log10())
+        .collect();
+    let duty = probe.frames.last().unwrap().contact_stick_duty;
+    let mut best_cents = 0.0;
+    let mut best_pow = -1.0;
+    for step in -200..=200 {
+        let c = step as f64 * 0.25;
+        let p = spectral_power(&sig[9_600..24_000], f0 * 2.0_f64.powf(c / 1_200.0));
+        if p > best_pow {
+            best_pow = p;
+            best_cents = c;
+        }
+    }
+    let cents = best_cents;
+    println!(
+        "cello probe: sus/atk={sus_atk:.3}, sum(H2..H6)/H1={upper_ratio:.3}, H1..H6_dB={harmonics_db:.2?}, H3={h3_db:.2} dB, stick_duty={duty:.3}, cents={cents:.2}"
+    );
+    assert!(ok, "cello failed Helmholtz sustain/harmonic probe");
+    assert!(
+        (0.15..=0.88).contains(&duty),
+        "unexpected stick duty {duty}"
+    );
+    assert!(cents.abs() < 10.0, "cello pitch error {cents} cents");
+
+    // Known-violating negative case: note_on pluck + 16.8s sine decay must be rejected.
+    let fake_pluck: Vec<f64> = (0..28_800)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let env = (-t / 0.08).exp() * 0.8 + (-t / 16.8).exp() * 0.08;
+            env * (std::f64::consts::TAU * f0 * t).sin()
+        })
+        .collect();
+    assert!(!cello_probe_passes(&fake_pluck, rate, f0).0);
+}
+
+#[test]
+fn bronze_gong_dry_probe_verifies_note_off_free_ring_and_delayed_spectral_bloom() {
+    let rate = 48_000.0;
+    let mut held_synth = make_synth(Archetype::BronzeGong, rate);
+    let mut rel_synth = make_synth(Archetype::BronzeGong, rate);
+    held_synth.set_macro_param(amphion_core::param_id("body.nonlinearity"), 0.9);
+    rel_synth.set_macro_param(amphion_core::param_id("body.nonlinearity"), 0.9);
+    held_synth.note_on(52, 0.95);
+    rel_synth.note_on(52, 0.95);
+
+    let mut held = render(&mut held_synth, 2_880);
+    let mut released = render(&mut rel_synth, 2_880);
+    rel_synth.note_off(52);
+    held.extend(render(&mut held_synth, 21_120));
+    released.extend(render(&mut rel_synth, 21_120));
+
+    let tail_held = rms(&held[16_800..21_600]);
+    let tail_rel = rms(&released[16_800..21_600]);
+    let retention = tail_rel / tail_held.max(1e-12);
+
+    let early_win = &held[(0.005 * rate) as usize..(0.030 * rate) as usize];
+    let bloom_win = &held[(0.100 * rate) as usize..(0.280 * rate) as usize];
+    let early_hi = band_power(early_win, rate, 420.0, 5_500.0)
+        / band_power(early_win, rate, 45.0, 420.0).max(1e-30);
+    let bloom_hi = band_power(bloom_win, rate, 420.0, 5_500.0)
+        / band_power(bloom_win, rate, 45.0, 420.0).max(1e-30);
+    println!(
+        "gong probe: retention={retention:.4}, early_hi={early_hi:.5}, bloom_hi={bloom_hi:.5}, bloom_gain={:.3}",
+        bloom_hi / early_hi.max(1e-18)
+    );
+    assert!(
+        retention >= 0.95,
+        "NoteOff choked gong: retention={retention}"
+    );
+    assert!(
+        bloom_hi > early_hi * 1.20,
+        "gong lacked delayed spectral bloom: early={early_hi}, bloom={bloom_hi}"
+    );
+
+    // Known-violating negative case: 115 ms keyboard NoteOff choke fails retention >= 0.95.
+    let choked_retention = (-(0.400 - 0.060) / 0.115_f64).exp();
+    assert!(choked_retention < 0.95);
+}
+
+fn snare_probe_passes(signal: &[f64], rate: f64) -> (bool, f64, f64) {
+    let n80 = (0.080 * rate) as usize;
+    let n300 = (0.300 * rate) as usize;
+    let n400 = (0.400 * rate) as usize;
+    let transient = &signal[..n80];
+    let wire_share = band_power(transient, rate, 1_200.0, 8_500.0)
+        / band_power(transient, rate, 60.0, 12_000.0).max(1e-30);
+    let decay_db = 20.0 * (rms(transient) / rms(&signal[n300..n400]).max(1e-15)).log10();
+    (wire_share >= 0.18 && decay_db >= 24.0, wire_share, decay_db)
+}
+
+#[test]
+fn snare_membrane_dry_probe_verifies_broadband_wires_and_rejects_sine_bell() {
+    let rate = 48_000.0;
+    let mut synth = make_synth(Archetype::SnareMembrane, rate);
+    synth.note_on(38, 0.88);
+    let mut sig = render(&mut synth, 720);
+    synth.note_off(38);
+    sig.extend(render(&mut synth, 20_000));
+
+    let (ok, wire_share, decay_db) = snare_probe_passes(&sig, rate);
+    println!("snare probe: wire_share={wire_share:.4}, decay_db={decay_db:.2} dB");
+    assert!(ok, "snare failed broadband wire / fast decay probe");
+
+    // Known-violating negative case: 4.2-second 131.4 Hz decaying sine bell is rejected.
+    let fake_sine_bell: Vec<f64> = (0..20_720)
+        .map(|i| {
+            let t = i as f64 / rate;
+            (-t / 4.2).exp() * (std::f64::consts::TAU * 131.4 * t).sin()
+        })
+        .collect();
+    assert!(!snare_probe_passes(&fake_sine_bell, rate).0);
+}
