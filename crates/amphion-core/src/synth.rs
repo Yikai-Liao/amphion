@@ -256,7 +256,7 @@ impl Voice {
                 crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane => {
                     0.95 - 0.15 * params.resonator_brightness
                 }
-                crate::Archetype::ConcertPiano => 1.35,
+                crate::Archetype::ConcertPiano => 0.22 - 0.12 * params.resonator_brightness,
             };
             self.radiation[index] =
                 1.4 * choir_gain * cello_formant / partial.powf(radiation_exponent);
@@ -320,7 +320,7 @@ impl Voice {
             let wood_shape = (-(frequency - woody_frequency).powi(2) / (115.0 * 115.0)).exp();
             let click_shape = (-(frequency - 2_400.0).powi(2) / (1_100.0 * 1_100.0)).exp();
             self.p[index] += self.woody_vel * dt * wood_shape * envelope
-                + self.last_hammer_impulse * 20.0 * click_shape * envelope;
+                + self.last_hammer_impulse * 3.5 * click_shape * envelope;
         }
         self.last_hammer_impulse = 0.0;
     }
@@ -396,8 +396,7 @@ impl Voice {
         self.rosin_temperature += dt * (thermal_power * 2.0 - self.rosin_temperature / 0.045);
         let friction_force = 4.5
             * self.bow_force
-            * (0.6 * mu_dynamic
-                + mu_dynamic * slip.signum()
+            * (mu_dynamic * slip.signum()
                 + (mu_static - mu_dynamic) * presliding_adhesion * self.bristle_z / bristle_scale)
                 .clamp(-1.0, 1.0);
         self.torsion_vel +=

@@ -130,7 +130,7 @@ pub fn render(
                             synth.control_change(controller.as_int(), value.as_int())
                         }
                         PitchBend { bend } if single || (0..128).any(selected) => {
-                            synth.set_pitch_bend((f64::from(bend.as_int()) - 8192.0) / 8192.0)
+                            synth.set_pitch_bend(bend.as_f64())
                         }
                         _ => {}
                     }
