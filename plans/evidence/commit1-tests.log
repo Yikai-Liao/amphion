@@ -1,0 +1,173 @@
+   Compiling amphion-core v0.1.0 (/home/lyk/code/amphion-cleanup/crates/amphion-core)
+   Compiling amphion-gpu v0.1.0 (/home/lyk/code/amphion-cleanup/crates/amphion-gpu)
+   Compiling amphion-vst3 v0.1.0 (/home/lyk/code/amphion-cleanup/crates/amphion-vst3)
+warning: trailing semicolon in macro used in expression position
+   --> crates/amphion-vst3/src/lib.rs:259:1
+    |
+259 | nih_export_vst3!(AmphionPlugin);
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #79813 <https://github.com/rust-lang/rust/issues/79813>
+    = note: `#[warn(semicolon_in_expressions_from_non_local_macros)]` (part of `#[warn(future_incompatible)]`) on by default
+    = note: this warning originates in the macro `vst3_com::vtable` which comes from the expansion of the macro `nih_export_vst3` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: trailing semicolon in macro used in expression position
+   --> crates/amphion-vst3/src/lib.rs:259:1
+    |
+259 | nih_export_vst3!(AmphionPlugin);
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #79813 <https://github.com/rust-lang/rust/issues/79813>
+    = note: this warning originates in the macro `vst3_com::vtable` which comes from the expansion of the macro `nih_export_vst3` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+   Compiling amphion-cli v0.1.0 (/home/lyk/code/amphion-cleanup/crates/amphion-cli)
+warning: `amphion-vst3` (lib) generated 3 warnings (1 duplicate)
+warning: `amphion-vst3` (lib test) generated 3 warnings (3 duplicates)
+    Finished `release` profile [optimized] target(s) in 2.28s
+     Running unittests src/main.rs (target/release/build/amphion-cli/2b9eec5e5d2bfafa/out/amphion-2b9eec5e5d2bfafa)
+
+running 10 tests
+test midi::tests::parses_format_one_tempo_changes_and_velocity_zero ... ok
+test tests::schema_includes_parameter_jacobian_hints ... ok
+test midi::tests::writes_stereo_24_bit_pcm_with_clamping ... ok
+test tests::clap_preserves_render_flags_and_defaults ... ok
+test midi::tests::rejects_zero_rate_and_non_finite_float_pcm ... ok
+test midi::tests::reads_extensible_pcm_and_ieee_float_wav ... ok
+test midi::tests::rejects_truncated_or_unsupported_wav_formats ... ok
+test midi::tests::parses_running_status_channel_messages ... ok
+test audio_tests::silence_and_dc_are_reported_without_waveform_filtering ... ok
+test audio_tests::normalization_is_scalar_only_and_reports_bs1770_levels ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/release/build/amphion-core/0c3dd1c832a77541/out/amphion_core-0c3dd1c832a77541)
+
+running 12 tests
+test synth::tests::cubic_plate_transfer_preserves_modal_energy ... ok
+test synth::tests::hammer_impulse_matches_reaction_and_has_finite_contact_duration ... ok
+test tests::abi_and_probe_layouts_are_stable ... ok
+test synth::tests::unison_choir_begins_in_phase_and_has_slower_decay ... ok
+test tests::normalized_controls_validate_and_released_pedal_is_neutral ... ok
+test tests::patch_encoding_round_trips ... ok
+test solver::tests::circular_geometry_matches_known_bessel_roots ... ok
+test body::tests::householder_diffgfdn_produces_natural_stereo_decorrelation_and_passivity ... ok
+test body::tests::dense_body_has_only_short_passive_wood_and_air_decays ... ok
+test synth::tests::bowed_cello_thermal_bristle_has_sustain_and_low_dc ... ok
+test synth::tests::bronze_gong_has_dense_modes_and_fortissimo_centroid_bloom ... ok
+test synth::tests::concert_piano_attack_memory_and_velocity_brightness_are_measurable ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/abi.rs (target/release/build/amphion-core/fbc99a1481a12b3e/out/abi-fbc99a1481a12b3e)
+
+running 4 tests
+test defaults_and_sanitization_match_the_parameter_metadata ... ok
+test fnv1a_matches_reference_vectors_and_host_ids_are_frozen ... ok
+test gpu_frames_have_exact_wgsl_scalar_offsets_and_explicit_padding ... ok
+test patch_serialization_retains_existing_field_names ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/controls.rs (target/release/build/amphion-core/6e9f745b31849b8e/out/controls-6e9f745b31849b8e)
+
+running 3 tests
+test pitch_bend_retunes_held_notes_clamps_and_reset_centers_it ... ok
+test macro_updates_change_the_sound_and_unsupported_messages_preserve_it ... ok
+test extreme_positive_rates_do_not_corrupt_body_state ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/physics_verification.rs (target/release/build/amphion-core/0bf6e92631b4d92d/out/physics_verification-0bf6e92631b4d92d)
+
+running 14 tests
+test same_note_restrike_depends_on_live_phase ... ok
+test nonlinear_strikes_do_not_superpose_linearly ... ok
+test sustained_bowed_cello_has_less_than_minus_sixty_dbfs_dc ... ok
+test common_sample_rates_render_finite_physics ... ok
+test bowed_cello_sustains_and_releases_smoothly ... ok
+test released_notes_and_pedal_changes_are_independent_of_block_partitioning ... ok
+test velocity_response_is_continuous_and_bounded ... ok
+test bronze_gong_fortissimo_blooms_into_upper_modes ... ok
+test sympathetic_response_favors_related_harmonics ... ok
+test sustain_pedal_chords_pull_pitch_by_less_than_one_cent ... ok
+test bar1_bach_sixteen_note_arpeggio_has_100_percent_note_onsets ... ok
+test piano_choir_has_a_two_stage_decay ... ok
+test sixteen_repeated_hammer_strikes_all_have_positive_energy_onsets ... ok
+test all_physical_families_remain_bounded_at_control_extremes ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+
+     Running tests/realtime.rs (target/release/build/amphion-core/b20af426d873c10d/out/realtime-b20af426d873c10d)
+
+running 4 tests
+test builtin_body_processing_never_touch_the_heap ... ok
+test accelerator_installation_rendering_fallback_and_removal_do_not_touch_the_heap ... ok
+test circular_plate_geometry_and_hammer_launch_are_allocation_free_on_note_on ... ok
+test standalone_lifecycle_and_full_polyphony_never_touch_the_heap ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/synthesis.rs (target/release/build/amphion-core/a858d93b77a23c51/out/synthesis-a858d93b77a23c51)
+
+running 11 tests
+test oversized_blocks_are_rejected - should panic ... ok
+test unequal_stereo_lengths_are_rejected - should panic ... ok
+test parameter_changes_use_shared_ids_and_preserve_sanitized_patch ... ok
+test block_partitioning_does_not_change_the_audio ... ok
+test unavailable_coprocessor_uses_builtin_and_reset_reaches_installed_processor ... ok
+test builtin_body_has_a_passive_tail_and_reset_clears_energy ... ok
+test gpu_deadlines_and_invalid_samples_select_the_current_cpu_state ... ok
+test invalid_configuration_is_rejected_and_variable_blocks_work ... ok
+test polyphony_is_bounded_and_probe_gets_returned_telemetry ... ok
+test pedal_sustains_released_voices_and_midi_silence_is_immediate ... ok
+test all_archetypes_render_finite_audible_stereo_at_common_rates ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+     Running unittests src/lib.rs (target/release/build/amphion-gpu/d0020c26999e2c7e/out/amphion_gpu-d0020c26999e2c7e)
+
+running 3 tests
+test tests::deadline_epoch_fallback ... ok
+test driven_tests::driven_entry_points_and_resync ... ok
+test tests::energy_rates_and_gpu_parity ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src/lib.rs (target/release/build/amphion-vst3/8d7671aa587ed2ce/out/amphion_vst3-8d7671aa587ed2ce)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/host.rs (target/release/build/amphion-vst3/74836b896002d1cc/out/host-74836b896002d1cc)
+
+running 4 tests
+test parameter_count_and_metadata_match_core ... ok
+test bundle_packager_writes_platform_layouts ... ok
+test invalid_rates_are_rejected_and_large_buffers_are_chunked ... ok
+test arbitrary_sample_rates_render_timed_notes_without_allocating ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests amphion_core
+
+running 1 test
+test crates/amphion-core/src/lib.rs - (line 7) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.12s; merged doctests compilation took 0.12s
+   Doc-tests amphion_gpu
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests amphion_vst3
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

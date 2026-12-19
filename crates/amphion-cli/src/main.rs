@@ -94,13 +94,14 @@ fn render(args: Render, midi_command: bool) -> Result<()> {
     let mut left = vec![0.0; frames];
     let mut right = vec![0.0; frames];
     let stats = midi::render(&events, &mut left, &mut right, rate, &mut synths);
-    let loudness = audio::condition(&mut left, &mut right, args.target_lufs);
+    let levels = audio::condition(&mut left, &mut right, rate, args.target_lufs)?;
     midi::write_wav(&args.out, &left, &right, rate)?;
     if let Some(path) = args.telemetry {
         let telemetry = stats.frame;
         let document = serde_json::json!({
             "backend":args.backend, "sample_rate":rate, "frames":frames,
-            "integrated_lufs":loudness, "true_peak":audio::true_peak(&left,&right),
+            "integrated_lufs":levels.integrated_lufs, "true_peak":levels.true_peak,
+            "dc_mean":levels.dc_mean,
             "active_modes":telemetry.active_modes, "gpu_blocks_used":stats.gpu_blocks_used,
             "deadline_misses":stats.deadline_misses,
             "mean_gpu_shader_ns":if stats.shader_timed_blocks == 0 { 0.0 } else { telemetry.gpu_shader_ns as f64 / stats.shader_timed_blocks as f64 },
@@ -110,6 +111,9 @@ fn render(args: Render, midi_command: bool) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+#[path = "../tests/support/audio.rs"]
+mod audio_tests;
 #[cfg(test)]
 #[path = "../tests/support/schema.rs"]
 mod tests;

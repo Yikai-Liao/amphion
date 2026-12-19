@@ -52,7 +52,6 @@ fn defaults_and_sanitization_match_the_parameter_metadata() {
     let defaults = MacroParams::default();
     assert_eq!(&defaults.as_array()[..11], &[0.5; 11]);
     assert_eq!(defaults.perf_damping_pedal, 0.0);
-    assert_eq!(defaults.pedal_impedance_scale(), 1.0);
     assert_eq!(defaults.sanitized(), defaults);
     for (value, metadata) in defaults.as_array().into_iter().zip(PARAM_METADATA) {
         assert_eq!(value, metadata.default_value);

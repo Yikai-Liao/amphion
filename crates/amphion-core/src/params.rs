@@ -220,11 +220,6 @@ impl MacroParams {
         ]
     }
 
-    /// Maps the pedal to a positive damping scale with released value one.
-    pub fn pedal_impedance_scale(&self) -> f64 {
-        2.0_f64.powf(-4.0 * sanitize(self.perf_damping_pedal, 0.0))
-    }
-
     pub(crate) fn set(&mut self, id: u32, value: f64) -> bool {
         let Some(index) = PARAM_METADATA
             .iter()

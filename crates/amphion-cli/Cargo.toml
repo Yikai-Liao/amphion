@@ -12,6 +12,7 @@ serde_json = "1.0"
 midly = "0.5"
 clap = { version = "4", features = ["derive"] }
 hound = "3.5"
+ebur128-stream = "0.2"
 
 [[bin]]
 name = "amphion"

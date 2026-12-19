@@ -11,7 +11,7 @@ const FDN_MAX_DELAY: usize = 2048;
 /// Mutually prime base delay lengths at 48 kHz (2.7 ms to 15.6 ms) for dense,
 /// metallic-free early spatial diffusion without comb-filter coloration.
 const FDN_BASE_DELAYS_48K: [f64; FDN_CHANNELS] =
-    [337.0, 449.0, 577.0, 719.0, 881.0, 1061.0, 1277.0, 1511.0];
+    [131.0, 179.0, 233.0, 311.0, 401.0, 509.0, 619.0, 751.0];
 
 /// Physical and scheduling summary of one body-processing block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -91,9 +91,6 @@ pub struct SimdBodySolver {
     right_p: [f64; BODY_MODES],
     direct_left: f64,
     direct_right: f64,
-    direct_delay: [f32; 128],
-    direct_write: usize,
-    direct_delay_samples: usize,
     nonlinearity: f64,
     fdn_lines: [[f32; FDN_MAX_DELAY]; FDN_CHANNELS],
     fdn_write: [usize; FDN_CHANNELS],
@@ -123,9 +120,6 @@ impl Default for SimdBodySolver {
             right_p: [0.0; BODY_MODES],
             direct_left: 0.0,
             direct_right: 0.0,
-            direct_delay: [0.0; 128],
-            direct_write: 0,
-            direct_delay_samples: 18,
             nonlinearity: 0.0,
             fdn_lines: [[0.0; FDN_MAX_DELAY]; FDN_CHANNELS],
             fdn_write: [0; FDN_CHANNELS],
@@ -187,14 +181,12 @@ impl BodyCoProcessor for SimdBodySolver {
         let width = 0.35 + params.resonator_detune_stereo * 0.65;
         // Keep direct bridge feed restrained so spatial soundboard + DiffGFDN radiation
         // establishes realistic stereo width instead of collapsing to mono.
-        let direct_gain = (0.58 + 0.24 * params.resonator_brightness) / (0.70 + 0.40 * distance);
+        let direct_gain = (0.36 + 0.30 * params.resonator_brightness) / (0.8 + 0.5 * distance);
         let direct_pan = 0.22 * width;
         self.max_block_frames = max_block_frames;
         self.nonlinearity = params.body_nonlinearity;
         self.direct_left = direct_gain * (1.0 + direct_pan);
         self.direct_right = direct_gain * (1.0 - direct_pan);
-        self.direct_delay_samples =
-            ((0.00075 * width * sample_rate_hz).round() as usize).clamp(1, 127);
 
         for index in 0..BODY_MODES {
             let mode = index as f64 + 1.0;
@@ -243,7 +235,7 @@ impl BodyCoProcessor for SimdBodySolver {
                 spatial_gain * (0.10 + params.body_coupling * 0.95) / mode.sqrt() * drive_step;
             let direction = if index % 2 == 0 { 0.85 } else { -0.85 };
             let phase = TAU * frequency * (0.18 + 0.35 * width) * direction / 343.0;
-            let gain = 0.18 / (distance * mode.powf(0.85 - params.resonator_brightness * 0.45));
+            let gain = 0.44 / (distance * mode.powf(0.85 - params.resonator_brightness * 0.45));
             let dipole = 0.85 * direction / (0.65 + distance);
             self.left_q[index] = gain * (1.0 + dipole) * phase.cos();
             self.right_q[index] = gain * (1.0 - dipole) * phase.cos();
@@ -260,7 +252,7 @@ impl BodyCoProcessor for SimdBodySolver {
             .min(sample_rate_hz * 0.42)
             .max(120.0);
         self.fdn_lp_alpha = (1.0 - (-TAU * cutoff_hz / sample_rate_hz).exp()).clamp(0.02, 0.98);
-        self.fdn_wet_gain = (0.48 + 0.38 * params.body_mic_distance) * (0.65 + 0.35 * width);
+        self.fdn_wet_gain = (0.95 + 0.55 * params.body_mic_distance) * (0.60 + 0.40 * width);
 
         // Passivity-constrained orthogonal virtual dual-mic tap weights (||g_L||_2 = ||g_R||_2 = 1).
         const BASE_L: [f64; FDN_CHANNELS] = [0.50, 0.0, 0.50, 0.0, 0.50, 0.0, -0.50, 0.0];
@@ -292,8 +284,6 @@ impl BodyCoProcessor for SimdBodySolver {
             line.fill(0.0);
         }
         self.fdn_write.fill(0);
-        self.direct_delay.fill(0.0);
-        self.direct_write = 0;
         self.fdn_lp.fill(0.0);
     }
 
@@ -384,13 +374,8 @@ fn render_body<S: Simd>(
             fdn_r += body.fdn_right_tap[ch] * y[ch];
         }
 
-        let dw = body.direct_write;
-        let dr = (dw + 128 - body.direct_delay_samples) % 128;
-        let delayed_force = f64::from(body.direct_delay[dr]);
-        body.direct_delay[dw] = force as f32;
-        body.direct_write = (dw + 1) % 128;
         *left = (body.direct_left * force + modal_l + body.fdn_wet_gain * fdn_l) as f32;
-        *right = (body.direct_right * delayed_force + modal_r + body.fdn_wet_gain * fdn_r) as f32;
+        *right = (body.direct_right * force + modal_r + body.fdn_wet_gain * fdn_r) as f32;
     }
 }
 
@@ -465,12 +450,12 @@ mod tests {
             let blocks = ((80.0 * rate / 48_000.0).round() as usize).max(40);
             for block in 0..blocks {
                 let mut drive = [0.0_f32; 128];
-                for i in 0..128 {
+                for (i, sample) in drive.iter_mut().enumerate() {
                     let t = (block * 128 + i) as f64 / rate;
                     // Multi-partial piano bridge drive (C4 + harmonics).
                     let env = (-3.0 * t).exp();
-                    drive[i] =
-                        (env * (0.5 * (TAU * 261.63 * t).sin()
+                    *sample = (env
+                        * (0.5 * (TAU * 261.63 * t).sin()
                             + 0.3 * (TAU * 523.25 * t).sin()
                             + 0.2 * (TAU * 1046.5 * t).sin())) as f32;
                 }

@@ -256,7 +256,7 @@ impl Voice {
                 crate::Archetype::BronzeGong | crate::Archetype::SnareMembrane => {
                     0.95 - 0.15 * params.resonator_brightness
                 }
-                crate::Archetype::ConcertPiano => 0.22 - 0.12 * params.resonator_brightness,
+                crate::Archetype::ConcertPiano => 1.35,
             };
             self.radiation[index] =
                 1.4 * choir_gain * cello_formant / partial.powf(radiation_exponent);
@@ -320,7 +320,7 @@ impl Voice {
             let wood_shape = (-(frequency - woody_frequency).powi(2) / (115.0 * 115.0)).exp();
             let click_shape = (-(frequency - 2_400.0).powi(2) / (1_100.0 * 1_100.0)).exp();
             self.p[index] += self.woody_vel * dt * wood_shape * envelope
-                + self.last_hammer_impulse * 3.5 * click_shape * envelope;
+                + self.last_hammer_impulse * 20.0 * click_shape * envelope;
         }
         self.last_hammer_impulse = 0.0;
     }

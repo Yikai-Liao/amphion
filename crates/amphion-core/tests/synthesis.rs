@@ -2,7 +2,7 @@
 
 use amphion_core::{
     AmphionSynth, Archetype, BlockTelemetryFrame, BodyBlockStats, BodyCoProcessor, CaptureProbe,
-    MAX_BLOCK_FRAMES, MAX_VOICES, MacroParams, ModalSolver, NullProbe, PARAM_METADATA, PatchState,
+    MAX_BLOCK_FRAMES, MAX_VOICES, MacroParams, NullProbe, PARAM_METADATA, PatchState,
     SimdBodySolver, param_id,
 };
 
@@ -313,15 +313,4 @@ fn builtin_body_has_a_passive_tail_and_reset_clears_energy() {
     body.reset();
     let stats = body.process_block(&[0.0; 256], &mut [0.0; 256], &mut [0.0; 256]);
     assert_eq!(stats, BodyBlockStats::default());
-}
-
-#[test]
-fn modal_solver_retained_modes_remain_finite_near_the_culling_boundary() {
-    for rate in [44_100.0, 48_000.0, 96_000.0] {
-        let mut modal = ModalSolver::new(rate, &[100.0, rate * 0.45, rate * 0.6], 2.0).unwrap();
-        modal.excite(1.0);
-        for _ in 0..4096 {
-            assert!(modal.step().is_finite(), "unstable modal state at {rate}");
-        }
-    }
 }

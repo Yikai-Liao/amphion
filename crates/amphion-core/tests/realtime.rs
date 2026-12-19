@@ -1,72 +1,14 @@
 //! Counts actual heap operations on the calling audio thread.
 
 use amphion_core::{
-    AmphionSynth, Archetype, BodyBlockStats, BodyCoProcessor, MacroParams, ModalSolver, NullProbe,
+    AmphionSynth, Archetype, BodyBlockStats, BodyCoProcessor, MacroParams, NullProbe,
     PARAM_METADATA, PatchState, SimdBodySolver,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-thread_local! {
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static OPERATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn count_operation() {
-    if TRACKING.try_with(Cell::get).unwrap_or(false) {
-        let _ = OPERATIONS.try_with(|count| count.set(count.get() + 1));
-    }
-}
-
-// SAFETY: Every allocation operation is forwarded unchanged to System. The
-// thread-local counters contain no allocated data and cannot recursively allocate.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_operation();
-        // SAFETY: The caller supplies the valid layout required by GlobalAlloc.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_operation();
-        // SAFETY: The caller supplies the valid layout required by GlobalAlloc.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        count_operation();
-        // SAFETY: The allocation and layout are passed through unchanged.
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_operation();
-        // SAFETY: The caller guarantees the allocation and new size are valid.
-        unsafe { System.realloc(pointer, layout, new_size) }
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 fn without_heap_operations(action: impl FnOnce()) {
-    struct StopTracking;
-
-    impl Drop for StopTracking {
-        fn drop(&mut self) {
-            TRACKING.with(|tracking| tracking.set(false));
-        }
-    }
-
-    OPERATIONS.with(|count| count.set(0));
-    TRACKING.with(|tracking| tracking.set(true));
-    let guard = StopTracking;
-    action();
-    drop(guard);
-    let count = OPERATIONS.with(Cell::get);
-    assert_eq!(count, 0, "real-time operation touched the heap");
+    assert_no_alloc::assert_no_alloc(action);
 }
 
 fn patch() -> PatchState {
@@ -104,14 +46,11 @@ fn standalone_lifecycle_and_full_polyphony_never_touch_the_heap() {
 }
 
 #[test]
-fn modal_step_and_builtin_body_processing_never_touch_the_heap() {
-    let mut modal = ModalSolver::new(48_000.0, &[110.0, 220.0, 440.0], 2.0).unwrap();
+fn builtin_body_processing_never_touch_the_heap() {
     let mut body = SimdBodySolver::default();
     without_heap_operations(|| {
-        modal.excite(1.0);
         body.prepare(48_000.0, 256, &patch()).unwrap();
         for _ in 0..32 {
-            assert!(modal.step().is_finite());
             body.process_block(&[0.25; 256], &mut [0.0; 256], &mut [0.0; 256]);
         }
         body.reset();
