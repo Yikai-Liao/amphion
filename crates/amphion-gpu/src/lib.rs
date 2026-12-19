@@ -348,9 +348,8 @@ impl GpuBodyCoProcessor {
         let (mut results, recv) = rtrb::RingBuffer::new(1);
         let stop = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
         let shutdown = stop.clone();
-        let gpu = GpuDirectBodySolver::new();
         std::thread::spawn(move || {
-            let Ok(mut gpu) = gpu else {
+            let Ok(mut gpu) = GpuDirectBodySolver::new() else {
                 return;
             };
             let mut previous = None;
