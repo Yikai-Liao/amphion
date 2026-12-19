@@ -82,6 +82,7 @@ fn deadline_epoch_fallback() {
         stop: Arc::new((AtomicBool::new(false), AtomicU64::new(0))),
         gpu_nanos: 0,
         cpu_nanos: 0,
+        worker: None,
     };
     let mut expected = State::default();
     for _ in 0..4 {

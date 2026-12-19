@@ -336,6 +336,7 @@ pub struct GpuBodyCoProcessor {
     stop: Arc<(AtomicBool, AtomicU64)>,
     gpu_nanos: u64,
     cpu_nanos: u64,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Default for GpuBodyCoProcessor {
     fn default() -> Self {
@@ -348,7 +349,7 @@ impl GpuBodyCoProcessor {
         let (mut results, recv) = rtrb::RingBuffer::new(1);
         let stop = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
         let shutdown = stop.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let Ok(mut gpu) = GpuDirectBodySolver::new() else {
                 return;
             };
@@ -392,12 +393,16 @@ impl GpuBodyCoProcessor {
             stop,
             gpu_nanos: 0,
             cpu_nanos: 0,
+            worker: Some(worker),
         }
     }
 }
 impl Drop for GpuBodyCoProcessor {
     fn drop(&mut self) {
         self.stop.0.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 impl BodyCoProcessor for GpuBodyCoProcessor {
