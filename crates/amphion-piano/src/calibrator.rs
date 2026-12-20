@@ -2132,13 +2132,22 @@ pub fn run_full_staged_calibration(
                     let nb_ref = &nbasis;
                     s.spawn(move || {
                         let mut loc_gc = [0.0_f64; NUISANCE_DIM];
+                        let mut loc_l0 = 0.0_f64;
                         let (l, g_th) = forward_and_bptt_grad(tr_ref, op_ref, |y| {
+                            let (l_c0, _, _, _, _) = note_loss_and_dy(
+                                pr_ref,
+                                y,
+                                &[0.0_f64; NUISANCE_DIM],
+                                nb_ref,
+                                false,
+                            );
+                            loc_l0 = l_c0;
                             let (loss_n, dy, gc, _, _) =
                                 note_loss_and_dy(pr_ref, y, &cur_c, nb_ref, true);
                             loc_gc = gc;
                             (loss_n, dy)
                         });
-                        (l, g_th, loc_gc)
+                        (l, g_th, loc_gc, loc_l0)
                     })
                 })
                 .collect();
@@ -2156,20 +2165,26 @@ pub fn run_full_staged_calibration(
         });
 
         let inv_ntr = 1.0 / (train_indices.len() as f64);
-        let w_smd = 0.55_f64;
-        let reg_th = 0.0015_f64;
-        let reg_c = 0.065_f64; // Keeps recording nuisance smooth & bounded while SMD anchor pins c == 0!
+        let w_smd = 0.05_f64;
+        let reg_c = 3.0_f64; // Keep nuisance tightly bounded so gradient aligns with stripped c == 0 export!
 
-        let mut obj = w_smd * smd_res.0;
+        let mut obj_c0 = w_smd * smd_res.0;
         let mut grad_th = [0.0_f64; HIGH_DIM];
         let mut grad_c = [0.0_f64; NUISANCE_DIM];
 
         for d in 0..HIGH_DIM {
-            grad_th[d] = w_smd * smd_res.1[d] + 2.0 * reg_th * theta[d];
-            obj += reg_th * theta[d] * theta[d];
+            // Smooth cross-register RBF curves (0..32, 64..164) generalize across unseen pitches;
+            // per-mode golden-ratio parity hash (32..64) gets strong ridge to prevent 9-note mode-index overfitting.
+            let reg_d = if (32..64).contains(&d) {
+                0.30_f64
+            } else {
+                0.003_f64
+            };
+            grad_th[d] = w_smd * smd_res.1[d] + 2.0 * reg_d * theta[d];
+            obj_c0 += reg_d * theta[d] * theta[d];
         }
-        for (l_n, g_n, gc_n) in &note_results {
-            obj += l_n * inv_ntr;
+        for (_l_n, g_n, gc_n, l_c0) in &note_results {
+            obj_c0 += l_c0 * inv_ntr;
             for d in 0..HIGH_DIM {
                 grad_th[d] += g_n[d] * inv_ntr;
             }
@@ -2178,17 +2193,17 @@ pub fn run_full_staged_calibration(
             }
         }
         for m in 0..NUISANCE_DIM {
-            obj += reg_c * nuis_c[m] * nuis_c[m];
             grad_c[m] += 2.0 * reg_c * nuis_c[m];
         }
 
-        if obj < best_bptt_obj {
-            best_bptt_obj = obj;
+        // Select best exported checkpoint strictly on the stripped c == 0 objective!
+        if obj_c0 < best_bptt_obj {
+            best_bptt_obj = obj_c0;
             best_bptt_theta = theta;
             best_bptt_c = nuis_c;
         }
 
-        let lr = 0.055 * (0.5 * (1.0 + (PI * (step as f64) / (steps_bptt as f64)).cos())).max(0.12);
+        let lr = 0.038 * (0.5 * (1.0 + (PI * (step as f64) / (steps_bptt as f64)).cos())).max(0.12);
         let bc1 = 1.0 - beta1.powi(step as i32);
         let bc2 = 1.0 - beta2.powi(step as i32);
 
@@ -2198,7 +2213,8 @@ pub fn run_full_staged_calibration(
             v_th[d] = beta2 * v_th[d] + (1.0 - beta2) * g * g;
             let mh = m_th[d] / bc1;
             let vh = v_th[d] / bc2;
-            theta[d] = (theta[d] - lr * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.6, 2.6);
+            let step_scale = if (32..64).contains(&d) { 0.15 * lr } else { lr };
+            theta[d] = (theta[d] - step_scale * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.2, 2.2);
         }
         for m in 0..NUISANCE_DIM {
             let g = grad_c[m].clamp(-10.0, 10.0);
@@ -2206,7 +2222,7 @@ pub fn run_full_staged_calibration(
             v_c[m] = beta2 * v_c[m] + (1.0 - beta2) * g * g;
             let mh = m_c[m] / bc1;
             let vh = v_c[m] / bc2;
-            nuis_c[m] = (nuis_c[m] - (0.75 * lr) * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.2, 2.2);
+            nuis_c[m] = (nuis_c[m] - (0.02 * lr) * mh / (vh.sqrt() + 1.0e-8)).clamp(-0.35, 0.35);
         }
     }
     let bptt_wall = t_bptt.elapsed().as_secs_f64();

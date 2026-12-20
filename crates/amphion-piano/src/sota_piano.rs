@@ -4118,7 +4118,7 @@ impl AmphionMitPiano {
                         -0.88
                     };
                     board.symp_pedal_unseat[oi] =
-                        0.5 * 7.8 * wedge_grip * (low_cluster + felt_whoosh) * phase_u
+                        0.5 * 5.0 * wedge_grip * (low_cluster + felt_whoosh) * phase_u
                             / ((h + 1) as f64).powf(0.55);
 
                     let z1 = ((fh - 460.0) / 260.0).powi(2);
@@ -4130,7 +4130,7 @@ impl AmphionMitPiano {
                     } else {
                         -0.90
                     };
-                    board.symp_pedal_graze[oi] = 0.5 * 3.1 * graze_w * phase_g;
+                    board.symp_pedal_graze[oi] = 0.5 * 2.1 * graze_w * phase_g;
                 }
                 // Resonant 48-mode sliding window across the sorted 560-mode soundboard (42 Hz..14 kHz)
                 // centered at fh so high treble A#5..C8 couples directly into 1..12 kHz board modes at O(48) cost!
@@ -4795,7 +4795,7 @@ impl AmphionMitPiano {
                 0.28 * (s * (1.0 - 0.30 * s))
             };
             // Smooth PTFE/felt-bushed lyre guide coupling (zero periodic corrugated washboard oscillation)
-            let k_lyre = cushion_env * 4.8;
+            let k_lyre = cushion_env * 3.1;
             let half_dt_k = 0.5 * dt * k_lyre;
             for i in 1..14 {
                 let a = half_dt_k * tbl.w_sb_lyre[i];

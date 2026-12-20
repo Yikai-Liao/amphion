@@ -159,7 +159,7 @@
                 <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-blue-500/25 text-blue-200 border border-blue-400/50 shrink-0">C · 合成GPU</span>
                 <span class="font-bold text-sm text-white truncate">Amphion GPU</span>
               </div>
-              <span id="maeBadgeC" class="text-xs font-mono text-blue-300 shrink-0">MAE 4.94 dB</span>
+              <span id="maeBadgeC" class="text-xs font-mono text-blue-300 shrink-0">MAE 3.95 dB</span>
             </div>
             <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">完整 88 键 MIT 物理核 + RTX 2080 Ti CubeCL 4,096 模态 + BPTT 校准（零采样）。</p>
           </button>
@@ -181,7 +181,7 @@
                 <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-teal-500/20 text-teal-300 border border-teal-500/40 shrink-0">B · 旧版无机械噪</span>
                 <span class="font-bold text-sm text-white truncate">旧版无机械噪基线</span>
               </div>
-              <span id="maeBadgeB" class="text-xs font-mono text-teal-300 shrink-0">MAE 3.85 dB</span>
+              <span id="maeBadgeB" class="text-xs font-mono text-teal-300 shrink-0">MAE 4.94 dB</span>
             </div>
             <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">未接入键床木轨撞击、松键回弹、毛毡踏板与缠铜弦切向刮擦的旧版无机械噪基线。</p>
           </button>
@@ -291,7 +291,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="text-sm sm:text-base font-bold text-white">10 频带长期频谱偏差曲线（相对于原始真琴 0 dB 基准）</h2>
-            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 10 频带 MAE：Amphion GPU 3.70 dB · 旧版无机械噪 4.20 dB · Unsampled Piano 5.64 dB</p>
+            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 10 频带 MAE：Amphion GPU 2.66 dB · 旧版无机械噪 4.20 dB · Unsampled Piano 5.64 dB</p>
           </div>
           <select id="metricPieceSelect" aria-label="选择频谱对比曲目" class="bg-slate-950 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
             <option value="mean">4 首音乐会曲目总体平均</option>
@@ -336,13 +336,13 @@
         urls: {
           A: AUDIO_BASE + "/01_A_real.mp3",
           B: AUDIO_BASE + "/01_B_legacy_no_mech.mp3",
-          C: AUDIO_BASE + "/01_C_amphion_gpu.mp3",
+          C: AUDIO_BASE + "/01_C_amphion_gpu.mp3?s=sfz",
           D: AUDIO_BASE + "/01_D_unsampled.mp3"
         },
-        mae: { B: 3.85, C: 4.94, D: 6.21 },
+        mae: { B: 4.94, C: 3.95, D: 6.21 },
         bands: {
           legacy: [0.0, 7.76, 0.58, -0.45, -7.73, -3.58, -2.8, -2.98, -9.34, -14.23],
-          amphion: [-1.86, 8.51, 1.93, -1.73, -7.94, -2.32, -0.55, 0.91, -5.53, -5.98],
+          amphion: [-4.2, 8.48, 1.0, 0.25, -8.05, -3.96, -2.31, -0.8, -4.67, -5.77],
           unsampled: [-5.39, 1.45, 2.90, -1.96, -6.73, -3.96, -4.34, -8.46, -11.29, -15.68]
         }
       },
@@ -353,13 +353,13 @@
         urls: {
           A: AUDIO_BASE + "/02_A_real.mp3",
           B: AUDIO_BASE + "/02_B_legacy_no_mech.mp3",
-          C: AUDIO_BASE + "/02_C_amphion_gpu.mp3",
+          C: AUDIO_BASE + "/02_C_amphion_gpu.mp3?s=sfz",
           D: AUDIO_BASE + "/02_D_unsampled.mp3"
         },
-        mae: { B: 5.33, C: 4.87, D: 5.53 },
+        mae: { B: 4.87, C: 4.59, D: 5.53 },
         bands: {
           legacy: [3.07, 10.15, 1.24, 1.4, -4.31, -0.89, 1.94, 8.09, -2.96, -14.65],
-          amphion: [3.26, 3.39, -3.98, -2.29, -8.71, -5.78, -4.36, 3.83, 2.74, -8.65],
+          amphion: [-4.56, 7.61, 0.91, 0.41, -3.98, -0.97, 1.02, 9.51, 9.79, -7.11],
           unsampled: [-7.67, 4.79, 1.11, -0.09, -2.56, -5.14, -5.37, -11.01, -8.66, -8.91]
         }
       },
@@ -370,13 +370,13 @@
         urls: {
           A: AUDIO_BASE + "/03_A_real.mp3",
           B: AUDIO_BASE + "/03_B_legacy_no_mech.mp3",
-          C: AUDIO_BASE + "/03_C_amphion_gpu.mp3",
+          C: AUDIO_BASE + "/03_C_amphion_gpu.mp3?s=sfz",
           D: AUDIO_BASE + "/03_D_unsampled.mp3"
         },
-        mae: { B: 4.96, C: 4.61, D: 4.93 },
+        mae: { B: 4.61, C: 3.58, D: 4.93 },
         bands: {
           legacy: [5.09, 6.3, 3.33, 1.08, -3.27, -1.26, 0.44, 1.54, -9.74, -14.02],
-          amphion: [15.68, 8.48, 6.25, -0.18, -2.56, -0.38, 3.43, 6.48, -6.19, -0.99],
+          amphion: [3.57, 7.26, 5.48, 3.03, -2.42, -1.18, 2.34, 5.74, -4.58, -0.15],
           unsampled: [-2.38, 0.89, 2.80, -3.10, -5.39, -5.61, 0.84, -8.48, -12.15, -7.65]
         }
       },
@@ -387,13 +387,13 @@
         urls: {
           A: AUDIO_BASE + "/04_A_real.mp3",
           B: AUDIO_BASE + "/04_B_legacy_no_mech.mp3",
-          C: AUDIO_BASE + "/04_C_amphion_gpu.mp3",
+          C: AUDIO_BASE + "/04_C_amphion_gpu.mp3?s=sfz",
           D: AUDIO_BASE + "/04_D_unsampled.mp3"
         },
-        mae: { B: 3.93, C: 4.31, D: 6.10 },
+        mae: { B: 4.31, C: 3.07, D: 6.10 },
         bands: {
           legacy: [4.47, 5.29, 0.78, -4.05, -3.27, -2.05, -1.51, -1.89, -8.72, -11.06],
-          amphion: [3.15, 3.87, 0.82, -7.74, -4.84, -2.15, -0.7, 0.21, -7.43, -6.43],
+          amphion: [1.43, 5.31, 1.58, -4.15, -3.7, -2.49, -1.12, 0.17, -5.66, -5.07],
           unsampled: [-4.37, -0.16, 1.94, -6.57, -2.57, -2.83, -4.66, -8.29, -13.05, -16.55]
         }
       }
@@ -402,14 +402,14 @@
     const BAND_LABELS = ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"];
     const MEAN_BANDS = {
       legacy: [3.16, 7.37, 1.48, -0.51, -4.64, -1.95, -0.48, 1.19, -7.69, -13.49],
-      amphion: [5.06, 6.06, 1.25, -2.99, -6.01, -2.66, -0.54, 2.86, -4.1, -5.51],
+      amphion: [-0.94, 7.17, 2.24, -0.11, -4.54, -2.15, -0.02, 3.65, -1.28, -4.52],
       unsampled: [-4.95, 1.74, 2.19, -2.93, -4.31, -4.38, -3.38, -9.06, -11.29, -12.20]
     };
 
     const C3_ENV = {
       labels: ["0ms", "10ms", "20ms", "30ms", "40ms", "60ms", "100ms", "150ms", "250ms", "500ms", "700ms", "900ms"],
       real: [-12.52, -10.70, -10.10, -9.35, -9.22, -10.70, -12.41, -14.38, -17.32, -22.71, -24.40, -26.06],
-      amphion: [-7.57, -5.86, -7.87, -8.78, -8.91, -10.63, -11.34, -11.93, -13.25, -16.64, -18.9, -21.05],
+      amphion: [-7.51, -5.94, -9.66, -8.46, -8.39, -11.42, -11.57, -12.76, -13.67, -17.67, -20.33, -22.49],
       unsampled: [-12.32, -10.66, -10.61, -11.60, -11.54, -12.04, -12.22, -12.55, -13.50, -15.05, -16.91, -18.23],
       legacy: [-8.11, -5.8, -7.56, -8.73, -8.27, -10.58, -11.24, -12.36, -13.52, -16.82, -19.12, -21.41]
     };
