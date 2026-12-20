@@ -4577,14 +4577,18 @@ impl AmphionMitPiano {
         for m in 0..8 {
             let w = 2.0 * PI * CHASSIS_HZ[m];
             if !rail_advances_chassis {
-                let (sn, cs) = (w * dt).sin_cos();
+                let a_m = 0.5 * w * dt;
+                let den_m = 1.0 + a_m * a_m;
+                let cs = (1.0 - a_m * a_m) / den_m;
+                let sn = (2.0 * a_m) / den_m;
                 let q = self.chassis_q[m];
                 let v = self.chassis_v[m];
                 self.chassis_q[m] = cs * q + sn * v / w;
                 self.chassis_v[m] = cs * v - sn * w * q;
             }
             if !lossless {
-                let decay = (-w * dt / (2.0 * (9.5 + 1.5 * m as f64))).exp();
+                let x_d = w * dt / (2.0 * (9.5 + 1.5 * m as f64));
+                let decay = 1.0 / (1.0 + x_d + 0.5 * x_d * x_d);
                 self.chassis_q[m] *= decay;
                 self.chassis_v[m] *= decay;
             }
@@ -4665,7 +4669,7 @@ impl AmphionMitPiano {
                 }
                 let gap = self.voices[idx].damper_gap_m;
                 if u_p > 0.0 {
-                    let w_gap = (-((gap - 0.00002) / 0.00012).powi(2)).exp();
+                    let zg = (gap - 0.00002) / 0.00012; let zg2 = zg * zg; let w_gap = if zg2 > 7.5 { 0.0 } else { 1.0 / (1.0 + zg2 + 0.5 * zg2 * zg2) };
                     if w_gap > 1.0e-3 {
                         let wedge_grip = if idx < 28 {
                             1.0
@@ -4677,7 +4681,7 @@ impl AmphionMitPiano {
                         for h in 0..3 {
                             let oi = idx * 4 + h;
                             let fh = self.board.symp_omega[oi] / (2.0 * PI);
-                            let low_cluster = (-((fh - 86.0) / 38.0).powi(2)).exp()
+                            let zf = (fh - 86.0) / 38.0; let zf2 = zf * zf; let low_cluster = 1.0 / (1.0 + zf2 + 0.5 * zf2 * zf2)
                                 + 0.22 / (1.0 + ((fh - 148.0) / 85.0).powi(2));
                             let felt_whoosh =
                                 0.022 * (fh / 260.0).min(1.0) / (1.0 + (fh / 950.0).powi(2));
@@ -4699,13 +4703,13 @@ impl AmphionMitPiano {
                         }
                     }
                 } else {
-                    let w_gap = (-((gap - 0.00009) / 0.00013).powi(2)).exp();
+                    let zg = (gap - 0.00009) / 0.00013; let zg2 = zg * zg; let w_gap = if zg2 > 7.5 { 0.0 } else { 1.0 / (1.0 + zg2 + 0.5 * zg2 * zg2) };
                     if w_gap > 1.0e-3 {
                         for h in 0..3 {
                             let oi = idx * 4 + h;
                             let fh = self.board.symp_omega[oi] / (2.0 * PI);
-                            let graze_w = 0.055 * (-((fh - 460.0) / 260.0).powi(2)).exp()
-                                + 0.14 * (-((fh - 122.0) / 42.0).powi(2)).exp();
+                            let z1 = ((fh - 460.0) / 260.0).powi(2); let z2 = ((fh - 122.0) / 42.0).powi(2);
+                            let graze_w = 0.055 / (1.0 + z1 + 0.5 * z1 * z1) + 0.14 / (1.0 + z2 + 0.5 * z2 * z2);
                             let phase_sign =
                                 if (idx * 5 + h * 3 + 1) % 2 == 0 { 1.0 } else { -0.90 };
                             let a = 0.5 * dt * 11.0 * w_gap * graze_w * phase_sign;
@@ -4901,7 +4905,7 @@ impl AmphionMitPiano {
                 }
             }
         }
-        let dup_decay = if lossless { 1.0 } else { (-dt * 80.0).exp() };
+        let dup_decay = if lossless { 1.0 } else { 1.0 - dt * 80.0 + 0.5 * (dt * 80.0) * (dt * 80.0) };
         let a_dup = 0.5 * dt * 350.0;
         let den_dup = 1.0 + a_dup * a_dup;
         let c_dup = (1.0 - a_dup * a_dup) / den_dup;
