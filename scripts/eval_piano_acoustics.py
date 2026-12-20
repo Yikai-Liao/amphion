@@ -198,10 +198,10 @@ def main():
         lufs_s, g_s = norm_to_mp3(show_raw, 14.00, 12.50, show_mp3)
         print(f"NORM_SHOWCASE_OK: raw_LUFS={lufs_s} gain={g_s:+.2f}dB -> {show_mp3.name}")
 
-    if (OUT_GPU / "grid_m84_" + "v12.wav").exists():
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m84_" + "v12.wav"), "-t", "1.5", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_c6_wood.mp3")], check=True)
-    if (OUT_GPU / "grid_m21_" + "v12.wav").exists():
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m21_" + "v12.wav"), "-t", "1.8", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_a0_scrape.mp3")], check=True)
+    if (OUT_GPU / "grid_m84_v12.wav").exists():
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m84_v12.wav"), "-t", "1.5", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_c6_wood.mp3")], check=True)
+    if (OUT_GPU / "grid_m21_v12.wav").exists():
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m21_v12.wav"), "-t", "1.8", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_a0_scrape.mp3")], check=True)
     for p_src, p_dst, vol_db, dur in [
         ("probe_pure_noteoff_rail_c4.wav", "amphion_noteoff_c4.mp3", 12, "1.2"),
         ("probe_noteoff_release_c4.wav", "amphion_noteoff_full_c4.mp3", 4, "1.4"),
@@ -210,10 +210,10 @@ def main():
         if (OUT_GPU / p_src).exists():
             subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / p_src), "-t", dur, "-ar", "48000", "-ac", "2", "-af", f"volume={vol_db}dB", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / p_dst)], check=True)
 
-    a0_r, a0_leg, a0_cur = decode_mono(SDIR / "A0" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m21_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m21_" + "v12.wav", 1.5)
-    c3_r, c3_leg, c3_cur = decode_mono(SDIR / "C3" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m48_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m48_" + "v12.wav", 1.5)
-    c4_r, c4_leg, c4_cur = decode_mono(SDIR / "C4" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m60_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m60_" + "v12.wav", 1.5)
-    c6_r, c6_leg, c6_cur = decode_mono(SDIR / "C6" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m84_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m84_" + "v12.wav", 1.5)
+    a0_r, a0_leg, a0_cur = decode_mono(SDIR / "A0v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m21_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m21_v12.wav", 1.5)
+    c3_r, c3_leg, c3_cur = decode_mono(SDIR / "C3v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m48_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m48_v12.wav", 1.5)
+    c4_r, c4_leg, c4_cur = decode_mono(SDIR / "C4v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m60_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m60_v12.wav", 1.5)
+    c6_r, c6_leg, c6_cur = decode_mono(SDIR / "C6v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m84_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m84_v12.wav", 1.5)
 
     forensics = {
         "C6_wood_knock_80_650Hz_0_60ms_db": {

@@ -2210,11 +2210,10 @@ struct KeyVoice {
     key_s_brush: f64,
     tang_slip_s: f64,
     tang_bristle_z: f64,
-    duplex_q: [f64; 2],
-    duplex_v: [f64; 2],
     duplex_omega: [f64; 2],
     duplex_cos: [f64; 2],
-    duplex_sin: [f64; 2],
+    duplex_sin_over_w: [f64; 2],
+    duplex_sin_times_w: [f64; 2],
     duplex_rad_weight: f64,
     sostenuto_held: bool,
     damper_gap_m: f64,
@@ -2292,8 +2291,6 @@ impl KeyVoice {
             key_s_brush: 0.0,
             tang_slip_s: 0.0,
             tang_bristle_z: 0.0,
-            duplex_q: [0.0; 2],
-            duplex_v: [0.0; 2],
             duplex_omega: {
                 let f0 = scale.part_omega0[0] / (2.0 * PI);
                 [
@@ -2307,11 +2304,17 @@ impl KeyVoice {
                 let w1 = 2.0 * PI * (9.85 * f0 + 2900.0).clamp(6200.0, 13800.0);
                 [(w0 * dt).cos(), (w1 * dt).cos()]
             },
-            duplex_sin: {
+            duplex_sin_over_w: {
                 let f0 = scale.part_omega0[0] / (2.0 * PI);
                 let w0 = 2.0 * PI * (6.35 * f0 + 1850.0).clamp(4300.0, 11600.0);
                 let w1 = 2.0 * PI * (9.85 * f0 + 2900.0).clamp(6200.0, 13800.0);
-                [(w0 * dt).sin(), (w1 * dt).sin()]
+                [(w0 * dt).sin() / w0, (w1 * dt).sin() / w1]
+            },
+            duplex_sin_times_w: {
+                let f0 = scale.part_omega0[0] / (2.0 * PI);
+                let w0 = 2.0 * PI * (6.35 * f0 + 1850.0).clamp(4300.0, 11600.0);
+                let w1 = 2.0 * PI * (9.85 * f0 + 2900.0).clamp(6200.0, 13800.0);
+                [(w0 * dt).sin() * w0, (w1 * dt).sin() * w1]
             },
             duplex_rad_weight: {
                 let f0 = (scale.part_omega0[0] / (2.0 * PI)).max(20.0);
@@ -2468,6 +2471,9 @@ impl Drop for UpperModalWorkerPool {
     }
 }
 
+const PEDAL_TRAY_MASS: f64 = 0.018;
+const PEDAL_OMEGA_FOOT: f64 = 38.0;
+
 pub struct AmphionMitPiano {
     pub spec: PianoPhysicalSpec,
     pub diagnostics: SoundboardEigenDiagnostics,
@@ -2491,6 +2497,18 @@ pub struct AmphionMitPiano {
     pub last_net_fh: f64,
     pub last_net_f_chassis: f64,
     pub last_net_f_duplex: f64,
+    key_mech_mask: u128,
+    dup_q0: [f64; NUM_KEYS],
+    dup_v0: [f64; NUM_KEYS],
+    dup_q1: [f64; NUM_KEYS],
+    dup_v1: [f64; NUM_KEYS],
+    dup_cos0: [f64; NUM_KEYS],
+    dup_sow0: [f64; NUM_KEYS],
+    dup_stw0: [f64; NUM_KEYS],
+    dup_cos1: [f64; NUM_KEYS],
+    dup_sow1: [f64; NUM_KEYS],
+    dup_stw1: [f64; NUM_KEYS],
+    dup_rad_w: [f64; NUM_KEYS],
     chassis_q: [f64; 8],
     chassis_v: [f64; 8],
     s_board_slip: f64,
@@ -4125,10 +4143,17 @@ impl AmphionMitPiano {
             });
         }
 
-        let voices = scales
+        let voices: Vec<KeyVoice> = scales
             .iter()
             .map(|sc| KeyVoice::new(sc, &spec, sr))
             .collect();
+        let dup_cos0 = core::array::from_fn(|i| voices[i].duplex_cos[0]);
+        let dup_sow0 = core::array::from_fn(|i| voices[i].duplex_sin_over_w[0]);
+        let dup_stw0 = core::array::from_fn(|i| voices[i].duplex_sin_times_w[0]);
+        let dup_cos1 = core::array::from_fn(|i| voices[i].duplex_cos[1]);
+        let dup_sow1 = core::array::from_fn(|i| voices[i].duplex_sin_over_w[1]);
+        let dup_stw1 = core::array::from_fn(|i| voices[i].duplex_sin_times_w[1]);
+        let dup_rad_w = core::array::from_fn(|i| voices[i].duplex_rad_weight);
 
         let blk = spec.solver.block_frames.max(32);
         let pool = UpperModalWorkerPool::new(n_threads, blk, &board);
@@ -4170,6 +4195,18 @@ impl AmphionMitPiano {
             last_net_fh: 0.0,
             last_net_f_chassis: 0.0,
             last_net_f_duplex: 0.0,
+            key_mech_mask: 0,
+            dup_q0: [0.0; NUM_KEYS],
+            dup_v0: [0.0; NUM_KEYS],
+            dup_q1: [0.0; NUM_KEYS],
+            dup_v1: [0.0; NUM_KEYS],
+            dup_cos0,
+            dup_sow0,
+            dup_stw0,
+            dup_cos1,
+            dup_sow1,
+            dup_stw1,
+            dup_rad_w,
             chassis_q: [0.0; 8],
             chassis_v: [0.0; 8],
             s_board_slip: 0.0,
@@ -4184,27 +4221,9 @@ impl AmphionMitPiano {
         }
     }
 
-    pub fn set_pedal(&mut self, val: f64) {
-        let p = val.clamp(0.0, 1.0);
-        let delta = p - self.pedal_raw;
-        if !self.lossless_test_mode && delta.abs() >= 1e-6 {
-            let before = 0.16 * self.pedal_v.powi(2);
-            self.pedal_mech_active = true;
-            self.pedal_q = -0.0004;
-            self.pedal_v = 0.017 * delta;
-            self.cum_external_work_j += 0.16 * self.pedal_v.powi(2) - before;
-            if p > 0.46 && self.pedal_raw <= 0.46 {
-                for i in 0..SYMP_OSC {
-                    if i % 4 < 2 {
-                        let old = self.board.symp_v[i];
-                        self.board.symp_v[i] += 1.8e-6;
-                        self.cum_external_work_j +=
-                            0.5 * (self.board.symp_v[i].powi(2) - old.powi(2));
-                    }
-                }
-            }
-        }
-        self.pedal_raw = p;
+    #[inline]
+    fn update_pedal_targets_from_pos(&mut self, pos: f64) {
+        let p = pos.clamp(0.0, 1.0);
         let preload = self.spec.dampers.damper_preload_bass_m;
         self.pedal_gap_target_m = if p <= 0.36 {
             -preload
@@ -4219,6 +4238,35 @@ impl AmphionMitPiano {
             0.00065 + (self.spec.dampers.open_gap_m - 0.00065) * s
         };
         self.symp_lift = ((p - 0.45) / 0.45).clamp(0.0, 1.0);
+    }
+
+    pub fn set_pedal(&mut self, val: f64) {
+        let p = val.clamp(0.0, 1.0);
+        let delta = p - self.pedal_raw;
+        if self.lossless_test_mode {
+            self.pedal_raw = p;
+            self.pedal_q = p;
+            self.pedal_v = 0.0;
+            self.pedal_mech_active = false;
+            self.update_pedal_targets_from_pos(p);
+            return;
+        }
+        if delta.abs() >= 1.0e-6 {
+            let before = 0.5
+                * PEDAL_TRAY_MASS
+                * (self.pedal_v.powi(2)
+                    + (PEDAL_OMEGA_FOOT * (self.pedal_q - self.pedal_raw)).powi(2));
+            self.pedal_raw = p;
+            let after = 0.5
+                * PEDAL_TRAY_MASS
+                * (self.pedal_v.powi(2)
+                    + (PEDAL_OMEGA_FOOT * (self.pedal_q - self.pedal_raw)).powi(2));
+            self.cum_external_work_j += after - before;
+            self.pedal_mech_active = true;
+        } else {
+            self.pedal_raw = p;
+        }
+        self.update_pedal_targets_from_pos(self.pedal_q);
     }
 
     pub fn set_una_corda(&mut self, val: f64) {
@@ -4296,6 +4344,7 @@ impl AmphionMitPiano {
             let omega = PI / (2.0 * (0.168 - 0.034 * idx as f64 / 87.0));
             let before = 0.5 * mass * (v.key_v.powi(2) + omega.powi(2) * v.key_q.powi(2));
             v.key_mech_active = true;
+            self.key_mech_mask |= 1u128 << idx;
             v.finger_down = true;
             v.key_q = -0.0096;
             v.key_v = -(0.35 + 1.85 * vn.powf(1.15));
@@ -4321,11 +4370,13 @@ impl AmphionMitPiano {
 
     pub fn note_off(&mut self, midi_note: u8) {
         if (21..=108).contains(&midi_note) {
-            let v = &mut self.voices[(midi_note - 21) as usize];
+            let idx = (midi_note - 21) as usize;
+            let v = &mut self.voices[idx];
             v.key_down = false;
             if v.finger_down {
                 v.finger_down = false;
                 v.key_mech_active = true;
+                self.key_mech_mask |= 1u128 << idx;
             }
         }
     }
@@ -4338,10 +4389,10 @@ impl AmphionMitPiano {
             let w = 2.0 * PI * CHASSIS_HZ[m];
             h += 0.5 * (self.chassis_v[m].powi(2) + (w * self.chassis_q[m]).powi(2));
         }
-        h += 0.16 * self.pedal_v.powi(2)
-            + 0.25
-                * 4.2e9
-                * (self.pedal_q.max(0.0).powi(4) + (-0.0008 - self.pedal_q).max(0.0).powi(4));
+        h += 0.5
+            * PEDAL_TRAY_MASS
+            * (self.pedal_v.powi(2)
+                + (PEDAL_OMEGA_FOOT * (self.pedal_q - self.pedal_raw)).powi(2));
         for (idx, v) in self.voices.iter().enumerate() {
             let mass = 0.092 - 0.024 * idx as f64 / 87.0;
             let w = PI / (2.0 * (0.168 - 0.034 * idx as f64 / 87.0));
@@ -4356,9 +4407,8 @@ impl AmphionMitPiano {
             h += 0.25 * 4.2e9 * (-0.01 - v.key_q - support).max(0.0).powi(4)
                 + 0.25 * 1.8e9 * (v.key_q - support).max(0.0).powi(4);
             h += 0.5 * v.tang_bristle_z.powi(2);
-            for m in 0..2 {
-                h += 0.5 * (v.duplex_v[m].powi(2) + (v.duplex_omega[m] * v.duplex_q[m]).powi(2));
-            }
+            h += 0.5 * (self.dup_v0[idx].powi(2) + (v.duplex_omega[0] * self.dup_q0[idx]).powi(2));
+            h += 0.5 * (self.dup_v1[idx].powi(2) + (v.duplex_omega[1] * self.dup_q1[idx]).powi(2));
         }
         for i in 0..COUPLED_SB_MODES {
             let w = self.board.omega0[i];
@@ -4483,6 +4533,11 @@ impl AmphionMitPiano {
         self.board.fdn_buf.fill(0.0);
         self.chassis_q.fill(0.0);
         self.chassis_v.fill(0.0);
+        self.key_mech_mask = 0;
+        self.dup_q0.fill(0.0);
+        self.dup_v0.fill(0.0);
+        self.dup_q1.fill(0.0);
+        self.dup_v1.fill(0.0);
         for v in &mut self.voices {
             v.q_disp.fill([0.0; MAX_PARTIALS]);
             v.q_vel.fill([0.0; MAX_PARTIALS]);
@@ -4490,8 +4545,6 @@ impl AmphionMitPiano {
             v.z_im.fill([0.0; MAX_PARTIALS]);
             v.long_q.fill(0.0);
             v.long_v.fill(0.0);
-            v.duplex_q.fill(0.0);
-            v.duplex_v.fill(0.0);
         }
         self.reset_dc_blocker();
     }
@@ -4504,70 +4557,179 @@ impl AmphionMitPiano {
         let lossless = self.lossless_test_mode;
         self.last_net_f_chassis = 0.0;
         self.last_net_f_duplex = 0.0;
-        let rail_advances_chassis = self.voices.iter().any(|v| v.key_mech_active);
+        let mut active_keys = [0usize; NUM_KEYS];
+        let mut n_act_keys = 0usize;
+        let mut m_bits = self.key_mech_mask;
+        while m_bits != 0 {
+            let idx = m_bits.trailing_zeros() as usize;
+            m_bits &= m_bits - 1;
+            if self.voices[idx].key_mech_active {
+                active_keys[n_act_keys] = idx;
+                n_act_keys += 1;
+            } else {
+                self.key_mech_mask &= !(1u128 << idx);
+            }
+        }
+        let rail_advances_chassis = n_act_keys > 0;
+        let a_ch = 0.5 * dt * 22.0;
+        let den_ch = 1.0 + a_ch * a_ch;
+        let (c_ch, s_ch) = ((1.0 - a_ch * a_ch) / den_ch, (2.0 * a_ch) / den_ch);
         for m in 0..8 {
             let w = 2.0 * PI * CHASSIS_HZ[m];
-            let (sn, cs) = (w * dt).sin_cos();
-            let decay = if lossless {
-                1.0
-            } else {
-                (-w * dt / (2.0 * (9.5 + 1.5 * m as f64))).exp()
-            };
-            let q = self.chassis_q[m];
-            let v = self.chassis_v[m];
             if !rail_advances_chassis {
+                let (sn, cs) = (w * dt).sin_cos();
+                let q = self.chassis_q[m];
+                let v = self.chassis_v[m];
                 self.chassis_q[m] = cs * q + sn * v / w;
                 self.chassis_v[m] = cs * v - sn * w * q;
             }
-            self.chassis_q[m] *= decay;
-            self.chassis_v[m] *= decay;
-            let (u, v, _, _, _, _) = crate::tribology::cayley_step_with_deriv(
-                self.chassis_v[m],
-                self.board.v_b[m],
-                0.5 * dt * 22.0,
-            );
+            if !lossless {
+                let decay = (-w * dt / (2.0 * (9.5 + 1.5 * m as f64))).exp();
+                self.chassis_q[m] *= decay;
+                self.chassis_v[m] *= decay;
+            }
+            let cv = self.chassis_v[m];
+            let bv = self.board.v_b[m];
+            let u = c_ch * cv - s_ch * bv;
+            let v = s_ch * cv + c_ch * bv;
             self.chassis_v[m] = u;
             self.board.v_b[m] = v;
             self.last_net_f_chassis += 850.0 * u;
         }
         self.s_board_slip += dt * self.board.v_b[..24].iter().sum::<f64>();
+        let (c_sb, s_sb) = crate::tribology::spatial_roughness_cayley_cos_sin(
+            self.s_board_slip,
+            0.042 / dt,
+            650.0,
+        );
         for m in 0..16 {
             let i = 24 + 4 * m;
-            let (u, v) = apply_spatial_roughness_cayley_2x2(
-                self.board.v_b[i],
-                self.board.v_b[i + 1],
-                self.s_board_slip,
-                0.042 / dt,
-                650.0,
-            );
-            self.board.v_b[i] = u;
-            self.board.v_b[i + 1] = v;
+            let x = self.board.v_b[i];
+            let y = self.board.v_b[i + 1];
+            self.board.v_b[i] = c_sb * x - s_sb * y;
+            self.board.v_b[i + 1] = s_sb * x + c_sb * y;
         }
         if self.pedal_mech_active {
-            let old = self.pedal_q;
-            let (next, force) = solve_quartic_unilateral_dd(
-                old,
-                old + dt * self.pedal_v,
-                0.5 * dt * dt / 0.32,
-                4.2e9,
-            );
-            self.pedal_q = next;
-            self.pedal_v -= dt * force / 0.32;
-            let (upper, upper_force) = solve_quartic_unilateral_dd(
-                -0.0008 - old,
-                -0.0008 - self.pedal_q,
-                0.5 * dt * dt / 0.32,
-                4.2e9,
-            );
-            self.pedal_q = -0.0008 - upper;
-            self.pedal_v += dt * upper_force / 0.32;
-            let (p, c, _, _, _, _) = crate::tribology::cayley_step_with_deriv(
-                self.pedal_v * 0.32_f64.sqrt(),
-                self.chassis_v[1],
-                0.5 * dt * 800.0,
-            );
-            self.pedal_v = p / 0.32_f64.sqrt() * (-dt * 30.0).exp();
-            self.chassis_v[1] = c;
+            let (sn_p, cs_p) = (PEDAL_OMEGA_FOOT * dt).sin_cos();
+            let dq0 = self.pedal_q - self.pedal_raw;
+            let pv0 = self.pedal_v;
+            let dq1 = cs_p * dq0 + sn_p * pv0 / PEDAL_OMEGA_FOOT;
+            let mut pv1 = cs_p * pv0 - sn_p * PEDAL_OMEGA_FOOT * dq0;
+            if !lossless {
+                pv1 *= (-1.85 * PEDAL_OMEGA_FOOT * dt).exp();
+            }
+            self.pedal_q = (self.pedal_raw + dq1).clamp(0.0, 1.0);
+            self.update_pedal_targets_from_pos(self.pedal_q);
+
+            let sqrt_mp = PEDAL_TRAY_MASS.sqrt();
+            let mut u_p = pv1 * sqrt_mp;
+
+            let cushion_env = if u_p >= 0.0 {
+                let s = ((self.pedal_q - 0.26) / 0.56).clamp(0.0, 1.0);
+                s * (1.0 - 0.35 * s)
+            } else {
+                let s = ((0.66 - self.pedal_q) / 0.56).clamp(0.0, 1.0);
+                0.28 * (s * (1.0 - 0.30 * s))
+            };
+            let guide_tex = 0.55 * (self.pedal_q * 175.0).sin()
+                + 0.30 * (self.pedal_q * 310.0 + 0.7).sin()
+                + 0.15 * (self.pedal_q * 520.0 + 1.4).cos();
+            let k_lyre = cushion_env * (16.5 + 8.2 * guide_tex);
+            for i in 1..14 {
+                let w_sb = 1.0 / (1.0 + ((i as f64 - 4.5) / 3.2).powi(2));
+                let sign_i = if i % 2 == 0 { 1.0 } else { -0.85 };
+                let a = 0.5 * dt * k_lyre * sign_i * w_sb;
+                let den = 1.0 + a * a;
+                let (c_rot, s_rot) = ((1.0 - a * a) / den, (2.0 * a) / den);
+                let old_up = u_p;
+                let vb = self.board.v_b[i];
+                u_p = c_rot * old_up - s_rot * vb;
+                self.board.v_b[i] = s_rot * old_up + c_rot * vb;
+            }
+            for m in 0..2 {
+                let sign_m = if m == 0 { 0.035 } else { -0.025 };
+                let a = 0.5 * dt * k_lyre * sign_m;
+                let den = 1.0 + a * a;
+                let (c_rot, s_rot) = ((1.0 - a * a) / den, (2.0 * a) / den);
+                let old_up = u_p;
+                let cv = self.chassis_v[m];
+                u_p = c_rot * old_up - s_rot * cv;
+                self.chassis_v[m] = s_rot * old_up + c_rot * cv;
+            }
+
+            // Staggered 70-wedge wool unseating & landing across the cantilevered bass/tenor open harp (SYMP_OSC)
+            let last_damped = self.spec.dampers.last_damped_key.min(NUM_KEYS - 1);
+            for idx in 0..=last_damped {
+                if self.voices[idx].key_down || self.voices[idx].sostenuto_held {
+                    continue;
+                }
+                let gap = self.voices[idx].damper_gap_m;
+                if u_p > 0.0 {
+                    let w_gap = (-((gap - 0.00002) / 0.00012).powi(2)).exp();
+                    if w_gap > 1.0e-3 {
+                        let wedge_grip = if idx < 28 {
+                            1.0
+                        } else if idx < 42 {
+                            0.34 * (1.0 - (idx - 28) as f64 / 14.0)
+                        } else {
+                            0.04
+                        };
+                        for h in 0..3 {
+                            let oi = idx * 4 + h;
+                            let fh = self.board.symp_omega[oi] / (2.0 * PI);
+                            let low_cluster = (-((fh - 86.0) / 38.0).powi(2)).exp()
+                                + 0.22 / (1.0 + ((fh - 148.0) / 85.0).powi(2));
+                            let felt_whoosh =
+                                0.022 * (fh / 260.0).min(1.0) / (1.0 + (fh / 950.0).powi(2));
+                            let phase_sign = if (idx * 7 + h * 3) % 2 == 0 { 1.0 } else { -0.88 };
+                            let a = 0.5
+                                * dt
+                                * 28.0
+                                * w_gap
+                                * wedge_grip
+                                * (low_cluster + felt_whoosh)
+                                * phase_sign
+                                / ((h + 1) as f64).powf(0.55);
+                            let den = 1.0 + a * a;
+                            let (c_rot, s_rot) = ((1.0 - a * a) / den, (2.0 * a) / den);
+                            let old_up = u_p;
+                            let sv = self.board.symp_v[oi];
+                            u_p = c_rot * old_up - s_rot * sv;
+                            self.board.symp_v[oi] = s_rot * old_up + c_rot * sv;
+                        }
+                    }
+                } else {
+                    let w_gap = (-((gap - 0.00009) / 0.00013).powi(2)).exp();
+                    if w_gap > 1.0e-3 {
+                        for h in 0..3 {
+                            let oi = idx * 4 + h;
+                            let fh = self.board.symp_omega[oi] / (2.0 * PI);
+                            let graze_w = 0.055 * (-((fh - 460.0) / 260.0).powi(2)).exp()
+                                + 0.14 * (-((fh - 122.0) / 42.0).powi(2)).exp();
+                            let phase_sign =
+                                if (idx * 5 + h * 3 + 1) % 2 == 0 { 1.0 } else { -0.90 };
+                            let a = 0.5 * dt * 11.0 * w_gap * graze_w * phase_sign;
+                            let den = 1.0 + a * a;
+                            let (c_rot, s_rot) = ((1.0 - a * a) / den, (2.0 * a) / den);
+                            let old_up = u_p;
+                            let sv = self.board.symp_v[oi];
+                            u_p = c_rot * old_up - s_rot * sv;
+                            self.board.symp_v[oi] = s_rot * old_up + c_rot * sv;
+                        }
+                    }
+                }
+            }
+
+            self.pedal_v = u_p / sqrt_mp;
+            if !lossless
+                && (self.pedal_raw - self.pedal_q).abs() < 1.0e-5
+                && self.pedal_v.abs() < 1.0e-4
+            {
+                self.pedal_q = self.pedal_raw;
+                self.pedal_v = 0.0;
+                self.pedal_mech_active = false;
+                self.update_pedal_targets_from_pos(self.pedal_raw);
+            }
         }
         // Solve all active rail contacts against one shared chassis endpoint.
         // Eliminating the scalar key endpoints leaves an eight-dimensional,
@@ -4593,10 +4755,9 @@ impl AmphionMitPiano {
                     / den;
                 chassis_c[m] = 0.5 * dt * dt / den;
             }
-            for (idx, v) in self.voices.iter_mut().enumerate() {
-                if !v.key_mech_active {
-                    continue;
-                }
+            let finger_damp = (-dt * 950.0).exp();
+            for &idx in &active_keys[..n_act_keys] {
+                let v = &mut self.voices[idx];
                 let mass = 0.092 - 0.024 * idx as f64 / 87.0;
                 let w = if v.finger_down {
                     0.0
@@ -4604,7 +4765,7 @@ impl AmphionMitPiano {
                     PI / (2.0 * (0.168 - 0.034 * idx as f64 / 87.0))
                 };
                 if v.finger_down {
-                    v.key_v *= (-dt * 950.0).exp();
+                    v.key_v *= finger_damp;
                 }
                 key_old_q[idx] = v.key_q;
                 key_old_v[idx] = v.key_v;
@@ -4614,10 +4775,16 @@ impl AmphionMitPiano {
                 signs[idx] = if v.finger_down { -1.0 } else { 1.0 };
                 stiffness[idx] = if v.finger_down { 4.2e9 } else { 1.8e9 };
                 old_pen[idx] = signs[idx] * v.key_q + if v.finger_down { -0.01 } else { 0.0 };
+                let base_ang = PI * (idx as f64 + 0.5) / 88.0;
+                let c1 = base_ang.cos();
+                let s1 = base_ang.sin();
+                let (mut cm, mut sm) = (c1, s1);
                 for m in 0..8 {
-                    phi[idx][m] = 0.35355339
-                        * (0.68 + 0.32 * ((m + 1) as f64 * PI * (idx as f64 + 0.5) / 88.0).cos());
+                    phi[idx][m] = 0.35355339 * (0.68 + 0.32 * cm);
                     old_pen[idx] -= phi[idx][m] * chassis_old_q[m];
+                    let next_c = cm * c1 - sm * s1;
+                    sm = sm * c1 + cm * s1;
+                    cm = next_c;
                 }
             }
             let mut endpoint = chassis_free;
@@ -4628,13 +4795,16 @@ impl AmphionMitPiano {
                     residual[m] = endpoint[m] - chassis_free[m];
                     jac[m][m] = 1.0;
                 }
-                for (idx, v) in self.voices.iter().enumerate() {
-                    if !v.key_mech_active {
-                        continue;
-                    }
+                let mut any_contact_pen = false;
+                for &idx in &active_keys[..n_act_keys] {
+                    let v = &self.voices[idx];
                     let free_pen = signs[idx] * key_free[idx]
                         + if v.finger_down { -0.01 } else { 0.0 }
                         - (0..8).map(|m| phi[idx][m] * endpoint[m]).sum::<f64>();
+                    if old_pen[idx] <= 0.0 && free_pen <= 0.0 {
+                        continue;
+                    }
+                    any_contact_pen = true;
                     let (pen, force) = solve_quartic_unilateral_dd(
                         old_pen[idx],
                         free_pen,
@@ -4649,6 +4819,10 @@ impl AmphionMitPiano {
                             jac[m][n] += chassis_c[m] * phi[idx][m] * phi[idx][n] * effective_df;
                         }
                     }
+                }
+                if !any_contact_pen {
+                    endpoint = chassis_free;
+                    break;
                 }
                 // Diagonally scaled SPD system has safe positive elimination pivots.
                 for pivot in 0..8 {
@@ -4667,7 +4841,7 @@ impl AmphionMitPiano {
                         / jac[m][m];
                     endpoint[m] -= correction[m];
                 }
-                if correction.iter().all(|x| x.abs() < 1e-19) {
+                if correction.iter().all(|x| x.abs() < 1e-16) {
                     break;
                 }
             }
@@ -4675,30 +4849,31 @@ impl AmphionMitPiano {
             for m in 0..8 {
                 self.chassis_v[m] = 2.0 * (endpoint[m] - chassis_old_q[m]) / dt - chassis_old_v[m];
             }
-            for (idx, v) in self.voices.iter_mut().enumerate() {
-                if !v.key_mech_active {
-                    continue;
-                }
+            for &idx in &active_keys[..n_act_keys] {
+                let v = &mut self.voices[idx];
                 let free_pen = signs[idx] * key_free[idx] + if v.finger_down { -0.01 } else { 0.0 }
                     - (0..8).map(|m| phi[idx][m] * endpoint[m]).sum::<f64>();
-                let (_, force) =
-                    solve_quartic_unilateral_dd(old_pen[idx], free_pen, key_c[idx], stiffness[idx]);
+                let force = if old_pen[idx] <= 0.0 && free_pen <= 0.0 {
+                    0.0
+                } else {
+                    solve_quartic_unilateral_dd(old_pen[idx], free_pen, key_c[idx], stiffness[idx]).1
+                };
                 v.key_q = key_free[idx] - signs[idx] * key_c[idx] * force;
                 v.key_v = 2.0 * (v.key_q - key_old_q[idx]) / dt - key_old_v[idx];
                 v.key_s_brush += dt * v.key_v;
                 if !v.finger_down && force > 0.0 {
                     let mass = 0.092 - 0.024 * idx as f64 / 87.0;
                     let mut momentum = v.key_v * mass.sqrt();
+                    let (c_br, s_br) = crate::tribology::spatial_roughness_cayley_cos_sin(
+                        v.key_s_brush,
+                        520.0,
+                        1.0 / 0.00024,
+                    );
                     for m in 0..8 {
-                        let (u, w) = apply_spatial_roughness_cayley_2x2(
-                            momentum,
-                            self.chassis_v[m],
-                            v.key_s_brush,
-                            15000.0,
-                            1.0 / 0.00024,
-                        );
+                        let cv = self.chassis_v[m];
+                        let u = c_br * momentum - s_br * cv;
+                        self.chassis_v[m] = s_br * momentum + c_br * cv;
                         momentum = u;
-                        self.chassis_v[m] = w;
                     }
                     v.key_v = momentum / mass.sqrt();
                 }
@@ -4706,6 +4881,7 @@ impl AmphionMitPiano {
                     v.key_q = -0.01;
                     v.key_v = 0.0;
                     v.key_mech_active = false;
+                    self.key_mech_mask &= !(1u128 << idx);
                 }
                 if !lossless && !v.finger_down {
                     if force > 0.0 && v.key_v < 0.0 {
@@ -4721,6 +4897,7 @@ impl AmphionMitPiano {
                     v.key_q = if v.finger_down { -0.01 } else { 0.0 };
                     v.key_v = 0.0;
                     v.key_mech_active = false;
+                    self.key_mech_mask &= !(1u128 << idx);
                 }
             }
         }
@@ -4732,28 +4909,28 @@ impl AmphionMitPiano {
         let mut vb150 = self.board.v_b[150];
         let mut vb151 = self.board.v_b[151];
         let mut net_dup_vel = 0.0_f64;
-        for voice in &mut self.voices {
-            let w0 = voice.duplex_omega[0];
-            let cs0 = voice.duplex_cos[0];
-            let sn0 = voice.duplex_sin[0];
-            let q0 = voice.duplex_q[0];
-            let v0 = voice.duplex_v[0];
-            voice.duplex_q[0] = dup_decay * (cs0 * q0 + sn0 * v0 / w0);
-            let dv0 = dup_decay * (cs0 * v0 - sn0 * w0 * q0);
+        for idx in 0..NUM_KEYS {
+            let cs0 = self.dup_cos0[idx];
+            let sow0 = self.dup_sow0[idx];
+            let stw0 = self.dup_stw0[idx];
+            let q0 = self.dup_q0[idx];
+            let v0 = self.dup_v0[idx];
+            self.dup_q0[idx] = dup_decay * (cs0 * q0 + sow0 * v0);
+            let dv0 = dup_decay * (cs0 * v0 - stw0 * q0);
             let u0 = c_dup * dv0 - s_dup * vb150;
             vb150 = s_dup * dv0 + c_dup * vb150;
-            voice.duplex_v[0] = u0;
+            self.dup_v0[idx] = u0;
 
-            let w1 = voice.duplex_omega[1];
-            let cs1 = voice.duplex_cos[1];
-            let sn1 = voice.duplex_sin[1];
-            let q1 = voice.duplex_q[1];
-            let v1 = voice.duplex_v[1];
-            voice.duplex_q[1] = dup_decay * (cs1 * q1 + sn1 * v1 / w1);
-            let dv1 = dup_decay * (cs1 * v1 - sn1 * w1 * q1);
+            let cs1 = self.dup_cos1[idx];
+            let sow1 = self.dup_sow1[idx];
+            let stw1 = self.dup_stw1[idx];
+            let q1 = self.dup_q1[idx];
+            let v1 = self.dup_v1[idx];
+            self.dup_q1[idx] = dup_decay * (cs1 * q1 + sow1 * v1);
+            let dv1 = dup_decay * (cs1 * v1 - stw1 * q1);
             let u1 = c_dup * dv1 - s_dup * vb151;
             vb151 = s_dup * dv1 + c_dup * vb151;
-            voice.duplex_v[1] = u1;
+            self.dup_v1[idx] = u1;
 
             net_dup_vel += u0 + u1;
         }
@@ -4784,7 +4961,14 @@ impl AmphionMitPiano {
             } else {
                 self.pedal_gap_target_m
             };
-            v.damper_gap_m += (target_gap - v.damper_gap_m) * damper_slew;
+            let key_slew = if !lossless && self.pedal_mech_active {
+                let reg_jitter = 1.0 + 0.34 * ((idx as f64 * 1.913 + 0.3).sin());
+                (damper_slew * 1.35 * reg_jitter / (0.65 + 0.75 * (1.0 - idx as f64 / 87.0)))
+                    .clamp(0.0005, 0.35)
+            } else {
+                damper_slew
+            };
+            v.damper_gap_m += (target_gap - v.damper_gap_m) * key_slew;
         }
 
         for i in 0..COUPLED_SB_MODES {
@@ -5240,7 +5424,7 @@ impl AmphionMitPiano {
                             }
                             let (u, d) = apply_spatial_roughness_cayley_2x2(
                                 v.long_v[0],
-                                v.duplex_v[0],
+                                self.dup_v0[idx],
                                 v.tang_slip_s,
                                 if idx < 27 { 3.2 * rough_theta } else { rough_theta },
                                 if idx < 27 {
@@ -5250,16 +5434,16 @@ impl AmphionMitPiano {
                                 },
                             );
                             v.long_v[0] = u;
-                            v.duplex_v[0] = d;
+                            self.dup_v0[idx] = d;
                             let (u, d) = apply_spatial_roughness_cayley_2x2(
                                 v.long_v[0],
-                                v.duplex_v[1],
+                                self.dup_v1[idx],
                                 v.tang_slip_s,
                                 rough_theta,
                                 1.0 / 0.00024,
                             );
                             v.long_v[0] = u;
-                            v.duplex_v[1] = d;
+                            self.dup_v1[idx] = d;
                             v.head_v = head_next / mass.sqrt();
                             let (l, z, _, _, _, _) = crate::tribology::cayley_step_with_deriv(
                                 v.long_v[0],
@@ -5267,7 +5451,7 @@ impl AmphionMitPiano {
                                 0.5 * sub_dt * 25.0,
                             );
                             v.long_v[0] = l;
-                            v.tang_bristle_z = crate::tribology::bristle_relax(z, 6.0).0;
+                            v.tang_bristle_z = crate::tribology::bristle_relax_forward(z, 6.0);
                         }
 
                         for k in 0..sc.n_partials {
@@ -5749,6 +5933,14 @@ impl AmphionMitPiano {
             } else {
                 self.board.symp_v[oi] = v_symp0;
             }
+            if !lossless && ki <= self.spec.dampers.last_damped_key && oi % 4 != 3 {
+                let eff_lift = lift.max(self.symp_lift);
+                if eff_lift < 0.92 {
+                    let r_wool = (-dt * 18.0 * (1.0 - eff_lift).powi(2)).exp();
+                    self.board.symp_q[oi] *= r_wool;
+                    self.board.symp_v[oi] *= r_wool;
+                }
+            }
         }
 
         let mut w_mix = [0.0f64; FDN_CHANNELS];
@@ -5784,12 +5976,14 @@ impl AmphionMitPiano {
             fdn_pa_l += wm * self.board.fdn_rad_l[c];
             fdn_pa_r += wm * self.board.fdn_rad_r[c];
         }
-        let chassis_pressure = self.chassis_v.iter().sum::<f64>() * 100.0;
-        let duplex_pressure: f64 = self
-            .voices
-            .iter()
-            .map(|v| v.duplex_rad_weight * (v.duplex_v[0] + v.duplex_v[1]))
-            .sum();
+        let mut chassis_pressure = 0.0_f64;
+        for m in 0..8 {
+            chassis_pressure += (2.0 * PI * CHASSIS_HZ[m]) * self.chassis_q[m] * 96.0;
+        }
+        let mut duplex_pressure = 0.0_f64;
+        for idx in 0..NUM_KEYS {
+            duplex_pressure += self.dup_rad_w[idx] * (self.dup_v0[idx] + self.dup_v1[idx]);
+        }
         fdn_pa_l += duplex_pressure;
         fdn_pa_r += 0.97 * duplex_pressure;
         fdn_pa_l += chassis_pressure;
@@ -5894,7 +6088,7 @@ impl AmphionMitPiano {
             dt: self.dt,
             action_len: self.action_len,
             pedal_raw: 0.0,
-            pedal_gap_target_m: 0.0,
+            pedal_gap_target_m: self.pedal_gap_target_m,
             symp_lift: 0.0,
             una_corda: 0.0,
             sostenuto: 0.0,
@@ -5911,6 +6105,18 @@ impl AmphionMitPiano {
             last_net_fh: 0.0,
             last_net_f_chassis: 0.0,
             last_net_f_duplex: 0.0,
+            key_mech_mask: 0,
+            dup_q0: [0.0; NUM_KEYS],
+            dup_v0: [0.0; NUM_KEYS],
+            dup_q1: [0.0; NUM_KEYS],
+            dup_v1: [0.0; NUM_KEYS],
+            dup_cos0: self.dup_cos0,
+            dup_sow0: self.dup_sow0,
+            dup_stw0: self.dup_stw0,
+            dup_cos1: self.dup_cos1,
+            dup_sow1: self.dup_sow1,
+            dup_stw1: self.dup_stw1,
+            dup_rad_w: self.dup_rad_w,
             chassis_q: [0.0; 8],
             chassis_v: [0.0; 8],
             s_board_slip: 0.0,

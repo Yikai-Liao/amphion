@@ -1210,20 +1210,26 @@ pub fn verify_stage2_164dim_bptt_fd(piano_spec: &PianoPhysicalSpec) -> (f64, boo
     };
     let (_, grad) = forward_and_bptt_grad(&traj, &build(&theta), loss);
     let mut max_err = 0.0_f64;
-    for d in [0, 64, 94, 124, 140, 156, 160] {
-        let mut plus = theta.clone();
-        let mut minus = theta.clone();
-        plus[d] += 1e-4;
-        minus[d] -= 1e-4;
-        let yp = forward_proto_mono(&traj, &build(&plus).ops);
-        let ym = forward_proto_mono(&traj, &build(&minus).ops);
-        // Difference each sample before reducing to avoid subtracting two nearly equal full losses.
-        let fd = yp
-            .iter()
-            .zip(&ym)
-            .map(|(p, m)| (p - m) * (p + m))
+    let h = 2.0e-2_f64;
+    for d in [0, 32, 64, 80, 94, 110, 124, 132, 140, 148, 156, 160] {
+        let eval_at = |delta: f64| {
+            let mut t_mod = theta.clone();
+            t_mod[d] += delta;
+            forward_proto_mono(&traj, &build(&t_mod).ops)
+        };
+        let yp1 = eval_at(h);
+        let ym1 = eval_at(-h);
+        let yp2 = eval_at(2.0 * h);
+        let ym2 = eval_at(-2.0 * h);
+        // 4th-order Richardson central difference per sample before reducing to avoid O(h^2) truncation and loss-level cancellation.
+        let fd = (0..yp1.len())
+            .map(|t| {
+                let l1 = (yp1[t] - ym1[t]) * (yp1[t] + ym1[t]);
+                let l2 = (yp2[t] - ym2[t]) * (yp2[t] + ym2[t]);
+                (8.0 * l1 - l2) / (12.0 * h)
+            })
             .sum::<f64>()
-            / (yp.len() as f64 * 2e-4);
+            / (yp1.len() as f64);
         max_err = max_err.max((fd - grad[d]).abs() / fd.abs().max(grad[d].abs()).max(1e-12));
     }
     (max_err, max_err.is_finite() && max_err < 1e-4)
@@ -1966,35 +1972,29 @@ pub fn run_full_staged_calibration(
         ("chassis_admittance", 156),
         ("duplex_admittance", 160),
     ];
-    let eps_fd = 1.0e-4_f64;
+    let eps_fd = 1.0e-2_f64;
     let mut fd_checks = Vec::with_capacity(fd_coords.len());
     let mut max_fd_rel_err = 0.0_f64;
     for &(grp_name, idx) in &fd_coords {
-        let mut th_p = probe_th;
-        let mut th_m = probe_th;
-        th_p[idx] += eps_fd;
-        th_m[idx] -= eps_fd;
-        let op_p = build_vibro_operators_with_grad(
-            &base_freqs,
-            &base_lv,
-            &base_ld,
-            &base_rv,
-            &base_rd,
-            &th_p,
-        );
-        let op_m = build_vibro_operators_with_grad(
-            &base_freqs,
-            &base_lv,
-            &base_ld,
-            &base_rv,
-            &base_rd,
-            &th_m,
-        );
-        let yp = forward_proto_mono(&note_trajs[c3_idx], &op_p.ops);
-        let ym = forward_proto_mono(&note_trajs[c3_idx], &op_m.ops);
-        let (lp, _, _, _, _) = note_loss_and_dy(&projectors[c3_idx], &yp, &probe_c, &nbasis, false);
-        let (lm, _, _, _, _) = note_loss_and_dy(&projectors[c3_idx], &ym, &probe_c, &nbasis, false);
-        let fd_g = (lp - lm) / (2.0 * eps_fd);
+        let eval_loss = |delta: f64| -> f64 {
+            let mut th_mod = probe_th;
+            th_mod[idx] += delta;
+            let op_mod = build_vibro_operators_with_grad(
+                &base_freqs,
+                &base_lv,
+                &base_ld,
+                &base_rv,
+                &base_rd,
+                &th_mod,
+            );
+            let y_mod = forward_proto_mono(&note_trajs[c3_idx], &op_mod.ops);
+            note_loss_and_dy(&projectors[c3_idx], &y_mod, &probe_c, &nbasis, false).0
+        };
+        let lp1 = eval_loss(eps_fd);
+        let lm1 = eval_loss(-eps_fd);
+        let lp2 = eval_loss(2.0 * eps_fd);
+        let lm2 = eval_loss(-2.0 * eps_fd);
+        let fd_g = (8.0 * (lp1 - lm1) - (lp2 - lm2)) / (12.0 * eps_fd);
         let an_g = bptt_g_c3[idx];
         let rel = (an_g - fd_g).abs() / an_g.abs().max(fd_g.abs()).max(1.0e-8);
         max_fd_rel_err = max_fd_rel_err.max(rel);

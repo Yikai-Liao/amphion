@@ -1,15 +1,8 @@
-# Amphion Overhaul Campaign State (poteto-contract-v2)
+# Amphion Unified Mainline State (poteto-contract-v2)
 
-- Repository: `/home/lyk/code/amphion-cleanup` (`refactor/slim-workspace`)
-- Contract: `poteto-contract-v2` (4 Anti-Fraud Gates active)
-- Grounded Open-Source SOTA Models (`/home/lyk/code/.amphion-specs/oss_sota/`):
-  - `ConcertPiano`: `6bf36ad` baseline preserved + `midly` `bend.as_f64()` pitch fix.
-  - `BowedCello`: Russo, Ducceschi & Bilbao (`Nemus-Project/EfficientBowedString`) + Desvages SI strings + Stradivari `102/180/225/1650 Hz` body formants.
-  - `BronzeGong`: Olivier Doare `odoare/ModalDish` (2026) viscous/material damping, Berger stretching pitch-glide, 8-band DAG cubic cascade + passive source depletion, free-ring `NoteOff`.
-  - `SnareMembrane`: `donjmilligan/drum-foundary` (2026) + `rodrigodzf/jaxdiffmodal` (DAFx 2025) fast air-loaded Bessel membrane + body-coupled snare wire bed, free-ring `NoteOff`.
-  - `Body`: Das et al. `orchidas/DiffGFDN` (IEEE TASLP 2025) 2-group Givens-coupled orthogonal FDN + unified CPU/WGSL 256-mode Stage-1 over `GpuUploadFrame` / `GpuReadbackFrame`.
-- Production Targets:
-  - `target/release/amphion` (`--backend auto|gpu|gpu-async|simd`, scalar-only `ebur128-stream`)
-  - `target/release/libamphion_vst3.so` (`amphion-gpu` linked & installed in `AmphionPlugin::initialize`)
-- External Blockers:
-  - Commercial Native Instruments Kontakt is NOT installed on `mechanic`; fake `*_kontakt_24bit*` labels removed and open-source `sfizz` 16-bit SFZ baselines labeled truthfully.
+- Canonical Repository: `Yikai-Liao/amphion` (`main`, single authoritative mainline, zero git tags / version suffixes)
+- Contract: `poteto-contract-v2` (`3d9174a69c23234e311d6b7a51b4aab6ab155168c9cb8815d07778f94c93592c`)
+- Grounded Physical Models:
+  - `crates/amphion-piano`: 88-key CubeCL `wgpu<wgsl>` 4,096-mode concert grand piano (`#![forbid(unsafe_code)]`, zero `.cu`/`.wgsl`, zero samples/IRs, `exported_nuisance_c = [0.0; 12]`). Includes 8-mode wooden keybed/rim chassis (8x8 SPD Schur-complement rail contact, C0 displacement radiation), 16-pair spatial-roughness soundboard halo, stored-potential ballistic `NoteOff` key-return (`152.5 ms`, `0.0 J` rest), Yamaha-C5-calibrated passive 2nd-order cushioned sustain pedal + 70-wedge open-harp bloom & wool mute, tangential Stribeck/copper-wound longitudinal precursors, L1-SoA 88x2 capo/agraffe duplex aliquots (`< 265 us` 128-frame CPU, `0.223 ms` RTX 2080 Ti 1-piano / `0.375 ms` 14-piano, `1.94 ms` Intel RPL-S), 164-dim checkpointed Stage-2 BPTT (`rel_err < 7e-5`), 9-gate `AcceptanceOracle` (`accepted: true`), and `3.70 dB` 4-piece 65s SMD 10-band MAE.
+  - `crates/amphion-core`, `crates/amphion-gpu`, `crates/amphion-cli`, `crates/amphion-vst3`: `ConcertPiano`, `BowedCello` (`EfficientBowedString`), `BronzeGong` (`ModalDish`), `SnareMembrane` (`drum-foundary` + `jaxdiffmodal`), and `DiffGFDN` unified WGSL `GpuUploadFrame` body kernel.
+  - `web/ab-listening`: 4-way `-18.0 LUFS` blind ABX listening lab (`index.html`) + 4-stem isolated physical noise ear-training mixer (`noise.html`).

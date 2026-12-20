@@ -102,10 +102,47 @@ impl UnilateralContact {
         let res = (r - q - DT * p + 0.5 * DT * DT * f).abs();
         (jac, d_logk, res)
     }
+
+    #[inline(always)]
+    fn advance_forward(&mut self, k: f64) {
+        let q = self.q;
+        let p = self.p;
+        let free_r = q + DT * p;
+        if q <= 0.0 && free_r <= 0.0 {
+            self.q = free_r;
+            return;
+        }
+        let (f_hi, _, _) = divided_q4(q, free_r, k);
+        let mut hi = free_r;
+        let mut lo = free_r - 0.5 * DT * DT * f_hi - 1e-12;
+        let mut r = free_r;
+        for _ in 0..16 {
+            let (f, _, fr) = divided_q4(q, r, k);
+            let res = r - q - DT * p + 0.5 * DT * DT * f;
+            if res > 0.0 {
+                hi = r;
+            } else {
+                lo = r;
+            }
+            let step = res / (1.0 + 0.5 * DT * DT * fr);
+            let cand = r - step;
+            r = if cand >= lo && cand <= hi {
+                cand
+            } else {
+                0.5 * (lo + hi)
+            };
+            if step.abs() < 1e-17 {
+                break;
+            }
+        }
+        let (f, _, _) = divided_q4(q, r, k);
+        self.q = r;
+        self.p = p - DT * f;
+    }
 }
 
 #[inline(always)]
-fn spatial_roughness_half_angle(s_slip: f64, theta: f64, pitch_inv: f64) -> (f64, f64, f64) {
+fn spatial_roughness_angle_only(s_slip: f64, theta: f64, pitch_inv: f64) -> f64 {
     let k1 = 2.0 * PI * pitch_inv;
     let k2 = k1 * 1.618_033_988_749_895;
     let k3 = k1 * 2.718_281_828_459_045;
@@ -113,13 +150,31 @@ fn spatial_roughness_half_angle(s_slip: f64, theta: f64, pitch_inv: f64) -> (f64
         + 0.42 * (k1 * s_slip + 0.3).sin()
         + 0.24 * (k2 * s_slip + 1.1).sin()
         + 0.14 * (k3 * s_slip + 2.3).sin();
-    let dg = 0.42 * k1 * (k1 * s_slip + 0.3).cos()
-        + 0.24 * k2 * (k2 * s_slip + 1.1).cos()
-        + 0.14 * k3 * (k3 * s_slip + 2.3).cos();
+    0.5 * DT * theta * g
+}
+
+#[inline(always)]
+fn spatial_roughness_half_angle(s_slip: f64, theta: f64, pitch_inv: f64) -> (f64, f64, f64) {
+    let k1 = 2.0 * PI * pitch_inv;
+    let k2 = k1 * 1.618_033_988_749_895;
+    let k3 = k1 * 2.718_281_828_459_045;
+    let (s1, c1) = (k1 * s_slip + 0.3).sin_cos();
+    let (s2, c2) = (k2 * s_slip + 1.1).sin_cos();
+    let (s3, c3) = (k3 * s_slip + 2.3).sin_cos();
+    let g = 1.0 + 0.42 * s1 + 0.24 * s2 + 0.14 * s3;
+    let dg = 0.42 * k1 * c1 + 0.24 * k2 * c2 + 0.14 * k3 * c3;
     let a = 0.5 * DT * theta * g;
     let da_ds = 0.5 * DT * theta * dg;
     let da_dtheta = 0.5 * DT * g;
     (a, da_ds, da_dtheta)
+}
+
+#[inline(always)]
+pub(crate) fn cayley_rot_2x2(u: f64, v: f64, a: f64) -> (f64, f64) {
+    let den = 1.0 + a * a;
+    let c = (1.0 - a * a) / den;
+    let s = (2.0 * a) / den;
+    (c * u - s * v, s * u + c * v)
 }
 
 #[inline(always)]
@@ -140,25 +195,48 @@ pub(crate) fn cayley_step_with_deriv(u: f64, v: f64, a: f64) -> (f64, f64, f64, 
 }
 
 #[inline(always)]
-pub(crate) fn bristle_relax(z_in: f64, rs: f64) -> (f64, f64, f64) {
-    let vs = 0.08;
+pub(crate) fn bristle_relax_forward(z_in: f64, rs: f64) -> f64 {
+    if z_in == 0.0 {
+        return 0.0;
+    }
+    let inv_vs2 = 1.0 / (0.08 * 0.08);
     let mut z = z_in;
     for _ in 0..8 {
-        let u = (z * z) / (vs * vs);
-        let r = 2.0 + (rs - 2.0) / (1.0 + u) + 0.15 * z * z;
-        let dr = -2.0 * (rs - 2.0) * z / (vs * vs * (1.0 + u) * (1.0 + u)) + 0.30 * z;
-        let den = 1.0 + DT * (r + z * dr);
-        let step = (z + DT * r * z - z_in) / den;
+        let z2 = z * z;
+        let u = z2 * inv_vs2;
+        let inv_1pu = 1.0 / (1.0 + u);
+        let r = 2.0 + (rs - 2.0) * inv_1pu + 0.15 * z2;
+        let dr = -2.0 * (rs - 2.0) * z * inv_vs2 * inv_1pu * inv_1pu + 0.30 * z;
+        let step = (z + DT * r * z - z_in) / (1.0 + DT * (r + z * dr));
         z -= step;
-        if step.abs() < 1e-18 {
+        if step.abs() < 1e-17 {
             break;
         }
     }
-    let u = (z * z) / (vs * vs);
-    let r = 2.0 + (rs - 2.0) / (1.0 + u) + 0.15 * z * z;
-    let dr = -2.0 * (rs - 2.0) * z / (vs * vs * (1.0 + u) * (1.0 + u)) + 0.30 * z;
-    let den = 1.0 + DT * (r + z * dr);
-    (z, 1.0 / den, -DT * z / ((1.0 + u) * den))
+    z
+}
+
+#[inline(always)]
+pub(crate) fn bristle_relax(z_in: f64, rs: f64) -> (f64, f64, f64) {
+    let z = bristle_relax_forward(z_in, rs);
+    let inv_vs2 = 1.0 / (0.08 * 0.08);
+    let u = (z * z) * inv_vs2;
+    let inv_1pu = 1.0 / (1.0 + u);
+    let r = 2.0 + (rs - 2.0) * inv_1pu + 0.15 * z * z;
+    let dr = -2.0 * (rs - 2.0) * z * inv_vs2 * inv_1pu * inv_1pu + 0.30 * z;
+    let inv_den = 1.0 / (1.0 + DT * (r + z * dr));
+    (z, inv_den, -DT * z * inv_1pu * inv_den)
+}
+
+#[inline(always)]
+fn stribeck_traction_forward(v: f64, fs: f64) -> f64 {
+    let fc = 0.008;
+    let inv_vs2 = 1.0 / (0.08 * 0.08);
+    let ve2 = 0.001 * 0.001;
+    let ex = (-v * v * inv_vs2).exp();
+    let root = (v * v + ve2).sqrt();
+    let g = (fc + (fs - fc) * ex) / root + 0.02;
+    v * (-DT * g).exp()
 }
 
 #[inline(always)]
@@ -388,12 +466,21 @@ impl PolyNetwork88 {
             self.chassis[c][0] = (self.ch_cos[c] * q + self.ch_sin[c] * p) * damp;
             self.chassis[c][1] = (-self.ch_sin[c] * q + self.ch_cos[c] * p) * damp;
         }
-        let mut out = 0.0;
+        let a18 = 0.5 * DT * 18.0;
+        let d18 = 1.0 + a18 * a18;
+        let (c18, s18) = ((1.0 - a18 * a18) / d18, (2.0 * a18) / d18);
+        let a42 = 0.5 * DT * 42.0;
+        let d42 = 1.0 + a42 * a42;
+        let (c42, s42) = ((1.0 - a42 * a42) / d42, (2.0 * a42) / d42);
+        let a25 = 0.5 * DT * 25.0;
+        let d25 = 1.0 + a25 * a25;
+        let (c25, s25) = ((1.0 - a25 * a25) / d25, (2.0 * a25) / d25);
+
         for k in 0..88 {
             let q = self.key_osc[k][0];
             let p = self.key_osc[k][1];
             self.key_osc[k][0] = (self.key_cos[k] * q + self.key_sin[k] * p) * damp;
-            self.key_osc[k][1] = (-self.key_sin[k] * q + self.key_cos[k] * p) * damp;
+            let kp0 = (-self.key_sin[k] * q + self.key_cos[k] * p) * damp;
 
             let lq = self.long_osc[k][0];
             let lp = self.long_osc[k][1];
@@ -403,51 +490,50 @@ impl PolyNetwork88 {
             let dq = self.duplex_osc[k][0];
             let dp = self.duplex_osc[k][1];
             self.duplex_osc[k][0] = (self.duplex_cos[k] * dq + self.duplex_sin[k] * dp) * damp;
-            self.duplex_osc[k][1] = (-self.duplex_sin[k] * dq + self.duplex_cos[k] * dp) * damp;
+            let dp0 = (-self.duplex_sin[k] * dq + self.duplex_cos[k] * dp) * damp;
 
-            let (kp1, dp1, _, _, _, _) =
-                cayley_step_with_deriv(self.key_osc[k][1], self.duplex_osc[k][1], 0.5 * DT * 18.0);
-            self.key_osc[k][1] = kp1;
-            self.duplex_osc[k][1] = dp1;
-
-            if self.active_contact[k] {
-                let _ = self.contacts[k].advance(k_contact);
-                let ch_idx = k & 15;
-                let (cp1, chp1, _, _, _, _) = cayley_step_with_deriv(
-                    self.contacts[k].p,
-                    self.chassis[ch_idx][1],
-                    0.5 * DT * 42.0,
-                );
-                self.contacts[k].p = cp1;
-                self.chassis[ch_idx][1] = chp1;
-
-                let (a_r, _, _) = spatial_roughness_half_angle(self.slip_s[k], 36.0, 2200.0);
-                let (cp2, lp2, _, _, _, _) =
-                    cayley_step_with_deriv(self.contacts[k].p, self.long_osc[k][1], a_r);
-                self.contacts[k].p = cp2;
-                self.long_osc[k][1] = lp2;
-
-                let (lp3, bz1, _, _, _, _) =
-                    cayley_step_with_deriv(self.long_osc[k][1], self.bristle_z[k], 0.5 * DT * 25.0);
-                self.long_osc[k][1] = lp3;
-                if lossless {
-                    self.bristle_z[k] = bz1;
-                } else {
-                    let (bz_rel, _, _) = bristle_relax(bz1, 6.0);
-                    self.bristle_z[k] = bz_rel;
-                    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
-                    let v_com = (self.contacts[k].p + self.long_osc[k][1]) * inv_s2;
-                    let v_rel = (self.contacts[k].p - self.long_osc[k][1]) * inv_s2;
-                    let (v_rel_n, _, _) = stribeck_traction(v_rel, 0.024);
-                    self.contacts[k].p = (v_com + v_rel_n) * inv_s2;
-                    self.long_osc[k][1] = (v_com - v_rel_n) * inv_s2;
-                    self.slip_s[k] += DT * v_rel_n;
-                }
-
-                if self.contacts[k].q <= 0.0 && self.contacts[k].p <= 0.0 {
-                    self.active_contact[k] = false;
-                }
+            self.key_osc[k][1] = c18 * kp0 - s18 * dp0;
+            self.duplex_osc[k][1] = s18 * kp0 + c18 * dp0;
+        }
+        for k in 0..88 {
+            if !self.active_contact[k] {
+                continue;
             }
+            self.contacts[k].advance_forward(k_contact);
+            let ch_idx = k & 15;
+            let cp0 = self.contacts[k].p;
+            let ch0 = self.chassis[ch_idx][1];
+            self.contacts[k].p = c42 * cp0 - s42 * ch0;
+            self.chassis[ch_idx][1] = s42 * cp0 + c42 * ch0;
+
+            let a_r = spatial_roughness_angle_only(self.slip_s[k], 36.0, 2200.0);
+            let (cp2, lp2) = cayley_rot_2x2(self.contacts[k].p, self.long_osc[k][1], a_r);
+            self.contacts[k].p = cp2;
+            self.long_osc[k][1] = lp2;
+
+            let lp_in = self.long_osc[k][1];
+            let bz_in = self.bristle_z[k];
+            let (lp3, bz1) = (c25 * lp_in - s25 * bz_in, s25 * lp_in + c25 * bz_in);
+            self.long_osc[k][1] = lp3;
+            if lossless {
+                self.bristle_z[k] = bz1;
+            } else {
+                self.bristle_z[k] = bristle_relax_forward(bz1, 6.0);
+                let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+                let v_com = (self.contacts[k].p + self.long_osc[k][1]) * inv_s2;
+                let v_rel = (self.contacts[k].p - self.long_osc[k][1]) * inv_s2;
+                let v_rel_n = stribeck_traction_forward(v_rel, 0.024);
+                self.contacts[k].p = (v_com + v_rel_n) * inv_s2;
+                self.long_osc[k][1] = (v_com - v_rel_n) * inv_s2;
+                self.slip_s[k] += DT * v_rel_n;
+            }
+
+            if self.contacts[k].q <= 0.0 && self.contacts[k].p <= 0.0 {
+                self.active_contact[k] = false;
+            }
+        }
+        let mut out = 0.0;
+        for k in 0..88 {
             out += self.key_osc[k][1] + 0.4 * self.long_osc[k][1] + 0.3 * self.duplex_osc[k][1];
         }
         for c in 0..16 {
@@ -918,12 +1004,15 @@ pub fn solve_quartic_unilateral_dd(
     compliance: f64,
     stiffness: f64,
 ) -> (f64, f64) {
+    if q_minus <= 0.0 && q_free <= 0.0 {
+        return (q_free, 0.0);
+    }
     let mut q = q_free;
     for _ in 0..24 {
         let (force, _, derivative) = divided_q4(q_minus, q, stiffness);
         let step = (q + compliance * force - q_free) / (1.0 + compliance * derivative);
         q -= step;
-        if step.abs() < 1e-19 {
+        if step.abs() < 1e-17 {
             break;
         }
     }
@@ -933,7 +1022,7 @@ pub fn solve_quartic_unilateral_dd(
 /// Apply the reference velocity-weakening exponential traction.
 /// The returned relative velocity cannot increase kinetic energy.
 pub fn step_stribeck_exponential_traction(v: f64, normal_force_over_mass: f64, h: f64) -> f64 {
-    let (updated, _, _) = stribeck_traction(v, 0.024);
+    let updated = stribeck_traction_forward(v, 0.024);
     if v == 0.0 {
         return 0.0;
     }
@@ -943,6 +1032,14 @@ pub fn step_stribeck_exponential_traction(v: f64, normal_force_over_mass: f64, h
 
 /// Orthogonal roughness scattering with reference spatial profile.
 /// Both arguments must use energy-normalized velocity coordinates.
+#[inline(always)]
+pub fn spatial_roughness_cayley_cos_sin(slip: f64, theta: f64, pitch_inv: f64) -> (f64, f64) {
+    let a = spatial_roughness_angle_only(slip, theta, pitch_inv);
+    let den = 1.0 + a * a;
+    ((1.0 - a * a) / den, (2.0 * a) / den)
+}
+
+#[inline(always)]
 pub fn apply_spatial_roughness_cayley_2x2(
     x: f64,
     y: f64,
@@ -950,9 +1047,8 @@ pub fn apply_spatial_roughness_cayley_2x2(
     theta: f64,
     pitch_inv: f64,
 ) -> (f64, f64) {
-    let (a, _, _) = spatial_roughness_half_angle(slip, theta, pitch_inv);
-    let (u, v, _, _, _, _) = cayley_step_with_deriv(x, y, a);
-    (u, v)
+    let (c, s) = spatial_roughness_cayley_cos_sin(slip, theta, pitch_inv);
+    (c * x - s * y, s * x + c * y)
 }
 
 #[test]

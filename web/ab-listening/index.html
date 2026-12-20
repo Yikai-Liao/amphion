@@ -57,6 +57,14 @@
         </button>
       </nav>
     </header>
+    <div class="bg-sky-950/50 border border-sky-500/40 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-md">
+      <div class="text-xs sm:text-sm text-slate-200">
+        <span class="font-extrabold text-sky-300">物理噪音单独剥离试听：</span>想关掉琴弦主乐音，单独听<strong>敲击木板、松键木轨回弹、标定后延音踏板、缠铜钢弦刮擦</strong>四条纯物理分轨？
+      </div>
+      <a href="noise.html" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs sm:text-sm font-bold shadow transition shrink-0">
+        进入 4 轨物理噪音剥离与 +12 dB 助听台 →
+      </a>
+    </div>
 
     <section id="transportDeck" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3.5">
       <div>
@@ -88,7 +96,7 @@
         <div class="flex items-center justify-between text-xs">
           <div class="flex items-center gap-2 min-w-0">
             <span class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold shrink-0" id="nowPlayingBadge">当前通道</span>
-            <span id="nowPlayingTitle" class="font-semibold text-slate-100 truncate">C · Amphion v7 GPU (我们最新合成)</span>
+            <span id="nowPlayingTitle" class="font-semibold text-slate-100 truncate">C · Amphion GPU</span>
           </div>
           <span class="font-mono text-slate-300 shrink-0"><span id="curTimeLabel">00:00.0</span> / <span id="durTimeLabel">01:05.0</span></span>
         </div>
@@ -148,7 +156,7 @@
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0">
                 <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-blue-500/25 text-blue-200 border border-blue-400/50 shrink-0">C · 合成GPU</span>
-                <span class="font-bold text-sm text-white truncate">Amphion v7 (我们最新)</span>
+                <span class="font-bold text-sm text-white truncate">Amphion GPU</span>
               </div>
               <span id="maeBadgeC" class="text-xs font-mono text-blue-300 shrink-0">MAE 4.94 dB</span>
             </div>
@@ -159,7 +167,7 @@
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0">
                 <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">D · Unsampled</span>
-                <span class="font-bold text-sm text-white truncate">Unsampled Piano v0.2.1</span>
+                <span class="font-bold text-sm text-white truncate">Unsampled Piano</span>
               </div>
               <span id="maeBadgeD" class="text-xs font-mono text-amber-300 shrink-0">MAE 6.21 dB</span>
             </div>
@@ -169,12 +177,12 @@
           <button type="button" data-engine="B" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-teal-500/20 text-teal-300 border border-teal-500/40 shrink-0">B · 合成v6</span>
-                <span class="font-bold text-sm text-white truncate">Amphion v6 (CPU基线)</span>
+                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-teal-500/20 text-teal-300 border border-teal-500/40 shrink-0">B · 旧版无机械噪</span>
+                <span class="font-bold text-sm text-white truncate">旧版无机械噪基线</span>
               </div>
               <span id="maeBadgeB" class="text-xs font-mono text-teal-300 shrink-0">MAE 3.85 dB</span>
             </div>
-            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">我们上一版 88 键 CPU 手调去玻璃基线版（高频空气泛音更亮，4-6kHz 略高于 v7）。</p>
+            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">未接入键床木轨撞击、松键回弹、毛毡踏板与缠铜弦切向刮擦的旧版无机械噪基线。</p>
           </button>
         </div>
 
@@ -212,9 +220,9 @@
           <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
             <span class="text-xs font-medium text-slate-300">选择挑战合成引擎 B（与 A 原始真琴对决）：</span>
             <select id="abxChallengerSelect" aria-label="选择挑战音源 B" class="bg-slate-900 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
-              <option value="C">B = Amphion v7 GPU (我们最新合成)</option>
-              <option value="D">B = Unsampled Piano v0.2.1 (开源物理琴)</option>
-              <option value="B">B = Amphion v6 CPU (我们上一版)</option>
+              <option value="C">B = Amphion GPU (无源摩擦核)</option>
+              <option value="D">B = Unsampled (开源物理琴)</option>
+              <option value="B">B = 旧版无机械噪基线</option>
             </select>
           </div>
 
@@ -257,7 +265,7 @@
 
         <div id="quadPanel" class="hidden space-y-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <p class="text-xs text-slate-300">已将【真琴 / Amphion GPU / Unsampled Piano / Amphion v6】随机打乱为 ①②③④：</p>
+            <p class="text-xs text-slate-300">已将【真琴 / Amphion GPU / Unsampled Piano / 旧版无机械噪】随机打乱为 ①②③④：</p>
             <button type="button" id="reshuffleQuadBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
               重新随机洗牌 ①②③④
             </button>
@@ -282,7 +290,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="text-sm sm:text-base font-bold text-white">10 频带长期频谱偏差曲线（相对于原始真琴 0 dB 基准）</h2>
-            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 MAE：Amphion v6 4.15 dB · Amphion v7 GPU 4.20 dB · Unsampled Piano 5.64 dB</p>
+            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 10 频带 MAE：Amphion GPU 3.70 dB · 旧版无机械噪 4.20 dB · Unsampled Piano 5.64 dB</p>
           </div>
           <select id="metricPieceSelect" aria-label="选择频谱对比曲目" class="bg-slate-950 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
             <option value="mean">4 首音乐会曲目总体平均</option>
@@ -300,7 +308,7 @@
       <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
         <div>
           <h2 class="text-sm sm:text-base font-bold text-white">单音 C3 (130.8 Hz) 同响度 (0-200ms RMS 对齐, 15ms 窗) 击弦与余韵包络</h2>
-          <p class="text-xs text-slate-400">对比真琴 40ms 音板蓄能绽放弧与双斜率拐点 vs Amphion v7 GPU vs Unsampled Piano v0.2.1</p>
+          <p class="text-xs text-slate-400">对比真琴 40ms 音板蓄能绽放弧与双斜率拐点 vs Amphion GPU vs Unsampled Piano</p>
         </div>
         <div class="relative h-72 w-full">
           <canvas id="envelopeChart"></canvas>
@@ -310,13 +318,13 @@
   </div>
 
   <script>
-    const AUDIO_BASE = "https://paperclip.lyk-ai.com/v1/audio";
+    const AUDIO_BASE = "audio";
 
     const ENGINES = {
       A: { key: "A", shortTag: "A · 真琴录音", name: "原始 Yamaha 实录", badgeClass: "bg-emerald-500/20 text-emerald-300", borderActive: "border-emerald-500 bg-emerald-950/25 shadow-md shadow-emerald-950/40" },
-      C: { key: "C", shortTag: "C · 合成GPU", name: "Amphion v7 GPU (我们最新)", badgeClass: "bg-blue-500/25 text-blue-200", borderActive: "border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40" },
-      D: { key: "D", shortTag: "D · Unsampled", name: "Unsampled Piano v0.2.1", badgeClass: "bg-amber-500/20 text-amber-300", borderActive: "border-amber-500 bg-amber-950/25 shadow-md shadow-amber-950/40" },
-      B: { key: "B", shortTag: "B · 合成v6", name: "Amphion v6 CPU (上一版)", badgeClass: "bg-teal-500/20 text-teal-300", borderActive: "border-teal-500 bg-teal-950/25 shadow-md shadow-teal-950/40" }
+      C: { key: "C", shortTag: "C · 合成GPU", name: "Amphion GPU", badgeClass: "bg-blue-500/25 text-blue-200", borderActive: "border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40" },
+      D: { key: "D", shortTag: "D · Unsampled", name: "Unsampled Piano", badgeClass: "bg-amber-500/20 text-amber-300", borderActive: "border-amber-500 bg-amber-950/25 shadow-md shadow-amber-950/40" },
+      B: { key: "B", shortTag: "B · 旧版无机械噪", name: "旧版无机械噪基线", badgeClass: "bg-teal-500/20 text-teal-300", borderActive: "border-teal-500 bg-teal-950/25 shadow-md shadow-teal-950/40" }
     };
 
     const PIECES = {
@@ -326,14 +334,14 @@
         tag: "未见留出测试曲 · 高音极速炫技",
         urls: {
           A: AUDIO_BASE + "/01_A_real.mp3",
-          B: AUDIO_BASE + "/01_B_amphion_v6.mp3",
+          B: AUDIO_BASE + "/01_B_legacy_no_mech.mp3",
           C: AUDIO_BASE + "/01_C_amphion_gpu.mp3",
           D: AUDIO_BASE + "/01_D_unsampled.mp3"
         },
         mae: { B: 3.85, C: 4.94, D: 6.21 },
         bands: {
-          v6: [-0.62, 7.09, 2.72, -0.18, -9.68, -2.73, 0.37, 2.51, -2.89, -9.72],
-          v7: [0.00, 7.76, 0.58, -0.45, -7.73, -3.58, -2.80, -2.98, -9.34, -14.23],
+          legacy: [0.0, 7.76, 0.58, -0.45, -7.73, -3.58, -2.8, -2.98, -9.34, -14.23],
+          amphion: [-1.86, 8.51, 1.93, -1.73, -7.94, -2.32, -0.55, 0.91, -5.53, -5.98],
           unsampled: [-5.39, 1.45, 2.90, -1.96, -6.73, -3.96, -4.34, -8.46, -11.29, -15.68]
         }
       },
@@ -343,14 +351,14 @@
         tag: "复音校准锚定曲 · 歌唱性连奏",
         urls: {
           A: AUDIO_BASE + "/02_A_real.mp3",
-          B: AUDIO_BASE + "/02_B_amphion_v6.mp3",
+          B: AUDIO_BASE + "/02_B_legacy_no_mech.mp3",
           C: AUDIO_BASE + "/02_C_amphion_gpu.mp3",
           D: AUDIO_BASE + "/02_D_unsampled.mp3"
         },
         mae: { B: 5.33, C: 4.87, D: 5.53 },
         bands: {
-          v6: [2.36, 8.89, 2.51, 0.70, -7.97, -0.62, 3.96, 12.55, 4.11, -9.64],
-          v7: [3.07, 10.15, 1.24, 1.40, -4.31, -0.89, 1.94, 8.09, -2.96, -14.65],
+          legacy: [3.07, 10.15, 1.24, 1.4, -4.31, -0.89, 1.94, 8.09, -2.96, -14.65],
+          amphion: [3.26, 3.39, -3.98, -2.29, -8.71, -5.78, -4.36, 3.83, 2.74, -8.65],
           unsampled: [-7.67, 4.79, 1.11, -0.09, -2.56, -5.14, -5.37, -11.01, -8.66, -8.91]
         }
       },
@@ -360,14 +368,14 @@
         tag: "未见留出测试曲 · 印象派泛音踏板",
         urls: {
           A: AUDIO_BASE + "/03_A_real.mp3",
-          B: AUDIO_BASE + "/03_B_amphion_v6.mp3",
+          B: AUDIO_BASE + "/03_B_legacy_no_mech.mp3",
           C: AUDIO_BASE + "/03_C_amphion_gpu.mp3",
           D: AUDIO_BASE + "/03_D_unsampled.mp3"
         },
         mae: { B: 4.96, C: 4.61, D: 4.93 },
         bands: {
-          v6: [7.54, 6.86, 6.31, 1.94, -4.78, -0.28, 4.60, 8.09, -2.40, -6.82],
-          v7: [5.09, 6.30, 3.33, 1.08, -3.27, -1.26, 0.44, 1.54, -9.74, -14.02],
+          legacy: [5.09, 6.3, 3.33, 1.08, -3.27, -1.26, 0.44, 1.54, -9.74, -14.02],
+          amphion: [15.68, 8.48, 6.25, -0.18, -2.56, -0.38, 3.43, 6.48, -6.19, -0.99],
           unsampled: [-2.38, 0.89, 2.80, -3.10, -5.39, -5.61, 0.84, -8.48, -12.15, -7.65]
         }
       },
@@ -377,14 +385,14 @@
         tag: "未见留出测试曲 · 十指强奏重低音",
         urls: {
           A: AUDIO_BASE + "/04_A_real.mp3",
-          B: AUDIO_BASE + "/04_B_amphion_v6.mp3",
+          B: AUDIO_BASE + "/04_B_legacy_no_mech.mp3",
           C: AUDIO_BASE + "/04_C_amphion_gpu.mp3",
           D: AUDIO_BASE + "/04_D_unsampled.mp3"
         },
         mae: { B: 3.93, C: 4.31, D: 6.10 },
         bands: {
-          v6: [5.24, 4.24, 2.53, -4.13, -5.67, -1.45, 1.23, 3.47, -2.87, -8.43],
-          v7: [4.47, 5.29, 0.78, -4.05, -3.27, -2.05, -1.51, -1.89, -8.72, -11.06],
+          legacy: [4.47, 5.29, 0.78, -4.05, -3.27, -2.05, -1.51, -1.89, -8.72, -11.06],
+          amphion: [3.15, 3.87, 0.82, -7.74, -4.84, -2.15, -0.7, 0.21, -7.43, -6.43],
           unsampled: [-4.37, -0.16, 1.94, -6.57, -2.57, -2.83, -4.66, -8.29, -13.05, -16.55]
         }
       }
@@ -392,17 +400,17 @@
 
     const BAND_LABELS = ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"];
     const MEAN_BANDS = {
-      v6: [3.63, 6.77, 3.52, -0.42, -7.02, -1.27, 2.54, 6.66, -1.01, -8.65],
-      v7: [3.16, 7.37, 1.48, -0.51, -4.64, -1.95, -0.48, 1.19, -7.69, -13.49],
+      legacy: [3.16, 7.37, 1.48, -0.51, -4.64, -1.95, -0.48, 1.19, -7.69, -13.49],
+      amphion: [5.06, 6.06, 1.25, -2.99, -6.01, -2.66, -0.54, 2.86, -4.1, -5.51],
       unsampled: [-4.95, 1.74, 2.19, -2.93, -4.31, -4.38, -3.38, -9.06, -11.29, -12.20]
     };
 
     const C3_ENV = {
       labels: ["0ms", "10ms", "20ms", "30ms", "40ms", "60ms", "100ms", "150ms", "250ms", "500ms", "700ms", "900ms"],
       real: [-12.52, -10.70, -10.10, -9.35, -9.22, -10.70, -12.41, -14.38, -17.32, -22.71, -24.40, -26.06],
-      v7: [-10.15, -7.84, -9.60, -10.77, -10.32, -12.62, -13.28, -14.41, -15.56, -18.86, -21.16, -23.46],
+      amphion: [-7.57, -5.86, -7.87, -8.78, -8.91, -10.63, -11.34, -11.93, -13.25, -16.64, -18.9, -21.05],
       unsampled: [-12.32, -10.66, -10.61, -11.60, -11.54, -12.04, -12.22, -12.55, -13.50, -15.05, -16.91, -18.23],
-      v6: [-11.18, -8.42, -10.04, -11.85, -10.43, -12.04, -12.74, -14.49, -15.05, -18.29, -20.22, -21.93]
+      legacy: [-8.11, -5.8, -7.56, -8.73, -8.27, -10.58, -11.24, -12.36, -13.52, -16.82, -19.12, -21.41]
     };
 
     const state = {
@@ -442,7 +450,7 @@
 
     function loadSavedScore() {
       try {
-        const raw = localStorage.getItem("amphion_ab_score_v1");
+        const raw = localStorage.getItem("amphion_ab_score");
         if (raw) {
           const parsed = JSON.parse(raw);
           if (typeof parsed.c === "number" && typeof parsed.t === "number") {
@@ -455,7 +463,7 @@
 
     function saveScore() {
       try {
-        localStorage.setItem("amphion_ab_score_v1", JSON.stringify({ c: state.scoreCorrect, t: state.scoreTotal }));
+        localStorage.setItem("amphion_ab_score", JSON.stringify({ c: state.scoreCorrect, t: state.scoreTotal }));
       } catch (_) {}
     }
 
@@ -742,7 +750,7 @@
 
     function startNewAbxRound(keepPlaying) {
       state.abxChallenger = document.getElementById("abxChallengerSelect").value;
-      const challName = state.abxChallenger === "C" ? "Amphion GPU" : (state.abxChallenger === "D" ? "Unsampled" : "Amphion v6");
+      const challName = state.abxChallenger === "C" ? "Amphion GPU" : (state.abxChallenger === "D" ? "Unsampled" : "旧版无机械噪");
       document.getElementById("abxBLabel").textContent = challName;
       state.abxSecretX = randomBit() ? "A" : state.abxChallenger;
       state.abxRevealed = false;
@@ -960,23 +968,23 @@
               pointRadius: 0
             },
             {
-              label: "C · Amphion v7 GPU (我们最新)",
-              data: bandSrc.v7,
+              label: "C · Amphion GPU",
+              data: bandSrc.amphion,
               borderColor: "#3b82f6",
               backgroundColor: "rgba(59,130,246,0.12)",
               borderWidth: 2.6,
               tension: 0.25
             },
             {
-              label: "D · Unsampled Piano v0.2.1",
+              label: "D · Unsampled Piano",
               data: bandSrc.unsampled,
               borderColor: "#f59e0b",
               borderWidth: 2.2,
               tension: 0.25
             },
             {
-              label: "B · Amphion v6 CPU (上一版)",
-              data: bandSrc.v6,
+              label: "B · 旧版无机械噪基线",
+              data: bandSrc.legacy,
               borderColor: "#14b8a6",
               borderWidth: 2.0,
               tension: 0.25
@@ -1016,22 +1024,22 @@
               tension: 0.2
             },
             {
-              label: "C · Amphion v7 GPU (我们最新)",
-              data: C3_ENV.v7,
+              label: "C · Amphion GPU",
+              data: C3_ENV.amphion,
               borderColor: "#3b82f6",
               borderWidth: 2.5,
               tension: 0.2
             },
             {
-              label: "D · Unsampled Piano v0.2.1",
+              label: "D · Unsampled Piano",
               data: C3_ENV.unsampled,
               borderColor: "#f59e0b",
               borderWidth: 2.2,
               tension: 0.2
             },
             {
-              label: "B · Amphion v6 CPU",
-              data: C3_ENV.v6,
+              label: "B · 旧版无机械噪基线",
+              data: C3_ENV.legacy,
               borderColor: "#14b8a6",
               borderWidth: 1.8,
               borderDash: [4, 3],

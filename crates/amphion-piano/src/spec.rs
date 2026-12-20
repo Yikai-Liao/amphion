@@ -400,18 +400,19 @@ pub fn build_vibro_operators_with_grad(
             d_proto_bw_dtheta[p][94 + b] = dsp_b * 0.70 * w30[b];
         }
 
-        let wc = log_rbf_weights::<4>(f, 560.0, 4200.0, 0.35);
-        let wd = log_rbf_weights::<4>(f, 2500.0, 15600.0, 0.35);
+        let wc = log_rbf_weights::<4>(f, 580.0, 3600.0, 0.38);
+        let wd = log_rbf_weights::<4>(f, 4100.0, 14500.0, 0.38);
         let rc = -0.55 + (0..4).map(|b| 0.70 * wc[b] * theta[156 + b]).sum::<f64>();
         let rd = -0.45 + (0..4).map(|b| 0.70 * wd[b] * theta[160 + b]).sum::<f64>();
         let (sc, dc) = softplus(rc);
         let (sd, dd) = softplus(rd);
         base_bw_chassis[p] = DT_HOST
-            * 0.16
+            * 0.012
             * (-0.5 * ((f.ln() - 920.0_f64.ln()) / 0.55).powi(2)).exp()
             * (((p + 1) as f64) * 1.73).sin()
             / (BPTT_UPPER_PROTOS as f64).sqrt();
-        base_bw_duplex[p] = DT_HOST * 0.20 / (1.0 + (3800.0 / f).powi(3))
+        base_bw_duplex[p] = DT_HOST * 0.0024
+            / ((1.0 + (3800.0 / f).powi(3)) * (1.0 + (f / 11500.0).powi(2)))
             * (((p + 2) as f64) * 2.17).cos()
             / (BPTT_UPPER_PROTOS as f64).sqrt();
         proto_bw_chassis[p] = base_bw_chassis[p] * sc;
