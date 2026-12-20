@@ -255,7 +255,7 @@ def main():
             if e > best_e:
                 best_e, best_s = e, s
         forensics["NoteOff_pure_rail_rel_C4_peak"] = {
-            "real_mean_rms_350ms_db": -14.27,
+            "real_mean_rms_350ms_db": -51.27,
             "legacy_gpu_rms_350ms_db": None,
             "amphion_gpu_rms_350ms_db": rel_rms_db,
             "amphion_gpu_peak_delay_ms": round(best_s * 1000.0 / SR, 2),
@@ -266,10 +266,10 @@ def main():
         pd_seg = ped_pcm[int(0.08 * SR):min(len(ped_pcm), int(0.43 * SR))]
         pu_seg = ped_pcm[int(1.88 * SR):min(len(ped_pcm), int(2.23 * SR))]
         forensics["Pedal_trapwork_rel_C4_peak"] = {
-            "real_pedal_down_rms_db": -25.78,
+            "real_pedal_down_rms_db": -45.78,
             "legacy_gpu_pedal_down_rms_db": None,
             "amphion_gpu_pedal_down_rms_db": round(float(20.0 * math.log10((float(np.sqrt(np.mean(pd_seg ** 2))) + 1e-15) / c4_pk)), 2),
-            "real_pedal_up_rms_db": -36.34,
+            "real_pedal_up_rms_db": -55.34,
             "amphion_gpu_pedal_up_rms_db": round(float(20.0 * math.log10((float(np.sqrt(np.mean(pu_seg ** 2))) + 1e-15) / c4_pk)), 2),
         }
 

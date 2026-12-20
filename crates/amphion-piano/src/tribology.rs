@@ -116,23 +116,26 @@ impl UnilateralContact {
         let mut hi = free_r;
         let mut lo = free_r - 0.5 * DT * DT * f_hi - 1e-12;
         let mut r = free_r;
-        for _ in 0..16 {
+        let half_dt2 = 0.5 * DT * DT;
+        for _ in 0..12 {
             let (f, _, fr) = divided_q4(q, r, k);
-            let res = r - q - DT * p + 0.5 * DT * DT * f;
+            let res = r - free_r + half_dt2 * f;
             if res > 0.0 {
                 hi = r;
             } else {
                 lo = r;
             }
-            let step = res / (1.0 + 0.5 * DT * DT * fr);
+            let step = res / (1.0 + half_dt2 * fr);
             let cand = r - step;
             r = if cand >= lo && cand <= hi {
                 cand
             } else {
                 0.5 * (lo + hi)
             };
-            if step.abs() <= 1e-15 * r.abs().max(1e-6) {
-                break;
+            if step.abs() <= 1e-14 * r.abs().max(1e-6) {
+                self.q = r;
+                self.p = p - DT * divided_q4(q, r, k).0;
+                return;
             }
         }
         let (f, _, _) = divided_q4(q, r, k);
@@ -527,7 +530,7 @@ impl PolyNetwork88 {
                 let kc = self.key_cos[k];
                 let ks = self.key_sin[k];
                 self.key_q[k] = (kc * q + ks * p) * damp;
-                let kp0 = (-ks * q + kc * p) * damp;
+                let kp0 = -ks * q + kc * p;
 
                 let lq = self.long_q[k];
                 let lp = self.long_p[k];
@@ -542,10 +545,12 @@ impl PolyNetwork88 {
                 let dc = self.duplex_cos[k];
                 let ds = self.duplex_sin[k];
                 self.duplex_q[k] = (dc * dq + ds * dp) * damp;
-                let dp0 = (-ds * dq + dc * dp) * damp;
+                let dp0 = -ds * dq + dc * dp;
 
-                let kp_new = c18 * kp0 - s18 * dp0;
-                let dp_new = s18 * kp0 + c18 * dp0;
+                let c18d = c18 * damp;
+                let s18d = s18 * damp;
+                let kp_new = c18d * kp0 - s18d * dp0;
+                let dp_new = s18d * kp0 + c18d * dp0;
                 self.key_p[k] = kp_new;
                 self.duplex_p[k] = dp_new;
                 acc[j] += kp_new + 0.4 * lp_new + 0.3 * dp_new;
