@@ -79,12 +79,12 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
     let mut cs_reg = one;
     let mut sn_reg = zero;
     let mut dc_reg = one;
-    let mut bwv_reg = zero;
-    let mut bwh_reg = zero;
+    let bwv_reg: F;
+    let bwh_reg: F;
     let mut bwc_reg = zero;
     let mut bwd_reg = zero;
-    let mut rl_reg = zero;
-    let mut rr_reg = zero;
+    let rl_reg: F;
+    let rr_reg: F;
 
     if is_upper {
         q_reg = upper_q[inst_u_off + mode_id];
