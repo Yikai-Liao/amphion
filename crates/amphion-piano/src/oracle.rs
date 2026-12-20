@@ -7,6 +7,8 @@
 //!   5. Zero exported recording nuisance / static post-EQ bypass
 //!   6. Unseen 5-note held-out Salamander generalization (with nuisance strictly stripped to c = 0)
 //!   7. Percussive concert-grand piano envelope gate (attack peak <= 30.0 ms, natural 700 ms sustain)
+//!   8. Mechanical ballistic NoteOff key-return, rest passivity (0.0 J), and passive cushioned sustain-pedal gate
+//!   9. Nonharmonic keybed wood-knock, soundboard halo, copper-wound longitudinal scrape, and capo/agraffe duplex closure gate
 
 use crate::calibrator::simulate_full_4096_from_core_piano_f64;
 use crate::sota_piano::{AmphionMitPiano, PianoPhysicalSpec, LONG_MODES};
@@ -355,6 +357,7 @@ pub fn audit_candidate_spec(
         ));
     }
 
+    // Gate 8 & Gate 9: Live mechanical release/rest/pedal passivity & 48 kHz comb-notched nonharmonic closure
     let live = crate::sota_piano::run_live_tribology_probes(&phys_spec);
     let mechanical_release_and_rest_passivity_ok =
         live["rest_pass"] == true && live["release_pass"] == true && live["pedal_pass"] == true;
