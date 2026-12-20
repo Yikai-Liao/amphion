@@ -4659,7 +4659,7 @@ impl AmphionMitPiano {
 
     /// Advance the 8-mode keybed/rim chassis, 16-pair spatial-roughness soundboard halo,
     /// pedal trapwork unilateral stops, 8x8 SPD Schur-complement simultaneous rail contacts
-    /// (front-rail bottoming + Störmer-Verlet ballistic NoteOff return), and 88x2 capo/agraffe duplex aliquots.
+    /// (front-rail bottoming + Stormer-Verlet ballistic NoteOff return), and 88x2 capo/agraffe duplex aliquots.
     pub fn step_tribology_and_chassis_frame(&mut self) {
         struct KeyRailTables {
             phi: [[f64; 8]; NUM_KEYS],

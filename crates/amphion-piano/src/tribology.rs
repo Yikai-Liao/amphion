@@ -255,7 +255,7 @@ pub(crate) fn bristle_relax(z_in: f64, rs: f64) -> (f64, f64, f64) {
 
 #[inline(always)]
 fn exp_neg_passive(x: f64) -> f64 {
-    // Strictly passive (0 < e <= 1 for all x >= 0) 4-stage Padé-type reciprocal (1 + x/4 + x^2/32)^-4
+    // Strictly passive (0 < e <= 1 for all x >= 0) 4-stage Pade-type reciprocal (1 + x/4 + x^2/32)^-4
     let h = 0.25 * x.max(0.0);
     let r = 1.0 / (1.0 + h + 0.5 * h * h);
     let r2 = r * r;
