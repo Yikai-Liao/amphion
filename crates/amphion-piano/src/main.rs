@@ -9,7 +9,9 @@ mod calibrator;
 mod oracle;
 mod sota_piano;
 mod spec;
+mod tribology;
 
+use crate::spec::{BRIDGE_EXT_STRIDE, UPPER_PARAM_STRIDE};
 use calibrator::{
     build_projector, extract_summary_with_projector, run_full_staged_calibration,
     simulate_full_4096_blocks_f64, PARITY_FRAMES_48K,
@@ -79,6 +81,8 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
     let mut dc_reg = one;
     let mut bwv_reg = zero;
     let mut bwh_reg = zero;
+    let mut bwc_reg = zero;
+    let mut bwd_reg = zero;
     let mut rl_reg = zero;
     let mut rr_reg = zero;
 
@@ -90,7 +94,7 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
     if is_upper {
         q_reg = upper_q[inst_u_off + mode_id];
         p_reg = upper_p[inst_u_off + mode_id];
-        let p_base = mode_id * 7usize;
+        let p_base = mode_id * UPPER_PARAM_STRIDE;
         cs_reg = upper_params[p_base];
         sn_reg = upper_params[p_base + 1usize];
         if lossless {
@@ -100,8 +104,10 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
         }
         bwv_reg = upper_params[p_base + 3usize];
         bwh_reg = upper_params[p_base + 4usize];
-        rl_reg = upper_params[p_base + 5usize];
-        rr_reg = upper_params[p_base + 6usize];
+        bwc_reg = upper_params[p_base + 5usize];
+        bwd_reg = upper_params[p_base + 6usize];
+        rl_reg = upper_params[p_base + 7usize];
+        rr_reg = upper_params[p_base + 8usize];
     } else {
         let c_idx = mode_id - 3536usize;
         let c_base = c_idx * 4usize;
@@ -139,7 +145,7 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
 
     for f in 0..frames {
         let fi = f as usize;
-        let fvh_base = fi * 4usize;
+        let fvh_base = fi * BRIDGE_EXT_STRIDE;
         let fv = bridge_fvh_fdn[fvh_base];
         let fh = bridge_fvh_fdn[fvh_base + 1usize];
 
@@ -149,7 +155,10 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
             q_reg = dc_reg * (cs_reg * q0 + sn_reg * p0);
             let mut p_next = dc_reg * (cs_reg * p0 - sn_reg * q0);
             if !lossless {
-                p_next += fv * bwv_reg + fh * bwh_reg;
+                p_next += fv * bwv_reg
+                    + fh * bwh_reg
+                    + bridge_fvh_fdn[fvh_base + 2usize] * bwc_reg
+                    + bridge_fvh_fdn[fvh_base + 3usize] * bwd_reg;
             }
             p_reg = p_next;
         }
@@ -199,8 +208,8 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
                 my_pl = p_reg * rl_reg + fdn_pl;
                 my_pr = p_reg * rr_reg + fdn_pr;
                 if mode_id == 0usize {
-                    my_pl += bridge_fvh_fdn[fvh_base + 2usize];
-                    my_pr += bridge_fvh_fdn[fvh_base + 3usize];
+                    my_pl += bridge_fvh_fdn[fvh_base + 4usize];
+                    my_pr += bridge_fvh_fdn[fvh_base + 5usize];
                 }
             } else {
                 let c_idx = mode_id - 3536usize;
@@ -301,11 +310,10 @@ impl GpuSynthEngine {
     fn render_midi_streaming_on_gpu_512(
         &self,
         client: &Client,
-        template: &AmphionMitPiano,
+        mut piano: AmphionMitPiano,
         evs: &[(f64, MidiEv)],
         total_frames: usize,
     ) -> (Vec<[f64; 2]>, f64, f64) {
-        let mut piano = template.clone_fresh();
         piano.reset_dc_blocker();
 
         let uq = tensor_f32(client, &vec![0.0_f32; UPPER_GPU_MODES]);
@@ -318,7 +326,7 @@ impl GpuSynthEngine {
         );
 
         let mut qv_blk = vec![0.0_f32; RENDER_BLOCK_FRAMES * CORE_MODES * 2];
-        let mut fvh_blk = vec![0.0_f32; RENDER_BLOCK_FRAMES * 4];
+        let mut fvh_blk = vec![0.0_f32; RENDER_BLOCK_FRAMES * BRIDGE_EXT_STRIDE];
         let mut stereo_out = Vec::with_capacity(total_frames);
 
         let mut ev_idx = 0usize;
@@ -347,11 +355,13 @@ impl GpuSynthEngine {
                     ev_idx += 1;
                 }
                 let fdn_lr = piano.step_coupled_core_frame();
-                let fvh_off = f * 4;
+                let fvh_off = f * BRIDGE_EXT_STRIDE;
                 fvh_blk[fvh_off] = piano.last_net_fv as f32;
                 fvh_blk[fvh_off + 1] = piano.last_net_fh as f32;
-                fvh_blk[fvh_off + 2] = fdn_lr[0] as f32;
-                fvh_blk[fvh_off + 3] = fdn_lr[1] as f32;
+                fvh_blk[fvh_off + 2] = piano.last_net_f_chassis as f32;
+                fvh_blk[fvh_off + 3] = piano.last_net_f_duplex as f32;
+                fvh_blk[fvh_off + 4] = fdn_lr[0] as f32;
+                fvh_blk[fvh_off + 5] = fdn_lr[1] as f32;
 
                 let qv_base = f * CORE_MODES * 2;
                 for i in 0..CORE_MODES {
@@ -419,7 +429,7 @@ impl GpuSynthEngine {
         let wg_out = tensor_f32(client, &vec![0.0_f32; GPU_WORKGROUPS * BLK * 2]);
 
         let mut qv_pad = vec![0.0_f32; BLK * CORE_MODES * 2];
-        let mut fvh_pad = vec![0.0_f32; BLK * 4];
+        let mut fvh_pad = vec![0.0_f32; BLK * BRIDGE_EXT_STRIDE];
         let mut stereo_out = Vec::with_capacity(total_frames);
         let mut offset = 0usize;
 
@@ -440,11 +450,13 @@ impl GpuSynthEngine {
             let fvh_gpu = if cur_f == BLK {
                 tensor_f32(
                     client,
-                    &bridge_fvh_fdn_all[(offset * 4)..((offset + BLK) * 4)],
+                    &bridge_fvh_fdn_all
+                        [(offset * BRIDGE_EXT_STRIDE)..((offset + BLK) * BRIDGE_EXT_STRIDE)],
                 )
             } else {
                 fvh_pad.fill(0.0);
-                let src = &bridge_fvh_fdn_all[(offset * 4)..((offset + cur_f) * 4)];
+                let src = &bridge_fvh_fdn_all
+                    [(offset * BRIDGE_EXT_STRIDE)..((offset + cur_f) * BRIDGE_EXT_STRIDE)];
                 fvh_pad[..src.len()].copy_from_slice(src);
                 tensor_f32(client, &fvh_pad)
             };
@@ -524,7 +536,7 @@ fn step_core_midi_stream_from_template(
     let mut piano = template.clone_fresh();
 
     let mut core_qv = vec![0.0_f32; total_frames * CORE_MODES * 2];
-    let mut bridge_fvh_fdn = vec![0.0_f32; total_frames * 4];
+    let mut bridge_fvh_fdn = vec![0.0_f32; total_frames * BRIDGE_EXT_STRIDE];
     let mut ev_idx = 0usize;
 
     for f in 0..total_frames {
@@ -540,11 +552,13 @@ fn step_core_midi_stream_from_template(
             ev_idx += 1;
         }
         let fdn_lr = piano.step_coupled_core_frame();
-        let fvh_off = f * 4;
+        let fvh_off = f * BRIDGE_EXT_STRIDE;
         bridge_fvh_fdn[fvh_off] = piano.last_net_fv as f32;
         bridge_fvh_fdn[fvh_off + 1] = piano.last_net_fh as f32;
-        bridge_fvh_fdn[fvh_off + 2] = fdn_lr[0] as f32;
-        bridge_fvh_fdn[fvh_off + 3] = fdn_lr[1] as f32;
+        bridge_fvh_fdn[fvh_off + 2] = piano.last_net_f_chassis as f32;
+        bridge_fvh_fdn[fvh_off + 3] = piano.last_net_f_duplex as f32;
+        bridge_fvh_fdn[fvh_off + 4] = fdn_lr[0] as f32;
+        bridge_fvh_fdn[fvh_off + 5] = fdn_lr[1] as f32;
 
         let qv_base = f * CORE_MODES * 2;
         for i in 0..CORE_MODES {
@@ -630,9 +644,9 @@ fn build_concert_showcase_events() -> (Vec<(f64, MidiEv)>, usize) {
 
 fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
     fs::create_dir_all(out_dir).expect("create render out_dir");
-    let spec_txt = fs::read_to_string(spec_path).expect("read canonical discrete spec v2");
+    let spec_txt = fs::read_to_string(spec_path).expect("read canonical discrete spec");
     let spec_obj: CanonicalDiscreteSpec =
-        serde_json::from_str(&spec_txt).expect("parse canonical discrete spec v2");
+        serde_json::from_str(&spec_txt).expect("parse canonical discrete spec");
     let nuis_norm: f64 = spec_obj
         .exported_nuisance_c
         .iter()
@@ -679,8 +693,12 @@ fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
         let mid_path = format!("{}/{}", smd_dir, mid_fn);
         let bytes = fs::read(&mid_path).expect("read smd midi");
         let evs = parse_midi(&bytes);
-        let (stereo, core_s, gpu_s) =
-            gpu_engine.render_midi_streaming_on_gpu_512(&client, &template_piano, &evs, smd_frames);
+        let (stereo, core_s, gpu_s) = gpu_engine.render_midi_streaming_on_gpu_512(
+            &client,
+            template_piano.clone_fresh(),
+            &evs,
+            smd_frames,
+        );
         let wav_path = format!("{}/{}_raw.wav", out_dir, slug);
         save_hound_stereo_wav(&wav_path, &stereo, true);
         println!(
@@ -698,7 +716,7 @@ fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
     let (show_evs, show_frames) = build_concert_showcase_events();
     let (show_stereo, _, _) = gpu_engine.render_midi_streaming_on_gpu_512(
         &client,
-        &template_piano,
+        template_piano.clone_fresh(),
         &show_evs,
         show_frames,
     );
@@ -720,13 +738,47 @@ fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
             let evs = vec![(0.0, MidiEv::NoteOn(m, mv)), (1.35, MidiEv::NoteOff(m))];
             let (stereo, _, _) = gpu_engine.render_midi_streaming_on_gpu_512(
                 &client,
-                &template_piano,
+                template_piano.clone_fresh(),
                 &evs,
                 grid_frames,
             );
             let p = format!("{}/grid_m{}_v{}.wav", out_dir, m, vl);
             save_hound_stereo_wav(&p, &stereo, false);
         }
+    }
+    let mut pure = template_piano.clone_fresh();
+    pure.note_on(60, 95);
+    for _ in 0..240 {
+        pure.step_coupled_core_frame();
+    }
+    pure.silence_acoustic_state();
+    for (name, template, events, duration) in [
+        (
+            "probe_pure_noteoff_rail_c4.wav",
+            pure,
+            vec![(0.0, MidiEv::NoteOff(60))],
+            1.2,
+        ),
+        (
+            "probe_noteoff_release_c4.wav",
+            template_piano.clone_fresh(),
+            vec![(0.02, MidiEv::NoteOn(60, 95)), (0.55, MidiEv::NoteOff(60))],
+            1.4,
+        ),
+        (
+            "probe_pedal_down_up.wav",
+            template_piano.clone_fresh(),
+            vec![(0.08, MidiEv::Pedal(127)), (1.88, MidiEv::Pedal(0))],
+            2.5,
+        ),
+    ] {
+        let (audio, _, _) = gpu_engine.render_midi_streaming_on_gpu_512(
+            &client,
+            template,
+            &events,
+            (duration * SR_HOST) as usize,
+        );
+        save_hound_stereo_wav(&format!("{out_dir}/{name}"), &audio, false);
     }
     println!(
         "VELGRID_GPU_RENDER_OK: 28 multi-velocity probes (2.95s each) rendered via CubeCL GPU in {:.2}s",
@@ -1096,9 +1148,9 @@ fn detect_vulkan_device_string() -> String {
 
 fn run_verify_gpu(spec_path: &str, corpus_path: &str, host_label: &str, out_dir: &str) {
     fs::create_dir_all(out_dir).expect("create verify out_dir");
-    let spec_txt = fs::read_to_string(spec_path).expect("read canonical discrete spec v2");
+    let spec_txt = fs::read_to_string(spec_path).expect("read canonical discrete spec");
     let spec_obj: CanonicalDiscreteSpec =
-        serde_json::from_str(&spec_txt).expect("parse canonical discrete spec v2");
+        serde_json::from_str(&spec_txt).expect("parse canonical discrete spec");
     let nuis_norm: f64 = spec_obj
         .exported_nuisance_c
         .iter()
@@ -1129,7 +1181,10 @@ fn run_verify_gpu(spec_path: &str, corpus_path: &str, host_label: &str, out_dir:
     let fdn_l = tensor_f32(&client, &vec![0.0_f32; FDN_CH * FDN_STRIDE]);
     let fptr_l = tensor_u32(&client, &vec![0_u32; FDN_CH]);
     let zero_qv = tensor_f32(&client, &vec![0.0_f32; VST3_BLOCK_FRAMES * CORE_MODES * 2]);
-    let zero_fvh = tensor_f32(&client, &vec![0.0_f32; VST3_BLOCK_FRAMES * 4]);
+    let zero_fvh = tensor_f32(
+        &client,
+        &vec![0.0_f32; VST3_BLOCK_FRAMES * BRIDGE_EXT_STRIDE],
+    );
     let wg_out_1 = tensor_f32(
         &client,
         &vec![0.0_f32; GPU_WORKGROUPS * VST3_BLOCK_FRAMES * 2],
@@ -1219,7 +1274,7 @@ fn run_verify_gpu(spec_path: &str, corpus_path: &str, host_label: &str, out_dir:
         &mut c3_piano,
         &spec_obj,
         &c3_qv[..(PARITY_FRAMES_48K * CORE_MODES * 2)],
-        &c3_fvh[..(PARITY_FRAMES_48K * 4)],
+        &c3_fvh[..(PARITY_FRAMES_48K * BRIDGE_EXT_STRIDE)],
         PARITY_FRAMES_48K,
     );
 
@@ -1290,7 +1345,7 @@ fn run_verify_gpu(spec_path: &str, corpus_path: &str, host_label: &str, out_dir:
 
     // 3. Steady-State Pre-Allocated 128-Frame (2.6667 ms) Real-Time VST3 Callback Latency Benchmark:
     let blk_qv = tensor_f32(&client, &c3_qv[..(VST3_BLOCK_FRAMES * CORE_MODES * 2)]);
-    let blk_fvh = tensor_f32(&client, &c3_fvh[..(VST3_BLOCK_FRAMES * 4)]);
+    let blk_fvh = tensor_f32(&client, &c3_fvh[..(VST3_BLOCK_FRAMES * BRIDGE_EXT_STRIDE)]);
     for _ in 0..25 {
         amphion_vibroacoustic_4096_kernel::launch::<f32>(
             &client,
@@ -1508,18 +1563,91 @@ fn arg_val(args: &[String], flag: &str, default: &str) -> String {
     default.to_string()
 }
 
+fn default_workspace_path(relative: &str) -> String {
+    let root = "crates/amphion-piano";
+    if std::path::Path::new(root).is_dir() {
+        format!("{root}/{relative}")
+    } else {
+        relative.to_string()
+    }
+}
+
+fn run_verify_physics(base_path: &str, out_dir: &str) {
+    let spec = PianoPhysicalSpec::from_json_str(
+        &fs::read_to_string(base_path).expect("read physical spec"),
+        Some(1),
+    );
+    let mut report = tribology::run_core_tribology_self_test(&spec);
+    let (err, pass) = calibrator::verify_stage2_164dim_bptt_fd(&spec);
+    report["stage2_164dim_bptt_fd"] = serde_json::json!({"max_rel_err":err,"pass":pass});
+    let mut failed = Vec::new();
+    fn check(v: &serde_json::Value, path: &str, failed: &mut Vec<String>) {
+        if let Some(obj) = v.as_object() {
+            for (k, x) in obj {
+                let p = format!("{path}.{k}");
+                if (k == "pass"
+                    || k.ends_with("_pass")
+                    || k.ends_with("_rejected")
+                    || k == "concert_under_400us_budget"
+                    || k == "production_full_engine_acoustic_closure")
+                    && x == false
+                {
+                    failed.push(p.clone());
+                }
+                check(x, &p, failed);
+            }
+        } else if let Some(a) = v.as_array() {
+            for (i, x) in a.iter().enumerate() {
+                check(x, &format!("{path}[{i}]"), failed);
+            }
+        }
+    }
+    check(&report, "physics", &mut failed);
+    report["accepted"] = serde_json::json!(failed.is_empty());
+    report["failed_gates"] = serde_json::json!(failed);
+    fs::create_dir_all(out_dir).expect("create physics output");
+    fs::write(
+        format!("{out_dir}/physics_proof_report.json"),
+        serde_json::to_string_pretty(&report).unwrap(),
+    )
+    .expect("write physics proof");
+    assert!(failed.is_empty(), "Physics verification failed {failed:?}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("all");
-    let corpus_path = arg_val(&args, "--corpus", "data/salamander_14notes_48k_1s.json");
-    let v6_spec_path = arg_val(&args, "--v6-spec", "ref_v6/piano_spec_yamaha_c5.json");
-    let smd_dir = arg_val(&args, "--smd-dir", "smd");
-    let spec_path = arg_val(&args, "--spec", "canonical_discrete_spec_v2.json");
-    let report_path = arg_val(&args, "--report", "staged_calibration_report_v2.json");
+    let corpus_path = arg_val(
+        &args,
+        "--corpus",
+        &default_workspace_path("data/salamander_14notes_48k_1s.json"),
+    );
+    let base_spec_path = arg_val(
+        &args,
+        "--base-spec",
+        &arg_val(
+            &args,
+            "--v6-spec",
+            &default_workspace_path("piano_spec_yamaha_c5.json"),
+        ),
+    );
+    let smd_dir = arg_val(&args, "--smd-dir", &default_workspace_path("smd"));
+    let spec_path = arg_val(
+        &args,
+        "--spec",
+        &default_workspace_path("canonical_discrete_spec.json"),
+    );
+    let report_path = arg_val(
+        &args,
+        "--report",
+        &default_workspace_path("staged_calibration_report.json"),
+    );
     let host_label = arg_val(&args, "--label", "g2080-01-rtx2080ti");
-    let out_dir = arg_val(&args, "--out-dir", "out_v7_gpu");
+    let out_dir = arg_val(&args, "--out-dir", &default_workspace_path("out_gpu"));
 
+    let v6_spec_path = base_spec_path;
     match cmd {
+        "verify-physics" => run_verify_physics(&v6_spec_path, &out_dir),
         "calibrate" => {
             let notes = load_salamander_corpus(&corpus_path);
             let smd_mid = format!("{}/Chopin_Op010-03_007_20100611-SMD.mid", smd_dir);

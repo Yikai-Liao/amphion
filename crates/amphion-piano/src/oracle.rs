@@ -10,6 +10,7 @@
 
 use crate::calibrator::simulate_full_4096_from_core_piano_f64;
 use crate::sota_piano::{AmphionMitPiano, PianoPhysicalSpec, LONG_MODES};
+use crate::spec::UPPER_PARAM_STRIDE;
 use crate::spec::{
     build_full_4096_tables, CanonicalDiscreteSpec, CORE_MODES, FDN_CH, FDN_STRIDE, SR_HOST,
     UPPER_GPU_MODES,
@@ -18,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OracleAuditReport {
+    pub mechanical_release_and_rest_passivity_ok: bool,
+    pub nonharmonic_tribology_and_wood_closure_ok: bool,
     pub candidate_label: String,
     pub accepted: bool,
     pub passivity_decay_bounds_ok: bool,
@@ -118,7 +121,7 @@ pub fn audit_candidate_spec(
     // Gate 1: Strict passive modal decay, FDN reflection bounds, Givens unitarity,
     // AND exact f64 <-> exported gpu_f32 table consistency across upper_params, core_rad, fdn_lens, fdn_params!
     let mut decay_ok = spec.ops_f64.core_rad_scale.len() == CORE_MODES
-        && spec.gpu_f32.upper_params.len() == UPPER_GPU_MODES * 7
+        && spec.gpu_f32.upper_params.len() == UPPER_GPU_MODES * UPPER_PARAM_STRIDE
         && spec.gpu_f32.core_rad.len() == CORE_MODES * 4
         && spec.gpu_f32.fdn_lens.len() == FDN_CH
         && spec.gpu_f32.fdn_params.len() == FDN_CH * 5;
@@ -133,7 +136,7 @@ pub fn audit_candidate_spec(
             decay_ok = false;
         }
     }
-    for row in spec.gpu_f32.upper_params.chunks_exact(7) {
+    for row in spec.gpu_f32.upper_params.chunks_exact(UPPER_PARAM_STRIDE) {
         let cs = row[0] as f64;
         let sn = row[1] as f64;
         let dc = row[2] as f64;
@@ -192,6 +195,8 @@ pub fn audit_candidate_spec(
         &spec.ops_f64.proto_sin,
         &spec.ops_f64.proto_bw_v,
         &spec.ops_f64.proto_bw_h,
+        &spec.ops_f64.proto_bw_chassis,
+        &spec.ops_f64.proto_bw_duplex,
         &spec.ops_f64.proto_rad_l,
         &spec.ops_f64.proto_rad_r,
         &spec.ops_f64.fdn_rad_l,
@@ -350,10 +355,29 @@ pub fn audit_candidate_spec(
         ));
     }
 
-    let accepted =
-        decay_ok && core_ham_ok && lossless_ok && dissip_ok && zero_eq_ok && gen_ok && env_ok;
+    let live = crate::sota_piano::run_live_tribology_probes(&phys_spec);
+    let mechanical_release_and_rest_passivity_ok =
+        live["rest_pass"] == true && live["release_pass"] == true && live["pedal_pass"] == true;
+    let nonharmonic_tribology_and_wood_closure_ok = live["acoustic_pass"] == true;
+    if !mechanical_release_and_rest_passivity_ok {
+        reasons.push("Mechanical release/rest/pedal gate failed".into());
+    }
+    if !nonharmonic_tribology_and_wood_closure_ok {
+        reasons.push("Nonharmonic acoustic closure gate failed".into());
+    }
+    let accepted = decay_ok
+        && core_ham_ok
+        && lossless_ok
+        && dissip_ok
+        && zero_eq_ok
+        && gen_ok
+        && env_ok
+        && mechanical_release_and_rest_passivity_ok
+        && nonharmonic_tribology_and_wood_closure_ok;
 
     OracleAuditReport {
+        mechanical_release_and_rest_passivity_ok,
+        nonharmonic_tribology_and_wood_closure_ok,
         candidate_label: candidate_label.to_string(),
         accepted,
         passivity_decay_bounds_ok: decay_ok,

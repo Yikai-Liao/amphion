@@ -10,6 +10,7 @@
 
 use crate::oracle::{audit_candidate_spec, measure_envelope_5ms_metrics, OracleAuditReport};
 use crate::sota_piano::{parse_midi, AmphionMitPiano, MidiEv, PianoPhysicalSpec};
+use crate::spec::BRIDGE_EXT_STRIDE;
 use crate::spec::{
     apply_stage1_to_spec, build_canonical_spec_from_params, build_full_4096_tables,
     build_vibro_operators_with_grad, nuisance_basis, CanonicalDiscreteSpec, CorpusNote,
@@ -731,8 +732,10 @@ pub struct CoreTrajectory {
     pub frames: usize,
     pub r_hp: f64,
     pub pa_scale: f64,
-    pub core_fdn_mono: Vec<f64>,  // [frames]
-    pub bridge_fv: Vec<f64>,      // [frames]
+    pub core_fdn_mono: Vec<f64>, // [frames]
+    pub bridge_fv: Vec<f64>,     // [frames]
+    pub bridge_f_chassis: Vec<f64>,
+    pub bridge_f_duplex: Vec<f64>,
     pub bridge_fh: Vec<f64>,      // [frames]
     pub core_mode_mono: Vec<f64>, // [CORE_MODES * frames]
 }
@@ -759,6 +762,8 @@ fn record_note_core_trajectory_from_template(
     let mut core_fdn_mono = vec![0.0_f64; frames];
     let mut bridge_fv = vec![0.0_f64; frames];
     let mut bridge_fh = vec![0.0_f64; frames];
+    let mut bridge_f_chassis = vec![0.0; frames];
+    let mut bridge_f_duplex = vec![0.0; frames];
     let mut core_mode_mono = vec![0.0_f64; CORE_MODES * frames];
 
     for t in 0..frames {
@@ -766,6 +771,8 @@ fn record_note_core_trajectory_from_template(
         core_fdn_mono[t] = 0.5 * (fdn_lr[0] + fdn_lr[1]);
         bridge_fv[t] = piano.last_net_fv;
         bridge_fh[t] = piano.last_net_fh;
+        bridge_f_chassis[t] = piano.last_net_f_chassis;
+        bridge_f_duplex[t] = piano.last_net_f_duplex;
         for i in 0..CORE_MODES {
             core_mode_mono[i * frames + t] =
                 piano.board.v_b[i] * base_vel_m[i] + piano.board.q_b[i] * base_disp_m[i];
@@ -779,6 +786,8 @@ fn record_note_core_trajectory_from_template(
         core_fdn_mono,
         bridge_fv,
         bridge_fh,
+        bridge_f_chassis,
+        bridge_f_duplex,
         core_mode_mono,
     }
 }
@@ -807,6 +816,8 @@ fn record_smd_excerpt_core_trajectory_from_template(
     let mut core_fdn_mono = vec![0.0_f64; frames];
     let mut bridge_fv = vec![0.0_f64; frames];
     let mut bridge_fh = vec![0.0_f64; frames];
+    let mut bridge_f_chassis = vec![0.0; frames];
+    let mut bridge_f_duplex = vec![0.0; frames];
     let mut core_mode_mono = vec![0.0_f64; CORE_MODES * frames];
 
     for g_frame in 0..total_end {
@@ -827,6 +838,8 @@ fn record_smd_excerpt_core_trajectory_from_template(
             core_fdn_mono[t] = 0.5 * (fdn_lr[0] + fdn_lr[1]);
             bridge_fv[t] = piano.last_net_fv;
             bridge_fh[t] = piano.last_net_fh;
+            bridge_f_chassis[t] = piano.last_net_f_chassis;
+            bridge_f_duplex[t] = piano.last_net_f_duplex;
             for i in 0..CORE_MODES {
                 core_mode_mono[i * frames + t] =
                     piano.board.v_b[i] * base_vel_m[i] + piano.board.q_b[i] * base_disp_m[i];
@@ -841,6 +854,8 @@ fn record_smd_excerpt_core_trajectory_from_template(
         core_fdn_mono,
         bridge_fv,
         bridge_fh,
+        bridge_f_chassis,
+        bridge_f_duplex,
         core_mode_mono,
     }
 }
@@ -873,13 +888,18 @@ fn forward_proto_mono(traj: &CoreTrajectory, ops: &VibroOperatorsF64) -> Vec<f64
     for t in 0..n {
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
+        let fc = traj.bridge_f_chassis[t];
+        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let q0 = q[p];
             let p0 = p_m[p];
             let dc = ops.proto_decay[p];
             q[p] = dc * (ops.proto_cos[p] * q0 + ops.proto_sin[p] * p0);
             p_m[p] = dc * (ops.proto_cos[p] * p0 - ops.proto_sin[p] * q0)
-                + (fv * ops.proto_bw_v[p] + fh * ops.proto_bw_h[p]);
+                + (fv * ops.proto_bw_v[p]
+                    + fh * ops.proto_bw_h[p]
+                    + fc * ops.proto_bw_chassis[p]
+                    + fd * ops.proto_bw_duplex[p]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -968,13 +988,18 @@ where
 
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
+        let fc = traj.bridge_f_chassis[t];
+        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let q0 = q[p];
             let p0 = p_m[p];
             let dc = ops.proto_decay[p];
             q[p] = dc * (ops.proto_cos[p] * q0 + ops.proto_sin[p] * p0);
             p_m[p] = dc * (ops.proto_cos[p] * p0 - ops.proto_sin[p] * q0)
-                + (fv * ops.proto_bw_v[p] + fh * ops.proto_bw_h[p]);
+                + (fv * ops.proto_bw_v[p]
+                    + fh * ops.proto_bw_h[p]
+                    + fc * ops.proto_bw_chassis[p]
+                    + fd * ops.proto_bw_duplex[p]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1047,6 +1072,8 @@ where
     let mut adj_p = [0.0_f64; BPTT_UPPER_PROTOS];
     let mut adj_fdn = vec![0.0_f64; FDN_CH * FDN_STRIDE];
     let mut dl_ddecay = [0.0_f64; BPTT_UPPER_PROTOS];
+    let mut dl_dsp_c = [0.0; BPTT_UPPER_PROTOS];
+    let mut dl_dsp_d = [0.0; BPTT_UPPER_PROTOS];
     let mut dl_dsp_b = [0.0_f64; BPTT_UPPER_PROTOS];
     let mut dl_dphi = [0.0_f64; FDN_CH];
     let mut dl_dfgain = [0.0_f64; FDN_CH];
@@ -1093,9 +1120,13 @@ where
         let base_u = t * BPTT_UPPER_PROTOS;
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
+        let fc = traj.bridge_f_chassis[t];
+        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let ap = adj_p[p];
             let aq = adj_q[p];
+            dl_dsp_c[p] += ap * fc * op_g.base_bw_chassis[p];
+            dl_dsp_d[p] += ap * fd * op_g.base_bw_duplex[p];
             dl_dsp_b[p] += ap * (fv * op_g.base_bw_v[p] + fh * op_g.base_bw_h[p]);
 
             let q0 = q_pre_hist[base_u + p];
@@ -1122,6 +1153,14 @@ where
         }
     }
     for p in 0..BPTT_UPPER_PROTOS {
+        for d in 156..160 {
+            grad_theta[d] +=
+                dl_dsp_c[p] * op_g.d_proto_bw_chassis_dtheta[p][d] / op_g.base_bw_chassis[p];
+        }
+        for d in 160..164 {
+            grad_theta[d] +=
+                dl_dsp_d[p] * op_g.d_proto_bw_duplex_dtheta[p][d] / op_g.base_bw_duplex[p];
+        }
         let gd = dl_ddecay[p];
         let gb = dl_dsp_b[p];
         for d in 64..94 {
@@ -1145,6 +1184,52 @@ where
     (loss, grad_theta)
 }
 
+/// Check the complete Stage-2 adjoint on a physical C4 trajectory.
+pub fn verify_stage2_164dim_bptt_fd(piano_spec: &PianoPhysicalSpec) -> (f64, bool) {
+    let piano = AmphionMitPiano::from_spec(SR_HOST, piano_spec.clone());
+    let traj = record_note_core_trajectory_from_template(&piano, 60, 95, 4096);
+    let build = |theta: &[f64]| {
+        build_vibro_operators_with_grad(
+            &piano.board.freqs_hz,
+            &piano.board.core_rad_l_vel,
+            &piano.board.core_rad_l_disp,
+            &piano.board.core_rad_r_vel,
+            &piano.board.core_rad_r_disp,
+            theta,
+        )
+    };
+    let theta: Vec<f64> = (0..HIGH_DIM)
+        .map(|i| 0.14 * (i as f64 * 0.73 + 0.3).sin())
+        .collect();
+    let loss = |y: &[f64]| {
+        let n = y.len() as f64;
+        (
+            y.iter().map(|v| v * v).sum::<f64>() / n,
+            y.iter().map(|v| 2.0 * v / n).collect::<Vec<_>>(),
+        )
+    };
+    let (_, grad) = forward_and_bptt_grad(&traj, &build(&theta), loss);
+    let mut max_err = 0.0_f64;
+    for d in [0, 64, 94, 124, 140, 156, 160] {
+        let mut plus = theta.clone();
+        let mut minus = theta.clone();
+        plus[d] += 1e-4;
+        minus[d] -= 1e-4;
+        let yp = forward_proto_mono(&traj, &build(&plus).ops);
+        let ym = forward_proto_mono(&traj, &build(&minus).ops);
+        // Difference each sample before reducing to avoid subtracting two nearly equal full losses.
+        let fd = yp
+            .iter()
+            .zip(&ym)
+            .map(|(p, m)| (p - m) * (p + m))
+            .sum::<f64>()
+            / (yp.len() as f64 * 2e-4);
+        eprintln!("Stage2 coordinate {d} BPTT={} FD={fd}", grad[d]);
+        max_err = max_err.max((fd - grad[d]).abs() / fd.abs().max(grad[d].abs()).max(1e-12));
+    }
+    (max_err, max_err.is_finite() && max_err < 1e-4)
+}
+
 /// Exact full 4,096-mode (3,536 upper + 560 core) + 64-ch FWHT f64 CPU stereo synthesizer
 /// sharing the exact discrete tables exported to CubeCL GPU!
 pub fn simulate_full_4096_blocks_f64(
@@ -1162,17 +1247,20 @@ pub fn simulate_full_4096_blocks_f64(
     let mut out = Vec::with_capacity(frames);
 
     for f in 0..frames {
-        let fv = bridge_fvh_fdn_f32[f * 4] as f64;
-        let fh = bridge_fvh_fdn_f32[f * 4 + 1] as f64;
-        let mut pl = bridge_fvh_fdn_f32[f * 4 + 2] as f64;
-        let mut pr = bridge_fvh_fdn_f32[f * 4 + 3] as f64;
+        let fv = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE] as f64;
+        let fh = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 1] as f64;
+        let fc = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 2] as f64;
+        let fd = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 3] as f64;
+        let mut pl = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 4] as f64;
+        let mut pr = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 5] as f64;
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
             let q0 = q[m];
             let p0 = p[m];
             q[m] = row[2] * (row[0] * q0 + row[1] * p0);
-            p[m] = row[2] * (row[0] * p0 - row[1] * q0) + (fv * row[3] + fh * row[4]);
+            p[m] = row[2] * (row[0] * p0 - row[1] * q0)
+                + (fv * row[3] + fh * row[4] + fc * row[5] + fd * row[6]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1196,8 +1284,8 @@ pub fn simulate_full_4096_blocks_f64(
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
-            pl += p[m] * row[5];
-            pr += p[m] * row[6];
+            pl += p[m] * row[7];
+            pr += p[m] * row[8];
         }
         for i in 0..CORE_MODES {
             let qv_off = (f * CORE_MODES + i) * 2;
@@ -1247,6 +1335,8 @@ pub fn simulate_full_4096_from_template_f64(
         let fdn_core = piano.step_coupled_core_frame();
         let fv = piano.last_net_fv;
         let fh = piano.last_net_fh;
+        let fc = piano.last_net_f_chassis;
+        let fd = piano.last_net_f_duplex;
         let mut pl = fdn_core[0];
         let mut pr = fdn_core[1];
 
@@ -1255,7 +1345,8 @@ pub fn simulate_full_4096_from_template_f64(
             let q0 = q[m];
             let p0 = p[m];
             q[m] = row[2] * (row[0] * q0 + row[1] * p0);
-            p[m] = row[2] * (row[0] * p0 - row[1] * q0) + (fv * row[3] + fh * row[4]);
+            p[m] = row[2] * (row[0] * p0 - row[1] * q0)
+                + (fv * row[3] + fh * row[4] + fc * row[5] + fd * row[6]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1279,8 +1370,8 @@ pub fn simulate_full_4096_from_template_f64(
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
-            pl += p[m] * row[5];
-            pr += p[m] * row[6];
+            pl += p[m] * row[7];
+            pr += p[m] * row[8];
         }
         for i in 0..CORE_MODES {
             pl += piano.board.v_b[i] * spec.ops_f64.core_rad_lv[i]
@@ -1862,7 +1953,7 @@ pub fn run_full_staged_calibration(
         (l, dy)
     });
 
-    let fd_coords: [(&str, usize); 10] = [
+    let fd_coords: [(&str, usize); 12] = [
         ("core_rayleigh_freq", 5),
         ("core_rayleigh_spatial", 41),
         ("upper_spruce_damping_lo", 68),
@@ -1873,6 +1964,8 @@ pub fn run_full_staged_calibration(
         ("fdn_waveport_angle_1", 136),
         ("fdn_passive_rt60_0", 142),
         ("fdn_passive_rt60_1", 153),
+        ("chassis_admittance", 156),
+        ("duplex_admittance", 160),
     ];
     let eps_fd = 1.0e-4_f64;
     let mut fd_checks = Vec::with_capacity(fd_coords.len());
