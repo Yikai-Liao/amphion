@@ -131,7 +131,7 @@ impl UnilateralContact {
             } else {
                 0.5 * (lo + hi)
             };
-            if step.abs() < 1e-17 {
+            if step.abs() <= 1e-15 * r.abs().max(1e-6) {
                 break;
             }
         }
@@ -142,14 +142,36 @@ impl UnilateralContact {
 }
 
 #[inline(always)]
+pub(crate) fn fast_sin_f64(x: f64) -> f64 {
+    let n = (x * std::f64::consts::FRAC_1_PI).round();
+    let r = x - n * PI;
+    let r2 = r * r;
+    // Degree-15 minimax/Taylor polynomial on [-pi/2, pi/2], max abs error < 6.0e-12
+    let poly = r
+        * (1.0
+            + r2 * (-1.666_666_666_666_666_6e-1
+                + r2 * (8.333_333_333_333_333e-3
+                    + r2 * (-1.984_126_984_126_984e-4
+                        + r2 * (2.755_731_922_398_589_3e-6
+                            + r2 * (-2.505_210_838_544_172e-8
+                                + r2 * (1.605_904_383_682_161_3e-10
+                                    - r2 * 7.647_163_731_819_816e-13)))))));
+    if (n as i64) & 1 != 0 {
+        -poly
+    } else {
+        poly
+    }
+}
+
+#[inline(always)]
 fn spatial_roughness_angle_only(s_slip: f64, theta: f64, pitch_inv: f64) -> f64 {
     let k1 = 2.0 * PI * pitch_inv;
     let k2 = k1 * 1.618_033_988_749_895;
     let k3 = k1 * 2.718_281_828_459_045;
     let g = 1.0
-        + 0.42 * (k1 * s_slip + 0.3).sin()
-        + 0.24 * (k2 * s_slip + 1.1).sin()
-        + 0.14 * (k3 * s_slip + 2.3).sin();
+        + 0.42 * fast_sin_f64(k1 * s_slip + 0.3)
+        + 0.24 * fast_sin_f64(k2 * s_slip + 1.1)
+        + 0.14 * fast_sin_f64(k3 * s_slip + 2.3);
     0.5 * DT * theta * g
 }
 
@@ -209,7 +231,7 @@ pub(crate) fn bristle_relax_forward(z_in: f64, rs: f64) -> f64 {
         let dr = -2.0 * (rs - 2.0) * z * inv_vs2 * inv_1pu * inv_1pu + 0.30 * z;
         let step = (z + DT * r * z - z_in) / (1.0 + DT * (r + z * dr));
         z -= step;
-        if step.abs() < 1e-17 {
+        if step.abs() <= 1e-15 * z.abs().max(1e-3) {
             break;
         }
     }
@@ -229,14 +251,24 @@ pub(crate) fn bristle_relax(z_in: f64, rs: f64) -> (f64, f64, f64) {
 }
 
 #[inline(always)]
+fn exp_neg_passive(x: f64) -> f64 {
+    // Strictly passive (0 < e <= 1 for all x >= 0) 4-stage Padé-type reciprocal (1 + x/4 + x^2/32)^-4
+    let h = 0.25 * x.max(0.0);
+    let r = 1.0 / (1.0 + h + 0.5 * h * h);
+    let r2 = r * r;
+    r2 * r2
+}
+
+#[inline(always)]
 fn stribeck_traction_forward(v: f64, fs: f64) -> f64 {
     let fc = 0.008;
     let inv_vs2 = 1.0 / (0.08 * 0.08);
     let ve2 = 0.001 * 0.001;
-    let ex = (-v * v * inv_vs2).exp();
-    let root = (v * v + ve2).sqrt();
+    let v2 = v * v;
+    let ex = exp_neg_passive(v2 * inv_vs2);
+    let root = (v2 + ve2).sqrt();
     let g = (fc + (fs - fc) * ex) / root + 0.02;
-    v * (-DT * g).exp()
+    v * exp_neg_passive(DT * g)
 }
 
 #[inline(always)]
@@ -363,44 +395,48 @@ impl KeyReturnMechanism {
 }
 
 struct PolyNetwork88 {
-    key_osc: [[f64; 2]; 88],
+    key_q: [f64; 88],
+    key_p: [f64; 88],
     key_cos: [f64; 88],
     key_sin: [f64; 88],
-    long_osc: [[f64; 2]; 88],
+    long_q: [f64; 88],
+    long_p: [f64; 88],
     long_cos: [f64; 88],
     long_sin: [f64; 88],
-    duplex_osc: [[f64; 2]; 88],
+    duplex_q: [f64; 88],
+    duplex_p: [f64; 88],
     duplex_cos: [f64; 88],
     duplex_sin: [f64; 88],
     contacts: [UnilateralContact; 88],
     bristle_z: [f64; 88],
     slip_s: [f64; 88],
-    active_contact: [bool; 88],
-    chassis: [[f64; 2]; 16],
+    active_mask: u128,
+    ch_q: [f64; 16],
+    ch_p: [f64; 16],
     ch_cos: [f64; 16],
     ch_sin: [f64; 16],
 }
 
 impl PolyNetwork88 {
     fn new(active_contacts_count: usize) -> Self {
-        let mut key_osc = [[0.0; 2]; 88];
+        let mut key_q = [0.0; 88];
+        let mut key_p = [0.0; 88];
         let mut key_cos = [0.0; 88];
         let mut key_sin = [0.0; 88];
-        let long_osc = [[0.0; 2]; 88];
         let mut long_cos = [0.0; 88];
         let mut long_sin = [0.0; 88];
-        let duplex_osc = [[0.0; 2]; 88];
         let mut duplex_cos = [0.0; 88];
         let mut duplex_sin = [0.0; 88];
         let mut contacts = [UnilateralContact { q: -1e-4, p: 0.0 }; 88];
-        let mut active_contact = [false; 88];
+        let mut active_mask = 0u128;
 
         for k in 0..88 {
             let f0 = 27.5 * 2.0_f64.powf(k as f64 / 12.0);
             let w0 = 2.0 * PI * f0.min(18_000.0);
             key_cos[k] = (w0 * DT).cos();
             key_sin[k] = (w0 * DT).sin();
-            key_osc[k] = [0.02 * ((k + 1) as f64 * 0.3).sin(), 0.05];
+            key_q[k] = 0.02 * ((k + 1) as f64 * 0.3).sin();
+            key_p[k] = 0.05;
 
             let wl = 2.0 * PI * (700.0 + 55.0 * k as f64).min(15_000.0);
             long_cos[k] = (wl * DT).cos();
@@ -411,7 +447,7 @@ impl PolyNetwork88 {
             duplex_sin[k] = (wd * DT).sin();
 
             if k < active_contacts_count {
-                active_contact[k] = true;
+                active_mask |= 1u128 << k;
                 contacts[k] = UnilateralContact { q: 1.5e-4, p: 0.18 };
             }
         }
@@ -423,20 +459,24 @@ impl PolyNetwork88 {
             ch_sin[c] = (wc * DT).sin();
         }
         Self {
-            key_osc,
+            key_q,
+            key_p,
             key_cos,
             key_sin,
-            long_osc,
+            long_q: [0.0; 88],
+            long_p: [0.0; 88],
             long_cos,
             long_sin,
-            duplex_osc,
+            duplex_q: [0.0; 88],
+            duplex_p: [0.0; 88],
             duplex_cos,
             duplex_sin,
             contacts,
             bristle_z: [0.0; 88],
             slip_s: [0.0; 88],
-            active_contact,
-            chassis: [[0.0; 2]; 16],
+            active_mask,
+            ch_q: [0.0; 16],
+            ch_p: [0.0; 16],
             ch_cos,
             ch_sin,
         }
@@ -445,14 +485,14 @@ impl PolyNetwork88 {
     fn total_energy(&self, k_contact: f64) -> f64 {
         let mut e = 0.0;
         for k in 0..88 {
-            e += 0.5 * (self.key_osc[k][0].powi(2) + self.key_osc[k][1].powi(2));
-            e += 0.5 * (self.long_osc[k][0].powi(2) + self.long_osc[k][1].powi(2));
-            e += 0.5 * (self.duplex_osc[k][0].powi(2) + self.duplex_osc[k][1].powi(2));
-            e += 0.5 * self.bristle_z[k].powi(2);
+            e += 0.5 * (self.key_q[k] * self.key_q[k] + self.key_p[k] * self.key_p[k]);
+            e += 0.5 * (self.long_q[k] * self.long_q[k] + self.long_p[k] * self.long_p[k]);
+            e += 0.5 * (self.duplex_q[k] * self.duplex_q[k] + self.duplex_p[k] * self.duplex_p[k]);
+            e += 0.5 * self.bristle_z[k] * self.bristle_z[k];
             e += self.contacts[k].energy(k_contact);
         }
         for c in 0..16 {
-            e += 0.5 * (self.chassis[c][0].powi(2) + self.chassis[c][1].powi(2));
+            e += 0.5 * (self.ch_q[c] * self.ch_q[c] + self.ch_p[c] * self.ch_p[c]);
         }
         e
     }
@@ -461,10 +501,12 @@ impl PolyNetwork88 {
     fn step_frame(&mut self, k_contact: f64, lossless: bool) -> f64 {
         let damp = if lossless { 1.0 } else { 0.9997 };
         for c in 0..16 {
-            let q = self.chassis[c][0];
-            let p = self.chassis[c][1];
-            self.chassis[c][0] = (self.ch_cos[c] * q + self.ch_sin[c] * p) * damp;
-            self.chassis[c][1] = (-self.ch_sin[c] * q + self.ch_cos[c] * p) * damp;
+            let q = self.ch_q[c];
+            let p = self.ch_p[c];
+            let cc = self.ch_cos[c];
+            let cs = self.ch_sin[c];
+            self.ch_q[c] = (cc * q + cs * p) * damp;
+            self.ch_p[c] = (-cs * q + cc * p) * damp;
         }
         let a18 = 0.5 * DT * 18.0;
         let d18 = 1.0 + a18 * a18;
@@ -476,70 +518,85 @@ impl PolyNetwork88 {
         let d25 = 1.0 + a25 * a25;
         let (c25, s25) = ((1.0 - a25 * a25) / d25, (2.0 * a25) / d25);
 
-        for k in 0..88 {
-            let q = self.key_osc[k][0];
-            let p = self.key_osc[k][1];
-            self.key_osc[k][0] = (self.key_cos[k] * q + self.key_sin[k] * p) * damp;
-            let kp0 = (-self.key_sin[k] * q + self.key_cos[k] * p) * damp;
+        let mut acc = [0.0_f64; 4];
+        for base in (0..88).step_by(4) {
+            for j in 0..4 {
+                let k = base + j;
+                let q = self.key_q[k];
+                let p = self.key_p[k];
+                let kc = self.key_cos[k];
+                let ks = self.key_sin[k];
+                self.key_q[k] = (kc * q + ks * p) * damp;
+                let kp0 = (-ks * q + kc * p) * damp;
 
-            let lq = self.long_osc[k][0];
-            let lp = self.long_osc[k][1];
-            self.long_osc[k][0] = (self.long_cos[k] * lq + self.long_sin[k] * lp) * damp;
-            self.long_osc[k][1] = (-self.long_sin[k] * lq + self.long_cos[k] * lp) * damp;
+                let lq = self.long_q[k];
+                let lp = self.long_p[k];
+                let lc = self.long_cos[k];
+                let ls = self.long_sin[k];
+                self.long_q[k] = (lc * lq + ls * lp) * damp;
+                let lp_new = (-ls * lq + lc * lp) * damp;
+                self.long_p[k] = lp_new;
 
-            let dq = self.duplex_osc[k][0];
-            let dp = self.duplex_osc[k][1];
-            self.duplex_osc[k][0] = (self.duplex_cos[k] * dq + self.duplex_sin[k] * dp) * damp;
-            let dp0 = (-self.duplex_sin[k] * dq + self.duplex_cos[k] * dp) * damp;
+                let dq = self.duplex_q[k];
+                let dp = self.duplex_p[k];
+                let dc = self.duplex_cos[k];
+                let ds = self.duplex_sin[k];
+                self.duplex_q[k] = (dc * dq + ds * dp) * damp;
+                let dp0 = (-ds * dq + dc * dp) * damp;
 
-            self.key_osc[k][1] = c18 * kp0 - s18 * dp0;
-            self.duplex_osc[k][1] = s18 * kp0 + c18 * dp0;
-        }
-        for k in 0..88 {
-            if !self.active_contact[k] {
-                continue;
+                let kp_new = c18 * kp0 - s18 * dp0;
+                let dp_new = s18 * kp0 + c18 * dp0;
+                self.key_p[k] = kp_new;
+                self.duplex_p[k] = dp_new;
+                acc[j] += kp_new + 0.4 * lp_new + 0.3 * dp_new;
             }
+        }
+        let mut long_delta = 0.0_f64;
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let lp_before = self.long_p[k];
+
             self.contacts[k].advance_forward(k_contact);
             let ch_idx = k & 15;
             let cp0 = self.contacts[k].p;
-            let ch0 = self.chassis[ch_idx][1];
+            let ch0 = self.ch_p[ch_idx];
             self.contacts[k].p = c42 * cp0 - s42 * ch0;
-            self.chassis[ch_idx][1] = s42 * cp0 + c42 * ch0;
+            self.ch_p[ch_idx] = s42 * cp0 + c42 * ch0;
 
             let a_r = spatial_roughness_angle_only(self.slip_s[k], 36.0, 2200.0);
-            let (cp2, lp2) = cayley_rot_2x2(self.contacts[k].p, self.long_osc[k][1], a_r);
+            let (cp2, lp2) = cayley_rot_2x2(self.contacts[k].p, lp_before, a_r);
             self.contacts[k].p = cp2;
-            self.long_osc[k][1] = lp2;
 
-            let lp_in = self.long_osc[k][1];
             let bz_in = self.bristle_z[k];
-            let (lp3, bz1) = (c25 * lp_in - s25 * bz_in, s25 * lp_in + c25 * bz_in);
-            self.long_osc[k][1] = lp3;
+            let (mut lp_cur, bz1) = (c25 * lp2 - s25 * bz_in, s25 * lp2 + c25 * bz_in);
             if lossless {
                 self.bristle_z[k] = bz1;
             } else {
                 self.bristle_z[k] = bristle_relax_forward(bz1, 6.0);
                 let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
-                let v_com = (self.contacts[k].p + self.long_osc[k][1]) * inv_s2;
-                let v_rel = (self.contacts[k].p - self.long_osc[k][1]) * inv_s2;
+                let v_com = (self.contacts[k].p + lp_cur) * inv_s2;
+                let v_rel = (self.contacts[k].p - lp_cur) * inv_s2;
                 let v_rel_n = stribeck_traction_forward(v_rel, 0.024);
                 self.contacts[k].p = (v_com + v_rel_n) * inv_s2;
-                self.long_osc[k][1] = (v_com - v_rel_n) * inv_s2;
+                lp_cur = (v_com - v_rel_n) * inv_s2;
                 self.slip_s[k] += DT * v_rel_n;
             }
+            self.long_p[k] = lp_cur;
+            long_delta += lp_cur - lp_before;
 
             if self.contacts[k].q <= 0.0 && self.contacts[k].p <= 0.0 {
-                self.active_contact[k] = false;
+                self.active_mask &= !(1u128 << k);
             }
         }
-        let mut out = 0.0;
-        for k in 0..88 {
-            out += self.key_osc[k][1] + 0.4 * self.long_osc[k][1] + 0.3 * self.duplex_osc[k][1];
+        let mut c0 = 0.0;
+        let mut c1 = 0.0;
+        for base in (0..16).step_by(2) {
+            c0 += self.ch_p[base];
+            c1 += self.ch_p[base + 1];
         }
-        for c in 0..16 {
-            out += 0.6 * self.chassis[c][1];
-        }
-        out
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + 0.4 * long_delta + 0.6 * (c0 + c1)
     }
 }
 
@@ -998,14 +1055,15 @@ pub fn run_core_tribology_self_test(
 
 /// Solve the unique unilateral quartic discrete-gradient contact equation.
 /// Returns the next gap and the reciprocal contact force in SI units.
-pub fn solve_quartic_unilateral_dd(
+#[inline(always)]
+pub fn solve_quartic_unilateral_dd_with_df(
     q_minus: f64,
     q_free: f64,
     compliance: f64,
     stiffness: f64,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     if q_minus <= 0.0 && q_free <= 0.0 {
-        return (q_free, 0.0);
+        return (q_free, 0.0, 0.0);
     }
     let mut q = q_free;
     for _ in 0..24 {
@@ -1016,7 +1074,19 @@ pub fn solve_quartic_unilateral_dd(
             break;
         }
     }
-    (q, divided_q4(q_minus, q, stiffness).0)
+    let (force, _, derivative) = divided_q4(q_minus, q, stiffness);
+    (q, force, derivative)
+}
+
+#[inline(always)]
+pub fn solve_quartic_unilateral_dd(
+    q_minus: f64,
+    q_free: f64,
+    compliance: f64,
+    stiffness: f64,
+) -> (f64, f64) {
+    let (q, f, _) = solve_quartic_unilateral_dd_with_df(q_minus, q_free, compliance, stiffness);
+    (q, f)
 }
 
 /// Apply the reference velocity-weakening exponential traction.

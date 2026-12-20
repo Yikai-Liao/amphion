@@ -2294,8 +2294,13 @@ pub fn run_full_staged_calibration(
     );
 
     // Violating Candidate B: Unstripped static recording post-EQ nuisance
-    let mut bad_eq_spec =
-        build_canonical_spec_from_params(&base_spec, &best_s1, &best_bptt_theta, &best_bptt_c, false);
+    let mut bad_eq_spec = build_canonical_spec_from_params(
+        &base_spec,
+        &best_s1,
+        &best_bptt_theta,
+        &best_bptt_c,
+        false,
+    );
     if bad_eq_spec.exported_nuisance_c.iter().all(|&v| v == 0.0) {
         bad_eq_spec.exported_nuisance_c[0] = 0.25;
     }

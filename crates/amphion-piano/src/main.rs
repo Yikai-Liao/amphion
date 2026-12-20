@@ -1116,8 +1116,8 @@ fn inspect_workspace_provenance() -> (bool, usize, String) {
     }
 
     let mut resolved = Vec::new();
-    if let Ok(lock_txt) = fs::read_to_string("Cargo.lock")
-        .or_else(|_| fs::read_to_string("../../Cargo.lock"))
+    if let Ok(lock_txt) =
+        fs::read_to_string("Cargo.lock").or_else(|_| fs::read_to_string("../../Cargo.lock"))
     {
         let wanted = [
             "cubecl",
