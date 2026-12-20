@@ -442,7 +442,7 @@ impl PianoPhysicalSpec {
     }
 
     /// Single source-of-truth registry of all 137 physical CAD, material & acoustic hyperparameters
-    /// (plus all 8 numerical `solver.*` settings serialized in JSON — 100% round-trip coverage).
+    /// (plus all 8 numerical `solver.*` settings serialized in JSON -- 100% round-trip coverage).
     pub fn to_fittable_entries(&self) -> Vec<(&'static str, f64, f64, f64)> {
         let mut out = Vec::with_capacity(145);
         self.visit_fittable_f64(|k, v, lo, hi| out.push((k, v, lo, hi)));
