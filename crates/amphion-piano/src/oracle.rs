@@ -1,4 +1,4 @@
-//! Non-Hardcoded 7-Gate Physics, Passivity, Envelope, and Clean-Room Acceptance Oracle (v2).
+//! Non-Hardcoded 9-Gate Physics, Passivity, Tribology, Envelope, and Clean-Room Acceptance Oracle.
 //! Dynamically audits every CanonicalDiscreteSpec candidate across BOTH f64 & exported gpu_f32 tables:
 //!   1. Strict passive modal decay & FDN reflection gain bounds (0, 1), Givens unitarity, and f64<->gpu_f32 table parity
 //!   2. Core 88-key 2-DOF C2 wool-crown impact + SAV/longitudinal/Cayley-bridge lossless Hamiltonian conservation

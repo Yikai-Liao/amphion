@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: MIT
-//! Phase D Synthesized Verification Witness for Amphion v8:
+//! Synthesized Passive Tribology & Ballistic Key-Return Verification Witness for Amphion:
 //! Composes Candidate-1 (energy-ledgered convex divided-difference unilateral contact,
 //! unique backward-Euler bristle relaxation, frozen-velocity exponential velocity-weakening
 //! Stribeck traction) + Candidate-2 (state-dependent spatial roughness skew-reciprocal port
@@ -959,8 +959,10 @@ pub fn apply_spatial_roughness_cayley_2x2(
 fn test_slice_a_live_piano_tribology() {
     let spec = crate::sota_piano::PianoPhysicalSpec::yamaha_c5_concert_grand(2);
     let result = run_core_tribology_self_test(&spec);
+    let tmp_dir = std::env::var("TMPDIR").unwrap_or_else(|_| ".tmp".to_string());
+    let _ = std::fs::create_dir_all(&tmp_dir);
     std::fs::write(
-        "/root/code/amphion/.tmp/slice_a_report.json",
+        format!("{tmp_dir}/slice_a_report.json"),
         serde_json::to_string_pretty(&result).unwrap(),
     )
     .unwrap();

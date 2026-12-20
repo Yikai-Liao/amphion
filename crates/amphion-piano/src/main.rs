@@ -1,4 +1,4 @@
-//! Clean-Room MIT Cross-Vendor GPU Concert-Grand Piano Engine & Staged Differentiable Calibrator (v2).
+//! Clean-Room MIT Cross-Vendor GPU Concert-Grand Piano Engine & Staged Differentiable Calibrator.
 //! Top-level Rust built strictly on cubecl = "0.11.4" (wgpu backend) and hound = "3.5"
 //! with #![forbid(unsafe_code)]. Zero hand-written CUDA (.cu), zero hand-written WGSL/SPIR-V,
 //! zero embedded audio samples, and zero static post-EQ filters.
@@ -86,11 +86,6 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
     let mut rl_reg = zero;
     let mut rr_reg = zero;
 
-    let mut clv_reg = zero;
-    let mut cld_reg = zero;
-    let mut crv_reg = zero;
-    let mut crd_reg = zero;
-
     if is_upper {
         q_reg = upper_q[inst_u_off + mode_id];
         p_reg = upper_p[inst_u_off + mode_id];
@@ -111,10 +106,10 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
     } else {
         let c_idx = mode_id - 3536usize;
         let c_base = c_idx * 4usize;
-        clv_reg = core_rad[c_base];
-        cld_reg = core_rad[c_base + 1usize];
-        crv_reg = core_rad[c_base + 2usize];
-        crd_reg = core_rad[c_base + 3usize];
+        bwv_reg = core_rad[c_base];
+        bwh_reg = core_rad[c_base + 1usize];
+        rl_reg = core_rad[c_base + 2usize];
+        rr_reg = core_rad[c_base + 3usize];
     }
 
     let mut loc_fptr = 0u32;
@@ -216,8 +211,8 @@ fn amphion_vibroacoustic_4096_kernel<F: Float>(
                 let qv_off = (fi * 560usize + c_idx) * 2usize;
                 let qb = core_qv[qv_off];
                 let vb = core_qv[qv_off + 1usize];
-                my_pl = vb * clv_reg + qb * cld_reg;
-                my_pr = vb * crv_reg + qb * crd_reg;
+                my_pl = vb * bwv_reg + qb * bwh_reg;
+                my_pr = vb * rl_reg + qb * rr_reg;
             }
         }
 
@@ -1044,7 +1039,12 @@ fn inspect_workspace_provenance() -> (bool, usize, String) {
     let mut any_unsafe_block = false;
     let mut shader_files = 0usize;
 
-    let mut stack = vec![std::path::PathBuf::from("src")];
+    let src_root = if std::path::Path::new("crates/amphion-piano/src").is_dir() {
+        std::path::PathBuf::from("crates/amphion-piano/src")
+    } else {
+        std::path::PathBuf::from("src")
+    };
+    let mut stack = vec![src_root];
     if let Ok(rd) = fs::read_dir(".") {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -1092,7 +1092,9 @@ fn inspect_workspace_provenance() -> (bool, usize, String) {
     }
 
     let mut resolved = Vec::new();
-    if let Ok(lock_txt) = fs::read_to_string("Cargo.lock") {
+    if let Ok(lock_txt) = fs::read_to_string("Cargo.lock")
+        .or_else(|_| fs::read_to_string("../../Cargo.lock"))
+    {
         let wanted = [
             "cubecl",
             "cubecl-wgpu",
@@ -1625,11 +1627,7 @@ fn main() {
     let base_spec_path = arg_val(
         &args,
         "--base-spec",
-        &arg_val(
-            &args,
-            "--v6-spec",
-            &default_workspace_path("piano_spec_yamaha_c5.json"),
-        ),
+        &default_workspace_path("piano_spec_yamaha_c5.json"),
     );
     let smd_dir = arg_val(&args, "--smd-dir", &default_workspace_path("smd"));
     let spec_path = arg_val(
@@ -1645,15 +1643,14 @@ fn main() {
     let host_label = arg_val(&args, "--label", "g2080-01-rtx2080ti");
     let out_dir = arg_val(&args, "--out-dir", &default_workspace_path("out_gpu"));
 
-    let v6_spec_path = base_spec_path;
     match cmd {
-        "verify-physics" => run_verify_physics(&v6_spec_path, &out_dir),
+        "verify-physics" => run_verify_physics(&base_spec_path, &out_dir),
         "calibrate" => {
             let notes = load_salamander_corpus(&corpus_path);
             let smd_mid = format!("{}/Chopin_Op010-03_007_20100611-SMD.mid", smd_dir);
             let smd_wav = format!("{}/02_chopin_op10_no3_tristesse_real_norm.wav", smd_dir);
             let (spec_obj, report) =
-                run_full_staged_calibration(&notes, &v6_spec_path, &smd_mid, &smd_wav);
+                run_full_staged_calibration(&notes, &base_spec_path, &smd_mid, &smd_wav);
             fs::write(
                 &spec_path,
                 serde_json::to_string_pretty(&spec_obj).expect("serialize spec") + "\n",
@@ -1674,7 +1671,7 @@ fn main() {
             let smd_mid = format!("{}/Chopin_Op010-03_007_20100611-SMD.mid", smd_dir);
             let smd_wav = format!("{}/02_chopin_op10_no3_tristesse_real_norm.wav", smd_dir);
             let (spec_obj, report) =
-                run_full_staged_calibration(&notes, &v6_spec_path, &smd_mid, &smd_wav);
+                run_full_staged_calibration(&notes, &base_spec_path, &smd_mid, &smd_wav);
             fs::write(
                 &spec_path,
                 serde_json::to_string_pretty(&spec_obj).expect("serialize spec") + "\n",

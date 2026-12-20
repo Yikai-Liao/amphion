@@ -1,4 +1,4 @@
-//! Canonical Discrete Vibroacoustic Specification (v2) uniting the full 88-key
+//! Canonical Discrete Vibroacoustic Specification uniting the full 88-key
 //! AmphionMitPiano (560-mode Reissner-Mindlin core + C2 wool-crown 2-DOF hammer-shank action
 //! + trichord unisons + SAV nonlinear tension + longitudinal precursors + sympathetic harp)
 //! with the 4,096-mode (560 core + 3,536 upper orthotropic spruce/rib) + 64-channel unitary FWHT

@@ -1,4 +1,4 @@
-//! Staged Offline f64 Physical Calibrator (v2):
+//! Staged Offline f64 Physical Calibrator:
 //!   - Stage 1 (Low-D, D = 10): True Covariance-Adapting (mu/mu_w, lambda)-CMA-ES on full 88-key
 //!     AmphionMitPiano macro nonlinear C2 wool-crown hammer-string-bridge SI parameters.
 //!   - Stage 2 (High-D, D = 156): 3-seed matched-budget True CMA-ES vs Central-FD-Verified Exact
@@ -1224,7 +1224,6 @@ pub fn verify_stage2_164dim_bptt_fd(piano_spec: &PianoPhysicalSpec) -> (f64, boo
             .map(|(p, m)| (p - m) * (p + m))
             .sum::<f64>()
             / (yp.len() as f64 * 2e-4);
-        eprintln!("Stage2 coordinate {d} BPTT={} FD={fd}", grad[d]);
         max_err = max_err.max((fd - grad[d]).abs() / fd.abs().max(grad[d].abs()).max(1e-12));
     }
     (max_err, max_err.is_finite() && max_err < 1e-4)
@@ -1700,7 +1699,7 @@ pub struct StagedCalibrationReport {
     pub stage2_high_d156_true_cma_es_3seed_std_loss: f64,
     pub stage2_high_d156_true_cma_es_best: StageComparisonMetrics,
     pub stage2_high_d156_exact_bptt_adam_stripped: StageComparisonMetrics,
-    pub oracle_calibrated_v7_audit: OracleAuditReport,
+    pub oracle_calibrated_audit: OracleAuditReport,
     pub oracle_violating_non_passive_fdn_audit: OracleAuditReport,
     pub oracle_violating_unstripped_post_eq_audit: OracleAuditReport,
     pub oracle_violating_raw_waveform_l2_audit: OracleAuditReport,
@@ -1709,7 +1708,7 @@ pub struct StagedCalibrationReport {
 
 pub fn run_full_staged_calibration(
     notes: &[CorpusNote],
-    v6_spec_path: &str,
+    base_spec_path: &str,
     smd_train_mid_path: &str,
     smd_train_real_wav_path: &str,
 ) -> (CanonicalDiscreteSpec, StagedCalibrationReport) {
@@ -1733,8 +1732,8 @@ pub fn run_full_staged_calibration(
     // 0. Uncalibrated raw SI CAD prior (yamaha_c5_concert_grand with neutral zero upper admittance / zero C2)
     let t_prior = Instant::now();
     let raw_si_base = PianoPhysicalSpec::yamaha_c5_concert_grand(1);
-    let v6_txt = fs::read_to_string(v6_spec_path).expect("read ref_v6 piano_spec_yamaha_c5.json");
-    let v6_base = PianoPhysicalSpec::from_json_str(&v6_txt, Some(1));
+    let base_txt = fs::read_to_string(base_spec_path).expect("read piano_spec_yamaha_c5.json");
+    let base_spec = PianoPhysicalSpec::from_json_str(&base_txt, Some(1));
 
     // Helper to evaluate any (PianoPhysicalSpec, theta) cleanly across all 14 notes + SMD excerpt with c == 0
     let eval_full_candidate = |label: &str,
@@ -1845,7 +1844,7 @@ pub fn run_full_staged_calibration(
 
     // Evaluate s1 = 0 baseline first
     let eval_s1_vec = |cand_s1: &[f64]| -> f64 {
-        let sp = apply_stage1_to_spec(&v6_base, cand_s1);
+        let sp = apply_stage1_to_spec(&base_spec, cand_s1);
         let mut single_sp = sp.clone();
         single_sp.solver.worker_threads = 1;
         let probe_piano = AmphionMitPiano::from_spec(SR_HOST, single_sp);
@@ -1893,7 +1892,7 @@ pub fn run_full_staged_calibration(
     let s1_wall = t_s1.elapsed().as_secs_f64();
     let (_, s1_metrics) = eval_full_candidate(
         "stage1_d10_true_cma_es",
-        &v6_base,
+        &base_spec,
         &best_s1,
         &zero_theta,
         s1_wall,
@@ -1901,7 +1900,7 @@ pub fn run_full_staged_calibration(
 
     // Pre-record all 14 coupled 88-key core note trajectories + 3.0 s Chopin Op.10 No.3 polyphonic trajectory
     // at the Stage-1 calibrated SI configuration for exact Stage-2 f64 optimization!
-    let s1_phys = apply_stage1_to_spec(&v6_base, &best_s1);
+    let s1_phys = apply_stage1_to_spec(&base_spec, &best_s1);
     let mut s1_single = s1_phys.clone();
     s1_single.solver.worker_threads = 1;
     let ref_piano = AmphionMitPiano::from_spec(SR_HOST, s1_single);
@@ -2067,7 +2066,7 @@ pub fn run_full_staged_calibration(
         let el = t_seed.elapsed().as_secs_f64();
         let (_, m_seed) = eval_full_candidate(
             "stage2_d156_true_cma_es",
-            &v6_base,
+            &base_spec,
             &best_s1,
             &seed_best_th,
             el,
@@ -2088,7 +2087,7 @@ pub fn run_full_staged_calibration(
         .sqrt();
     let (_, cma2_best_metrics) = eval_full_candidate(
         "stage2_d156_true_cma_es_best",
-        &v6_base,
+        &base_spec,
         &best_s1,
         &best_cma2_theta,
         best_cma2_wall,
@@ -2215,18 +2214,18 @@ pub fn run_full_staged_calibration(
     // Evaluate exported canonical discrete spec strictly with stripped nuisance c == [0.0; 12]!
     let (calibrated_spec, bptt_metrics) = eval_full_candidate(
         "stage2_d156_exact_bptt_adam_stripped_c0",
-        &v6_base,
+        &base_spec,
         &best_s1,
         &best_bptt_theta,
         bptt_wall,
     );
 
-    // 5. Dynamic Non-Hardcoded 7-Gate AcceptanceOracle Audit on Calibrated v7 + 4 Real Violating Candidates!
+    // 5. Dynamic Non-Hardcoded 9-Gate AcceptanceOracle Audit on Calibrated Spec + 4 Real Violating Candidates!
     // Gate 6 enforces strict unseen held-out improvement over the Stage-1 macro SI baseline (not just raw prior)!
     let s2_gate_ref_loss = s1_metrics.held_out_5note_loss;
     let s2_gate_ref_decay = s1_metrics.held_out_decay_mae_db;
-    let oracle_v7 = audit_candidate_spec(
-        "calibrated_v7_full88_cubecl_bptt",
+    let oracle_cal = audit_candidate_spec(
+        "calibrated_full88_cubecl_bptt",
         &calibrated_spec,
         bptt_metrics.held_out_5note_loss,
         s2_gate_ref_loss,
@@ -2234,9 +2233,9 @@ pub fn run_full_staged_calibration(
         s2_gate_ref_decay,
     );
     assert!(
-        oracle_v7.accepted,
-        "Calibrated v7 spec failed AcceptanceOracle: {:?}",
-        oracle_v7.rejection_reasons
+        oracle_cal.accepted,
+        "Calibrated spec failed AcceptanceOracle: {:?}",
+        oracle_cal.rejection_reasons
     );
 
     let eval_arbitrary_spec_held_out = |cand: &CanonicalDiscreteSpec| -> (f64, f64) {
@@ -2296,7 +2295,7 @@ pub fn run_full_staged_calibration(
 
     // Violating Candidate B: Unstripped static recording post-EQ nuisance
     let mut bad_eq_spec =
-        build_canonical_spec_from_params(&v6_base, &best_s1, &best_bptt_theta, &best_bptt_c, false);
+        build_canonical_spec_from_params(&base_spec, &best_s1, &best_bptt_theta, &best_bptt_c, false);
     if bad_eq_spec.exported_nuisance_c.iter().all(|&v| v == 0.0) {
         bad_eq_spec.exported_nuisance_c[0] = 0.25;
     }
@@ -2363,7 +2362,7 @@ pub fn run_full_staged_calibration(
     }
     let (wf_spec, wf_metrics) = eval_full_candidate(
         "violating_raw_waveform_l2",
-        &v6_base,
+        &base_spec,
         &best_s1,
         &wf_theta,
         0.0,
@@ -2383,7 +2382,7 @@ pub fn run_full_staged_calibration(
     );
 
     // Violating Candidate D: Bowed-Cello Slow Swell / Over-Drained Sustain (reproducing v1 envelope bug)
-    let mut cello_base = v6_base.clone();
+    let mut cello_base = base_spec.clone();
     cello_base.strings.air_loss_intercept = 3.20; // rapid 0.7s over-drain (>28 dB collapse like v1 FDN leak)
     cello_base.hammer.keybed_force_bass_n = 0.0;
     cello_base.hammer.keybed_force_treble_n = 0.0;
@@ -2448,7 +2447,7 @@ pub fn run_full_staged_calibration(
         stage2_high_d156_true_cma_es_3seed_std_loss: cma2_std,
         stage2_high_d156_true_cma_es_best: cma2_best_metrics,
         stage2_high_d156_exact_bptt_adam_stripped: bptt_metrics,
-        oracle_calibrated_v7_audit: oracle_v7,
+        oracle_calibrated_audit: oracle_cal,
         oracle_violating_non_passive_fdn_audit: oracle_bad_fdn,
         oracle_violating_unstripped_post_eq_audit: oracle_bad_eq,
         oracle_violating_raw_waveform_l2_audit: oracle_bad_wf,

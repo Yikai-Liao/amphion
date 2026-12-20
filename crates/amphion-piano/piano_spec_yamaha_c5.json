@@ -1,5 +1,5 @@
 {
-  "preset_name": "yamaha_c5_cleanroom_sota_v6",
+  "preset_name": "yamaha_c5_cleanroom_sota",
   "physical_parameter_count": 145,
   "solver_parameter_count": 8,
   "total_centralized_parameters": 153,
