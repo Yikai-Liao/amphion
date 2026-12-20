@@ -1,0 +1,1258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>Amphion 钢琴物理合成 · 真琴 vs Amphion GPU vs Unsampled Piano 四方盲测台</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background-color: #090d16;
+      color: #f1f5f9;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .engine-card {
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+    }
+    .engine-card:active {
+      transform: scale(0.985);
+    }
+    input[type="range"] {
+      accent-color: #3b82f6;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-blue-500/30 pb-10">
+  <div class="max-w-4xl mx-auto px-3 sm:px-6 pt-4 sm:pt-6 space-y-4">
+    <header class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400 shrink-0">
+            <i data-lucide="music-4" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h1 class="text-base sm:text-lg font-bold tracking-tight text-white">钢琴四方同轨切听与 ABX 双盲台</h1>
+            <p class="text-xs text-slate-400">统一 -18.0 LUFS 响度对齐 · 12ms 零缝隙同进度切换</p>
+          </div>
+        </div>
+        <div id="engineStatusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700">
+          <span id="statusDot" class="w-2 h-2 rounded-full bg-amber-400"></span>
+          <span id="statusText">点选任意音源即时加载</span>
+        </div>
+      </div>
+
+      <nav class="grid grid-cols-3 gap-1.5 mt-3.5 bg-slate-950/80 p-1 rounded-xl border border-slate-800/80" aria-label="主视图切换">
+        <button type="button" data-tab="ab" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold bg-blue-600 text-white shadow transition">
+          明牌切听 A/B/C/D
+        </button>
+        <button type="button" data-tab="blind" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition">
+          ABX 双盲测验
+        </button>
+        <button type="button" data-tab="metrics" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition">
+          四方声学曲线
+        </button>
+      </nav>
+    </header>
+
+    <section id="transportDeck" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3.5">
+      <div>
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">选择 65 秒音乐会测试曲目</span>
+          <span id="pieceTagLabel" class="text-xs text-emerald-400 font-medium">未见留出测试曲</span>
+        </div>
+        <div id="pieceButtons" class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <button type="button" data-piece="01" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-blue-600/20 border-blue-500 text-white">
+            <div class="truncate">01 肖邦《激流》</div>
+            <div class="text-[11px] font-normal text-blue-200/80 truncate">高音极速炫技 Op.10-4</div>
+          </button>
+          <button type="button" data-piece="02" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
+            <div class="truncate">02 肖邦《离别》</div>
+            <div class="text-[11px] font-normal text-slate-400 truncate">歌唱连奏和声 Op.10-3</div>
+          </button>
+          <button type="button" data-piece="03" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
+            <div class="truncate">03 拉威尔《水之嬉戏》</div>
+            <div class="text-[11px] font-normal text-slate-400 truncate">印象派踏板泛音共鸣</div>
+          </button>
+          <button type="button" data-piece="04" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
+            <div class="truncate">04 拉赫《音画》</div>
+            <div class="text-[11px] font-normal text-slate-400 truncate">十指强奏重低音 Op.39-1</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="bg-slate-950/90 border border-slate-800/90 rounded-xl p-3 space-y-2.5">
+        <div class="flex items-center justify-between text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold shrink-0" id="nowPlayingBadge">当前通道</span>
+            <span id="nowPlayingTitle" class="font-semibold text-slate-100 truncate">C · Amphion v7 GPU (我们最新合成)</span>
+          </div>
+          <span class="font-mono text-slate-300 shrink-0"><span id="curTimeLabel">00:00.0</span> / <span id="durTimeLabel">01:05.0</span></span>
+        </div>
+
+        <div class="relative h-20 w-full rounded-lg overflow-hidden bg-slate-900/90 border border-slate-800/70">
+          <canvas id="spectrumCanvas" class="w-full h-full block"></canvas>
+          <div id="loadingOverlay" class="hidden absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center gap-2 text-xs font-medium text-blue-300">
+            <span class="w-3.5 h-3.5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></span>
+            <span id="loadingOverlayText">正在并行解码四路无损同步音轨...</span>
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <input id="seekSlider" type="range" min="0" max="65" step="0.05" value="0" aria-label="播放进度" class="w-full h-2 bg-slate-800 rounded-lg cursor-pointer" />
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div class="flex items-center gap-1.5">
+              <button id="playPauseBtn" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow transition">
+                <i id="playIcon" data-lucide="play" class="w-4 h-4"></i>
+                <span id="playBtnText">播放对比</span>
+              </button>
+              <button id="back5Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">-5s</button>
+              <button id="fwd5Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">+5s</button>
+            </div>
+
+            <div class="flex items-center gap-1 flex-wrap">
+              <span class="text-[11px] text-slate-400 mr-0.5">赛段循环:</span>
+              <button type="button" data-loop="0,65" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200">全曲</button>
+              <button type="button" data-loop="0,12" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">起音 0-12s</button>
+              <button type="button" data-loop="18,32" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">高潮 18-32s</button>
+              <button type="button" data-loop="40,55" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">余韵 40-55s</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-ab" class="space-y-3.5">
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm sm:text-base font-bold text-white">点按下方卡片无缝切听（标签前置，保持当前播放秒数）</h2>
+          <span class="hidden sm:inline text-xs text-slate-400">快捷键: 1 / 2 / 3 / 4 切音源，空格暂停</span>
+        </div>
+
+        <div id="openEngineCards" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button type="button" data-engine="A" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">A · 真琴录音</span>
+                <span class="font-bold text-sm text-white truncate">原始 Yamaha 实录</span>
+              </div>
+              <span class="text-xs font-mono text-emerald-400 shrink-0">基准 0.00 dB</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">SMD 音乐会 Yamaha Disklavier 真钢琴麦克风实录原声（非合成标准答案）。</p>
+          </button>
+
+          <button type="button" data-engine="C" class="engine-card text-left p-3.5 rounded-xl border-2 border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-blue-500/25 text-blue-200 border border-blue-400/50 shrink-0">C · 合成GPU</span>
+                <span class="font-bold text-sm text-white truncate">Amphion v7 (我们最新)</span>
+              </div>
+              <span id="maeBadgeC" class="text-xs font-mono text-blue-300 shrink-0">MAE 4.94 dB</span>
+            </div>
+            <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">完整 88 键 MIT 物理核 + RTX 2080 Ti CubeCL 4,096 模态 + BPTT 校准（零采样）。</p>
+          </button>
+
+          <button type="button" data-engine="D" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">D · Unsampled</span>
+                <span class="font-bold text-sm text-white truncate">Unsampled Piano v0.2.1</span>
+              </div>
+              <span id="maeBadgeD" class="text-xs font-mono text-amber-300 shrink-0">MAE 6.21 dB</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">开源 Rust 纯物理建模钢琴参照（mgth/unsampled-piano，concert_grand 预设）。</p>
+          </button>
+
+          <button type="button" data-engine="B" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-teal-500/20 text-teal-300 border border-teal-500/40 shrink-0">B · 合成v6</span>
+                <span class="font-bold text-sm text-white truncate">Amphion v6 (CPU基线)</span>
+              </div>
+              <span id="maeBadgeB" class="text-xs font-mono text-teal-300 shrink-0">MAE 3.85 dB</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">我们上一版 88 键 CPU 手调去玻璃基线版（高频空气泛音更亮，4-6kHz 略高于 v7）。</p>
+          </button>
+        </div>
+
+        <div class="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs text-slate-400">单手极速互切：</div>
+          <div class="flex flex-wrap gap-1.5">
+            <button id="quickFlipAC" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
+              真琴 A ⇄ 我们 GPU C
+            </button>
+            <button id="quickFlipCD" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
+              我们 GPU C ⇄ Unsampled D
+            </button>
+            <button id="quickFlipAD" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
+              真琴 A ⇄ Unsampled D
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-blind" class="hidden space-y-3.5">
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="inline-flex bg-slate-950 p-1 rounded-xl border border-slate-800">
+            <button type="button" id="modeAbxBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white">标准 ABX 双盲测</button>
+            <button type="button" id="modeQuadBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white">四盲乱序猜真琴</button>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 font-mono" id="blindScoreBadge">战绩: 0 / 0</span>
+            <button type="button" id="resetScoreBtn" class="px-2 py-1 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-400 hover:text-white">清零</button>
+          </div>
+        </div>
+
+        <div id="abxPanel" class="space-y-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+            <span class="text-xs font-medium text-slate-300">选择挑战合成引擎 B（与 A 原始真琴对决）：</span>
+            <select id="abxChallengerSelect" aria-label="选择挑战音源 B" class="bg-slate-900 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
+              <option value="C">B = Amphion v7 GPU (我们最新合成)</option>
+              <option value="D">B = Unsampled Piano v0.2.1 (开源物理琴)</option>
+              <option value="B">B = Amphion v6 CPU (我们上一版)</option>
+            </select>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2.5">
+            <button type="button" id="abxListenA" class="p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1 transition">
+              <div class="text-xs font-bold text-emerald-400">参考 A</div>
+              <div class="text-sm font-extrabold text-white">原始真琴</div>
+              <div class="text-[11px] text-slate-400">点击试听 A</div>
+            </button>
+            <button type="button" id="abxListenB" class="p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1 transition">
+              <div class="text-xs font-bold text-blue-400">参考 B</div>
+              <div id="abxBLabel" class="text-sm font-extrabold text-white truncate">Amphion GPU</div>
+              <div class="text-[11px] text-slate-400">点击试听 B</div>
+            </button>
+            <button type="button" id="abxListenX" class="p-3.5 rounded-xl border-2 border-purple-500 bg-purple-950/30 text-center space-y-1 transition shadow-md">
+              <div class="text-xs font-bold text-purple-300">神秘盲听 X</div>
+              <div class="text-sm font-extrabold text-white">X = A 或 B ?</div>
+              <div class="text-[11px] text-purple-200/80">正在试听 X</div>
+            </button>
+          </div>
+
+          <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+            <div class="text-xs font-semibold text-slate-300">来回切听 A / B / X 后做出你的盲测判断：</div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <button type="button" id="guessXisA" class="py-2.5 px-3 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-bold transition">
+                我判断：X 是真琴 (A)
+              </button>
+              <button type="button" id="guessXisB" class="py-2.5 px-3 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/50 text-blue-200 text-xs sm:text-sm font-bold transition">
+                我判断：X 是合成琴 (B)
+              </button>
+            </div>
+            <div id="abxResultBox" class="hidden pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <p id="abxResultText" class="text-xs sm:text-sm font-semibold"></p>
+              <button type="button" id="nextAbxRoundBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
+                重新洗牌下一轮 X
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="quadPanel" class="hidden space-y-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-xs text-slate-300">已将【真琴 / Amphion GPU / Unsampled Piano / Amphion v6】随机打乱为 ①②③④：</p>
+            <button type="button" id="reshuffleQuadBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
+              重新随机洗牌 ①②③④
+            </button>
+          </div>
+
+          <div id="quadListenGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5"></div>
+
+          <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+            <div class="text-xs font-semibold text-slate-300">盲听完四个通道后，点击你认为【真正是雅马哈原声录音】的通道揭晓答案：</div>
+            <div id="quadGuessGrid" class="grid grid-cols-4 gap-2"></div>
+            <div id="quadRevealBox" class="hidden pt-2.5 border-t border-slate-800 space-y-2">
+              <p id="quadRevealHeadline" class="text-xs sm:text-sm font-bold"></p>
+              <div id="quadRevealList" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-metrics" class="hidden space-y-4">
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-bold text-white">10 频带长期频谱偏差曲线（相对于原始真琴 0 dB 基准）</h2>
+            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 MAE：Amphion v6 4.15 dB · Amphion v7 GPU 4.20 dB · Unsampled Piano 5.64 dB</p>
+          </div>
+          <select id="metricPieceSelect" aria-label="选择频谱对比曲目" class="bg-slate-950 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
+            <option value="mean">4 首音乐会曲目总体平均</option>
+            <option value="01">01 肖邦《激流》Op.10 No.4</option>
+            <option value="02">02 肖邦《离别》Op.10 No.3</option>
+            <option value="03">03 拉威尔《水之嬉戏》</option>
+            <option value="04">04 拉赫《音画》Op.39 No.1</option>
+          </select>
+        </div>
+        <div class="relative h-72 w-full">
+          <canvas id="bandErrorChart"></canvas>
+        </div>
+      </div>
+
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white">单音 C3 (130.8 Hz) 同响度 (0-200ms RMS 对齐, 15ms 窗) 击弦与余韵包络</h2>
+          <p class="text-xs text-slate-400">对比真琴 40ms 音板蓄能绽放弧与双斜率拐点 vs Amphion v7 GPU vs Unsampled Piano v0.2.1</p>
+        </div>
+        <div class="relative h-72 w-full">
+          <canvas id="envelopeChart"></canvas>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const AUDIO_BASE = "https://paperclip.lyk-ai.com/v1/audio";
+
+    const ENGINES = {
+      A: { key: "A", shortTag: "A · 真琴录音", name: "原始 Yamaha 实录", badgeClass: "bg-emerald-500/20 text-emerald-300", borderActive: "border-emerald-500 bg-emerald-950/25 shadow-md shadow-emerald-950/40" },
+      C: { key: "C", shortTag: "C · 合成GPU", name: "Amphion v7 GPU (我们最新)", badgeClass: "bg-blue-500/25 text-blue-200", borderActive: "border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40" },
+      D: { key: "D", shortTag: "D · Unsampled", name: "Unsampled Piano v0.2.1", badgeClass: "bg-amber-500/20 text-amber-300", borderActive: "border-amber-500 bg-amber-950/25 shadow-md shadow-amber-950/40" },
+      B: { key: "B", shortTag: "B · 合成v6", name: "Amphion v6 CPU (上一版)", badgeClass: "bg-teal-500/20 text-teal-300", borderActive: "border-teal-500 bg-teal-950/25 shadow-md shadow-teal-950/40" }
+    };
+
+    const PIECES = {
+      "01": {
+        id: "01",
+        title: "01 肖邦 Op.10 No.4《激流》",
+        tag: "未见留出测试曲 · 高音极速炫技",
+        urls: {
+          A: AUDIO_BASE + "/01_A_real.mp3",
+          B: AUDIO_BASE + "/01_B_amphion_v6.mp3",
+          C: AUDIO_BASE + "/01_C_amphion_gpu.mp3",
+          D: AUDIO_BASE + "/01_D_unsampled.mp3"
+        },
+        mae: { B: 3.85, C: 4.94, D: 6.21 },
+        bands: {
+          v6: [-0.62, 7.09, 2.72, -0.18, -9.68, -2.73, 0.37, 2.51, -2.89, -9.72],
+          v7: [0.00, 7.76, 0.58, -0.45, -7.73, -3.58, -2.80, -2.98, -9.34, -14.23],
+          unsampled: [-5.39, 1.45, 2.90, -1.96, -6.73, -3.96, -4.34, -8.46, -11.29, -15.68]
+        }
+      },
+      "02": {
+        id: "02",
+        title: "02 肖邦 Op.10 No.3《离别》",
+        tag: "复音校准锚定曲 · 歌唱性连奏",
+        urls: {
+          A: AUDIO_BASE + "/02_A_real.mp3",
+          B: AUDIO_BASE + "/02_B_amphion_v6.mp3",
+          C: AUDIO_BASE + "/02_C_amphion_gpu.mp3",
+          D: AUDIO_BASE + "/02_D_unsampled.mp3"
+        },
+        mae: { B: 5.33, C: 4.87, D: 5.53 },
+        bands: {
+          v6: [2.36, 8.89, 2.51, 0.70, -7.97, -0.62, 3.96, 12.55, 4.11, -9.64],
+          v7: [3.07, 10.15, 1.24, 1.40, -4.31, -0.89, 1.94, 8.09, -2.96, -14.65],
+          unsampled: [-7.67, 4.79, 1.11, -0.09, -2.56, -5.14, -5.37, -11.01, -8.66, -8.91]
+        }
+      },
+      "03": {
+        id: "03",
+        title: "03 拉威尔《水之嬉戏》",
+        tag: "未见留出测试曲 · 印象派泛音踏板",
+        urls: {
+          A: AUDIO_BASE + "/03_A_real.mp3",
+          B: AUDIO_BASE + "/03_B_amphion_v6.mp3",
+          C: AUDIO_BASE + "/03_C_amphion_gpu.mp3",
+          D: AUDIO_BASE + "/03_D_unsampled.mp3"
+        },
+        mae: { B: 4.96, C: 4.61, D: 4.93 },
+        bands: {
+          v6: [7.54, 6.86, 6.31, 1.94, -4.78, -0.28, 4.60, 8.09, -2.40, -6.82],
+          v7: [5.09, 6.30, 3.33, 1.08, -3.27, -1.26, 0.44, 1.54, -9.74, -14.02],
+          unsampled: [-2.38, 0.89, 2.80, -3.10, -5.39, -5.61, 0.84, -8.48, -12.15, -7.65]
+        }
+      },
+      "04": {
+        id: "04",
+        title: "04 拉赫《音画练习曲》Op.39-1",
+        tag: "未见留出测试曲 · 十指强奏重低音",
+        urls: {
+          A: AUDIO_BASE + "/04_A_real.mp3",
+          B: AUDIO_BASE + "/04_B_amphion_v6.mp3",
+          C: AUDIO_BASE + "/04_C_amphion_gpu.mp3",
+          D: AUDIO_BASE + "/04_D_unsampled.mp3"
+        },
+        mae: { B: 3.93, C: 4.31, D: 6.10 },
+        bands: {
+          v6: [5.24, 4.24, 2.53, -4.13, -5.67, -1.45, 1.23, 3.47, -2.87, -8.43],
+          v7: [4.47, 5.29, 0.78, -4.05, -3.27, -2.05, -1.51, -1.89, -8.72, -11.06],
+          unsampled: [-4.37, -0.16, 1.94, -6.57, -2.57, -2.83, -4.66, -8.29, -13.05, -16.55]
+        }
+      }
+    };
+
+    const BAND_LABELS = ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"];
+    const MEAN_BANDS = {
+      v6: [3.63, 6.77, 3.52, -0.42, -7.02, -1.27, 2.54, 6.66, -1.01, -8.65],
+      v7: [3.16, 7.37, 1.48, -0.51, -4.64, -1.95, -0.48, 1.19, -7.69, -13.49],
+      unsampled: [-4.95, 1.74, 2.19, -2.93, -4.31, -4.38, -3.38, -9.06, -11.29, -12.20]
+    };
+
+    const C3_ENV = {
+      labels: ["0ms", "10ms", "20ms", "30ms", "40ms", "60ms", "100ms", "150ms", "250ms", "500ms", "700ms", "900ms"],
+      real: [-12.52, -10.70, -10.10, -9.35, -9.22, -10.70, -12.41, -14.38, -17.32, -22.71, -24.40, -26.06],
+      v7: [-10.15, -7.84, -9.60, -10.77, -10.32, -12.62, -13.28, -14.41, -15.56, -18.86, -21.16, -23.46],
+      unsampled: [-12.32, -10.66, -10.61, -11.60, -11.54, -12.04, -12.22, -12.55, -13.50, -15.05, -16.91, -18.23],
+      v6: [-11.18, -8.42, -10.04, -11.85, -10.43, -12.04, -12.74, -14.49, -15.05, -18.29, -20.22, -21.93]
+    };
+
+    const state = {
+      activeTab: "ab",
+      pieceId: "01",
+      activeEngine: "C",
+      displayLabelOverride: null,
+      isPlaying: false,
+      loopStart: 0,
+      loopEnd: 65,
+      duration: 65.0,
+      offsetSec: 0.0,
+      startedAtCtxTime: 0.0,
+      audioCtx: null,
+      analyser: null,
+      masterGain: null,
+      bufferCache: {},
+      loadingPiece: null,
+      activeNodes: null,
+      useFallbackAudio: false,
+      htmlAudioPool: {},
+      blindMode: "abx",
+      abxChallenger: "C",
+      abxSecretX: "C",
+      abxSelectedSlot: "X",
+      abxRevealed: false,
+      quadOrder: ["C", "A", "D", "B"],
+      quadActiveIdx: 0,
+      quadRevealed: false,
+      scoreCorrect: 0,
+      scoreTotal: 0
+    };
+
+    let rafId = null;
+    let bandChart = null;
+    let envChart = null;
+
+    function loadSavedScore() {
+      try {
+        const raw = localStorage.getItem("amphion_ab_score_v1");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (typeof parsed.c === "number" && typeof parsed.t === "number") {
+            state.scoreCorrect = parsed.c;
+            state.scoreTotal = parsed.t;
+          }
+        }
+      } catch (_) {}
+    }
+
+    function saveScore() {
+      try {
+        localStorage.setItem("amphion_ab_score_v1", JSON.stringify({ c: state.scoreCorrect, t: state.scoreTotal }));
+      } catch (_) {}
+    }
+
+    function setStatus(colorClass, text) {
+      const dot = document.getElementById("statusDot");
+      const lbl = document.getElementById("statusText");
+      dot.className = "w-2 h-2 rounded-full " + colorClass;
+      lbl.textContent = text;
+    }
+
+    function formatSec(sec) {
+      const s = Math.max(0, Math.min(state.duration, sec || 0));
+      const m = Math.floor(s / 60);
+      const rem = (s % 60).toFixed(1);
+      return String(m).padStart(2, "0") + ":" + String(rem).padStart(4, "0");
+    }
+
+    function ensureAudioContext() {
+      if (!state.audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) {
+          state.audioCtx = new Ctx();
+          state.masterGain = state.audioCtx.createGain();
+          state.analyser = state.audioCtx.createAnalyser();
+          state.analyser.fftSize = 256;
+          state.analyser.smoothingTimeConstant = 0.8;
+          state.masterGain.connect(state.analyser);
+          state.analyser.connect(state.audioCtx.destination);
+        } else {
+          state.useFallbackAudio = true;
+        }
+      }
+      if (state.audioCtx && state.audioCtx.state === "suspended") {
+        state.audioCtx.resume();
+      }
+    }
+
+    async function loadPieceBuffers(pieceId) {
+      if (state.bufferCache[pieceId]) return state.bufferCache[pieceId];
+      if (state.useFallbackAudio) return null;
+
+      ensureAudioContext();
+      if (state.useFallbackAudio) return null;
+
+      state.loadingPiece = pieceId;
+      const overlay = document.getElementById("loadingOverlay");
+      const overlayTxt = document.getElementById("loadingOverlayText");
+      overlay.classList.remove("hidden");
+      setStatus("bg-blue-400 animate-pulse", "正在加载 4 路同步音轨...");
+
+      const piece = PIECES[pieceId];
+      const keys = ["A", "B", "C", "D"];
+      let doneCount = 0;
+
+      try {
+        const pairs = await Promise.all(keys.map(async (k) => {
+          const resp = await fetch(piece.urls[k], { mode: "cors" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          const arr = await resp.arrayBuffer();
+          const audioBuf = await state.audioCtx.decodeAudioData(arr);
+          doneCount += 1;
+          overlayTxt.textContent = "已解码同步音轨 " + doneCount + " / 4 ...";
+          return [k, audioBuf];
+        }));
+
+        const map = {};
+        for (const [k, b] of pairs) map[k] = b;
+        state.bufferCache[pieceId] = map;
+        if (map.A && map.A.duration) {
+          state.duration = Math.min(65.0, map.A.duration);
+        }
+        overlay.classList.add("hidden");
+        setStatus("bg-emerald-400", "4 路采样级零延迟同步已就绪");
+        return map;
+      } catch (err) {
+        overlay.classList.add("hidden");
+        state.useFallbackAudio = true;
+        initFallbackPool(pieceId);
+        setStatus("bg-amber-400", "流式同步模式已就绪");
+        return null;
+      } finally {
+        state.loadingPiece = null;
+      }
+    }
+
+    function initFallbackPool(pieceId) {
+      if (state.htmlAudioPool[pieceId]) return state.htmlAudioPool[pieceId];
+      const piece = PIECES[pieceId];
+      const pool = {};
+      for (const k of ["A", "B", "C", "D"]) {
+        const a = new Audio();
+        a.crossOrigin = "anonymous";
+        a.preload = "auto";
+        a.src = piece.urls[k];
+        pool[k] = a;
+      }
+      state.htmlAudioPool[pieceId] = pool;
+      return pool;
+    }
+
+    function getCurrentPlaybackTime() {
+      if (!state.isPlaying) return state.offsetSec;
+      if (state.useFallbackAudio) {
+        const pool = state.htmlAudioPool[state.pieceId];
+        const el = pool && pool[state.activeEngine];
+        return el ? el.currentTime : state.offsetSec;
+      }
+      if (!state.audioCtx) return state.offsetSec;
+      return state.offsetSec + (state.audioCtx.currentTime - state.startedAtCtxTime);
+    }
+
+    function stopActiveNodes() {
+      if (state.activeNodes) {
+        for (const k of ["A", "B", "C", "D"]) {
+          const item = state.activeNodes[k];
+          if (item && item.src) {
+            try { item.src.stop(0); } catch (_) {}
+            try { item.src.disconnect(); } catch (_) {}
+            try { item.gain.disconnect(); } catch (_) {}
+          }
+        }
+        state.activeNodes = null;
+      }
+      const pool = state.htmlAudioPool[state.pieceId];
+      if (pool) {
+        for (const k of ["A", "B", "C", "D"]) {
+          try { pool[k].pause(); } catch (_) {}
+        }
+      }
+    }
+
+    async function startPlaybackAt(sec) {
+      ensureAudioContext();
+      const clamped = Math.max(state.loopStart, Math.min(state.loopEnd - 0.1, sec));
+      stopActiveNodes();
+
+      const bufs = await loadPieceBuffers(state.pieceId);
+      if (state.useFallbackAudio || !bufs) {
+        const pool = initFallbackPool(state.pieceId);
+        const target = pool[state.activeEngine];
+        target.currentTime = clamped;
+        try {
+          await target.play();
+          state.isPlaying = true;
+          state.offsetSec = clamped;
+        } catch (_) {
+          setStatus("bg-rose-400", "请再次点按播放以授权音频");
+        }
+        updateTransportUI();
+        return;
+      }
+
+      const now = state.audioCtx.currentTime;
+      const nodes = {};
+      for (const k of ["A", "B", "C", "D"]) {
+        const src = state.audioCtx.createBufferSource();
+        src.buffer = bufs[k];
+        const g = state.audioCtx.createGain();
+        g.gain.setValueAtTime(k === state.activeEngine ? 1.0 : 0.0, now);
+        src.connect(g);
+        g.connect(state.masterGain);
+        src.start(0, clamped);
+        nodes[k] = { src, gain: g };
+      }
+      state.activeNodes = nodes;
+      state.offsetSec = clamped;
+      state.startedAtCtxTime = now;
+      state.isPlaying = true;
+      updateTransportUI();
+    }
+
+    function pausePlayback() {
+      const cur = getCurrentPlaybackTime();
+      stopActiveNodes();
+      state.offsetSec = Math.max(0, Math.min(state.duration, cur));
+      state.isPlaying = false;
+      updateTransportUI();
+    }
+
+    async function switchActiveEngine(newEngineKey, customDisplayLabel, autoPlayIfPaused) {
+      const prevEngine = state.activeEngine;
+      state.activeEngine = newEngineKey;
+      state.displayLabelOverride = customDisplayLabel || null;
+
+      if (!state.isPlaying) {
+        updateAllSelectionCards();
+        updateNowPlayingHeader();
+        if (autoPlayIfPaused) {
+          await startPlaybackAt(state.offsetSec);
+        }
+        return;
+      }
+
+      if (state.useFallbackAudio) {
+        const pool = initFallbackPool(state.pieceId);
+        const oldEl = pool[prevEngine];
+        const newEl = pool[newEngineKey];
+        const t = oldEl ? oldEl.currentTime : state.offsetSec;
+        if (newEngineKey !== prevEngine) {
+          newEl.currentTime = t;
+          try { await newEl.play(); } catch (_) {}
+          if (oldEl) oldEl.pause();
+        }
+      } else if (state.activeNodes && state.audioCtx) {
+        const now = state.audioCtx.currentTime;
+        for (const k of ["A", "B", "C", "D"]) {
+          const g = state.activeNodes[k].gain.gain;
+          g.cancelScheduledValues(now);
+          g.setValueAtTime(g.value, now);
+          g.linearRampToValueAtTime(k === newEngineKey ? 1.0 : 0.0, now + 0.012);
+        }
+      }
+
+      updateAllSelectionCards();
+      updateNowPlayingHeader();
+    }
+
+    function updateNowPlayingHeader() {
+      const badge = document.getElementById("nowPlayingBadge");
+      const title = document.getElementById("nowPlayingTitle");
+      if (state.displayLabelOverride) {
+        badge.textContent = "盲测通道";
+        title.textContent = state.displayLabelOverride + " · " + PIECES[state.pieceId].title;
+      } else {
+        const info = ENGINES[state.activeEngine];
+        badge.textContent = info.shortTag;
+        title.textContent = info.name + " · " + PIECES[state.pieceId].title;
+      }
+    }
+
+    function updateTransportUI() {
+      const btnTxt = document.getElementById("playBtnText");
+      const iconEl = document.getElementById("playIcon");
+      btnTxt.textContent = state.isPlaying ? "暂停播放" : "播放对比";
+      iconEl.setAttribute("data-lucide", state.isPlaying ? "pause" : "play");
+      if (window.lucide) window.lucide.createIcons();
+      updateNowPlayingHeader();
+    }
+
+    function updateAllSelectionCards() {
+      document.querySelectorAll(".piece-btn").forEach((btn) => {
+        const pid = btn.getAttribute("data-piece");
+        const active = pid === state.pieceId;
+        btn.className = "piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition " +
+          (active ? "bg-blue-600/20 border-blue-500 text-white shadow" : "bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700");
+      });
+      document.getElementById("pieceTagLabel").textContent = PIECES[state.pieceId].tag;
+
+      const pMae = PIECES[state.pieceId].mae;
+      document.getElementById("maeBadgeC").textContent = "MAE " + pMae.C.toFixed(2) + " dB";
+      document.getElementById("maeBadgeD").textContent = "MAE " + pMae.D.toFixed(2) + " dB";
+      document.getElementById("maeBadgeB").textContent = "MAE " + pMae.B.toFixed(2) + " dB";
+
+      document.querySelectorAll("#openEngineCards .engine-card").forEach((card) => {
+        const ek = card.getAttribute("data-engine");
+        const active = state.activeTab === "ab" && ek === state.activeEngine;
+        card.className = "engine-card text-left p-3.5 rounded-xl border-2 " +
+          (active ? ENGINES[ek].borderActive : "border-slate-800 bg-slate-950/70 hover:border-slate-700");
+      });
+
+      const slotStyles = {
+        A: ["abxListenA", "border-emerald-500 bg-emerald-950/30 shadow-md"],
+        B: ["abxListenB", "border-blue-500 bg-blue-950/30 shadow-md"],
+        X: ["abxListenX", "border-purple-500 bg-purple-950/30 shadow-md"]
+      };
+      for (const sKey of ["A", "B", "X"]) {
+        const el = document.getElementById(slotStyles[sKey][0]);
+        const isSel = state.activeTab === "blind" && state.blindMode === "abx" && state.abxSelectedSlot === sKey;
+        el.className = "p-3.5 rounded-xl border-2 text-center space-y-1 transition " +
+          (isSel ? slotStyles[sKey][1] : "border-slate-800 bg-slate-950/80 hover:border-slate-700");
+      }
+
+      renderQuadCards();
+    }
+
+    function randomBit() {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint32Array(1);
+        window.crypto.getRandomValues(arr);
+        return (arr[0] & 1) === 1;
+      }
+      return Math.random() < 0.5;
+    }
+
+    function startNewAbxRound(keepPlaying) {
+      state.abxChallenger = document.getElementById("abxChallengerSelect").value;
+      const challName = state.abxChallenger === "C" ? "Amphion GPU" : (state.abxChallenger === "D" ? "Unsampled" : "Amphion v6");
+      document.getElementById("abxBLabel").textContent = challName;
+      state.abxSecretX = randomBit() ? "A" : state.abxChallenger;
+      state.abxRevealed = false;
+      state.abxSelectedSlot = "X";
+      document.getElementById("abxResultBox").classList.add("hidden");
+      switchActiveEngine(state.abxSecretX, "神秘音源 X（盲测中）", Boolean(keepPlaying));
+      updateAllSelectionCards();
+    }
+
+    function submitAbxGuess(guessedSlot) {
+      if (state.abxRevealed) return;
+      state.abxRevealed = true;
+      const actualSlot = state.abxSecretX === "A" ? "A" : "B";
+      const ok = guessedSlot === actualSlot;
+      state.scoreTotal += 1;
+      if (ok) state.scoreCorrect += 1;
+      saveScore();
+      updateScoreBadge();
+
+      const box = document.getElementById("abxResultBox");
+      const txt = document.getElementById("abxResultText");
+      const trueName = ENGINES[state.abxSecretX].name;
+      box.classList.remove("hidden");
+      txt.className = "text-xs sm:text-sm font-bold " + (ok ? "text-emerald-400" : "text-amber-300");
+      txt.textContent = (ok ? "判断正确！ " : "被骗过啦！ ") + "本轮 X 真实身份是：" + (actualSlot === "A" ? "A · " : "B · ") + trueName;
+    }
+
+    function shuffleArray(arr) {
+      const a = arr.slice();
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = a[i];
+        a[i] = a[j];
+        a[j] = tmp;
+      }
+      return a;
+    }
+
+    function startNewQuadRound(keepPlaying) {
+      state.quadOrder = shuffleArray(["A", "C", "D", "B"]);
+      state.quadActiveIdx = 0;
+      state.quadRevealed = false;
+      document.getElementById("quadRevealBox").classList.add("hidden");
+      renderQuadCards();
+      switchActiveEngine(state.quadOrder[0], "四盲通道 ①", Boolean(keepPlaying));
+    }
+
+    function renderQuadCards() {
+      const numerals = ["①", "②", "③", "④"];
+      const listenGrid = document.getElementById("quadListenGrid");
+      const guessGrid = document.getElementById("quadGuessGrid");
+      if (!listenGrid || !guessGrid) return;
+
+      listenGrid.innerHTML = "";
+      guessGrid.innerHTML = "";
+
+      state.quadOrder.forEach((engKey, idx) => {
+        const active = state.activeTab === "blind" && state.blindMode === "quad" && state.quadActiveIdx === idx;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "p-3.5 rounded-xl border-2 text-center space-y-1 transition " +
+          (active ? "border-purple-500 bg-purple-950/35 shadow-md" : "border-slate-800 bg-slate-950/80 hover:border-slate-700");
+        const subtitle = state.quadRevealed ? ENGINES[engKey].shortTag : "点击无缝试听";
+        btn.innerHTML =
+          '<div class="text-xs font-bold text-purple-300">盲听通道 ' + numerals[idx] + '</div>' +
+          '<div class="text-sm font-extrabold text-white truncate">' + (state.quadRevealed ? ENGINES[engKey].name : "匿名音源 " + numerals[idx]) + '</div>' +
+          '<div class="text-[11px] text-slate-400 truncate">' + subtitle + '</div>';
+        btn.addEventListener("click", () => {
+          state.quadActiveIdx = idx;
+          const lbl = state.quadRevealed ? ENGINES[engKey].name : ("四盲通道 " + numerals[idx]);
+          switchActiveEngine(engKey, lbl, true);
+        });
+        listenGrid.appendChild(btn);
+
+        const gBtn = document.createElement("button");
+        gBtn.type = "button";
+        gBtn.disabled = state.quadRevealed;
+        gBtn.className = "py-2 px-2 rounded-xl border text-xs font-bold transition " +
+          (state.quadRevealed
+            ? (engKey === "A" ? "bg-emerald-600/30 border-emerald-500 text-emerald-200" : "bg-slate-900 border-slate-800 text-slate-500")
+            : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-white");
+        gBtn.textContent = "猜 " + numerals[idx] + " 是真琴";
+        gBtn.addEventListener("click", () => submitQuadGuess(idx));
+        guessGrid.appendChild(gBtn);
+      });
+    }
+
+    function submitQuadGuess(guessedIdx) {
+      if (state.quadRevealed) return;
+      state.quadRevealed = true;
+      const numerals = ["①", "②", "③", "④"];
+      const pickedKey = state.quadOrder[guessedIdx];
+      const realIdx = state.quadOrder.indexOf("A");
+      const ok = pickedKey === "A";
+
+      state.scoreTotal += 1;
+      if (ok) state.scoreCorrect += 1;
+      saveScore();
+      updateScoreBadge();
+      renderQuadCards();
+
+      const revBox = document.getElementById("quadRevealBox");
+      const revHead = document.getElementById("quadRevealHeadline");
+      const revList = document.getElementById("quadRevealList");
+      revBox.classList.remove("hidden");
+      revHead.className = "text-xs sm:text-sm font-bold " + (ok ? "text-emerald-400" : "text-amber-300");
+      revHead.textContent = ok
+        ? ("一击命中！通道 " + numerals[realIdx] + " 正是原始 Yamaha 真琴实录。")
+        : ("你选的通道 " + numerals[guessedIdx] + " 其实是【" + ENGINES[pickedKey].name + "】！真琴在通道 " + numerals[realIdx] + "。");
+
+      revList.innerHTML = state.quadOrder.map((k, i) => (
+        '<div class="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between">' +
+          '<span class="font-bold text-slate-300">通道 ' + numerals[i] + '</span>' +
+          '<span class="text-slate-100 font-semibold">' + ENGINES[k].shortTag + '</span>' +
+        '</div>'
+      )).join("");
+    }
+
+    function updateScoreBadge() {
+      const pct = state.scoreTotal > 0 ? Math.round((state.scoreCorrect / state.scoreTotal) * 100) : 0;
+      document.getElementById("blindScoreBadge").textContent =
+        "战绩: " + state.scoreCorrect + " / " + state.scoreTotal + (state.scoreTotal > 0 ? (" (" + pct + "%)") : "");
+    }
+
+    function tickLoop() {
+      const slider = document.getElementById("seekSlider");
+      const curLbl = document.getElementById("curTimeLabel");
+      const durLbl = document.getElementById("durTimeLabel");
+      durLbl.textContent = formatSec(state.duration);
+
+      if (state.isPlaying) {
+        const t = getCurrentPlaybackTime();
+        if (t >= state.loopEnd || t >= state.duration) {
+          startPlaybackAt(state.loopStart);
+        } else {
+          slider.value = t.toFixed(2);
+          curLbl.textContent = formatSec(t);
+        }
+      } else {
+        slider.value = state.offsetSec.toFixed(2);
+        curLbl.textContent = formatSec(state.offsetSec);
+      }
+
+      drawSpectrumCanvas();
+      rafId = requestAnimationFrame(tickLoop);
+    }
+
+    function drawSpectrumCanvas() {
+      const cvs = document.getElementById("spectrumCanvas");
+      if (!cvs) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cvs.clientWidth;
+      const h = cvs.clientHeight;
+      if (w === 0 || h === 0) return;
+      if (cvs.width !== Math.floor(w * dpr) || cvs.height !== Math.floor(h * dpr)) {
+        cvs.width = Math.floor(w * dpr);
+        cvs.height = Math.floor(h * dpr);
+      }
+      const ctx = cvs.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const bars = 44;
+      const gap = 2;
+      const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
+
+      let freqData = null;
+      if (state.isPlaying && state.analyser && !state.useFallbackAudio) {
+        freqData = new Uint8Array(state.analyser.frequencyBinCount);
+        state.analyser.getByteFrequencyData(freqData);
+      }
+
+      const colorMap = { A: "#10b981", C: "#3b82f6", D: "#f59e0b", B: "#14b8a6" };
+      const activeColor = state.displayLabelOverride ? "#a855f7" : (colorMap[state.activeEngine] || "#3b82f6");
+
+      for (let i = 0; i < bars; i++) {
+        let norm = 0.08;
+        if (freqData) {
+          const bin = Math.min(freqData.length - 1, Math.floor(Math.pow(i / bars, 1.35) * (freqData.length * 0.72)) + 1);
+          norm = Math.max(0.06, freqData[bin] / 255.0);
+        } else if (state.isPlaying) {
+          const t = performance.now() * 0.004;
+          norm = 0.15 + 0.35 * Math.abs(Math.sin(t + i * 0.35)) * Math.exp(-i / 32);
+        }
+        const bh = Math.max(4, norm * (h - 10));
+        const x = i * (barW + gap);
+        const y = h - bh;
+        ctx.fillStyle = activeColor;
+        ctx.globalAlpha = 0.25 + 0.75 * norm;
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, bh, 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    function initOrUpdateCharts() {
+      if (!window.Chart) return;
+      const sel = document.getElementById("metricPieceSelect").value;
+      const bandSrc = sel === "mean" ? MEAN_BANDS : PIECES[sel].bands;
+
+      const ctx1 = document.getElementById("bandErrorChart").getContext("2d");
+      if (bandChart) bandChart.destroy();
+      bandChart = new Chart(ctx1, {
+        type: "line",
+        data: {
+          labels: BAND_LABELS,
+          datasets: [
+            {
+              label: "原始 Yamaha 真琴基准 (0 dB)",
+              data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+              borderColor: "#10b981",
+              borderDash: [5, 5],
+              borderWidth: 2,
+              pointRadius: 0
+            },
+            {
+              label: "C · Amphion v7 GPU (我们最新)",
+              data: bandSrc.v7,
+              borderColor: "#3b82f6",
+              backgroundColor: "rgba(59,130,246,0.12)",
+              borderWidth: 2.6,
+              tension: 0.25
+            },
+            {
+              label: "D · Unsampled Piano v0.2.1",
+              data: bandSrc.unsampled,
+              borderColor: "#f59e0b",
+              borderWidth: 2.2,
+              tension: 0.25
+            },
+            {
+              label: "B · Amphion v6 CPU (上一版)",
+              data: bandSrc.v6,
+              borderColor: "#14b8a6",
+              borderWidth: 2.0,
+              tension: 0.25
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { labels: { color: "#cbd5e1", boxWidth: 14, font: { size: 11 } } }
+          },
+          scales: {
+            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            y: {
+              min: -18,
+              max: 14,
+              ticks: { color: "#94a3b8", callback: (v) => v + " dB" },
+              grid: { color: "rgba(148,163,184,0.12)" }
+            }
+          }
+        }
+      });
+
+      const ctx2 = document.getElementById("envelopeChart").getContext("2d");
+      if (envChart) envChart.destroy();
+      envChart = new Chart(ctx2, {
+        type: "line",
+        data: {
+          labels: C3_ENV.labels,
+          datasets: [
+            {
+              label: "A · 真实 Yamaha C5 (40ms绽放+双斜率)",
+              data: C3_ENV.real,
+              borderColor: "#10b981",
+              borderWidth: 2.8,
+              tension: 0.2
+            },
+            {
+              label: "C · Amphion v7 GPU (我们最新)",
+              data: C3_ENV.v7,
+              borderColor: "#3b82f6",
+              borderWidth: 2.5,
+              tension: 0.2
+            },
+            {
+              label: "D · Unsampled Piano v0.2.1",
+              data: C3_ENV.unsampled,
+              borderColor: "#f59e0b",
+              borderWidth: 2.2,
+              tension: 0.2
+            },
+            {
+              label: "B · Amphion v6 CPU",
+              data: C3_ENV.v6,
+              borderColor: "#14b8a6",
+              borderWidth: 1.8,
+              borderDash: [4, 3],
+              tension: 0.2
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { labels: { color: "#cbd5e1", boxWidth: 14, font: { size: 11 } } }
+          },
+          scales: {
+            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
+            y: {
+              ticks: { color: "#94a3b8", callback: (v) => v + " dB" },
+              grid: { color: "rgba(148,163,184,0.12)" }
+            }
+          }
+        }
+      });
+    }
+
+    function switchTab(tabName) {
+      state.activeTab = tabName;
+      document.querySelectorAll(".nav-tab").forEach((btn) => {
+        const active = btn.getAttribute("data-tab") === tabName;
+        btn.className = "nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold transition " +
+          (active ? "bg-blue-600 text-white shadow" : "text-slate-400 hover:text-white");
+      });
+
+      document.getElementById("view-ab").classList.toggle("hidden", tabName !== "ab");
+      document.getElementById("view-blind").classList.toggle("hidden", tabName !== "blind");
+      document.getElementById("view-metrics").classList.toggle("hidden", tabName !== "metrics");
+      document.getElementById("transportDeck").classList.toggle("hidden", tabName === "metrics");
+
+      if (tabName === "ab") {
+        state.displayLabelOverride = null;
+        switchActiveEngine(state.activeEngine, null, false);
+      } else if (tabName === "blind") {
+        if (state.blindMode === "abx") {
+          const eng = state.abxSelectedSlot === "A" ? "A" : (state.abxSelectedSlot === "B" ? state.abxChallenger : state.abxSecretX);
+          const lbl = state.abxSelectedSlot === "X" ? "神秘音源 X（盲测中）" : ("参考 " + state.abxSelectedSlot);
+          switchActiveEngine(eng, lbl, false);
+        } else {
+          const numerals = ["①", "②", "③", "④"];
+          switchActiveEngine(state.quadOrder[state.quadActiveIdx], "四盲通道 " + numerals[state.quadActiveIdx], false);
+        }
+      } else if (tabName === "metrics") {
+        initOrUpdateCharts();
+      }
+      updateAllSelectionCards();
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      loadSavedScore();
+      updateScoreBadge();
+
+      document.querySelectorAll(".nav-tab").forEach((btn) => {
+        btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
+      });
+
+      document.querySelectorAll(".piece-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const newPid = btn.getAttribute("data-piece");
+          if (newPid === state.pieceId) return;
+          const wasPlaying = state.isPlaying;
+          pausePlayback();
+          state.pieceId = newPid;
+          state.offsetSec = state.loopStart;
+          document.getElementById("metricPieceSelect").value = newPid;
+          if (state.activeTab === "blind") {
+            if (state.blindMode === "abx") startNewAbxRound(false);
+            else startNewQuadRound(false);
+          }
+          updateAllSelectionCards();
+          updateNowPlayingHeader();
+          if (wasPlaying) {
+            await startPlaybackAt(state.offsetSec);
+          } else {
+            loadPieceBuffers(newPid);
+          }
+        });
+      });
+
+      document.getElementById("playPauseBtn").addEventListener("click", () => {
+        if (state.isPlaying) pausePlayback();
+        else startPlaybackAt(state.offsetSec);
+      });
+
+      document.getElementById("back5Btn").addEventListener("click", () => {
+        const next = Math.max(state.loopStart, getCurrentPlaybackTime() - 5.0);
+        if (state.isPlaying) startPlaybackAt(next);
+        else state.offsetSec = next;
+      });
+
+      document.getElementById("fwd5Btn").addEventListener("click", () => {
+        const next = Math.min(state.loopEnd - 0.5, getCurrentPlaybackTime() + 5.0);
+        if (state.isPlaying) startPlaybackAt(next);
+        else state.offsetSec = next;
+      });
+
+      document.getElementById("seekSlider").addEventListener("input", (e) => {
+        const val = parseFloat(e.target.value) || 0;
+        if (state.isPlaying) startPlaybackAt(val);
+        else state.offsetSec = val;
+      });
+
+      document.querySelectorAll(".loop-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [s, e] = btn.getAttribute("data-loop").split(",").map(Number);
+          state.loopStart = s;
+          state.loopEnd = e;
+          document.querySelectorAll(".loop-btn").forEach((b) => {
+            const act = b === btn;
+            b.className = "loop-btn px-2 py-1 rounded-lg text-[11px] transition " +
+              (act ? "font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200" : "font-medium bg-slate-800 border border-slate-700 text-slate-300");
+          });
+          const cur = getCurrentPlaybackTime();
+          if (cur < s || cur >= e) {
+            if (state.isPlaying) startPlaybackAt(s);
+            else state.offsetSec = s;
+          }
+        });
+      });
+
+      document.querySelectorAll("#openEngineCards .engine-card").forEach((card) => {
+        card.addEventListener("click", () => {
+          const ek = card.getAttribute("data-engine");
+          switchActiveEngine(ek, null, true);
+        });
+      });
+
+      document.getElementById("quickFlipAC").addEventListener("click", () => {
+        const next = state.activeEngine === "A" ? "C" : "A";
+        switchActiveEngine(next, null, true);
+      });
+      document.getElementById("quickFlipCD").addEventListener("click", () => {
+        const next = state.activeEngine === "C" ? "D" : "C";
+        switchActiveEngine(next, null, true);
+      });
+      document.getElementById("quickFlipAD").addEventListener("click", () => {
+        const next = state.activeEngine === "A" ? "D" : "A";
+        switchActiveEngine(next, null, true);
+      });
+
+      document.getElementById("modeAbxBtn").addEventListener("click", () => {
+        state.blindMode = "abx";
+        document.getElementById("modeAbxBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white";
+        document.getElementById("modeQuadBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white";
+        document.getElementById("abxPanel").classList.remove("hidden");
+        document.getElementById("quadPanel").classList.add("hidden");
+        startNewAbxRound(state.isPlaying);
+      });
+
+      document.getElementById("modeQuadBtn").addEventListener("click", () => {
+        state.blindMode = "quad";
+        document.getElementById("modeQuadBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white";
+        document.getElementById("modeAbxBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white";
+        document.getElementById("quadPanel").classList.remove("hidden");
+        document.getElementById("abxPanel").classList.add("hidden");
+        startNewQuadRound(state.isPlaying);
+      });
+
+      document.getElementById("abxChallengerSelect").addEventListener("change", () => {
+        startNewAbxRound(state.isPlaying);
+      });
+
+      document.getElementById("abxListenA").addEventListener("click", () => {
+        state.abxSelectedSlot = "A";
+        switchActiveEngine("A", "参考 A · 原始真琴", true);
+      });
+      document.getElementById("abxListenB").addEventListener("click", () => {
+        state.abxSelectedSlot = "B";
+        switchActiveEngine(state.abxChallenger, "参考 B · " + ENGINES[state.abxChallenger].name, true);
+      });
+      document.getElementById("abxListenX").addEventListener("click", () => {
+        state.abxSelectedSlot = "X";
+        switchActiveEngine(state.abxSecretX, "神秘音源 X（盲测中）", true);
+      });
+
+      document.getElementById("guessXisA").addEventListener("click", () => submitAbxGuess("A"));
+      document.getElementById("guessXisB").addEventListener("click", () => submitAbxGuess("B"));
+      document.getElementById("nextAbxRoundBtn").addEventListener("click", () => startNewAbxRound(state.isPlaying));
+      document.getElementById("reshuffleQuadBtn").addEventListener("click", () => startNewQuadRound(state.isPlaying));
+
+      document.getElementById("resetScoreBtn").addEventListener("click", () => {
+        state.scoreCorrect = 0;
+        state.scoreTotal = 0;
+        saveScore();
+        updateScoreBadge();
+      });
+
+      document.getElementById("metricPieceSelect").addEventListener("change", () => {
+        initOrUpdateCharts();
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (state.isPlaying) pausePlayback();
+          else startPlaybackAt(state.offsetSec);
+        } else if (state.activeTab === "ab") {
+          if (e.key === "1" || e.key.toLowerCase() === "a") switchActiveEngine("A", null, state.isPlaying);
+          if (e.key === "2" || e.key.toLowerCase() === "c") switchActiveEngine("C", null, state.isPlaying);
+          if (e.key === "3" || e.key.toLowerCase() === "d") switchActiveEngine("D", null, state.isPlaying);
+          if (e.key === "4" || e.key.toLowerCase() === "b") switchActiveEngine("B", null, state.isPlaying);
+        }
+      });
+
+      startNewAbxRound(false);
+      state.displayLabelOverride = null;
+      state.activeEngine = "C";
+      updateAllSelectionCards();
+      updateTransportUI();
+      if (window.lucide) window.lucide.createIcons();
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(tickLoop);
+    });
+  </script>
+</body>
+</html>
