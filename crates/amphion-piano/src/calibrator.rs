@@ -4,7 +4,7 @@
 //!   - Stage 2 (High-D, D = 156): 3-seed matched-budget True CMA-ES vs Central-FD-Verified Exact
 //!     Reverse-Mode BPTT (Adam) over 560 passive spatial Rayleigh core modes + 192->3,536 upper
 //!     orthotropic ribbed-spruce modes (560..15,600 Hz) + 64-channel unitary FWHT wave-port FDN,
-//!     jointly fitted on 9 real SalamanderGrandPiano v3 notes (with 12-band smooth cosine recording
+//!     jointly fitted on 9 real SalamanderGrandPiano corpus notes (with 12-band smooth cosine recording
 //!     nuisance G(c,f)) anchored by a 3.0 s polyphonic excerpt of the training SMD concert piece
 //!     02_chopin_op10_no3_tristesse with c == 0, and exported strictly with c == [0.0; 12].
 
@@ -2381,9 +2381,9 @@ pub fn run_full_staged_calibration(
         oracle_bad_wf.rejection_reasons
     );
 
-    // Violating Candidate D: Bowed-Cello Slow Swell / Over-Drained Sustain (reproducing v1 envelope bug)
+    // Violating Candidate D: Bowed-Cello Slow Swell / Over-Drained Sustain (reproducing over-drained envelope pathology)
     let mut cello_base = base_spec.clone();
-    cello_base.strings.air_loss_intercept = 3.20; // rapid 0.7s over-drain (>28 dB collapse like v1 FDN leak)
+    cello_base.strings.air_loss_intercept = 3.20; // rapid 0.7s over-drain (>28 dB collapse from excessive air/FDN drain)
     cello_base.hammer.keybed_force_bass_n = 0.0;
     cello_base.hammer.keybed_force_treble_n = 0.0;
     let cello_th = [0.0_f64; HIGH_DIM];

@@ -4707,15 +4707,20 @@ impl AmphionMitPiano {
                     v.key_v = 0.0;
                     v.key_mech_active = false;
                 }
+                if !lossless && !v.finger_down {
+                    if force > 0.0 && v.key_v < 0.0 {
+                        v.key_v *= (-dt * 420.0).exp();
+                    } else if v.key_v < 0.0 && v.key_q > -0.0015 {
+                        v.key_v *= (-dt * 95.0).exp();
+                    }
+                }
                 if !lossless
                     && ((v.finger_down && v.key_v.abs() < 1e-6 && (-0.01 - v.key_q).abs() < 5e-5)
-                        || (!v.finger_down && v.key_q.abs() < 1e-6 && v.key_v.abs() < 1e-5))
+                        || (!v.finger_down && v.key_q.abs() < 2.5e-5 && v.key_v.abs() < 8.0e-4))
                 {
+                    v.key_q = if v.finger_down { -0.01 } else { 0.0 };
+                    v.key_v = 0.0;
                     v.key_mech_active = false;
-                }
-                if !v.finger_down && v.key_v < 0.0 && v.key_q > 0.0 {
-                    let w = PI / (2.0 * (0.168 - 0.034 * idx as f64 / 87.0));
-                    v.key_v *= (-dt * 0.42 * 2.0 * w).exp();
                 }
             }
         }

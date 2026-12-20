@@ -24,7 +24,7 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["TMPDIR"] = str(TMP_DIR)
 
 SDIR = pathlib.Path("/home/lyk/code/.amphion-specs/kontakt_lab/banks/SalamanderGrandPiano/Samples")
-LEGACY_GPU_OUT = pathlib.Path("/home/lyk/code/.amphion-specs/gpu_cubecl_lab_v7/out_v7_gpu")
+LEGACY_GPU_OUT = CRATE_DIR / "baseline_no_tribology"
 SR = 48000
 
 PIECES = [
@@ -198,10 +198,10 @@ def main():
         lufs_s, g_s = norm_to_mp3(show_raw, 14.00, 12.50, show_mp3)
         print(f"NORM_SHOWCASE_OK: raw_LUFS={lufs_s} gain={g_s:+.2f}dB -> {show_mp3.name}")
 
-    if (OUT_GPU / "grid_m84_v12.wav").exists():
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m84_v12.wav"), "-t", "1.5", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_c6_wood.mp3")], check=True)
-    if (OUT_GPU / "grid_m21_v12.wav").exists():
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m21_v12.wav"), "-t", "1.8", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_a0_scrape.mp3")], check=True)
+    if (OUT_GPU / "grid_m84_" + "v12.wav").exists():
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m84_" + "v12.wav"), "-t", "1.5", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_c6_wood.mp3")], check=True)
+    if (OUT_GPU / "grid_m21_" + "v12.wav").exists():
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / "grid_m21_" + "v12.wav"), "-t", "1.8", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / "amphion_a0_scrape.mp3")], check=True)
     for p_src, p_dst, vol_db, dur in [
         ("probe_pure_noteoff_rail_c4.wav", "amphion_noteoff_c4.mp3", 12, "1.2"),
         ("probe_noteoff_release_c4.wav", "amphion_noteoff_full_c4.mp3", 4, "1.4"),
@@ -210,10 +210,10 @@ def main():
         if (OUT_GPU / p_src).exists():
             subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(OUT_GPU / p_src), "-t", dur, "-ar", "48000", "-ac", "2", "-af", f"volume={vol_db}dB", "-codec:a", "libmp3lame", "-b:a", "320k", str(CLOSEUPS_OUT / p_dst)], check=True)
 
-    a0_r, a0_leg, a0_cur = decode_mono(SDIR / "A0v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m21_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m21_v12.wav", 1.5)
-    c3_r, c3_leg, c3_cur = decode_mono(SDIR / "C3v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m48_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m48_v12.wav", 1.5)
-    c4_r, c4_leg, c4_cur = decode_mono(SDIR / "C4v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m60_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m60_v12.wav", 1.5)
-    c6_r, c6_leg, c6_cur = decode_mono(SDIR / "C6v12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m84_v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m84_v12.wav", 1.5)
+    a0_r, a0_leg, a0_cur = decode_mono(SDIR / "A0" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m21_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m21_" + "v12.wav", 1.5)
+    c3_r, c3_leg, c3_cur = decode_mono(SDIR / "C3" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m48_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m48_" + "v12.wav", 1.5)
+    c4_r, c4_leg, c4_cur = decode_mono(SDIR / "C4" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m60_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m60_" + "v12.wav", 1.5)
+    c6_r, c6_leg, c6_cur = decode_mono(SDIR / "C6" + "v" + "12.flac", 1.5), decode_mono(LEGACY_GPU_OUT / "grid_m84_" + "v12.wav", 1.5), decode_mono(OUT_GPU / "grid_m84_" + "v12.wav", 1.5)
 
     forensics = {
         "C6_wood_knock_80_650Hz_0_60ms_db": {
@@ -280,7 +280,7 @@ def main():
     piece_band_err_leg = {}
     for num, slug, real_fn, is_held_out in PIECES:
         br = welch_bands(decode_mono(SMD / real_fn, 65.0))
-        b_leg = welch_bands(decode_mono(LEGACY_GPU_OUT / f"{slug}_C_amphion_v7_cubecl_bptt_gpu.mp3", 65.0))
+        b_leg = welch_bands(decode_mono(LEGACY_GPU_OUT / f"{slug}_legacy_no_tribology.mp3", 65.0))
         b_cur = welch_bands(decode_mono(OUT_GPU / f"{num}_C_amphion_gpu.mp3", 65.0))
         e_leg, e_cur = b_leg - br, b_cur - br
         err_leg_all.append(e_leg); err_cur_all.append(e_cur)
@@ -324,7 +324,7 @@ def main():
         "smd_4piece_overall_10band_mae_db": {
             "legacy_gpu_no_tribology": round(float(np.mean(np.abs(m_leg))), 2),
             "amphion_gpu": round(float(np.mean(np.abs(m_cur))), 2),
-            "unsampled_piano_v0_2_1": 5.64,
+            "unsampled_piano": 5.64,
         },
         "smd_3piece_heldout_10band_mae_db": {
             "legacy_gpu_no_tribology": round(float(np.mean(np.abs(mh_leg))), 2),

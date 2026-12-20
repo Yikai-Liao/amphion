@@ -684,27 +684,39 @@ fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
     ];
     let smd_frames = (65.0 * SR_HOST) as usize;
 
-    for &(slug, mid_fn) in &smd_pieces {
-        let mid_path = format!("{}/{}", smd_dir, mid_fn);
-        let bytes = fs::read(&mid_path).expect("read smd midi");
-        let evs = parse_midi(&bytes);
-        let (stereo, core_s, gpu_s) = gpu_engine.render_midi_streaming_on_gpu_512(
-            &client,
-            template_piano.clone_fresh(),
-            &evs,
-            smd_frames,
-        );
-        let wav_path = format!("{}/{}_raw.wav", out_dir, slug);
-        save_hound_stereo_wav(&wav_path, &stereo, true);
-        println!(
-            "SMD_GPU_RENDER_OK {}: 65.0s stereo rendered in streaming 512-frame blocks (core={:.2}s, cubecl_gpu={:.2}s -> {:.1}x GPU RT) -> {}",
-            slug,
-            core_s,
-            gpu_s,
-            65.0 / gpu_s.max(1.0e-6),
-            wav_path
-        );
-    }
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(smd_pieces.len());
+        for &(slug, mid_fn) in &smd_pieces {
+            let mid_path = format!("{}/{}", smd_dir, mid_fn);
+            let wav_path = format!("{}/{}_raw.wav", out_dir, slug);
+            let piano_i = template_piano.clone_fresh();
+            let spec_ref = &spec_obj;
+            handles.push(s.spawn(move || {
+                let loc_client = Device::Wgpu(Default::default()).client();
+                let loc_engine = GpuSynthEngine::new(&loc_client, spec_ref);
+                let bytes = fs::read(&mid_path).expect("read smd midi");
+                let evs = parse_midi(&bytes);
+                let (stereo, core_s, gpu_s) = loc_engine.render_midi_streaming_on_gpu_512(
+                    &loc_client,
+                    piano_i,
+                    &evs,
+                    smd_frames,
+                );
+                save_hound_stereo_wav(&wav_path, &stereo, true);
+                println!(
+                    "SMD_GPU_RENDER_OK {}: 65.0s stereo rendered in streaming 512-frame blocks (core={:.2}s, cubecl_gpu={:.2}s -> {:.1}x GPU RT) -> {}",
+                    slug,
+                    core_s,
+                    gpu_s,
+                    65.0 / gpu_s.max(1.0e-6),
+                    wav_path
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("join parallel smd render thread");
+        }
+    });
 
     // 2. Render 14.0-second Multi-Register Concert-Grand Chord & 5-Octave Arpeggio Showcase on CubeCL GPU
     let t_show = Instant::now();
@@ -728,19 +740,31 @@ fn run_render_smd_and_grid(spec_path: &str, smd_dir: &str, out_dir: &str) {
     let grid_notes: &[u8] = &[21, 36, 48, 60, 72, 84, 96];
     let grid_vels: &[(u8, u8)] = &[(3, 24), (8, 63), (12, 95), (16, 127)];
     let grid_frames = ((1.35 + 1.60) * SR_HOST) as usize;
-    for &m in grid_notes {
-        for &(vl, mv) in grid_vels {
-            let evs = vec![(0.0, MidiEv::NoteOn(m, mv)), (1.35, MidiEv::NoteOff(m))];
-            let (stereo, _, _) = gpu_engine.render_midi_streaming_on_gpu_512(
-                &client,
-                template_piano.clone_fresh(),
-                &evs,
-                grid_frames,
-            );
-            let p = format!("{}/grid_m{}_v{}.wav", out_dir, m, vl);
-            save_hound_stereo_wav(&p, &stereo, false);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(grid_notes.len());
+        for &m in grid_notes {
+            let tmpl_ref = &template_piano;
+            let spec_ref = &spec_obj;
+            handles.push(s.spawn(move || {
+                let loc_client = Device::Wgpu(Default::default()).client();
+                let loc_engine = GpuSynthEngine::new(&loc_client, spec_ref);
+                for &(vl, mv) in grid_vels {
+                    let evs = vec![(0.0, MidiEv::NoteOn(m, mv)), (1.35, MidiEv::NoteOff(m))];
+                    let (stereo, _, _) = loc_engine.render_midi_streaming_on_gpu_512(
+                        &loc_client,
+                        tmpl_ref.clone_fresh(),
+                        &evs,
+                        grid_frames,
+                    );
+                    let p = format!("{}/grid_m{}_v{}.wav", out_dir, m, vl);
+                    save_hound_stereo_wav(&p, &stereo, false);
+                }
+            }));
         }
-    }
+        for h in handles {
+            h.join().expect("join parallel grid render thread");
+        }
+    });
     let mut pure = template_piano.clone_fresh();
     pure.note_on(60, 95);
     for _ in 0..240 {
