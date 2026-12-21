@@ -8,10 +8,6 @@ tmp/
 *.mp3
 *.flac
 crates/amphion-piano/data/*.json
-crates/amphion-piano/smd
 crates/amphion-piano/smd/
-crates/amphion-piano/staged_calibration_report.json
 crates/amphion-piano/out*/
 crates/amphion-piano/closeups*/
-crates/amphion-piano/baseline_no_tribology/
-__pycache__/

@@ -1,4 +1,4 @@
-//! Canonical Discrete Vibroacoustic Specification uniting the full 88-key
+//! Canonical Discrete Vibroacoustic Specification (v2) uniting the full 88-key
 //! AmphionMitPiano (560-mode Reissner-Mindlin core + C2 wool-crown 2-DOF hammer-shank action
 //! + trichord unisons + SAV nonlinear tension + longitudinal precursors + sympathetic harp)
 //! with the 4,096-mode (560 core + 3,536 upper orthotropic spruce/rib) + 64-channel unitary FWHT
@@ -25,9 +25,7 @@ pub const FDN_STRIDE: usize = 4096; // >= max FDN_DELAY_SAMPLES (2,861)
 pub const VST3_BLOCK_FRAMES: usize = 128; // 2.6667 ms @ 48 kHz real-time VST3 block
 
 pub const STAGE1_DIM: usize = 10;
-pub const HIGH_DIM: usize = 164;
-pub const UPPER_PARAM_STRIDE: usize = 9;
-pub const BRIDGE_EXT_STRIDE: usize = 6;
+pub const HIGH_DIM: usize = 156;
 pub const NUISANCE_DIM: usize = 12;
 pub const NUM_EVAL_BANDS: usize = 16;
 pub const SMD_NUM_BANDS: usize = 10;
@@ -137,18 +135,14 @@ pub struct VibroOperatorsF64 {
     pub proto_decay: Vec<f64>,    // [192]
     pub proto_bw_v: Vec<f64>,     // [192]
     pub proto_bw_h: Vec<f64>,     // [192]
-    #[serde(default)]
-    pub proto_bw_chassis: Vec<f64>,
-    #[serde(default)]
-    pub proto_bw_duplex: Vec<f64>,
-    pub proto_rad_l: Vec<f64>, // [192]
-    pub proto_rad_r: Vec<f64>, // [192]
-    pub fdn_lens: Vec<u32>,    // [64]
-    pub fdn_cos: Vec<f64>,     // [64]
-    pub fdn_sin: Vec<f64>,     // [64]
-    pub fdn_gain: Vec<f64>,    // [64]
-    pub fdn_rad_l: Vec<f64>,   // [64]
-    pub fdn_rad_r: Vec<f64>,   // [64]
+    pub proto_rad_l: Vec<f64>,    // [192]
+    pub proto_rad_r: Vec<f64>,    // [192]
+    pub fdn_lens: Vec<u32>,       // [64]
+    pub fdn_cos: Vec<f64>,        // [64]
+    pub fdn_sin: Vec<f64>,        // [64]
+    pub fdn_gain: Vec<f64>,       // [64]
+    pub fdn_rad_l: Vec<f64>,      // [64]
+    pub fdn_rad_r: Vec<f64>,      // [64]
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -194,7 +188,7 @@ pub fn sigmoid(x: f64) -> (f64, f64) {
 
 pub fn apply_stage1_to_spec(base: &PianoPhysicalSpec, s1: &[f64]) -> PianoPhysicalSpec {
     let mut sp = base.clone();
-    sp.preset_name = "yamaha_c5_cleanroom_sota_cubecl_bptt".to_string();
+    sp.preset_name = "yamaha_c5_cleanroom_sota_v7_cubecl_bptt".to_string();
     // s1[0..10] in [-2.0, 2.0] mapped smoothly into physical SI ranges:
     let (sig0, _) = sigmoid(s1.first().copied().unwrap_or(0.0));
     let (sig1, _) = sigmoid(s1.get(1).copied().unwrap_or(0.0));
@@ -265,14 +259,10 @@ pub struct VibroOpWithGrad {
     pub d_core_scale_dtheta: Vec<[f64; HIGH_DIM]>, // [560][156]
     pub d_proto_decay_dtheta: Vec<[f64; HIGH_DIM]>, // [192][156]
     pub d_proto_bw_dtheta: Vec<[f64; HIGH_DIM]>,   // [192][156] (scales bw_v & bw_h together)
-    pub base_bw_chassis: Vec<f64>,
-    pub base_bw_duplex: Vec<f64>,
-    pub d_proto_bw_chassis_dtheta: Vec<[f64; HIGH_DIM]>,
-    pub d_proto_bw_duplex_dtheta: Vec<[f64; HIGH_DIM]>,
-    pub base_bw_v: Vec<f64>,                     // [192]
-    pub base_bw_h: Vec<f64>,                     // [192]
-    pub d_fdn_phi_dtheta: Vec<[f64; HIGH_DIM]>,  // [64][156]
-    pub d_fdn_gain_dtheta: Vec<[f64; HIGH_DIM]>, // [64][156]
+    pub base_bw_v: Vec<f64>,                       // [192]
+    pub base_bw_h: Vec<f64>,                       // [192]
+    pub d_fdn_phi_dtheta: Vec<[f64; HIGH_DIM]>,    // [64][156]
+    pub d_fdn_gain_dtheta: Vec<[f64; HIGH_DIM]>,   // [64][156]
 }
 
 pub fn build_vibro_operators_with_grad(
@@ -336,12 +326,6 @@ pub fn build_vibro_operators_with_grad(
     let mut proto_cos = vec![0.0; BPTT_UPPER_PROTOS];
     let mut proto_sin = vec![0.0; BPTT_UPPER_PROTOS];
     let mut proto_decay = vec![0.0; BPTT_UPPER_PROTOS];
-    let mut proto_bw_chassis = vec![0.0; BPTT_UPPER_PROTOS];
-    let mut proto_bw_duplex = vec![0.0; BPTT_UPPER_PROTOS];
-    let mut base_bw_chassis = vec![0.0; BPTT_UPPER_PROTOS];
-    let mut base_bw_duplex = vec![0.0; BPTT_UPPER_PROTOS];
-    let mut d_proto_bw_chassis_dtheta = vec![[0.0; HIGH_DIM]; BPTT_UPPER_PROTOS];
-    let mut d_proto_bw_duplex_dtheta = vec![[0.0; HIGH_DIM]; BPTT_UPPER_PROTOS];
     let mut proto_bw_v = vec![0.0; BPTT_UPPER_PROTOS];
     let mut proto_bw_h = vec![0.0; BPTT_UPPER_PROTOS];
     let mut proto_rad_l = vec![0.0; BPTT_UPPER_PROTOS];
@@ -400,27 +384,6 @@ pub fn build_vibro_operators_with_grad(
             d_proto_bw_dtheta[p][94 + b] = dsp_b * 0.70 * w30[b];
         }
 
-        let wc = log_rbf_weights::<4>(f, 580.0, 3600.0, 0.38);
-        let wd = log_rbf_weights::<4>(f, 4100.0, 14500.0, 0.38);
-        let rc = -0.55 + (0..4).map(|b| 0.70 * wc[b] * theta[156 + b]).sum::<f64>();
-        let rd = -0.45 + (0..4).map(|b| 0.70 * wd[b] * theta[160 + b]).sum::<f64>();
-        let (sc, dc) = softplus(rc);
-        let (sd, dd) = softplus(rd);
-        base_bw_chassis[p] = DT_HOST
-            * 0.012
-            * (-0.5 * ((f.ln() - 920.0_f64.ln()) / 0.55).powi(2)).exp()
-            * (((p + 1) as f64) * 1.73).sin()
-            / (BPTT_UPPER_PROTOS as f64).sqrt();
-        base_bw_duplex[p] = DT_HOST * 0.0024
-            / ((1.0 + (3800.0 / f).powi(3)) * (1.0 + (f / 11500.0).powi(2)))
-            * (((p + 2) as f64) * 2.17).cos()
-            / (BPTT_UPPER_PROTOS as f64).sqrt();
-        proto_bw_chassis[p] = base_bw_chassis[p] * sc;
-        proto_bw_duplex[p] = base_bw_duplex[p] * sd;
-        for b in 0..4 {
-            d_proto_bw_chassis_dtheta[p][156 + b] = base_bw_chassis[p] * dc * 0.70 * wc[b];
-            d_proto_bw_duplex_dtheta[p][160 + b] = base_bw_duplex[p] * dd * 0.70 * wd[b];
-        }
         let ang = (p as f64 + 0.5) * 2.399963229728653;
         proto_rad_l[p] = mean_rad_rms * (0.62 + 0.38 * ang.cos());
         proto_rad_r[p] = mean_rad_rms * (0.62 + 0.38 * ang.sin());
@@ -478,8 +441,6 @@ pub fn build_vibro_operators_with_grad(
             proto_decay,
             proto_bw_v,
             proto_bw_h,
-            proto_bw_chassis,
-            proto_bw_duplex,
             proto_rad_l,
             proto_rad_r,
             fdn_lens,
@@ -494,10 +455,6 @@ pub fn build_vibro_operators_with_grad(
         d_proto_bw_dtheta,
         base_bw_v,
         base_bw_h,
-        base_bw_chassis,
-        base_bw_duplex,
-        d_proto_bw_chassis_dtheta,
-        d_proto_bw_duplex_dtheta,
         d_fdn_phi_dtheta,
         d_fdn_gain_dtheta,
     }
@@ -507,7 +464,7 @@ pub fn build_vibro_operators_with_grad(
 /// 3,536-mode GPU upper soundboard bank (keeping modes 0..64 1-to-1 with the 64-ch FWHT wave-port,
 /// and expanding prototypes 64..192 x 27-28 wood-grain micro-dispersed modes across 64..3,536)
 /// so both f64 CPU reference and f32 CubeCL GPU share the EXACT discrete 4,096-mode tables!
-pub fn build_full_4096_tables(ops: &VibroOperatorsF64) -> (Vec<[f64; 9]>, GpuVibroTablesF32) {
+pub fn build_full_4096_tables(ops: &VibroOperatorsF64) -> (Vec<[f64; 7]>, GpuVibroTablesF32) {
     let mut upper_f64 = Vec::with_capacity(UPPER_GPU_MODES);
     // First 64 slots map 1-to-1 to prototypes 0..64 (coupled 2-way with 64-ch FWHT in workgroup 0!)
     for p in 0..64 {
@@ -517,8 +474,6 @@ pub fn build_full_4096_tables(ops: &VibroOperatorsF64) -> (Vec<[f64; 9]>, GpuVib
             ops.proto_decay[p],
             ops.proto_bw_v[p],
             ops.proto_bw_h[p],
-            ops.proto_bw_chassis.get(p).copied().unwrap_or(0.0),
-            ops.proto_bw_duplex.get(p).copied().unwrap_or(0.0),
             ops.proto_rad_l[p],
             ops.proto_rad_r[p],
         ]);
@@ -547,8 +502,6 @@ pub fn build_full_4096_tables(ops: &VibroOperatorsF64) -> (Vec<[f64; 9]>, GpuVib
                 ops.proto_decay[p],
                 ops.proto_bw_v[p] * inv_sqrt_m,
                 ops.proto_bw_h[p] * inv_sqrt_m,
-                ops.proto_bw_chassis.get(p).copied().unwrap_or(0.0) * inv_sqrt_m,
-                ops.proto_bw_duplex.get(p).copied().unwrap_or(0.0) * inv_sqrt_m,
                 ops.proto_rad_l[p] * inv_sqrt_m,
                 ops.proto_rad_r[p] * inv_sqrt_m,
             ]);
@@ -556,7 +509,7 @@ pub fn build_full_4096_tables(ops: &VibroOperatorsF64) -> (Vec<[f64; 9]>, GpuVib
     }
     assert_eq!(upper_f64.len(), UPPER_GPU_MODES);
 
-    let mut upper_params = Vec::with_capacity(UPPER_GPU_MODES * UPPER_PARAM_STRIDE);
+    let mut upper_params = Vec::with_capacity(UPPER_GPU_MODES * 7);
     for row in &upper_f64 {
         for &v in row {
             upper_params.push(v as f32);
@@ -610,7 +563,7 @@ pub fn build_canonical_spec_from_params(
     );
     let (_, gpu_f32) = build_full_4096_tables(&op_g.ops);
     CanonicalDiscreteSpec {
-        schema_version: "amphion-canonical-discrete-full88-cubecl".to_string(),
+        schema_version: "amphion-canonical-discrete-v2-full88-cubecl".to_string(),
         contract_version: "poteto-contract-v2".to_string(),
         contract_sha256: "3d9174a69c23234e311d6b7a51b4aab6ab155168c9cb8815d07778f94c93592c"
             .to_string(),

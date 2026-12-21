@@ -1,8 +1,13 @@
-# Amphion Unified Mainline State (poteto-contract-v2)
+# Amphion Campaign State (poteto-contract-v2)
 
-- Canonical Repository: `Yikai-Liao/amphion` (`main`, single authoritative mainline, zero git tags / version suffixes)
+- Repository: `https://github.com/Yikai-Liao/amphion` (`main`, rolled back cleanly to `233b249` pre-noise-mask tree)
 - Contract: `poteto-contract-v2` (`3d9174a69c23234e311d6b7a51b4aab6ab155168c9cb8815d07778f94c93592c`)
-- Grounded Physical Models:
-  - `crates/amphion-piano`: 88-key CubeCL `wgpu<wgsl>` 4,096-mode concert grand piano (`#![forbid(unsafe_code)]`, zero `.cu`/`.wgsl`, zero samples/IRs, `exported_nuisance_c = [0.0; 12]`). Includes L1-SoA 8-mode wooden keybed/rim chassis (8x8 SPD Schur-complement rail contact, C0 displacement radiation), velocity-squared spatial-roughness soundboard halo (zero sustain FM ring-mod), Salamander-SFZ-calibrated (`-37 dB`) ballistic `NoteOff` key-return (`-47.57 dB` GPU / `-48.80 dB` core @ `154.9–155.0 ms`, `0.0 J` rest), Salamander-SFZ-calibrated (`-20 dB`) passive 2nd-order cushioned sustain pedal (`-42.29 dB` GPU / `-45.43 dB` core, zero washboard zipper) + 70-wedge open-harp bloom & wool mute, tangential Stribeck/copper-wound longitudinal precursors, L1-SoA 88x2 capo/agraffe duplex aliquots (`130.08 us` i9-13900K / `382.60 us` Xeon Gold 6140 128-frame CPU, `0.223 ms` RTX 2080 Ti 1-piano / `0.378 ms` 14-piano, `1.452 ms` Intel RPL-S), 164-dim `c=0`-selected Stage-2 BPTT (`rel_err = 2.80e-5`, held-out 5-note loss `54.2632 < 54.6312 < 60.4411`, decay MAE `9.995 dB`), 9-gate `AcceptanceOracle` (`accepted: true`), and `2.66 dB` 4-piece 65s SMD 10-band MAE (`2.82 dB` across 3 unseen held-out pieces vs `4.20 dB` legacy vs `5.64 dB` Unsampled Piano).
-  - `crates/amphion-core`, `crates/amphion-gpu`, `crates/amphion-cli`, `crates/amphion-vst3`: `ConcertPiano`, `BowedCello` (`EfficientBowedString`), `BronzeGong` (`ModalDish`), `SnareMembrane` (`drum-foundary` + `jaxdiffmodal`), and `DiffGFDN` unified WGSL `GpuUploadFrame` body kernel.
-  - `web/ab-listening`: 4-way `-18.0 LUFS` blind ABX listening lab (`index.html`) + Salamander-SFZ-calibrated 4-stem physical noise isolator (`noise.html`).
+- Concert Piano Baseline (`crates/amphion-piano`, exact `233b249` engine & calibrated spec):
+  - Post-`233b249` tribology / noise-mask commits (`0a2510f..58a3ad9`, `tribology.rs`, `noise.html`) rolled back per explicit user instruction.
+  - Full 88-key 4,096-mode CubeCL `0.11.4` (`wgpu<wgsl>`) + 156-dim `c=0` Stage-2 BPTT concert grand piano (`#![forbid(unsafe_code)]`, zero hand-written `.cu`/`.wgsl`, `post_eq_bypass = true`, `exported_nuisance_c = [0.0; 12]`).
+  - Verified 4-piece 65s SMD 10-band MAE: `4.20 dB` (vs Unsampled Piano `5.64 dB`); unseen 5-note held-out loss `12.4737` (`decay MAE = 4.41 dB`).
+  - Multi-vendor GPU parity & latency (`< 2.667 ms` 128-frame budget): Intel RPL-S & NVIDIA RTX 2080 Ti verified within `< 0.05 dB` of `f64` CPU reference.
+- Grounded Open-Source SOTA Models (Workspace Core):
+  - `BowedCello`, `BronzeGong`, `SnareMembrane`, `Body` (`DiffGFDN` + 256-mode Stage-1 GPU kernel), `target/release/amphion`, `target/release/libamphion_vst3.so`.
+- Live ABX Listening App (`us-agent:/opt/amphion-ab-web` -> `https://paperclip.lyk-ai.com/`):
+  - Restored exact `233b249` 4-way ABX UI (`index.html`) & original `233b249` `-18.0 LUFS` MP3s (`?r=233b249` cache-bust); removed `noise.html` and noise stems.

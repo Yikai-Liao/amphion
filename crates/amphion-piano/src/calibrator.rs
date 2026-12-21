@@ -1,16 +1,15 @@
-//! Staged Offline f64 Physical Calibrator:
+//! Staged Offline f64 Physical Calibrator (v2):
 //!   - Stage 1 (Low-D, D = 10): True Covariance-Adapting (mu/mu_w, lambda)-CMA-ES on full 88-key
 //!     AmphionMitPiano macro nonlinear C2 wool-crown hammer-string-bridge SI parameters.
 //!   - Stage 2 (High-D, D = 156): 3-seed matched-budget True CMA-ES vs Central-FD-Verified Exact
 //!     Reverse-Mode BPTT (Adam) over 560 passive spatial Rayleigh core modes + 192->3,536 upper
 //!     orthotropic ribbed-spruce modes (560..15,600 Hz) + 64-channel unitary FWHT wave-port FDN,
-//!     jointly fitted on 9 real SalamanderGrandPiano corpus notes (with 12-band smooth cosine recording
+//!     jointly fitted on 9 real SalamanderGrandPiano v3 notes (with 12-band smooth cosine recording
 //!     nuisance G(c,f)) anchored by a 3.0 s polyphonic excerpt of the training SMD concert piece
 //!     02_chopin_op10_no3_tristesse with c == 0, and exported strictly with c == [0.0; 12].
 
 use crate::oracle::{audit_candidate_spec, measure_envelope_5ms_metrics, OracleAuditReport};
 use crate::sota_piano::{parse_midi, AmphionMitPiano, MidiEv, PianoPhysicalSpec};
-use crate::spec::BRIDGE_EXT_STRIDE;
 use crate::spec::{
     apply_stage1_to_spec, build_canonical_spec_from_params, build_full_4096_tables,
     build_vibro_operators_with_grad, nuisance_basis, CanonicalDiscreteSpec, CorpusNote,
@@ -732,10 +731,8 @@ pub struct CoreTrajectory {
     pub frames: usize,
     pub r_hp: f64,
     pub pa_scale: f64,
-    pub core_fdn_mono: Vec<f64>, // [frames]
-    pub bridge_fv: Vec<f64>,     // [frames]
-    pub bridge_f_chassis: Vec<f64>,
-    pub bridge_f_duplex: Vec<f64>,
+    pub core_fdn_mono: Vec<f64>,  // [frames]
+    pub bridge_fv: Vec<f64>,      // [frames]
     pub bridge_fh: Vec<f64>,      // [frames]
     pub core_mode_mono: Vec<f64>, // [CORE_MODES * frames]
 }
@@ -762,8 +759,6 @@ fn record_note_core_trajectory_from_template(
     let mut core_fdn_mono = vec![0.0_f64; frames];
     let mut bridge_fv = vec![0.0_f64; frames];
     let mut bridge_fh = vec![0.0_f64; frames];
-    let mut bridge_f_chassis = vec![0.0; frames];
-    let mut bridge_f_duplex = vec![0.0; frames];
     let mut core_mode_mono = vec![0.0_f64; CORE_MODES * frames];
 
     for t in 0..frames {
@@ -771,8 +766,6 @@ fn record_note_core_trajectory_from_template(
         core_fdn_mono[t] = 0.5 * (fdn_lr[0] + fdn_lr[1]);
         bridge_fv[t] = piano.last_net_fv;
         bridge_fh[t] = piano.last_net_fh;
-        bridge_f_chassis[t] = piano.last_net_f_chassis;
-        bridge_f_duplex[t] = piano.last_net_f_duplex;
         for i in 0..CORE_MODES {
             core_mode_mono[i * frames + t] =
                 piano.board.v_b[i] * base_vel_m[i] + piano.board.q_b[i] * base_disp_m[i];
@@ -786,8 +779,6 @@ fn record_note_core_trajectory_from_template(
         core_fdn_mono,
         bridge_fv,
         bridge_fh,
-        bridge_f_chassis,
-        bridge_f_duplex,
         core_mode_mono,
     }
 }
@@ -816,8 +807,6 @@ fn record_smd_excerpt_core_trajectory_from_template(
     let mut core_fdn_mono = vec![0.0_f64; frames];
     let mut bridge_fv = vec![0.0_f64; frames];
     let mut bridge_fh = vec![0.0_f64; frames];
-    let mut bridge_f_chassis = vec![0.0; frames];
-    let mut bridge_f_duplex = vec![0.0; frames];
     let mut core_mode_mono = vec![0.0_f64; CORE_MODES * frames];
 
     for g_frame in 0..total_end {
@@ -838,8 +827,6 @@ fn record_smd_excerpt_core_trajectory_from_template(
             core_fdn_mono[t] = 0.5 * (fdn_lr[0] + fdn_lr[1]);
             bridge_fv[t] = piano.last_net_fv;
             bridge_fh[t] = piano.last_net_fh;
-            bridge_f_chassis[t] = piano.last_net_f_chassis;
-            bridge_f_duplex[t] = piano.last_net_f_duplex;
             for i in 0..CORE_MODES {
                 core_mode_mono[i * frames + t] =
                     piano.board.v_b[i] * base_vel_m[i] + piano.board.q_b[i] * base_disp_m[i];
@@ -854,8 +841,6 @@ fn record_smd_excerpt_core_trajectory_from_template(
         core_fdn_mono,
         bridge_fv,
         bridge_fh,
-        bridge_f_chassis,
-        bridge_f_duplex,
         core_mode_mono,
     }
 }
@@ -888,18 +873,13 @@ fn forward_proto_mono(traj: &CoreTrajectory, ops: &VibroOperatorsF64) -> Vec<f64
     for t in 0..n {
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
-        let fc = traj.bridge_f_chassis[t];
-        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let q0 = q[p];
             let p0 = p_m[p];
             let dc = ops.proto_decay[p];
             q[p] = dc * (ops.proto_cos[p] * q0 + ops.proto_sin[p] * p0);
             p_m[p] = dc * (ops.proto_cos[p] * p0 - ops.proto_sin[p] * q0)
-                + (fv * ops.proto_bw_v[p]
-                    + fh * ops.proto_bw_h[p]
-                    + fc * ops.proto_bw_chassis[p]
-                    + fd * ops.proto_bw_duplex[p]);
+                + (fv * ops.proto_bw_v[p] + fh * ops.proto_bw_h[p]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -988,18 +968,13 @@ where
 
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
-        let fc = traj.bridge_f_chassis[t];
-        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let q0 = q[p];
             let p0 = p_m[p];
             let dc = ops.proto_decay[p];
             q[p] = dc * (ops.proto_cos[p] * q0 + ops.proto_sin[p] * p0);
             p_m[p] = dc * (ops.proto_cos[p] * p0 - ops.proto_sin[p] * q0)
-                + (fv * ops.proto_bw_v[p]
-                    + fh * ops.proto_bw_h[p]
-                    + fc * ops.proto_bw_chassis[p]
-                    + fd * ops.proto_bw_duplex[p]);
+                + (fv * ops.proto_bw_v[p] + fh * ops.proto_bw_h[p]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1072,8 +1047,6 @@ where
     let mut adj_p = [0.0_f64; BPTT_UPPER_PROTOS];
     let mut adj_fdn = vec![0.0_f64; FDN_CH * FDN_STRIDE];
     let mut dl_ddecay = [0.0_f64; BPTT_UPPER_PROTOS];
-    let mut dl_dsp_c = [0.0; BPTT_UPPER_PROTOS];
-    let mut dl_dsp_d = [0.0; BPTT_UPPER_PROTOS];
     let mut dl_dsp_b = [0.0_f64; BPTT_UPPER_PROTOS];
     let mut dl_dphi = [0.0_f64; FDN_CH];
     let mut dl_dfgain = [0.0_f64; FDN_CH];
@@ -1120,13 +1093,9 @@ where
         let base_u = t * BPTT_UPPER_PROTOS;
         let fv = traj.bridge_fv[t];
         let fh = traj.bridge_fh[t];
-        let fc = traj.bridge_f_chassis[t];
-        let fd = traj.bridge_f_duplex[t];
         for p in 0..BPTT_UPPER_PROTOS {
             let ap = adj_p[p];
             let aq = adj_q[p];
-            dl_dsp_c[p] += ap * fc * op_g.base_bw_chassis[p];
-            dl_dsp_d[p] += ap * fd * op_g.base_bw_duplex[p];
             dl_dsp_b[p] += ap * (fv * op_g.base_bw_v[p] + fh * op_g.base_bw_h[p]);
 
             let q0 = q_pre_hist[base_u + p];
@@ -1153,14 +1122,6 @@ where
         }
     }
     for p in 0..BPTT_UPPER_PROTOS {
-        for d in 156..160 {
-            grad_theta[d] +=
-                dl_dsp_c[p] * op_g.d_proto_bw_chassis_dtheta[p][d] / op_g.base_bw_chassis[p];
-        }
-        for d in 160..164 {
-            grad_theta[d] +=
-                dl_dsp_d[p] * op_g.d_proto_bw_duplex_dtheta[p][d] / op_g.base_bw_duplex[p];
-        }
         let gd = dl_ddecay[p];
         let gb = dl_dsp_b[p];
         for d in 64..94 {
@@ -1184,57 +1145,6 @@ where
     (loss, grad_theta)
 }
 
-/// Check the complete Stage-2 adjoint on a physical C4 trajectory.
-pub fn verify_stage2_164dim_bptt_fd(piano_spec: &PianoPhysicalSpec) -> (f64, bool) {
-    let piano = AmphionMitPiano::from_spec(SR_HOST, piano_spec.clone());
-    let traj = record_note_core_trajectory_from_template(&piano, 60, 95, 4096);
-    let build = |theta: &[f64]| {
-        build_vibro_operators_with_grad(
-            &piano.board.freqs_hz,
-            &piano.board.core_rad_l_vel,
-            &piano.board.core_rad_l_disp,
-            &piano.board.core_rad_r_vel,
-            &piano.board.core_rad_r_disp,
-            theta,
-        )
-    };
-    let theta: Vec<f64> = (0..HIGH_DIM)
-        .map(|i| 0.14 * (i as f64 * 0.73 + 0.3).sin())
-        .collect();
-    let loss = |y: &[f64]| {
-        let n = y.len() as f64;
-        (
-            y.iter().map(|v| v * v).sum::<f64>() / n,
-            y.iter().map(|v| 2.0 * v / n).collect::<Vec<_>>(),
-        )
-    };
-    let (_, grad) = forward_and_bptt_grad(&traj, &build(&theta), loss);
-    let mut max_err = 0.0_f64;
-    let h = 2.0e-2_f64;
-    for d in [0, 32, 64, 80, 94, 110, 124, 132, 140, 148, 156, 160] {
-        let eval_at = |delta: f64| {
-            let mut t_mod = theta.clone();
-            t_mod[d] += delta;
-            forward_proto_mono(&traj, &build(&t_mod).ops)
-        };
-        let yp1 = eval_at(h);
-        let ym1 = eval_at(-h);
-        let yp2 = eval_at(2.0 * h);
-        let ym2 = eval_at(-2.0 * h);
-        // 4th-order Richardson central difference per sample before reducing to avoid O(h^2) truncation and loss-level cancellation.
-        let fd = (0..yp1.len())
-            .map(|t| {
-                let l1 = (yp1[t] - ym1[t]) * (yp1[t] + ym1[t]);
-                let l2 = (yp2[t] - ym2[t]) * (yp2[t] + ym2[t]);
-                (8.0 * l1 - l2) / (12.0 * h)
-            })
-            .sum::<f64>()
-            / (yp1.len() as f64);
-        max_err = max_err.max((fd - grad[d]).abs() / fd.abs().max(grad[d].abs()).max(1e-12));
-    }
-    (max_err, max_err.is_finite() && max_err < 1e-4)
-}
-
 /// Exact full 4,096-mode (3,536 upper + 560 core) + 64-ch FWHT f64 CPU stereo synthesizer
 /// sharing the exact discrete tables exported to CubeCL GPU!
 pub fn simulate_full_4096_blocks_f64(
@@ -1252,20 +1162,17 @@ pub fn simulate_full_4096_blocks_f64(
     let mut out = Vec::with_capacity(frames);
 
     for f in 0..frames {
-        let fv = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE] as f64;
-        let fh = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 1] as f64;
-        let fc = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 2] as f64;
-        let fd = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 3] as f64;
-        let mut pl = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 4] as f64;
-        let mut pr = bridge_fvh_fdn_f32[f * BRIDGE_EXT_STRIDE + 5] as f64;
+        let fv = bridge_fvh_fdn_f32[f * 4] as f64;
+        let fh = bridge_fvh_fdn_f32[f * 4 + 1] as f64;
+        let mut pl = bridge_fvh_fdn_f32[f * 4 + 2] as f64;
+        let mut pr = bridge_fvh_fdn_f32[f * 4 + 3] as f64;
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
             let q0 = q[m];
             let p0 = p[m];
             q[m] = row[2] * (row[0] * q0 + row[1] * p0);
-            p[m] = row[2] * (row[0] * p0 - row[1] * q0)
-                + (fv * row[3] + fh * row[4] + fc * row[5] + fd * row[6]);
+            p[m] = row[2] * (row[0] * p0 - row[1] * q0) + (fv * row[3] + fh * row[4]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1289,8 +1196,8 @@ pub fn simulate_full_4096_blocks_f64(
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
-            pl += p[m] * row[7];
-            pr += p[m] * row[8];
+            pl += p[m] * row[5];
+            pr += p[m] * row[6];
         }
         for i in 0..CORE_MODES {
             let qv_off = (f * CORE_MODES + i) * 2;
@@ -1340,8 +1247,6 @@ pub fn simulate_full_4096_from_template_f64(
         let fdn_core = piano.step_coupled_core_frame();
         let fv = piano.last_net_fv;
         let fh = piano.last_net_fh;
-        let fc = piano.last_net_f_chassis;
-        let fd = piano.last_net_f_duplex;
         let mut pl = fdn_core[0];
         let mut pr = fdn_core[1];
 
@@ -1350,8 +1255,7 @@ pub fn simulate_full_4096_from_template_f64(
             let q0 = q[m];
             let p0 = p[m];
             q[m] = row[2] * (row[0] * q0 + row[1] * p0);
-            p[m] = row[2] * (row[0] * p0 - row[1] * q0)
-                + (fv * row[3] + fh * row[4] + fc * row[5] + fd * row[6]);
+            p[m] = row[2] * (row[0] * p0 - row[1] * q0) + (fv * row[3] + fh * row[4]);
         }
 
         let mut wm = [0.0_f64; FDN_CH];
@@ -1375,8 +1279,8 @@ pub fn simulate_full_4096_from_template_f64(
 
         for m in 0..UPPER_GPU_MODES {
             let row = &upper_f64[m];
-            pl += p[m] * row[7];
-            pr += p[m] * row[8];
+            pl += p[m] * row[5];
+            pr += p[m] * row[6];
         }
         for i in 0..CORE_MODES {
             pl += piano.board.v_b[i] * spec.ops_f64.core_rad_lv[i]
@@ -1705,7 +1609,7 @@ pub struct StagedCalibrationReport {
     pub stage2_high_d156_true_cma_es_3seed_std_loss: f64,
     pub stage2_high_d156_true_cma_es_best: StageComparisonMetrics,
     pub stage2_high_d156_exact_bptt_adam_stripped: StageComparisonMetrics,
-    pub oracle_calibrated_audit: OracleAuditReport,
+    pub oracle_calibrated_v7_audit: OracleAuditReport,
     pub oracle_violating_non_passive_fdn_audit: OracleAuditReport,
     pub oracle_violating_unstripped_post_eq_audit: OracleAuditReport,
     pub oracle_violating_raw_waveform_l2_audit: OracleAuditReport,
@@ -1714,7 +1618,7 @@ pub struct StagedCalibrationReport {
 
 pub fn run_full_staged_calibration(
     notes: &[CorpusNote],
-    base_spec_path: &str,
+    v6_spec_path: &str,
     smd_train_mid_path: &str,
     smd_train_real_wav_path: &str,
 ) -> (CanonicalDiscreteSpec, StagedCalibrationReport) {
@@ -1738,8 +1642,8 @@ pub fn run_full_staged_calibration(
     // 0. Uncalibrated raw SI CAD prior (yamaha_c5_concert_grand with neutral zero upper admittance / zero C2)
     let t_prior = Instant::now();
     let raw_si_base = PianoPhysicalSpec::yamaha_c5_concert_grand(1);
-    let base_txt = fs::read_to_string(base_spec_path).expect("read piano_spec_yamaha_c5.json");
-    let base_spec = PianoPhysicalSpec::from_json_str(&base_txt, Some(1));
+    let v6_txt = fs::read_to_string(v6_spec_path).expect("read ref_v6 piano_spec_yamaha_c5.json");
+    let v6_base = PianoPhysicalSpec::from_json_str(&v6_txt, Some(1));
 
     // Helper to evaluate any (PianoPhysicalSpec, theta) cleanly across all 14 notes + SMD excerpt with c == 0
     let eval_full_candidate = |label: &str,
@@ -1850,7 +1754,7 @@ pub fn run_full_staged_calibration(
 
     // Evaluate s1 = 0 baseline first
     let eval_s1_vec = |cand_s1: &[f64]| -> f64 {
-        let sp = apply_stage1_to_spec(&base_spec, cand_s1);
+        let sp = apply_stage1_to_spec(&v6_base, cand_s1);
         let mut single_sp = sp.clone();
         single_sp.solver.worker_threads = 1;
         let probe_piano = AmphionMitPiano::from_spec(SR_HOST, single_sp);
@@ -1898,7 +1802,7 @@ pub fn run_full_staged_calibration(
     let s1_wall = t_s1.elapsed().as_secs_f64();
     let (_, s1_metrics) = eval_full_candidate(
         "stage1_d10_true_cma_es",
-        &base_spec,
+        &v6_base,
         &best_s1,
         &zero_theta,
         s1_wall,
@@ -1906,7 +1810,7 @@ pub fn run_full_staged_calibration(
 
     // Pre-record all 14 coupled 88-key core note trajectories + 3.0 s Chopin Op.10 No.3 polyphonic trajectory
     // at the Stage-1 calibrated SI configuration for exact Stage-2 f64 optimization!
-    let s1_phys = apply_stage1_to_spec(&base_spec, &best_s1);
+    let s1_phys = apply_stage1_to_spec(&v6_base, &best_s1);
     let mut s1_single = s1_phys.clone();
     s1_single.solver.worker_threads = 1;
     let ref_piano = AmphionMitPiano::from_spec(SR_HOST, s1_single);
@@ -1958,7 +1862,7 @@ pub fn run_full_staged_calibration(
         (l, dy)
     });
 
-    let fd_coords: [(&str, usize); 12] = [
+    let fd_coords: [(&str, usize); 10] = [
         ("core_rayleigh_freq", 5),
         ("core_rayleigh_spatial", 41),
         ("upper_spruce_damping_lo", 68),
@@ -1969,32 +1873,36 @@ pub fn run_full_staged_calibration(
         ("fdn_waveport_angle_1", 136),
         ("fdn_passive_rt60_0", 142),
         ("fdn_passive_rt60_1", 153),
-        ("chassis_admittance", 156),
-        ("duplex_admittance", 160),
     ];
-    let eps_fd = 1.0e-2_f64;
+    let eps_fd = 1.0e-4_f64;
     let mut fd_checks = Vec::with_capacity(fd_coords.len());
     let mut max_fd_rel_err = 0.0_f64;
     for &(grp_name, idx) in &fd_coords {
-        let eval_loss = |delta: f64| -> f64 {
-            let mut th_mod = probe_th;
-            th_mod[idx] += delta;
-            let op_mod = build_vibro_operators_with_grad(
-                &base_freqs,
-                &base_lv,
-                &base_ld,
-                &base_rv,
-                &base_rd,
-                &th_mod,
-            );
-            let y_mod = forward_proto_mono(&note_trajs[c3_idx], &op_mod.ops);
-            note_loss_and_dy(&projectors[c3_idx], &y_mod, &probe_c, &nbasis, false).0
-        };
-        let lp1 = eval_loss(eps_fd);
-        let lm1 = eval_loss(-eps_fd);
-        let lp2 = eval_loss(2.0 * eps_fd);
-        let lm2 = eval_loss(-2.0 * eps_fd);
-        let fd_g = (8.0 * (lp1 - lm1) - (lp2 - lm2)) / (12.0 * eps_fd);
+        let mut th_p = probe_th;
+        let mut th_m = probe_th;
+        th_p[idx] += eps_fd;
+        th_m[idx] -= eps_fd;
+        let op_p = build_vibro_operators_with_grad(
+            &base_freqs,
+            &base_lv,
+            &base_ld,
+            &base_rv,
+            &base_rd,
+            &th_p,
+        );
+        let op_m = build_vibro_operators_with_grad(
+            &base_freqs,
+            &base_lv,
+            &base_ld,
+            &base_rv,
+            &base_rd,
+            &th_m,
+        );
+        let yp = forward_proto_mono(&note_trajs[c3_idx], &op_p.ops);
+        let ym = forward_proto_mono(&note_trajs[c3_idx], &op_m.ops);
+        let (lp, _, _, _, _) = note_loss_and_dy(&projectors[c3_idx], &yp, &probe_c, &nbasis, false);
+        let (lm, _, _, _, _) = note_loss_and_dy(&projectors[c3_idx], &ym, &probe_c, &nbasis, false);
+        let fd_g = (lp - lm) / (2.0 * eps_fd);
         let an_g = bptt_g_c3[idx];
         let rel = (an_g - fd_g).abs() / an_g.abs().max(fd_g.abs()).max(1.0e-8);
         max_fd_rel_err = max_fd_rel_err.max(rel);
@@ -2066,7 +1974,7 @@ pub fn run_full_staged_calibration(
         let el = t_seed.elapsed().as_secs_f64();
         let (_, m_seed) = eval_full_candidate(
             "stage2_d156_true_cma_es",
-            &base_spec,
+            &v6_base,
             &best_s1,
             &seed_best_th,
             el,
@@ -2087,7 +1995,7 @@ pub fn run_full_staged_calibration(
         .sqrt();
     let (_, cma2_best_metrics) = eval_full_candidate(
         "stage2_d156_true_cma_es_best",
-        &base_spec,
+        &v6_base,
         &best_s1,
         &best_cma2_theta,
         best_cma2_wall,
@@ -2132,22 +2040,13 @@ pub fn run_full_staged_calibration(
                     let nb_ref = &nbasis;
                     s.spawn(move || {
                         let mut loc_gc = [0.0_f64; NUISANCE_DIM];
-                        let mut loc_l0 = 0.0_f64;
                         let (l, g_th) = forward_and_bptt_grad(tr_ref, op_ref, |y| {
-                            let (l_c0, _, _, _, _) = note_loss_and_dy(
-                                pr_ref,
-                                y,
-                                &[0.0_f64; NUISANCE_DIM],
-                                nb_ref,
-                                false,
-                            );
-                            loc_l0 = l_c0;
                             let (loss_n, dy, gc, _, _) =
                                 note_loss_and_dy(pr_ref, y, &cur_c, nb_ref, true);
                             loc_gc = gc;
                             (loss_n, dy)
                         });
-                        (l, g_th, loc_gc, loc_l0)
+                        (l, g_th, loc_gc)
                     })
                 })
                 .collect();
@@ -2165,26 +2064,20 @@ pub fn run_full_staged_calibration(
         });
 
         let inv_ntr = 1.0 / (train_indices.len() as f64);
-        let w_smd = 0.05_f64;
-        let reg_c = 3.0_f64; // Keep nuisance tightly bounded so gradient aligns with stripped c == 0 export!
+        let w_smd = 0.55_f64;
+        let reg_th = 0.0015_f64;
+        let reg_c = 0.065_f64; // Keeps recording nuisance smooth & bounded while SMD anchor pins c == 0!
 
-        let mut obj_c0 = w_smd * smd_res.0;
+        let mut obj = w_smd * smd_res.0;
         let mut grad_th = [0.0_f64; HIGH_DIM];
         let mut grad_c = [0.0_f64; NUISANCE_DIM];
 
         for d in 0..HIGH_DIM {
-            // Smooth cross-register RBF curves (0..32, 64..164) generalize across unseen pitches;
-            // per-mode golden-ratio parity hash (32..64) gets strong ridge to prevent 9-note mode-index overfitting.
-            let reg_d = if (32..64).contains(&d) {
-                0.30_f64
-            } else {
-                0.003_f64
-            };
-            grad_th[d] = w_smd * smd_res.1[d] + 2.0 * reg_d * theta[d];
-            obj_c0 += reg_d * theta[d] * theta[d];
+            grad_th[d] = w_smd * smd_res.1[d] + 2.0 * reg_th * theta[d];
+            obj += reg_th * theta[d] * theta[d];
         }
-        for (_l_n, g_n, gc_n, l_c0) in &note_results {
-            obj_c0 += l_c0 * inv_ntr;
+        for (l_n, g_n, gc_n) in &note_results {
+            obj += l_n * inv_ntr;
             for d in 0..HIGH_DIM {
                 grad_th[d] += g_n[d] * inv_ntr;
             }
@@ -2193,17 +2086,17 @@ pub fn run_full_staged_calibration(
             }
         }
         for m in 0..NUISANCE_DIM {
+            obj += reg_c * nuis_c[m] * nuis_c[m];
             grad_c[m] += 2.0 * reg_c * nuis_c[m];
         }
 
-        // Select best exported checkpoint strictly on the stripped c == 0 objective!
-        if obj_c0 < best_bptt_obj {
-            best_bptt_obj = obj_c0;
+        if obj < best_bptt_obj {
+            best_bptt_obj = obj;
             best_bptt_theta = theta;
             best_bptt_c = nuis_c;
         }
 
-        let lr = 0.038 * (0.5 * (1.0 + (PI * (step as f64) / (steps_bptt as f64)).cos())).max(0.12);
+        let lr = 0.055 * (0.5 * (1.0 + (PI * (step as f64) / (steps_bptt as f64)).cos())).max(0.12);
         let bc1 = 1.0 - beta1.powi(step as i32);
         let bc2 = 1.0 - beta2.powi(step as i32);
 
@@ -2213,8 +2106,7 @@ pub fn run_full_staged_calibration(
             v_th[d] = beta2 * v_th[d] + (1.0 - beta2) * g * g;
             let mh = m_th[d] / bc1;
             let vh = v_th[d] / bc2;
-            let step_scale = if (32..64).contains(&d) { 0.15 * lr } else { lr };
-            theta[d] = (theta[d] - step_scale * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.2, 2.2);
+            theta[d] = (theta[d] - lr * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.6, 2.6);
         }
         for m in 0..NUISANCE_DIM {
             let g = grad_c[m].clamp(-10.0, 10.0);
@@ -2222,7 +2114,7 @@ pub fn run_full_staged_calibration(
             v_c[m] = beta2 * v_c[m] + (1.0 - beta2) * g * g;
             let mh = m_c[m] / bc1;
             let vh = v_c[m] / bc2;
-            nuis_c[m] = (nuis_c[m] - (0.02 * lr) * mh / (vh.sqrt() + 1.0e-8)).clamp(-0.35, 0.35);
+            nuis_c[m] = (nuis_c[m] - (0.75 * lr) * mh / (vh.sqrt() + 1.0e-8)).clamp(-2.2, 2.2);
         }
     }
     let bptt_wall = t_bptt.elapsed().as_secs_f64();
@@ -2230,18 +2122,18 @@ pub fn run_full_staged_calibration(
     // Evaluate exported canonical discrete spec strictly with stripped nuisance c == [0.0; 12]!
     let (calibrated_spec, bptt_metrics) = eval_full_candidate(
         "stage2_d156_exact_bptt_adam_stripped_c0",
-        &base_spec,
+        &v6_base,
         &best_s1,
         &best_bptt_theta,
         bptt_wall,
     );
 
-    // 5. Dynamic Non-Hardcoded 9-Gate AcceptanceOracle Audit on Calibrated Spec + 4 Real Violating Candidates!
+    // 5. Dynamic Non-Hardcoded 7-Gate AcceptanceOracle Audit on Calibrated v7 + 4 Real Violating Candidates!
     // Gate 6 enforces strict unseen held-out improvement over the Stage-1 macro SI baseline (not just raw prior)!
     let s2_gate_ref_loss = s1_metrics.held_out_5note_loss;
     let s2_gate_ref_decay = s1_metrics.held_out_decay_mae_db;
-    let oracle_cal = audit_candidate_spec(
-        "calibrated_full88_cubecl_bptt",
+    let oracle_v7 = audit_candidate_spec(
+        "calibrated_v7_full88_cubecl_bptt",
         &calibrated_spec,
         bptt_metrics.held_out_5note_loss,
         s2_gate_ref_loss,
@@ -2249,9 +2141,9 @@ pub fn run_full_staged_calibration(
         s2_gate_ref_decay,
     );
     assert!(
-        oracle_cal.accepted,
-        "Calibrated spec failed AcceptanceOracle: {:?}",
-        oracle_cal.rejection_reasons
+        oracle_v7.accepted,
+        "Calibrated v7 spec failed AcceptanceOracle: {:?}",
+        oracle_v7.rejection_reasons
     );
 
     let eval_arbitrary_spec_held_out = |cand: &CanonicalDiscreteSpec| -> (f64, f64) {
@@ -2310,13 +2202,8 @@ pub fn run_full_staged_calibration(
     );
 
     // Violating Candidate B: Unstripped static recording post-EQ nuisance
-    let mut bad_eq_spec = build_canonical_spec_from_params(
-        &base_spec,
-        &best_s1,
-        &best_bptt_theta,
-        &best_bptt_c,
-        false,
-    );
+    let mut bad_eq_spec =
+        build_canonical_spec_from_params(&v6_base, &best_s1, &best_bptt_theta, &best_bptt_c, false);
     if bad_eq_spec.exported_nuisance_c.iter().all(|&v| v == 0.0) {
         bad_eq_spec.exported_nuisance_c[0] = 0.25;
     }
@@ -2383,7 +2270,7 @@ pub fn run_full_staged_calibration(
     }
     let (wf_spec, wf_metrics) = eval_full_candidate(
         "violating_raw_waveform_l2",
-        &base_spec,
+        &v6_base,
         &best_s1,
         &wf_theta,
         0.0,
@@ -2402,9 +2289,9 @@ pub fn run_full_staged_calibration(
         oracle_bad_wf.rejection_reasons
     );
 
-    // Violating Candidate D: Bowed-Cello Slow Swell / Over-Drained Sustain (reproducing over-drained envelope pathology)
-    let mut cello_base = base_spec.clone();
-    cello_base.strings.air_loss_intercept = 3.20; // rapid 0.7s over-drain (>28 dB collapse from excessive air/FDN drain)
+    // Violating Candidate D: Bowed-Cello Slow Swell / Over-Drained Sustain (reproducing v1 envelope bug)
+    let mut cello_base = v6_base.clone();
+    cello_base.strings.air_loss_intercept = 3.20; // rapid 0.7s over-drain (>28 dB collapse like v1 FDN leak)
     cello_base.hammer.keybed_force_bass_n = 0.0;
     cello_base.hammer.keybed_force_treble_n = 0.0;
     let cello_th = [0.0_f64; HIGH_DIM];
@@ -2468,7 +2355,7 @@ pub fn run_full_staged_calibration(
         stage2_high_d156_true_cma_es_3seed_std_loss: cma2_std,
         stage2_high_d156_true_cma_es_best: cma2_best_metrics,
         stage2_high_d156_exact_bptt_adam_stripped: bptt_metrics,
-        oracle_calibrated_audit: oracle_cal,
+        oracle_calibrated_v7_audit: oracle_v7,
         oracle_violating_non_passive_fdn_audit: oracle_bad_fdn,
         oracle_violating_unstripped_post_eq_audit: oracle_bad_eq,
         oracle_violating_raw_waveform_l2_audit: oracle_bad_wf,
