@@ -1,0 +1,138 @@
+//! Declarative instrument recipe interface assembling the 4-primitive narrow waist.
+//!
+//! Concrete instrument families (keyboard, chordophones, aerophones, membranophones,
+//! idiophones) implement [`Instrument`] using [`crate::phs`] primitives with zero
+//! audio-thread allocations.
+
+use crate::MacroParams;
+use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
+use serde::{Deserialize, Serialize};
+
+/// Strictly bounded passive physical parameter metadata for lightweight timbre calibration.
+///
+/// Used by Wave-2C `amphion-eval` (`PhysicalCalibrator`: CMA-ES / coordinate / BPTT)
+/// to tune an instrument's physics-driven set of interpretable SI/modal/coupling
+/// parameters (arbitrary model-driven dimension `D`, no fixed cap) while preserving
+/// passivity and zero-sample generalization across arbitrary MIDI scores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalParamBound {
+    /// Stable ASCII dot-separated physical parameter identifier (e.g., `"body.cavity_q"`).
+    pub name: &'static str,
+    /// Physical unit string (e.g., `"Hz"`, `"s"`, `"N/m"`, `"ratio"`).
+    pub unit: &'static str,
+    /// Lower passive physical bound (inclusive).
+    pub min: f64,
+    /// Upper passive physical bound (inclusive).
+    pub max: f64,
+    /// Default nominal SI value inside `[min, max]`.
+    pub default_value: f64,
+    /// Whether optimizer search should sample in log-space (`min > 0`).
+    pub log_scale: bool,
+}
+
+impl PhysicalParamBound {
+    /// Validates that `value` is finite and lies within `[min, max]`.
+    #[inline]
+    pub fn is_valid(&self, value: f64) -> bool {
+        value.is_finite() && value >= self.min && value <= self.max
+    }
+
+    /// Clamps `value` to `[min, max]`, substituting `default_value` if non-finite.
+    #[inline]
+    pub fn sanitize(&self, value: f64) -> f64 {
+        if value.is_finite() {
+            value.clamp(self.min, self.max)
+        } else {
+            self.default_value
+        }
+    }
+}
+
+/// Alias for [`PhysicalParamBound`] matching calibration spec terminology.
+pub type CalibratableParamSpec = PhysicalParamBound;
+
+/// Compact JSON-serializable calibrated physical preset emitted by `amphion-eval`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalCalibrationPreset {
+    /// Instrument identifier matching the recipe name (e.g., `"clarinet"`, `"erhu"`).
+    pub instrument: String,
+    /// Ordered `(parameter_name, si_value)` pairs strictly inside passive bounds.
+    pub params: Vec<(String, f64)>,
+}
+
+/// GPU compute acceleration specification advertised by an [`Instrument`] recipe.
+///
+/// Consumed by `amphion-gpu` (`CubeClBodyCoProcessor`) to compile-time specialize
+/// `amphion_modal_body_fdn_kernel` and `amphion_airy_fvk_shell_kernel`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyGpuSpec {
+    /// Count of CPU-coupled core body modes (e.g., `560` for ConcertPiano, `0` otherwise).
+    pub core_modes: u32,
+    /// Count of GPU-accelerated upper/radiating modal oscillators (`256..=4096`).
+    pub upper_modes: u32,
+    /// Unitary FDN mixer family paired with this body.
+    pub mixer_kind: FdnMixerKind,
+    /// Whether this instrument also uses the nonlinear Airy-stress FvK GPU shell kernel.
+    pub uses_airy_fvk_kernel: bool,
+    /// Airy stress mode count when `uses_airy_fvk_kernel` is true (`0` otherwise).
+    pub airy_modes: u32,
+}
+
+/// Unified physical-instrument contract implemented by every declarative Wave-2 recipe.
+pub trait Instrument: Send {
+    /// Configures and re-discretizes the instrument for `sample_rate_hz` and `max_block_frames`.
+    fn prepare(&mut self, sample_rate_hz: f64, max_block_frames: usize)
+    -> Result<(), &'static str>;
+
+    /// Clears all dynamic state without allocating.
+    fn reset(&mut self);
+
+    /// Triggers a MIDI note (`0..=127`) with normalized velocity in `[0.0, 1.0]`.
+    fn note_on(&mut self, note: u8, velocity: f64);
+
+    /// Releases a MIDI note (`0..=127`), respecting pedal state where applicable.
+    fn note_off(&mut self, note: u8);
+
+    /// Sets continuous sustain/damping pedal position in `[0.0, 1.0]`.
+    fn set_pedal(&mut self, pedal: f64);
+
+    /// Sets continuous pitch bend in semitones (supports fretless portamento/vibrato and slides).
+    fn set_pitch_bend(&mut self, semitones: f64);
+
+    /// Sets continuous MIDI expression / breath / bow-pressure modulation in `[0.0, 1.0]`.
+    fn set_expression(&mut self, value: f64);
+
+    /// Applies sanitized normalized [`MacroParams`] without breaking physical identity.
+    fn set_macros(&mut self, params: &MacroParams);
+
+    /// Renders a stereo audio block strictly without heap allocations.
+    fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]);
+
+    /// Enables or disables lossless Hamiltonian audit mode across all internal primitives.
+    fn set_lossless_audit(&mut self, enabled: bool);
+
+    /// Returns instantaneous multi-domain discrete energy and power-balance telemetry.
+    fn energy_ledger(&self) -> EnergyLedger;
+
+    /// Returns Gate G9 narrow-waist primitive execution counters for zero-bypass verification.
+    fn primitive_usage(&self) -> PrimitiveUsageCounters;
+
+    /// Returns the optional GPU acceleration layout for this instrument's radiating body.
+    fn body_gpu_spec(&self) -> Option<BodyGpuSpec>;
+
+    /// Returns static metadata bounds for this instrument's calibratable passive SI parameters.
+    fn physical_param_specs(&self) -> &[PhysicalParamBound] {
+        &[]
+    }
+
+    /// Reads current calibratable SI parameters into `out` (`out.len() >= specs.len()`).
+    fn get_physical_params(&self, _out: &mut [f64]) {}
+
+    /// Applies bounded passive SI calibration parameters `theta` (`theta.len() == specs.len()`).
+    fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
+        if theta.len() != self.physical_param_specs().len() {
+            return Err("calibration parameter vector length mismatch");
+        }
+        Ok(())
+    }
+}

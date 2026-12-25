@@ -23,6 +23,7 @@
 //! # Ok::<(), &'static str>(())
 //! ```
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,13 @@ mod body;
 mod bow;
 mod gong;
 mod gpu;
+/// Declarative instrument recipe interface assembling the 4-primitive narrow waist.
+pub mod instruments;
+/// Pure numerical linear algebra, geometry, and adaptive SIMD kernels.
+pub mod math;
 mod params;
+/// Closed 4-primitive Port-Hamiltonian narrow waist (`PLIM-SAV-PH`).
+pub mod phs;
 mod snare;
 mod solver;
 mod synth;

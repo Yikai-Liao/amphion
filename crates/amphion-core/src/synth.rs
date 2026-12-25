@@ -459,18 +459,26 @@ impl Voice {
 }
 
 /// Standalone, fixed-capacity physical-model instrument.
+///
+/// Internal solver arrays are heap-allocated once during [`AmphionSynth::new`] so
+/// the handle stays compact (`<= 256` bytes on the stack) and safe under default
+/// 2 MiB threads while all audio-thread methods remain strictly allocation-free.
 pub struct AmphionSynth {
+    state: Box<SynthState>,
+}
+
+struct SynthState {
     sample_rate_hz: f64,
     max_block_frames: usize,
     patch: PatchState,
-    voices: [Voice; MAX_VOICES],
+    voices: Box<[Voice]>,
     pitch_bend: f64,
-    body: SimdBodySolver,
+    body: Box<SimdBodySolver>,
     coprocessor: Option<Box<dyn BodyCoProcessor>>,
     coprocessor_ready: bool,
-    bridge: [f32; MAX_BLOCK_FRAMES],
-    alternate_left: [f32; MAX_BLOCK_FRAMES],
-    alternate_right: [f32; MAX_BLOCK_FRAMES],
+    bridge: Box<[f32]>,
+    alternate_left: Box<[f32]>,
+    alternate_right: Box<[f32]>,
     prev_bridge_signal: f64,
     pedal: f64,
 }
@@ -484,22 +492,25 @@ impl AmphionSynth {
     ) -> Result<Self, &'static str> {
         validate_configuration(sample_rate_hz, max_block_frames)?;
         patch.params = patch.params.sanitized();
-        let mut body = SimdBodySolver::default();
+        let mut body = Box::<SimdBodySolver>::default();
         body.prepare(sample_rate_hz, max_block_frames, &patch)?;
+        let pedal = patch.params.perf_damping_pedal;
         Ok(Self {
-            sample_rate_hz,
-            max_block_frames,
-            patch: patch.clone(),
-            voices: [Voice::default(); MAX_VOICES],
-            pitch_bend: 0.0,
-            body,
-            coprocessor: None,
-            coprocessor_ready: false,
-            bridge: [0.0; MAX_BLOCK_FRAMES],
-            alternate_left: [0.0; MAX_BLOCK_FRAMES],
-            alternate_right: [0.0; MAX_BLOCK_FRAMES],
-            prev_bridge_signal: 0.0,
-            pedal: patch.params.perf_damping_pedal,
+            state: Box::new(SynthState {
+                sample_rate_hz,
+                max_block_frames,
+                patch,
+                voices: vec![Voice::default(); MAX_VOICES].into_boxed_slice(),
+                pitch_bend: 0.0,
+                body,
+                coprocessor: None,
+                coprocessor_ready: false,
+                bridge: vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+                alternate_left: vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+                alternate_right: vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+                prev_bridge_signal: 0.0,
+                pedal,
+            }),
         })
     }
 
@@ -508,17 +519,18 @@ impl AmphionSynth {
         &mut self,
         mut coprocessor: Option<Box<dyn BodyCoProcessor>>,
     ) -> Option<Box<dyn BodyCoProcessor>> {
-        self.coprocessor_ready = coprocessor.as_mut().is_some_and(|body| {
-            body.prepare(self.sample_rate_hz, self.max_block_frames, &self.patch)
+        let s = &mut *self.state;
+        s.coprocessor_ready = coprocessor.as_mut().is_some_and(|body| {
+            body.prepare(s.sample_rate_hz, s.max_block_frames, &s.patch)
                 .is_ok()
         });
-        std::mem::replace(&mut self.coprocessor, coprocessor)
+        std::mem::replace(&mut s.coprocessor, coprocessor)
     }
 
     /// Changes the sample rate while preserving voices and body state.
     pub fn set_sample_rate(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
-        validate_configuration(sample_rate_hz, self.max_block_frames)?;
-        self.sample_rate_hz = sample_rate_hz;
+        validate_configuration(sample_rate_hz, self.state.max_block_frames)?;
+        self.state.sample_rate_hz = sample_rate_hz;
         self.configure();
         Ok(())
     }
@@ -526,18 +538,18 @@ impl AmphionSynth {
     /// Applies a sanitized patch while preserving held notes and body state.
     pub fn set_patch(&mut self, mut patch: PatchState) {
         patch.params = patch.params.sanitized();
-        self.patch = patch;
+        self.state.patch = patch;
         self.configure();
     }
 
     /// Borrows the current sanitized patch without exposing mutable state.
     pub fn patch(&self) -> &PatchState {
-        &self.patch
+        &self.state.patch
     }
 
     /// Sets a normalized macro by its stable ParamID, returning whether known.
     pub fn set_macro_param(&mut self, id: u32, value: f64) -> bool {
-        if !self.patch.params.set(id, value) {
+        if !self.state.patch.params.set(id, value) {
             return false;
         }
         self.configure();
@@ -552,7 +564,7 @@ impl AmphionSynth {
         } else {
             0.5
         };
-        for voice in &mut self.voices {
+        for voice in self.state.voices.iter_mut() {
             if voice.active && voice.note == note {
                 voice.bow.pressure_scale = 0.65 + 0.70 * p;
             }
@@ -561,17 +573,18 @@ impl AmphionSynth {
 
     /// Silences all voices and body state and centers pitch bend.
     pub fn reset(&mut self) {
-        self.voices.fill(Voice::default());
-        self.pitch_bend = 0.0;
-        self.body.reset();
-        if let Some(body) = self.coprocessor.as_mut() {
+        let s = &mut *self.state;
+        s.voices.fill(Voice::default());
+        s.pitch_bend = 0.0;
+        s.body.reset();
+        if let Some(body) = s.coprocessor.as_mut() {
             body.reset();
         }
-        self.bridge.fill(0.0);
-        self.alternate_left.fill(0.0);
-        self.alternate_right.fill(0.0);
-        self.prev_bridge_signal = 0.0;
-        self.pedal = self.patch.params.perf_damping_pedal;
+        s.bridge.fill(0.0);
+        s.alternate_left.fill(0.0);
+        s.alternate_right.fill(0.0);
+        s.prev_bridge_signal = 0.0;
+        s.pedal = s.patch.params.perf_damping_pedal;
     }
 
     /// Starts a MIDI note with normalized velocity in the unit interval.
@@ -588,40 +601,41 @@ impl AmphionSynth {
             self.note_off(note);
             return;
         }
-        if let Some(voice) = self
+        let s = &mut *self.state;
+        if let Some(voice) = s
             .voices
             .iter_mut()
             .find(|voice| voice.active && voice.note == note)
         {
             voice.key_down = true;
-            voice.launch(self.sample_rate_hz, velocity, &self.patch);
+            voice.launch(s.sample_rate_hz, velocity, &s.patch);
             return;
         }
-        let index = self
+        let index = s
             .voices
             .iter()
             .position(|voice| !voice.active)
             .unwrap_or_else(|| {
-                self.voices
+                s.voices
                     .iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| a.energy().total_cmp(&b.energy()))
                     .map_or(0, |(index, _)| index)
             });
-        let voice = &mut self.voices[index];
+        let voice = &mut s.voices[index];
         *voice = Voice {
             active: true,
             key_down: true,
             note,
             ..Voice::default()
         };
-        voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
-        voice.launch(self.sample_rate_hz, velocity, &self.patch);
+        voice.configure(s.sample_rate_hz, &s.patch, s.pitch_bend);
+        voice.launch(s.sample_rate_hz, velocity, &s.patch);
     }
 
     /// Releases all held instances of a MIDI note, respecting pedal damping.
     pub fn note_off(&mut self, note: u8) {
-        for voice in &mut self.voices {
+        for voice in self.state.voices.iter_mut() {
             if voice.active && voice.note == note {
                 voice.key_down = false;
             }
@@ -632,11 +646,11 @@ impl AmphionSynth {
     pub fn control_change(&mut self, controller: u8, value: u8) {
         match controller {
             64 => {
-                self.patch.params.perf_damping_pedal = f64::from(value.min(127)) / 127.0;
+                self.state.patch.params.perf_damping_pedal = f64::from(value.min(127)) / 127.0;
             }
             120 => self.reset(),
             123 => {
-                for voice in &mut self.voices {
+                for voice in self.state.voices.iter_mut() {
                     voice.key_down = false;
                 }
             }
@@ -646,14 +660,15 @@ impl AmphionSynth {
 
     /// Sets normalized pitch bend in [-1, 1], spanning two semitones each way.
     pub fn set_pitch_bend(&mut self, bend: f64) {
-        self.pitch_bend = if bend.is_finite() {
+        let s = &mut *self.state;
+        s.pitch_bend = if bend.is_finite() {
             bend.clamp(-1.0, 1.0)
         } else {
             0.0
         };
-        for voice in &mut self.voices {
+        for voice in s.voices.iter_mut() {
             if voice.active {
-                voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
+                voice.configure(s.sample_rate_hz, &s.patch, s.pitch_bend);
             }
         }
     }
@@ -665,17 +680,18 @@ impl AmphionSynth {
         out_right: &mut [f32],
         probe: &mut dyn PhysicsProbe,
     ) -> BlockTelemetryFrame {
+        let s = &mut *self.state;
         assert_eq!(out_left.len(), out_right.len());
-        assert!(out_left.len() <= self.max_block_frames);
+        assert!(out_left.len() <= s.max_block_frames);
         let count = out_left.len();
-        let dt = 1.0 / self.sample_rate_hz;
-        let sympathetic_coeff = (0.04 * self.patch.params.body_coupling)
-            * (0.5 + 0.5 * self.patch.params.resonator_decay_time);
-        self.bridge[..count].fill(0.0);
+        let dt = 1.0 / s.sample_rate_hz;
+        let sympathetic_coeff = (0.04 * s.patch.params.body_coupling)
+            * (0.5 + 0.5 * s.patch.params.resonator_decay_time);
+        s.bridge[..count].fill(0.0);
 
         let coupling_weights: [f64; MAX_VOICES] = std::array::from_fn(|index| {
-            let receiver = &self.voices[index];
-            self.voices
+            let receiver = &s.voices[index];
+            s.voices
                 .iter()
                 .filter(|source| source.active && source.key_down && source.note != receiver.note)
                 .map(|source| harmonic_relationship_weight(receiver.note, source.note))
@@ -683,50 +699,50 @@ impl AmphionSynth {
         });
         let pedal_alpha = -(-dt / 0.008).exp_m1();
         for sample_idx in 0..count {
-            self.pedal += (self.patch.params.perf_damping_pedal - self.pedal) * pedal_alpha;
-            let release = (-60.0 * (1.0 - self.pedal).powi(4) / self.sample_rate_hz).exp();
-            let sympathetic_drive = self.prev_bridge_signal * sympathetic_coeff;
+            s.pedal += (s.patch.params.perf_damping_pedal - s.pedal) * pedal_alpha;
+            let release = (-60.0 * (1.0 - s.pedal).powi(4) / s.sample_rate_hz).exp();
+            let sympathetic_drive = s.prev_bridge_signal * sympathetic_coeff;
             let mut voice_sum = 0.0_f64;
             for (voice_index, harmonic_weight) in coupling_weights.iter().enumerate() {
-                if !self.voices[voice_index].active {
+                if !s.voices[voice_index].active {
                     continue;
                 }
-                let voice = &mut self.voices[voice_index];
+                let voice = &mut s.voices[voice_index];
                 if !voice.key_down
-                    && !voice.is_exciter_active(self.patch.archetype)
-                    && self.pedal < 0.001
+                    && !voice.is_exciter_active(s.patch.archetype)
+                    && s.pedal < 0.001
                     && voice.energy() < 1e-18
                 {
                     *voice = Voice::default();
                     continue;
                 }
                 voice_sum += voice.step(
-                    self.sample_rate_hz,
-                    self.pedal,
+                    s.sample_rate_hz,
+                    s.pedal,
                     release,
                     sympathetic_drive,
                     *harmonic_weight,
                     dt,
-                    &self.patch,
+                    &s.patch,
                 );
             }
             let bridge_signal = voice_sum;
-            self.bridge[sample_idx] = bridge_signal as f32;
-            self.prev_bridge_signal = bridge_signal;
+            s.bridge[sample_idx] = bridge_signal as f32;
+            s.prev_bridge_signal = bridge_signal;
             if !voice_sum.is_finite() {
-                self.bridge[sample_idx] = 0.0;
-                self.prev_bridge_signal = 0.0;
+                s.bridge[sample_idx] = 0.0;
+                s.prev_bridge_signal = 0.0;
             }
         }
 
-        let cpu_stats = self
+        let cpu_stats = s
             .body
-            .process_block(&self.bridge[..count], out_left, out_right);
-        let stats = self.process_body(count, out_left, out_right, cpu_stats);
+            .process_block(&s.bridge[..count], out_left, out_right);
+        let stats = s.process_body(count, out_left, out_right, cpu_stats);
         let mut frame = BlockTelemetryFrame {
             gpu_shader_ns: stats.shader_duration_ns,
             gpu_wakeup_ns: stats.wakeup_duration_ns,
-            simd_lane_width: 2,
+            simd_lane_width: crate::math::simd::detected_f64_lanes() as u32,
             used_gpu: stats.used_gpu,
             deadline_missed: stats.deadline_missed,
             body_energy_j: stats.hamiltonian_energy_j,
@@ -734,7 +750,7 @@ impl AmphionSynth {
         };
         let mut stick_sum = 0.0;
         let mut stick_voices = 0u32;
-        for voice in &self.voices {
+        for voice in s.voices.iter() {
             if voice.active {
                 if voice.hammer_active {
                     let (displacement, _) = voice.contact_point();
@@ -743,7 +759,7 @@ impl AmphionSynth {
                         voice.hammer_stiffness * compression.powf(3.35) / 3.35;
                     frame.kinetic_energy_j += 0.5 * voice.hammer_mass * voice.hammer_vel.powi(2);
                 }
-                if self.patch.archetype == Archetype::BowedCello && voice.bow.steps > 0 {
+                if s.patch.archetype == Archetype::BowedCello && voice.bow.steps > 0 {
                     stick_sum += voice.bow.stick_duty();
                     stick_voices += 1;
                 }
@@ -767,20 +783,23 @@ impl AmphionSynth {
     }
 
     fn configure(&mut self) {
-        self.body
-            .prepare(self.sample_rate_hz, self.max_block_frames, &self.patch)
+        let s = &mut *self.state;
+        s.body
+            .prepare(s.sample_rate_hz, s.max_block_frames, &s.patch)
             .expect("validated built-in body configuration");
-        for voice in &mut self.voices {
+        for voice in s.voices.iter_mut() {
             if voice.active {
-                voice.configure(self.sample_rate_hz, &self.patch, self.pitch_bend);
+                voice.configure(s.sample_rate_hz, &s.patch, s.pitch_bend);
             }
         }
-        self.coprocessor_ready = self.coprocessor.as_mut().is_some_and(|body| {
-            body.prepare(self.sample_rate_hz, self.max_block_frames, &self.patch)
+        s.coprocessor_ready = s.coprocessor.as_mut().is_some_and(|body| {
+            body.prepare(s.sample_rate_hz, s.max_block_frames, &s.patch)
                 .is_ok()
         });
     }
+}
 
+impl SynthState {
     fn process_body(
         &mut self,
         count: usize,

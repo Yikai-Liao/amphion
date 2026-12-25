@@ -20,8 +20,10 @@ fn patch() -> PatchState {
 
 #[test]
 fn standalone_lifecycle_and_full_polyphony_never_touch_the_heap() {
+    // Control-thread construction boxes internal solver arrays (<= 256 B stack frame).
+    assert!(std::mem::size_of::<AmphionSynth>() <= 256);
+    let mut synth = AmphionSynth::new(48_000.0, 256, patch()).unwrap();
     without_heap_operations(|| {
-        let mut synth = AmphionSynth::new(48_000.0, 256, patch()).unwrap();
         let mut left = [0.0; 256];
         let mut right = [0.0; 256];
         for note in 24..100 {
@@ -105,25 +107,25 @@ fn accelerator_installation_rendering_fallback_and_removal_do_not_touch_the_heap
 
 #[test]
 fn circular_plate_geometry_and_hammer_launch_are_allocation_free_on_note_on() {
-    without_heap_operations(|| {
-        for archetype in [
-            Archetype::ConcertPiano,
-            Archetype::BronzeGong,
-            Archetype::SnareMembrane,
-        ] {
-            let mut synth = AmphionSynth::new(
-                48_000.0,
-                256,
-                PatchState {
-                    archetype,
-                    params: MacroParams::default(),
-                },
-            )
-            .unwrap();
+    for archetype in [
+        Archetype::ConcertPiano,
+        Archetype::BronzeGong,
+        Archetype::SnareMembrane,
+    ] {
+        let mut synth = AmphionSynth::new(
+            48_000.0,
+            256,
+            PatchState {
+                archetype,
+                params: MacroParams::default(),
+            },
+        )
+        .unwrap();
+        without_heap_operations(|| {
             for _ in 0..16 {
                 synth.note_on(48, 0.8);
                 synth.process_block(&mut [0.0; 256], &mut [0.0; 256], &mut NullProbe);
             }
-        }
-    });
+        });
+    }
 }
