@@ -7,13 +7,13 @@
 //! - **Contract**: Implements [`amphion_core::BodyCoProcessor`] for `amphion-cli` and
 //!   `amphion-vst3` compatibility until Wave-2C migrates them to [`crate::CubeClBodyCoProcessor`].
 
-pub use crate::legacy_bridge_solver::GpuDirectBodySolver;
-use crate::legacy_bridge_solver::{
-    BridgeState, BridgeTables, mix_bridge_stereo, step_lazy_bridge_shadow,
-};
+mod solver;
+
 use amphion_core::{
     BodyBlockStats, BodyCoProcessor, CoupledDiffGfdn, MAX_BLOCK_FRAMES, PatchState,
 };
+pub use solver::GpuDirectBodySolver;
+use solver::{BridgeState, BridgeTables, mix_bridge_stereo, step_lazy_bridge_shadow};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},

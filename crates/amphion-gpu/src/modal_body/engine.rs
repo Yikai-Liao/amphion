@@ -1,4 +1,4 @@
-//! Persistent GPU engine wrapper for [`crate::modal_body_kernel`].
+//! Persistent GPU engine wrapper for [`super::kernel`].
 //!
 //! # Design & Information Hiding
 //! - **Hides**: Persistent VRAM tensor allocations in `f32` or native `f64`, double-buffered
@@ -7,8 +7,8 @@
 //! - **Contract**: Zero per-block GPU or host heap allocations after [`ModalBodyGpuEngine::new`].
 //! - **Failure**: Construction validates precision & tables before GPU allocation.
 
-use crate::modal_body_kernel::{amphion_modal_body_fdn_kernel, reduce_workgroups_stereo_kernel};
-use crate::modal_body_spec::{MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables};
+use super::kernel::{amphion_modal_body_fdn_kernel, reduce_workgroups_stereo_kernel};
+use super::spec::{MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables};
 use crate::staging::{
     GpuStagingRing, StagingRingConfig, persistent_tensor_float, persistent_tensor_u32,
     read_tensor_as_f64_into, write_tensor_from_f32, write_tensor_u32_in_place,

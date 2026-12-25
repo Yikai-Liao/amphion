@@ -10,10 +10,8 @@
 //!   one generic `<F: Float>` kernel with zero hand-written shaders.
 //! - **Failure**: Construction validates precision & tables before GPU allocation.
 
-pub use crate::modal_body_engine::ModalBodyGpuEngine;
-pub use crate::modal_body_spec::{
-    FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables,
-};
+pub use super::engine::ModalBodyGpuEngine;
+pub use super::spec::{FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables};
 use cubecl::prelude::*;
 
 #[cube]

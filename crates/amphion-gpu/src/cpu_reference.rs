@@ -2,18 +2,18 @@
 //!
 //! # Design & Information Hiding
 //! - **Hides**: `f64` reference stepping for both [`ModalBodyCpuRef`] (mirroring
-//!   [`crate::modal_body_kernel::amphion_modal_body_fdn_kernel`]) and [`AiryFvkCpuRef`]
-//!   (mirroring [`crate::airy_fvk_kernel::amphion_airy_fvk_shell_kernel`]).
+//!   [`crate::modal_body::amphion_modal_body_fdn_kernel`]) and [`AiryFvkCpuRef`]
+//!   (mirroring [`crate::airy_fvk::amphion_airy_fvk_shell_kernel`]).
 //! - **Contract**: Serves as the deterministic `f64` cross-backend parity oracle and the
 //!   allocation-free lazy CPU shadow engine for [`crate::coprocessor::CubeClBodyCoProcessor`].
 //! - **Failure**: Constructors return `Err(&'static str)` if configuration or tables fail
 //!   validation; stepping methods are infallible and allocation-free.
 
-use crate::airy_fvk_spec::{
+use crate::airy_fvk::spec::{
     AIRY_RSAV_FRAME_STRIDE, AiryShellConfig, AiryShellDiagnostics, AiryShellTables,
     CompiledAiryTables,
 };
-use crate::modal_body_kernel::{FdnMixerKind, ModalBodyConfig, ModalBodyTables};
+use crate::modal_body::{FdnMixerKind, ModalBodyConfig, ModalBodyTables};
 
 /// Exact `f64` CPU reference solver matching `amphion_modal_body_fdn_kernel`.
 #[derive(Clone, Debug)]

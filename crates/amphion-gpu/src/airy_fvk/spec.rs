@@ -14,7 +14,7 @@
 use crate::GpuPrecision;
 use std::collections::BTreeMap;
 
-/// Fixed workgroup size for [`crate::airy_fvk_kernel::amphion_airy_fvk_shell_kernel`].
+/// Fixed workgroup size for [`super::kernel::amphion_airy_fvk_shell_kernel`].
 pub const AIRY_WORKGROUP_THREADS: u32 = 256;
 
 /// Maximum supported Airy stress modes (`N_phi <= 64`, 2 full NVIDIA warps).
@@ -360,7 +360,7 @@ pub(crate) fn eval_shell_potential_f64(compiled: &CompiledAiryTables, q: &[f32])
     v_shell
 }
 
-/// End-of-block energy & timing diagnostics emitted by [`crate::airy_fvk_kernel::AiryFvkGpuEngine`].
+/// End-of-block energy & timing diagnostics emitted by [`super::engine::AiryFvkGpuEngine`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AiryShellDiagnostics {
     /// Total discrete modified Hamiltonian `E_lin + 0.5*(r_s^2 + r_H^2)` (J).

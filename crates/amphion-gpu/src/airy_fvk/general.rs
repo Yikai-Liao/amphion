@@ -5,10 +5,10 @@
 //! - **Hides**: Radix-4 shared-memory block reductions (`reduce_*_r4`) and compact `<= 28 KiB`
 //!   workgroup staging arrays so `N_m = 1,024` fits cleanly inside WebGPU's 32 KiB limit.
 //! - **Contract**: Numerically identical nonnegative complete-square Airy-FvK + Hunt-Crossley
-//!   MD-SAV + per-frame r-SAV equations to [`crate::airy_fvk_kernel::run_airy_shell_reg256_plane`].
+//!   MD-SAV + per-frame r-SAV equations to `super::kernel::run_airy_shell_reg256_plane`.
 
-use crate::airy_fvk_math::{eval_airy_potential, pow_contact};
-use crate::airy_fvk_spec::AIRY_RSAV_FRAME_STRIDE;
+use super::math::{eval_airy_potential, pow_contact};
+use super::spec::AIRY_RSAV_FRAME_STRIDE;
 use cubecl::prelude::*;
 
 #[cube]

@@ -10,7 +10,7 @@
 
 use crate::GpuRuntime;
 use crate::cpu_reference::ModalBodyCpuRef;
-use crate::modal_body_kernel::{ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables};
+use crate::modal_body::{ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},

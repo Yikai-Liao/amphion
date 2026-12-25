@@ -10,13 +10,13 @@
 //!   - Comptime tree-parallel `plane_sum` reductions (`4.0` barriers/substep avg vs
 //!     `16.5` in radix-4 trees), hoisted loop-invariant `pp`, and uniform contact-free
 //!     rank-1 fast path (skipping `gp`/`py` reductions when `delta_star <= 0`).
-//!   - Delegates `N_m > 256` and non-subgroup WebGPU fallback adapters to [`crate::airy_fvk_general`].
+//!   - Delegates `N_m > 256` and non-subgroup WebGPU fallback adapters to `super::general`.
 //! - **Contract**: Guarantees exact discrete energy conservation when `lossless = true`
 //!   and monotonic passivity when `lossless = false` with zero Newton loops.
 
-use crate::airy_fvk_general::run_airy_shell_general;
-use crate::airy_fvk_math::{eval_airy_potential_4way, pow_contact, sum_planes};
-use crate::airy_fvk_spec::AIRY_RSAV_FRAME_STRIDE;
+use super::general::run_airy_shell_general;
+use super::math::{eval_airy_potential_4way, pow_contact, sum_planes};
+use super::spec::AIRY_RSAV_FRAME_STRIDE;
 use cubecl::prelude::*;
 
 /// Fast 4-barrier `plane_sum` + 4-way CSR + register-resident path for `N_m = 256`.

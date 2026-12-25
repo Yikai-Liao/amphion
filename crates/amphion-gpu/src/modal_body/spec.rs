@@ -1,4 +1,4 @@
-//! Configuration and coalesced SoA parameter tables for [`crate::modal_body_kernel`].
+//! Configuration and coalesced SoA parameter tables for [`super::kernel`].
 //!
 //! # Design & Information Hiding
 //! - **Hides**: Cancellation-free Cayley `dm1 = -2*a^2/(1+a^2) = -(sn^2)/(1+cs)` table

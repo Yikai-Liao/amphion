@@ -14,31 +14,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod airy_fvk_engine;
-mod airy_fvk_general;
-pub mod airy_fvk_kernel;
-mod airy_fvk_math;
-pub mod airy_fvk_spec;
+pub mod airy_fvk;
 pub mod coprocessor;
 pub mod cpu_reference;
 mod legacy_bridge;
-mod legacy_bridge_solver;
-pub mod modal_body_engine;
-pub mod modal_body_kernel;
-pub mod modal_body_spec;
+pub mod modal_body;
 pub mod staging;
 
-pub use airy_fvk_engine::AiryFvkGpuEngine;
-pub use airy_fvk_kernel::amphion_airy_fvk_shell_kernel;
-pub use airy_fvk_spec::{
-    AIRY_WORKGROUP_THREADS, AiryShellConfig, AiryShellDiagnostics, AiryShellTables,
-    CompiledAiryTables, MAX_AIRY_MODES,
+pub use airy_fvk::{
+    AIRY_RSAV_FRAME_STRIDE, AIRY_WORKGROUP_THREADS, AiryFvkGpuEngine, AiryShellConfig,
+    AiryShellDiagnostics, AiryShellTables, CompiledAiryTables, MAX_AIRY_MODES,
+    amphion_airy_fvk_shell_kernel,
 };
 pub use amphion_core::{GpuReadbackFrame, GpuUploadFrame};
 pub use coprocessor::{CoProcessorMode, CoProcessorStats, CubeClBodyCoProcessor};
 pub use cpu_reference::{AiryFvkCpuRef, ModalBodyCpuRef};
 pub use legacy_bridge::{GpuBodyCoProcessor, GpuDirectBodySolver};
-pub use modal_body_kernel::{
+pub use modal_body::{
     FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables,
     amphion_modal_body_fdn_kernel, reduce_workgroups_stereo_kernel,
 };

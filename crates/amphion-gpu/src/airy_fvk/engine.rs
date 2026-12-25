@@ -1,4 +1,4 @@
-//! Persistent GPU engine wrapper for [`crate::airy_fvk_kernel::amphion_airy_fvk_shell_kernel`].
+//! Persistent GPU engine wrapper for [`super::kernel::amphion_airy_fvk_shell_kernel`].
 //!
 //! # Design & Information Hiding
 //! - **Hides**: Persistent VRAM tensor allocation for compiled forward/adjoint CSR tables
@@ -9,8 +9,8 @@
 //!   overwritten in place on [`AiryFvkGpuEngine::seed_state`].
 //! - **Failure**: Returns `Err(String)` if precision/CSR validation fails or readback errors.
 
-use crate::airy_fvk_kernel::amphion_airy_fvk_shell_kernel;
-use crate::airy_fvk_spec::{
+use super::kernel::amphion_airy_fvk_shell_kernel;
+use super::spec::{
     AIRY_WORKGROUP_THREADS, AiryShellConfig, AiryShellDiagnostics, AiryShellTables,
     CompiledAiryTables, eval_shell_potential_f64,
 };
