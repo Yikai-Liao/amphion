@@ -1,0 +1,51 @@
+{
+  "instrument": "Concert Grand Piano",
+  "family": "Keyboard",
+  "slug": "concert_piano",
+  "contract_version": "poteto-contract-v2",
+  "contract_sha256": "3d9174a69c23234e311d6b7a51b4aab6ab155168c9cb8815d07778f94c93592c",
+  "git_commit_baseline": "233b249 (restored cleanly at HEAD 45b3852)",
+  "master_source": {
+    "title": "Saarland Music Data (SMD) MIDI-Audio Piano Music \u2014 Yamaha Disklavier Concert Grand (4 x 65s concert works) + SalamanderGrandPiano v3 (14-note Yamaha C5 calibration/held-out grid)",
+    "abx_live_audio_base": "https://paperclip.lyk-ai.com/audio/{01..04}_{A_real,B_amphion_v6,C_amphion_gpu,D_unsampled}.mp3?r=233b249",
+    "license": "SMD (CC BY-NC-SA 3.0 Germany, Saarland University / MPI Informatik); SalamanderGrandPiano v3 (CC BY 3.0, Alexander Holm)",
+    "loudness_alignment": "EBU R128 -18.0 LUFS, -1.0 dBTP ceiling, 48 kHz stereo"
+  },
+  "verified_invariants_233b249": {
+    "architecture": "Full 88-key 2-DOF C2 wool-crown hammer + trichord unisons + SAV nonlinear tension + 560 Reissner-Mindlin core + 3,536 CubeCL 0.11.4 upper orthotropic spruce modes (4,096 total) + 64-ch unitary FWHT FDN",
+    "clean_room": {
+      "forbid_unsafe_code": true,
+      "hand_written_cuda_or_wgsl": 0,
+      "post_eq_bypass": true,
+      "exported_nuisance_norm": 0.0
+    },
+    "unseen_5note_heldout_loss": 12.4737,
+    "unseen_5note_decay_mae_db": 4.41,
+    "rtx2080ti_live_audit_golden_233b249": {
+      "device": "deviceName         = NVIDIA GeForce RTX 2080 Ti",
+      "cpu_f64_vs_gpu_f32_rel_rms_db": -128.84,
+      "early_16band_parity_mae_db": 3.813321020340599e-05,
+      "sust_16band_parity_mae_db": 0.00014468988704385843,
+      "max_band_parity_drift_db": 0.0018050353583305423,
+      "lossless_12800f_rel_drift_f32": 2.35430070318328e-05,
+      "dissipative_max_pos_step_f32": 0.0,
+      "single_piano_4096m_128f_ms": {
+        "mean_ms": 1.9683,
+        "p50_ms": 1.8661,
+        "p99_ms": 3.5147,
+        "p99_9_ms": 5.9293,
+        "max_ms": 5.9293,
+        "meets_2_667ms_deadline": false
+      },
+      "full_poly_57344m_128f_ms": {
+        "mean_ms": 2.0939,
+        "p50_ms": 1.8528,
+        "p99_ms": 4.0905,
+        "p99_9_ms": 8.2935,
+        "max_ms": 8.2935,
+        "meets_2_667ms_deadline": false
+      }
+    },
+    "golden_regression_anchor": "benchmarks/keyboard/golden_233b249/"
+  }
+}

@@ -1,0 +1,534 @@
+{
+  "baseline_git_rev": "45b3852",
+  "piano_engine_baseline": "233b249",
+  "contract_version": "poteto-contract-v2",
+  "spec_files": {
+    "canonical_discrete_spec.json": "8e7914bc205aa0d3b15516031bbde96c0b0e8cbb9e105b1943a24f545c76c20c",
+    "piano_spec_yamaha_c5.json": "fab94565518866205f41f570024211aa3e37630e21063ce3f021f1373e9f7a82"
+  },
+  "note": "Captured directly from untouched 45b3852 target/release/amphion-piano (CubeCL 0.11.4 wgpu<wgsl> on RTX 2080 Ti) for Wave-2B zero-regression parity verification. Note: gpu_verify_report.json real_c3_target_metrics used a synthetic dummy corpus (no external Salamander FLACs on host); all engine-side fields (forbid_unsafe_code, lossless drift, dissipative monotonicity, CPU f64 vs GPU f32 parity, C3 engine acoustic summary, showcase WAV, and 28 velocity-grid WAVs) are 100% genuine 233b249 engine outputs.",
+  "showcase": {
+    "file": "00_concert_grand_showcase_233b249.wav",
+    "sha256": "4f80702df8e5bf9b730772b31d247a2b5a2eb01ab1e049b771482591bf06d46b",
+    "levels": {
+      "duration_s": 14.0,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "frames": 672000,
+      "integrated_lufs": -16.403,
+      "rms_dbfs": -21.099,
+      "active_rms_dbfs": -21.084,
+      "sample_peak_dbfs": -0.724,
+      "true_peak_dbtp": -0.719,
+      "dc_mean": [
+        1e-08,
+        1e-08
+      ]
+    },
+    "artifacts": {
+      "dc_offset_db": -142.804,
+      "subsonic_ratio_db": -61.708,
+      "ultrasonic_nyquist_ratio_db": -88.908,
+      "clipping_sample_fraction": 0.0,
+      "audible_signal_present": true,
+      "dc_gate_pass": true,
+      "ultrasonic_gate_pass": true,
+      "ultrasonic_strict_gate_pass": true,
+      "readme_limits_db": {
+        "dc": -60.0,
+        "subsonic": -30.0,
+        "ultrasonic": -30.0
+      }
+    },
+    "welch_10band_db": [
+      28.386,
+      32.601,
+      28.22,
+      23.324,
+      12.741,
+      6.173,
+      -1.886,
+      -10.741,
+      -30.837,
+      -50.989
+    ]
+  },
+  "velgrid": {
+    "grid_m21_v12.wav": {
+      "sha256": "d62fab8995e7ab92f2a8b48c26c6354c5cd4ff077b0121906e77969da008862f",
+      "rms_dbfs": -25.595,
+      "sample_peak_dbfs": -8.551,
+      "welch_10band_db": [
+        27.606,
+        29.475,
+        20.699,
+        13.868,
+        -17.261,
+        -33.852,
+        -68.803,
+        -69.229,
+        -69.189,
+        -69.269
+      ]
+    },
+    "grid_m21_v16.wav": {
+      "sha256": "8c52695dc8f29795c3cb8b1821d72afc7d6587dac77b628db661e6fc8b533a72",
+      "rms_dbfs": -21.168,
+      "sample_peak_dbfs": -4.363,
+      "welch_10band_db": [
+        31.242,
+        34.521,
+        23.178,
+        19.526,
+        -10.501,
+        -24.241,
+        -50.849,
+        -69.22,
+        -69.316,
+        -69.306
+      ]
+    },
+    "grid_m21_v3.wav": {
+      "sha256": "273dd10bcf76268e5800436c306d3945ac517c4e9bc1e74e0f123c4b4a5d0386",
+      "rms_dbfs": -40.498,
+      "sample_peak_dbfs": -23.351,
+      "welch_10band_db": [
+        13.186,
+        14.866,
+        4.795,
+        -10.032,
+        -63.854,
+        -69.291,
+        -69.35,
+        -69.207,
+        -69.313,
+        -69.24
+      ]
+    },
+    "grid_m21_v8.wav": {
+      "sha256": "8c87cb1d575154e6805ced56dec06ff65dffd680b12345e1aaa2931bf7e54f63",
+      "rms_dbfs": -30.439,
+      "sample_peak_dbfs": -12.838,
+      "welch_10band_db": [
+        22.782,
+        24.573,
+        16.446,
+        6.784,
+        -26.938,
+        -48.829,
+        -69.184,
+        -69.162,
+        -69.291,
+        -69.22
+      ]
+    },
+    "grid_m36_v12.wav": {
+      "sha256": "71ec7ba8a42945a23cf74c5cb33b24be537c09a2356993f6a8007f48468fb06d",
+      "rms_dbfs": -25.568,
+      "sample_peak_dbfs": -7.805,
+      "welch_10band_db": [
+        30.113,
+        25.788,
+        25.318,
+        10.484,
+        -4.107,
+        -16.534,
+        -29.301,
+        -57.433,
+        -69.287,
+        -69.285
+      ]
+    },
+    "grid_m36_v16.wav": {
+      "sha256": "735fa18b2d878798acaa83b8f3e9934c8c22978aba6f473fbe276a2949e60ebf",
+      "rms_dbfs": -22.451,
+      "sample_peak_dbfs": -4.869,
+      "welch_10band_db": [
+        33.245,
+        29.02,
+        28.328,
+        14.09,
+        0.666,
+        -10.707,
+        -20.213,
+        -44.981,
+        -69.249,
+        -69.203
+      ]
+    },
+    "grid_m36_v3.wav": {
+      "sha256": "b6ada298377c5eade9bfaa1c3ec13cbc4d5c6c817d4d60822dcc54f220d54d7f",
+      "rms_dbfs": -39.453,
+      "sample_peak_dbfs": -21.834,
+      "welch_10band_db": [
+        16.075,
+        11.758,
+        11.832,
+        -9.071,
+        -32.834,
+        -63.69,
+        -69.089,
+        -69.016,
+        -69.201,
+        -69.284
+      ]
+    },
+    "grid_m36_v8.wav": {
+      "sha256": "a7b66fbaa5e76f9b5f9be6305d6552c427a663c882135cb3a9041c3a56bbc1de",
+      "rms_dbfs": -29.893,
+      "sample_peak_dbfs": -11.943,
+      "welch_10band_db": [
+        25.721,
+        21.324,
+        21.172,
+        5.259,
+        -11.732,
+        -25.423,
+        -42.333,
+        -69.221,
+        -69.255,
+        -69.204
+      ]
+    },
+    "grid_m48_v12.wav": {
+      "sha256": "bf3d77a15de1592cb655392cdc5bfb31ad91d03a149ad4830ad351734b56c1d3",
+      "rms_dbfs": -30.455,
+      "sample_peak_dbfs": -7.404,
+      "welch_10band_db": [
+        6.749,
+        22.625,
+        20.737,
+        7.63,
+        -3.768,
+        -9.091,
+        -20.099,
+        -30.663,
+        -67.821,
+        -69.263
+      ]
+    },
+    "grid_m48_v16.wav": {
+      "sha256": "1ba70d4ef121566e1f97c43fa4655e0f58242ef1386d359d4f2f1a18401d0839",
+      "rms_dbfs": -27.167,
+      "sample_peak_dbfs": -4.089,
+      "welch_10band_db": [
+        9.853,
+        25.688,
+        24.165,
+        11.173,
+        0.639,
+        -4.298,
+        -14.888,
+        -25.086,
+        -57.752,
+        -69.186
+      ]
+    },
+    "grid_m48_v3.wav": {
+      "sha256": "70e67e084e3aa84bc3f237b1d51663542a5c9abd6574a870fcd7be61500fdbf5",
+      "rms_dbfs": -45.369,
+      "sample_peak_dbfs": -22.687,
+      "welch_10band_db": [
+        -6.928,
+        8.731,
+        4.741,
+        -7.689,
+        -26.539,
+        -31.378,
+        -59.337,
+        -69.308,
+        -69.24,
+        -69.199
+      ]
+    },
+    "grid_m48_v8.wav": {
+      "sha256": "12857b866f6361e00a2b886ba2a225c5ad0bb7c9f6855b242edcd1f3b41358fe",
+      "rms_dbfs": -35.061,
+      "sample_peak_dbfs": -12.107,
+      "welch_10band_db": [
+        2.449,
+        18.306,
+        15.891,
+        2.88,
+        -10.13,
+        -15.254,
+        -28.5,
+        -41.035,
+        -69.244,
+        -69.263
+      ]
+    },
+    "grid_m60_v12.wav": {
+      "sha256": "2de43f171a8c27e3e395a242b84f303d8abab95a90f485eb406f54e9465ff743",
+      "rms_dbfs": -26.346,
+      "sample_peak_dbfs": -9.51,
+      "welch_10band_db": [
+        -2.535,
+        -4.036,
+        27.519,
+        15.494,
+        0.149,
+        -4.713,
+        -14.706,
+        -29.762,
+        -56.126,
+        -69.113
+      ]
+    },
+    "grid_m60_v16.wav": {
+      "sha256": "6773d7de03cc559404a8d95f8a44929c8619420d09d2490a69d102c734c72e7b",
+      "rms_dbfs": -23.088,
+      "sample_peak_dbfs": -6.117,
+      "welch_10band_db": [
+        0.585,
+        -0.983,
+        30.721,
+        19.147,
+        4.214,
+        -1.575,
+        -9.314,
+        -24.464,
+        -49.629,
+        -68.002
+      ]
+    },
+    "grid_m60_v3.wav": {
+      "sha256": "a2b615f45ac79fdc7198b7a91ae156c8baced69cda6168ee0891239902135097",
+      "rms_dbfs": -41.012,
+      "sample_peak_dbfs": -24.989,
+      "welch_10band_db": [
+        -17.243,
+        -17.853,
+        13.114,
+        -1.722,
+        -18.098,
+        -27.211,
+        -50.529,
+        -69.187,
+        -69.197,
+        -69.303
+      ]
+    },
+    "grid_m60_v8.wav": {
+      "sha256": "2b7eadf4a5b52ffe0eb7730769aa6404ebbf932f2c7a6348cc8e5bd14c0e99cb",
+      "rms_dbfs": -30.881,
+      "sample_peak_dbfs": -14.255,
+      "welch_10band_db": [
+        -6.946,
+        -8.344,
+        23.061,
+        10.364,
+        -5.342,
+        -9.938,
+        -23.906,
+        -35.704,
+        -66.895,
+        -69.198
+      ]
+    },
+    "grid_m72_v12.wav": {
+      "sha256": "48f81268629e869a7a18eb0bd212643383026bb3cfdcd9c09af9d20a36847ebc",
+      "rms_dbfs": -35.246,
+      "sample_peak_dbfs": -14.092,
+      "welch_10band_db": [
+        -1.458,
+        -15.026,
+        -12.834,
+        14.594,
+        7.346,
+        -5.116,
+        -10.227,
+        -34.026,
+        -48.092,
+        -62.628
+      ]
+    },
+    "grid_m72_v16.wav": {
+      "sha256": "43209a05afbe0b1bc299d3487ec2301687fd6a8e62b94dd9c1a01fcaacc65782",
+      "rms_dbfs": -31.796,
+      "sample_peak_dbfs": -10.978,
+      "welch_10band_db": [
+        1.69,
+        -11.874,
+        -9.65,
+        17.928,
+        11.299,
+        -0.537,
+        -6.399,
+        -37.89,
+        -41.355,
+        -54.948
+      ]
+    },
+    "grid_m72_v3.wav": {
+      "sha256": "a4883826dcde544ef57c68a630c2f1c49ab1ef0807bb7a7f171203ede6a222ed",
+      "rms_dbfs": -50.916,
+      "sample_peak_dbfs": -28.923,
+      "welch_10band_db": [
+        -16.245,
+        -29.868,
+        -27.21,
+        -0.404,
+        -11.333,
+        -25.055,
+        -30.611,
+        -54.739,
+        -68.961,
+        -69.208
+      ]
+    },
+    "grid_m72_v8.wav": {
+      "sha256": "5f0b02c1fcefa6577625b538b39959fa2e836beac5030065872be497afa551bd",
+      "rms_dbfs": -40.037,
+      "sample_peak_dbfs": -18.443,
+      "welch_10band_db": [
+        -5.912,
+        -19.49,
+        -17.319,
+        9.952,
+        1.897,
+        -11.878,
+        -15.381,
+        -34.697,
+        -58.063,
+        -68.005
+      ]
+    },
+    "grid_m84_v12.wav": {
+      "sha256": "03a9891e2f4e29341720d7039d3b9017c87418f1082c512ffdb9f6a598ff77ce",
+      "rms_dbfs": -40.781,
+      "sample_peak_dbfs": -13.321,
+      "welch_10band_db": [
+        -2.015,
+        -4.456,
+        -28.144,
+        -25.401,
+        5.574,
+        0.778,
+        -5.053,
+        -18.607,
+        -46.507,
+        -66.124
+      ]
+    },
+    "grid_m84_v16.wav": {
+      "sha256": "7565277cd909bc0d0bc7d38e1866dbbea5e25514607745f65e09707c47c7d166",
+      "rms_dbfs": -36.924,
+      "sample_peak_dbfs": -9.625,
+      "welch_10band_db": [
+        0.837,
+        -1.596,
+        -25.147,
+        -22.487,
+        8.514,
+        5.604,
+        -1.37,
+        -15.767,
+        -40.377,
+        -58.666
+      ]
+    },
+    "grid_m84_v3.wav": {
+      "sha256": "bb1852f3ea180b881fa814f15cf28c81719328f68881b686ad52c18bc990ad50",
+      "rms_dbfs": -58.583,
+      "sample_peak_dbfs": -31.024,
+      "welch_10band_db": [
+        -14.791,
+        -17.311,
+        -41.664,
+        -38.406,
+        -8.349,
+        -21.061,
+        -29.611,
+        -40.806,
+        -68.388,
+        -69.23
+      ]
+    },
+    "grid_m84_v8.wav": {
+      "sha256": "59cbdfb5536f8697cd1f95334841497bc8484e5e46c22a69bf3e670a42eb402f",
+      "rms_dbfs": -46.272,
+      "sample_peak_dbfs": -18.47,
+      "welch_10band_db": [
+        -5.982,
+        -8.435,
+        -32.348,
+        -29.497,
+        1.342,
+        -6.378,
+        -10.896,
+        -23.013,
+        -52.171,
+        -67.026
+      ]
+    },
+    "grid_m96_v12.wav": {
+      "sha256": "e4c6b3b0e448d29fdd2cfada9b9c74435a33721fb88ee9b28c4eb76e6ffa5fd1",
+      "rms_dbfs": -45.949,
+      "sample_peak_dbfs": -15.5,
+      "welch_10band_db": [
+        -0.117,
+        -0.614,
+        -20.94,
+        -41.334,
+        -41.862,
+        -2.122,
+        -43.422,
+        -22.87,
+        -46.158,
+        -63.684
+      ]
+    },
+    "grid_m96_v16.wav": {
+      "sha256": "0864626e0cdec31314973f73dcca9c4c97d9eae4cff867e5393bee8f0790fba7",
+      "rms_dbfs": -42.449,
+      "sample_peak_dbfs": -11.746,
+      "welch_10band_db": [
+        2.501,
+        2.006,
+        -18.305,
+        -38.24,
+        -39.105,
+        1.0,
+        -39.603,
+        -18.889,
+        -39.982,
+        -53.648
+      ]
+    },
+    "grid_m96_v3.wav": {
+      "sha256": "a59110d92870d28a2acc745bd1aa0538d654af05d91076bcd90a84d2cc84d473",
+      "rms_dbfs": -64.913,
+      "sample_peak_dbfs": -35.693,
+      "welch_10band_db": [
+        -11.86,
+        -12.375,
+        -32.88,
+        -54.502,
+        -54.12,
+        -18.967,
+        -63.443,
+        -47.651,
+        -68.752,
+        -69.184
+      ]
+    },
+    "grid_m96_v8.wav": {
+      "sha256": "b8d2ecd60a4bbab08be34d4b68a509b8307607cede5e7e5f14e1ae62f4cab483",
+      "rms_dbfs": -51.184,
+      "sample_peak_dbfs": -21.103,
+      "welch_10band_db": [
+        -3.97,
+        -4.469,
+        -24.824,
+        -46.032,
+        -45.978,
+        -6.927,
+        -49.275,
+        -27.99,
+        -52.805,
+        -68.266
+      ]
+    }
+  }
+}

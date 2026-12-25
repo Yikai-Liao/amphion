@@ -1,0 +1,16 @@
+{
+  "active_modes": 198848,
+  "backend": "simd",
+  "dc_mean": [
+    0.00003904531743979929,
+    -5.297159828120751e-6
+  ],
+  "deadline_misses": 0,
+  "frames": 922271,
+  "gpu_blocks_used": 0,
+  "integrated_lufs": -21.652952002003587,
+  "mean_gpu_shader_ns": 0.0,
+  "sample_rate": 48000,
+  "total_hamiltonian_energy_j": 0.5620343366730802,
+  "true_peak": 0.8912507891654968
+}

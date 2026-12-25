@@ -1,0 +1,40 @@
+{
+  "instrument": "Snare Drum",
+  "family": "Membranophones",
+  "slug": "snare_drum",
+  "master_source": {
+    "title": "SYMPHONIC SNARE SOLO.wav (Eric Starr concert snare etude on Majestic symphonic snare drum)",
+    "author": "tubbers",
+    "platform": "Freesound.org",
+    "source_url": "https://freesound.org/people/tubbers/sounds/454682/",
+    "download_url": "https://cdn.freesound.org/previews/454/454682_2454147-hq.mp3",
+    "license": "CC0 1.0 Universal (Public Domain Dedication)",
+    "excerpt_window_s": [
+      0.9776,
+      20.1276
+    ],
+    "recording_notes": "Live human symphonic concert snare solo at ~100 BPM with accents, sixteenth-note runs, flams, and a pianissimo echo section (18.6 dB dynamic span)."
+  },
+  "audio_verification": {
+    "duration_s": 19.15,
+    "sample_rate_hz": 48000,
+    "channels": 1,
+    "peak_dbfs": -1.0,
+    "rms_dbfs": -21.38,
+    "crest_factor_db": 20.38,
+    "dynamic_range_p95_p05_db": 44.07
+  },
+  "master_sha256": "f4a81a613ae70e78e26c6d71fd78ae3f6e3e5ca4d8f4295157bd864903837f3e",
+  "score_verification": {
+    "midi_channel": 10,
+    "midi_note": 38,
+    "note_count": 73,
+    "velocity_range": [
+      32,
+      124
+    ],
+    "first_onset_s": 0.1579,
+    "last_onset_s": 18.134,
+    "alignment_method": "Sample-accurate 12%-of-local-peak transient backtracking verified against master.wav (<2 ms error)."
+  }
+}

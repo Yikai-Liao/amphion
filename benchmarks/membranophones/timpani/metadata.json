@@ -1,0 +1,65 @@
+{
+  "instrument": "Timpani",
+  "family": "Membranophones",
+  "slug": "timpani",
+  "master_source": {
+    "title": "Timpani F major triad.ogg (Adams Universal 4-kettle timpani with Remo Renaissance heads)",
+    "author": "Schrauber5",
+    "platform": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Timpani_F_major_triad.ogg",
+    "download_url": "https://upload.wikimedia.org/wikipedia/commons/c/c4/Timpani_F_major_triad.ogg",
+    "license": "CC BY-SA 4.0",
+    "excerpt_window_s": [
+      1.05,
+      9.664
+    ],
+    "recording_notes": "Live 4-kettle timpani arpeggio (F2 -> A2 -> C3 -> F3) displaying textbook baffled-kettle air-loaded modal series (1.00 : 1.505 : 1.99 : 2.46 : 2.93) and cross-kettle sympathetic ring. Trimmed 1.05s pre-strike handling noise and tailed cleanly to 10.00s."
+  },
+  "audio_verification": {
+    "duration_s": 10.0,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "peak_dbfs": -1.0,
+    "rms_dbfs": -19.83,
+    "crest_factor_db": 18.83,
+    "dynamic_range_p95_p05_db": 166.71
+  },
+  "master_sha256": "e7ad3f5ea00c6c4412e19597ee9f195fca6900190fe8cfb854f5deae12286450",
+  "score_verification": {
+    "midi_channel": 1,
+    "notes": [
+      {
+        "onset_s": 0.3931,
+        "midi": 41,
+        "pitch": "F2",
+        "velocity": 92
+      },
+      {
+        "onset_s": 1.7324,
+        "midi": 45,
+        "pitch": "A2",
+        "velocity": 102
+      },
+      {
+        "onset_s": 3.0567,
+        "midi": 48,
+        "pitch": "C3",
+        "velocity": 112
+      },
+      {
+        "onset_s": 4.5093,
+        "midi": 53,
+        "pitch": "F3",
+        "velocity": 86
+      }
+    ],
+    "verified_modal_ratios_avg": [
+      1.0,
+      1.505,
+      1.99,
+      2.46,
+      2.93
+    ],
+    "alignment_method": "4th-order 250 Hz high-pass mallet transient peak backtracking (<2 ms precision, immune to prior kettle bass decay)."
+  }
+}

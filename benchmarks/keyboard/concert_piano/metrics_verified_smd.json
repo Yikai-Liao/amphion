@@ -1,0 +1,315 @@
+{
+  "schema_version": "amphion-benchmark-summary-v1",
+  "family": "keyboard",
+  "instrument": "Concert Grand Piano",
+  "slug": "concert_piano",
+  "evaluator": "scripts/eval_piano_acoustics.py (10-band Welch) + benchmarks/eval_acoustics.py (unified MR-STFT / 24-band ERB / Chroma)",
+  "c3_equal_loudness_15ms_envelope_db": {
+    "times_ms": [
+      0,
+      10,
+      20,
+      30,
+      40,
+      60,
+      100,
+      150,
+      250,
+      500,
+      700,
+      900
+    ],
+    "real_yamaha_c5": [
+      -12.52,
+      -10.7,
+      -10.1,
+      -9.35,
+      -9.22,
+      -10.7,
+      -12.41,
+      -14.38,
+      -17.32,
+      -22.71,
+      -24.4,
+      -26.06
+    ],
+    "amphion_v7_gpu": [
+      -10.15,
+      -7.84,
+      -9.6,
+      -10.77,
+      -10.32,
+      -12.62,
+      -13.28,
+      -14.41,
+      -15.56,
+      -18.86,
+      -21.16,
+      -23.46
+    ],
+    "unsampled_piano_v0_2_1": [
+      -12.32,
+      -10.66,
+      -10.61,
+      -11.6,
+      -11.54,
+      -12.04,
+      -12.22,
+      -12.55,
+      -13.5,
+      -15.05,
+      -16.91,
+      -18.23
+    ],
+    "amphion_v6_cpu": [
+      -11.18,
+      -8.42,
+      -10.04,
+      -11.85,
+      -10.43,
+      -12.04,
+      -12.74,
+      -14.49,
+      -15.05,
+      -18.29,
+      -20.22,
+      -21.93
+    ]
+  },
+  "baselines": [
+    {
+      "model_id": "C_amphion_gpu",
+      "label": "Amphion ConcertPiano SOTA (233b249, 4,096-mode CubeCL GPU + 156-dim c=0 BPTT)",
+      "latency_rtf_notes": "GPU 128f mean=1.97ms (p50=1.87ms); streaming GPU ~0.28x RT",
+      "smd_4piece_welch_10band_mean_mae_db": 4.2,
+      "smd_3piece_heldout_welch_10band_mae_db": 4.42,
+      "smd_4piece_10band_signed_err_db": [
+        3.16,
+        7.37,
+        1.48,
+        -0.51,
+        -4.64,
+        -1.95,
+        -0.48,
+        1.19,
+        -7.69,
+        -13.48
+      ],
+      "eval_acoustics_4piece_mean": {
+        "mr_stft_mae_db_matched": 4.842,
+        "mr_stft_sc_matched": 0.8037,
+        "erb_24_mae_db_matched": 8.438,
+        "erb_24_active_mae_db_matched": 8.137,
+        "octave_10_mae_db_raw_per_piece_avg": 4.68,
+        "octave_10_mae_db_matched_per_piece_avg": 5.02,
+        "chroma_cosine": 0.7152
+      },
+      "per_piece": {
+        "01_chopin_op10_no4_torrent": {
+          "title": "Chopin Etude Op. 10 No. 4 (Torrent)",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.74,
+          "mr_stft_sc_matched": 0.8558,
+          "erb_24_active_mae_db_matched": 7.426,
+          "octave_10_mae_db_raw": 4.94,
+          "octave_10_mae_db_matched": 6.03,
+          "chroma_cosine": 0.7042,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "02_chopin_op10_no3_tristesse": {
+          "title": "Chopin Etude Op. 10 No. 3 (Tristesse)",
+          "held_out": false,
+          "mr_stft_mae_db_matched": 5.667,
+          "mr_stft_sc_matched": 0.8811,
+          "erb_24_active_mae_db_matched": 10.853,
+          "octave_10_mae_db_raw": 4.87,
+          "octave_10_mae_db_matched": 5.02,
+          "chroma_cosine": 0.6574,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "03_ravel_jeux_deau": {
+          "title": "Ravel Jeux d'eau",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.28,
+          "mr_stft_sc_matched": 0.7425,
+          "erb_24_active_mae_db_matched": 7.229,
+          "octave_10_mae_db_raw": 4.61,
+          "octave_10_mae_db_matched": 4.56,
+          "chroma_cosine": 0.796,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "04_rachmaninoff_op39_no1": {
+          "title": "Rachmaninoff Etude-Tableau Op. 39 No. 1",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.681,
+          "mr_stft_sc_matched": 0.7354,
+          "erb_24_active_mae_db_matched": 7.042,
+          "octave_10_mae_db_raw": 4.31,
+          "octave_10_mae_db_matched": 4.49,
+          "chroma_cosine": 0.7032,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        }
+      }
+    },
+    {
+      "model_id": "D_unsampled",
+      "label": "Unsampled Piano v0.2.1 (Open-Source Engineering SOTA, mgth/unsampled-piano)",
+      "latency_rtf_notes": "CPU real-time (<0.30x RT)",
+      "smd_4piece_welch_10band_mean_mae_db": 5.64,
+      "smd_3piece_heldout_welch_10band_mae_db": 5.68,
+      "smd_4piece_10band_signed_err_db": [
+        -4.95,
+        1.74,
+        2.19,
+        -2.93,
+        -4.31,
+        -4.38,
+        -3.38,
+        -9.06,
+        -11.28,
+        -12.19
+      ],
+      "eval_acoustics_4piece_mean": {
+        "mr_stft_mae_db_matched": 4.494,
+        "mr_stft_sc_matched": 0.7599,
+        "erb_24_mae_db_matched": 7.519,
+        "erb_24_active_mae_db_matched": 7.213,
+        "octave_10_mae_db_raw_per_piece_avg": 5.69,
+        "octave_10_mae_db_matched_per_piece_avg": 6.29,
+        "chroma_cosine": 0.7266
+      },
+      "per_piece": {
+        "01_chopin_op10_no4_torrent": {
+          "title": "Chopin Etude Op. 10 No. 4 (Torrent)",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.331,
+          "mr_stft_sc_matched": 0.7588,
+          "erb_24_active_mae_db_matched": 7.091,
+          "octave_10_mae_db_raw": 6.21,
+          "octave_10_mae_db_matched": 7.12,
+          "chroma_cosine": 0.7649,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "02_chopin_op10_no3_tristesse": {
+          "title": "Chopin Etude Op. 10 No. 3 (Tristesse)",
+          "held_out": false,
+          "mr_stft_mae_db_matched": 5.231,
+          "mr_stft_sc_matched": 0.7105,
+          "erb_24_active_mae_db_matched": 8.029,
+          "octave_10_mae_db_raw": 5.53,
+          "octave_10_mae_db_matched": 7.49,
+          "chroma_cosine": 0.7142,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "03_ravel_jeux_deau": {
+          "title": "Ravel Jeux d'eau",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.013,
+          "mr_stft_sc_matched": 0.8356,
+          "erb_24_active_mae_db_matched": 6.939,
+          "octave_10_mae_db_raw": 4.93,
+          "octave_10_mae_db_matched": 4.17,
+          "chroma_cosine": 0.7221,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "04_rachmaninoff_op39_no1": {
+          "title": "Rachmaninoff Etude-Tableau Op. 39 No. 1",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.402,
+          "mr_stft_sc_matched": 0.7346,
+          "erb_24_active_mae_db_matched": 6.792,
+          "octave_10_mae_db_raw": 6.1,
+          "octave_10_mae_db_matched": 6.39,
+          "chroma_cosine": 0.7053,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        }
+      }
+    },
+    {
+      "model_id": "B_amphion_v6",
+      "label": "Amphion ConcertPiano v6 CPU Baseline (hand-tuned 88-key)",
+      "latency_rtf_notes": "CPU multi-thread",
+      "smd_4piece_welch_10band_mean_mae_db": 4.15,
+      "smd_3piece_heldout_welch_10band_mae_db": 4.08,
+      "smd_4piece_10band_signed_err_db": [
+        3.63,
+        6.77,
+        3.52,
+        -0.42,
+        -7.02,
+        -1.27,
+        2.54,
+        6.66,
+        -1.01,
+        -8.64
+      ],
+      "eval_acoustics_4piece_mean": {
+        "mr_stft_mae_db_matched": 4.965,
+        "mr_stft_sc_matched": 0.8437,
+        "erb_24_mae_db_matched": 8.89,
+        "erb_24_active_mae_db_matched": 8.598,
+        "octave_10_mae_db_raw_per_piece_avg": 4.52,
+        "octave_10_mae_db_matched_per_piece_avg": 4.42,
+        "chroma_cosine": 0.7205
+      },
+      "per_piece": {
+        "01_chopin_op10_no4_torrent": {
+          "title": "Chopin Etude Op. 10 No. 4 (Torrent)",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.655,
+          "mr_stft_sc_matched": 0.8909,
+          "erb_24_active_mae_db_matched": 7.364,
+          "octave_10_mae_db_raw": 3.85,
+          "octave_10_mae_db_matched": 4.38,
+          "chroma_cosine": 0.7055,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "02_chopin_op10_no3_tristesse": {
+          "title": "Chopin Etude Op. 10 No. 3 (Tristesse)",
+          "held_out": false,
+          "mr_stft_mae_db_matched": 5.817,
+          "mr_stft_sc_matched": 0.8602,
+          "erb_24_active_mae_db_matched": 11.22,
+          "octave_10_mae_db_raw": 5.33,
+          "octave_10_mae_db_matched": 4.76,
+          "chroma_cosine": 0.691,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "03_ravel_jeux_deau": {
+          "title": "Ravel Jeux d'eau",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.729,
+          "mr_stft_sc_matched": 0.8665,
+          "erb_24_active_mae_db_matched": 8.556,
+          "octave_10_mae_db_raw": 4.96,
+          "octave_10_mae_db_matched": 4.63,
+          "chroma_cosine": 0.7771,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        },
+        "04_rachmaninoff_op39_no1": {
+          "title": "Rachmaninoff Etude-Tableau Op. 39 No. 1",
+          "held_out": true,
+          "mr_stft_mae_db_matched": 4.661,
+          "mr_stft_sc_matched": 0.7572,
+          "erb_24_active_mae_db_matched": 7.254,
+          "octave_10_mae_db_raw": 3.93,
+          "octave_10_mae_db_matched": 3.93,
+          "chroma_cosine": 0.7084,
+          "dc_gate_pass": true,
+          "ultrasonic_gate_pass": true
+        }
+      }
+    }
+  ]
+}

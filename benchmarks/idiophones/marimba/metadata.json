@@ -1,0 +1,88 @@
+{
+  "instrument": "Concert Marimba",
+  "family": "Idiophones",
+  "slug": "marimba",
+  "master_source": {
+    "title": "University of Iowa MIS 2012 Concert Marimba (Marimba.yarn.mf.C4B4.aif, 24-bit/96kHz anechoic stereo)",
+    "author": "Lawrence Fritts, University of Iowa Electronic Music Studios",
+    "platform": "University of Iowa MIS",
+    "source_url": "https://theremin.music.uiowa.edu/MIS-Pitches-2012/MISMarimba2012.html",
+    "download_url": "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/Marimba/Marimba.yarn.mf.C4B4.aif",
+    "license": "Unrestricted Public Use (University of Iowa EMS MIS free/unrestricted statement)",
+    "excerpt_window_s": [
+      0.0,
+      22.5
+    ],
+    "recording_notes": "Uninterrupted 22.50s continuous excerpt (C4 through F4 chromatic rosewood bars struck with yarn mallets in 27,000 cu ft anechoic chamber, 24-bit/96kHz source cleanly resampled to 48kHz). Concert marimba tuned to orchestral A4 = 443.4 Hz (+13 cents uniformly vs A440); exact 1 : 4.00 arch-undercut overtone ratio verified across all 6 bars."
+  },
+  "audio_verification": {
+    "duration_s": 22.5,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "peak_dbfs": -1.0,
+    "rms_dbfs": -20.26,
+    "crest_factor_db": 19.26,
+    "dynamic_range_p95_p05_db": 45.6
+  },
+  "master_sha256": "e0e3e89f87559fb80c9d8d4801b907998d3ccac19ce1ea752e3ab5057f1e11a6",
+  "score_verification": {
+    "midi_channel": 1,
+    "notes": [
+      {
+        "onset_s": 0.471,
+        "midi": 60,
+        "pitch": "C4",
+        "measured_f0_hz": 263.67,
+        "cents_vs_a440": 13.5,
+        "measured_f2_over_f0": 3.997,
+        "velocity": 88
+      },
+      {
+        "onset_s": 4.0446,
+        "midi": 61,
+        "pitch": "C#4",
+        "measured_f0_hz": 279.79,
+        "cents_vs_a440": 16.2,
+        "measured_f2_over_f0": 3.997,
+        "velocity": 88
+      },
+      {
+        "onset_s": 7.9842,
+        "midi": 62,
+        "pitch": "D4",
+        "measured_f0_hz": 295.9,
+        "cents_vs_a440": 13.1,
+        "measured_f2_over_f0": 4.002,
+        "velocity": 87
+      },
+      {
+        "onset_s": 11.7831,
+        "midi": 63,
+        "pitch": "D#4",
+        "measured_f0_hz": 312.74,
+        "cents_vs_a440": 9.0,
+        "measured_f2_over_f0": 4.007,
+        "velocity": 88
+      },
+      {
+        "onset_s": 15.8366,
+        "midi": 64,
+        "pitch": "E4",
+        "measured_f0_hz": 332.52,
+        "cents_vs_a440": 15.1,
+        "measured_f2_over_f0": 4.0,
+        "velocity": 88
+      },
+      {
+        "onset_s": 19.4677,
+        "midi": 65,
+        "pitch": "F4",
+        "measured_f0_hz": 352.29,
+        "cents_vs_a440": 15.1,
+        "measured_f2_over_f0": 4.006,
+        "velocity": 87
+      }
+    ],
+    "concert_tuning_a4_hz": 443.49
+  }
+}

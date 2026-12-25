@@ -1,0 +1,49 @@
+{
+  "instrument": "Bronze Gong (28-inch Orchestral Tam-Tam)",
+  "family": "Idiophones",
+  "slug": "bronze_gong",
+  "master_source": {
+    "title": "University of Iowa MIS 28-inch Tam-Tam (28tamtam.mf.aif + 28tamtam.ff.aif, gain-locked anechoic session)",
+    "author": "Lawrence Fritts, University of Iowa Electronic Music Studios",
+    "platform": "University of Iowa MIS",
+    "source_url": "https://theremin.music.uiowa.edu/MISgongtamtams.html",
+    "download_urls": [
+      "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/gongs%20%26%20tamtams/28tamtam.mf.aif",
+      "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/gongs%20%26%20tamtams/28tamtam.ff.aif"
+    ],
+    "license": "Unrestricted Public Use (University of Iowa EMS MIS free/unrestricted statement)",
+    "recording_notes": "Recorded in 27,000 cu ft anechoic chamber with fixed mic gain across dynamics. Composed as a gain-locked two-dynamic strike pair (mf at t=0.300s, ff at t=6.800s; exact physical -10.7 dB peak ratio preserved) so baselines are tested on both temporal spectral bloom (centroid 918 -> 1371 Hz from 0.1s to 0.8s) and velocity-triggered nonlinear cascade (+29.8 dB HF >1.5 kHz jump between mf and ff)."
+  },
+  "audio_verification": {
+    "duration_s": 20.0,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "peak_dbfs": -1.11,
+    "rms_dbfs": -21.97,
+    "crest_factor_db": 20.86,
+    "dynamic_range_p95_p05_db": 17.25
+  },
+  "master_sha256": "453a04692f18d19fcaa8bffbd922d8b8dacdd325b5e09f8d936de2f7f6cbe939",
+  "score_verification": {
+    "midi_channel": 1,
+    "strikes": [
+      {
+        "onset_s": 0.3,
+        "midi": 43,
+        "dynamic": "mf",
+        "velocity": 64
+      },
+      {
+        "onset_s": 6.8,
+        "midi": 43,
+        "dynamic": "ff",
+        "velocity": 120
+      }
+    ],
+    "measured_mf_vs_ff_peak_db": -10.66,
+    "measured_ff_centroid_bloom_hz": [
+      918.2,
+      1370.5
+    ]
+  }
+}
