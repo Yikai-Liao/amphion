@@ -8,6 +8,9 @@ use crate::MacroParams;
 use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
 use serde::{Deserialize, Serialize};
 
+/// Keyboard instrument family (`ConcertPiano`).
+pub mod keyboard;
+
 /// Strictly bounded passive physical parameter metadata for lightweight timbre calibration.
 ///
 /// Used by Wave-2C `amphion-eval` (`PhysicalCalibrator`: CMA-ES / coordinate / BPTT)
