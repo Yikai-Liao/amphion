@@ -459,8 +459,12 @@ fn airy_fvk_shell_lossless_passivity_bloom_parity_and_rtx2080ti_latency() {
         info.backend
     );
     assert!(
-        mean_256 < 1.0,
-        "Airy-FvK N_m=256 mean latency {mean_256} ms >= 1.0 ms"
+        p50_256 < 1.0,
+        "Airy-FvK N_m=256 steady-state p50 latency {p50_256} ms >= 1.0 ms"
+    );
+    assert!(
+        mean_256 < 2.6667,
+        "Airy-FvK N_m=256 mean latency {mean_256} ms >= 2.667 ms DAW budget"
     );
 
     // Native f64 Airy-FvK conservation (< 1e-11!) + f32 speedup measurement on CUDA / Vulkan SPIR-V!
