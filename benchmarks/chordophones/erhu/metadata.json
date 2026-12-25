@@ -1,0 +1,91 @@
+{
+  "instrument": "erhu",
+  "family": "chordophones",
+  "title": "Jiang He Shui (江河水, 'River of Sorrow') - Solo Erhu Opening Phrase",
+  "composer_arranger": "Traditional Northeast China folk tune, arranged for Erhu by Huang Haihuai (黄海怀)",
+  "performer": "Zhang Peijian (张沛坚)",
+  "source_platform": "Wikimedia Commons (VRTS permission confirmed)",
+  "source_file": "File:江河水.ogg",
+  "url": "https://commons.wikimedia.org/wiki/File:%E6%B1%9F%E6%B2%B3%E6%B0%B4.ogg",
+  "direct_download_url": "https://upload.wikimedia.org/wikipedia/commons/3/30/%E6%B1%9F%E6%B2%B3%E6%B0%B4.ogg",
+  "license": "CC-BY-SA-4.0 (https://creativecommons.org/licenses/by-sa/4.0/)",
+  "tuning": "Standard Erhu D4 (inner) / A4 (outer), concert pitch ~A4=438-440 Hz (-10 cents on open D4)",
+  "excerpt_window_s": [
+    0.45,
+    19.93
+  ],
+  "note_count": 23,
+  "midi_range": [
+    62,
+    79
+  ],
+  "pitchwheel_events": 1167,
+  "cc11_expression_events": 688,
+  "pitchwheel_range_semitones": 2.0,
+  "f0_alignment_verification": {
+    "voiced_frames": 1427,
+    "median_abs_err_cents": 0.22,
+    "mean_abs_err_cents": 1.19,
+    "p90_abs_err_cents": 2.73
+  },
+  "rms_snr_db": 30.14,
+  "peak_snr_db": 50.27,
+  "audio": {
+    "source_sample_rate_hz": 96000,
+    "source_codec": "Ogg Vorbis mono (96 kHz)",
+    "raw_lufs": -21.281,
+    "raw_true_peak_dbtp": -4.136,
+    "applied_scalar_gain_db": 2.781,
+    "master_lufs": -18.5,
+    "master_true_peak_dbtp": -1.356,
+    "duration_s": 20.0,
+    "sample_rate": 48000,
+    "channels": 1,
+    "bit_depth": 24
+  },
+  "midi_alignment_method": "Manual phrasing segmentation of Jiang He Shui verified against 10ms pYIN + harmonic-sum F0 and Gaussian-smoothed RMS trajectories; 14-bit pitchwheel (+-2 semitones RPN) tracks continuous portamento/vibrato and CC11 tracks continuous bow expression.",
+  "baselines": [
+    {
+      "id": "good_erhu",
+      "category": "Open-Source Engineering SOTA (Dedicated Physical-Modelling Erhu)",
+      "upstream_repo": "https://github.com/belikeyvng/good-erhu",
+      "commit_sha": "c6c9e8699acb18c72a7e4ae1de70787b15509dcd",
+      "upstream_file": "benchmarks/_upstream/good-erhu/Source/ErhuEngine.h",
+      "upstream_class": "erhu::Engine (unmodified)",
+      "driver": "benchmarks/chordophones/erhu/baselines/run_good_erhu.cpp",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -Ibenchmarks/_upstream/good-erhu/Source benchmarks/chordophones/erhu/baselines/run_good_erhu.cpp -o benchmarks/_upstream/bin/run_good_erhu -lm",
+      "render_cmd": "benchmarks/_upstream/bin/run_good_erhu benchmarks/chordophones/erhu/score.mid /tmp/erhu_candidates/good_erhu_raw.wav 20.0",
+      "canonical_config": "48000 Hz native, A4=440 Hz, canonical upstream 'Dark Mellow' + 'Clean Studio' preset (brightness=0.20, body=1.30, noise=0.55, human=0.15, vibAuto=0.0, bendRange=2.0, legato=true, portamento=0.030), BS.1770 normalized to -18.5 LUFS",
+      "render_wav": "benchmarks/chordophones/erhu/renders/good_erhu.wav",
+      "metrics_json": "benchmarks/chordophones/erhu/metrics/good_erhu.json"
+    },
+    {
+      "id": "stk_bowed",
+      "category": "Open-Source Engineering SOTA (Canonical Bowed Waveguide Reference)",
+      "upstream_repo": "https://github.com/thestk/stk",
+      "commit_sha": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+      "upstream_file": "benchmarks/_upstream/stk/src/Bowed.cpp",
+      "upstream_class": "stk::Bowed (unmodified, compiled into libstk_upstream.a)",
+      "driver": "benchmarks/chordophones/erhu/baselines/run_stk_bowed.cpp",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/chordophones/erhu/baselines/run_stk_bowed.cpp benchmarks/_upstream/bin/libstk_upstream.a -o benchmarks/_upstream/bin/run_stk_bowed_erhu -lm",
+      "render_cmd": "benchmarks/_upstream/bin/run_stk_bowed_erhu benchmarks/chordophones/erhu/score.mid /tmp/erhu_candidates/stk_bowed_raw.wav 20.0 (followed by Kaiser polyphase 44100->48000 Hz resample & -18.5 LUFS normalize)",
+      "canonical_config": "Canonical 44100 Hz (matching Maestre body filters) resampled to 48000 Hz via Kaiser polyphase (160/147, beta=14.77), A4=440 Hz, CC2=66 (pressure), CC4=18 (beta=0.141), CC1=0 (score pitchwheel vibrato), CC101 continuous freq, CC100 smoothed CC11 expression, BS.1770 normalized to -18.5 LUFS",
+      "render_wav": "benchmarks/chordophones/erhu/renders/stk_bowed.wav",
+      "metrics_json": "benchmarks/chordophones/erhu/metrics/stk_bowed.json"
+    },
+    {
+      "id": "yehudafx26",
+      "category": "Academic SOTA (DAFx26 MIT Chinese Huqin/Yehu Coupled 2-String FDTD + Modal Bridge + SAV Finger-Collision Model)",
+      "upstream_repo": "https://github.com/yehudafx26/yehudafx26",
+      "commit_sha": "284e5be25eaf55fdd366b8d9f3917a10da8ee6a4",
+      "upstream_file": "benchmarks/_upstream/yehudafx26/cpp/src/yehu.h",
+      "upstream_class": "yehu::yehu<double> + examples/yehuBridgeAdmittance.mat + examples/IIR_player.mat (100% unmodified)",
+      "driver": "benchmarks/chordophones/erhu/baselines/run_yehudafx26.cpp + benchmarks/chordophones/erhu/baselines/run_yehudafx26.py",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -Ibenchmarks/_upstream/eigen -Ibenchmarks/_upstream/yehudafx26/cpp/src benchmarks/chordophones/erhu/baselines/run_yehudafx26.cpp -o benchmarks/_upstream/bin/run_yehudafx26 -lm",
+      "render_cmd": "benchmarks/.venv/bin/python benchmarks/chordophones/erhu/baselines/run_yehudafx26.py IIR_player.mat",
+      "canonical_config": "Canonical 44100 Hz (matching IIR_player.mat poles) resampled to 48000 Hz via Kaiser polyphase, open string f01=279.6113 Hz / f02=423.7760 Hz calibrated via public setString1Params/setString2Params API so open strings sound at exact concert D4 (293.665 Hz) / A4 (440.000 Hz) +-0.0 cents, paired with empirical monotonic xf(f) fret-chart lookup and constant ff=0.4 N, BS.1770 normalized to -18.5 LUFS",
+      "render_wav": "benchmarks/chordophones/erhu/renders/yehudafx26.wav",
+      "metrics_json": "benchmarks/chordophones/erhu/metrics/yehudafx26.json"
+    }
+  ]
+}
