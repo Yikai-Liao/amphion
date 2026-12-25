@@ -391,3 +391,51 @@ fn step_matrix2x2_f32_impl<S: Simd>(
         i += 1;
     }
 }
+
+/// Applies cancellation-free incremental `f32` Cayley rotation using adaptive `f32s` SIMD lanes:
+/// `q_next = q + (dm1 * q + sn * p)`, `p_next = p + (dm1 * p - sn * q)`,
+/// where `dm1 = d * cos(theta) - 1 = d_m1 + delta_cos + d_m1 * delta_cos` and
+/// `delta_cos = -2 * a^2 / (1 + a^2)`.
+///
+/// Avoids catastrophic `1 - a^2` cancellation at low frequencies (e.g. 27.5 Hz at 96 kHz),
+/// reducing phase error from `O(eps_f32 / (w * dt))` to `O(eps_f32 * w * dt)`.
+#[inline]
+pub fn step_cayley_incremental_f32(
+    level: Level,
+    dm1: &[f32],
+    sn: &[f32],
+    q: &mut [f32],
+    p: &mut [f32],
+) {
+    dispatch!(level, simd => step_cayley_incremental_f32_impl(simd, dm1, sn, q, p));
+}
+
+#[simd]
+fn step_cayley_incremental_f32_impl<S: Simd>(
+    simd: S,
+    dm1: &[f32],
+    sn: &[f32],
+    q: &mut [f32],
+    p: &mut [f32],
+) {
+    let lanes = S::f32s::LEN;
+    let n = q.len();
+    let vec_end = (n / lanes) * lanes;
+    let mut i = 0;
+    while i < vec_end {
+        let vq = S::f32s::from_slice(simd, &q[i..i + lanes]);
+        let vp = S::f32s::from_slice(simd, &p[i..i + lanes]);
+        let vd = S::f32s::from_slice(simd, &dm1[i..i + lanes]);
+        let vs = S::f32s::from_slice(simd, &sn[i..i + lanes]);
+        (vq + (vd * vq + vs * vp)).store_slice(&mut q[i..i + lanes]);
+        (vp + (vd * vp - vs * vq)).store_slice(&mut p[i..i + lanes]);
+        i += lanes;
+    }
+    while i < n {
+        let q0 = q[i];
+        let p0 = p[i];
+        q[i] = q0 + (dm1[i] * q0 + sn[i] * p0);
+        p[i] = p0 + (dm1[i] * p0 - sn[i] * q0);
+        i += 1;
+    }
+}

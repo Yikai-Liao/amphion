@@ -26,9 +26,9 @@ pub fn bessel_j(order: usize, x: f64) -> f64 {
         let sign = if order % 2 == 1 { -1.0 } else { 1.0 };
         return sign * bessel_j(order, -x);
     }
-    if x <= 14.0 {
+    if x <= 8.0 {
         bessel_j_series(order, x)
-    } else if x > 32.0 && order <= 12 {
+    } else if x > 500.0 && order <= 12 {
         bessel_j_asymptotic(order, x)
     } else {
         bessel_j_miller(order, x)
@@ -53,7 +53,7 @@ fn bessel_j_series(order: usize, x: f64) -> f64 {
 }
 
 fn bessel_j_miller(order: usize, x: f64) -> f64 {
-    let m_start = order.max(x.ceil() as usize) + 40;
+    let m_start = order.max(x.ceil() as usize) + 56;
     let m_even = if m_start % 2 == 0 {
         m_start
     } else {
@@ -114,7 +114,7 @@ pub fn bessel_j_roots(max_order: usize, radial_count: usize) -> Vec<CircularMode
             while low_val * bessel_j(m, high) > 0.0 {
                 high += step;
             }
-            for _ in 0..56 {
+            for _ in 0..60 {
                 let mid = 0.5 * (low + high);
                 let mid_val = bessel_j(m, mid);
                 if low_val * mid_val > 0.0 {

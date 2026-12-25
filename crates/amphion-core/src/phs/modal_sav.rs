@@ -79,24 +79,69 @@ impl ModalBank {
         }
     }
 
-    /// Evaluates `(V, g_mod, r_sav)` including Risse-Hélie-Bilbao (DAFx25) skew-symmetric drift regulation.
+    /// Evaluates `(V, g_mod, r_sav)` at live state `(q, p)` with DAFx25 skew-symmetric drift regulation.
     pub fn eval_sav_gradient(&mut self) -> Option<(f64, &[f64], f64)> {
+        self.eval_sav_gradient_on(false)
+    }
+
+    fn eval_sav_gradient_on(&mut self, use_midpoint: bool) -> Option<(f64, &[f64], f64)> {
         let level = self.simd_level();
         let nl = self.nonlinear.as_mut()?;
+        let (q_ref, p_ref) = if use_midpoint {
+            (&self.q_mid[..], &self.p_mid[..])
+        } else {
+            (&self.q[..], &self.p[..])
+        };
+        let v_curr_opt = if use_midpoint {
+            let need = match nl {
+                ModalNonlinearity::QuarticStretching { drift_lambda, .. }
+                | ModalNonlinearity::FactoredAiryShell { drift_lambda, .. } => *drift_lambda > 0.0,
+            };
+            need.then(|| eval_potential_only(nl, &self.q, &self.omega_prewarped))
+        } else {
+            None
+        };
         let (v_pot, shift_c0, drift_lambda, r_sav, g_scratch) =
-            eval_grad_into_scratch(nl, &self.q, &self.omega_prewarped);
+            eval_grad_into_scratch(nl, q_ref, &self.omega_prewarped);
         let denom_e = (2.0 * (v_pot + shift_c0)).max(1e-30).sqrt();
-        let eps_drift = r_sav - denom_e;
-        let v_norm2 = simd::dot_f64(level, &self.p, &self.p) + 1e-18;
+        let denom_curr = v_curr_opt
+            .map(|vc| (2.0 * (vc + shift_c0)).max(1e-30).sqrt())
+            .unwrap_or(denom_e);
+        let eps_drift = r_sav - denom_curr;
+        let v_norm2 = simd::dot_f64(level, p_ref, p_ref) + 1e-18;
         let reg_scale = -drift_lambda * eps_drift / v_norm2;
         for k in 0..self.padded_len {
             if self.omega_prewarped[k] > 0.0 {
-                g_scratch[k] = g_scratch[k] / denom_e + reg_scale * self.p[k];
+                g_scratch[k] = g_scratch[k] / denom_e + reg_scale * p_ref[k];
             } else {
                 g_scratch[k] = 0.0;
             }
         }
         Some((v_pot, g_scratch, r_sav))
+    }
+
+    /// Exports cancellation-free `f32` incremental Cayley tables `(dm1, sn)` for GPU / `f32` SIMD.
+    ///
+    /// Computes `delta_cos = -2*a^2/(1+a^2)`, `d_m1 = exp_m1(-sigma * dt)`,
+    /// `dm1 = d_m1 + delta_cos + d_m1 * delta_cos`, and `sn = (1 + d_m1) * 2*a/(1+a^2)` in `f64`
+    /// before rounding to `f32`, eliminating `1 - a^2` cancellation at low bass frequencies.
+    pub fn export_cayley_incremental_f32(&self, dt: f64, dm1_out: &mut [f32], sn_out: &mut [f32]) {
+        let n = self.padded_len.min(dm1_out.len()).min(sn_out.len());
+        for k in 0..n {
+            let w = self.omega_prewarped[k];
+            if w <= 0.0 {
+                dm1_out[k] = -1.0;
+                sn_out[k] = 0.0;
+                continue;
+            }
+            let a = 0.5 * w * dt;
+            let inv = 1.0 / (1.0 + a * a);
+            let delta_cos = -2.0 * a * a * inv;
+            let sn0 = 2.0 * a * inv;
+            let d_m1 = (-self.sigma_eff[k] * dt).exp_m1();
+            dm1_out[k] = (d_m1 + delta_cos + d_m1 * delta_cos) as f32;
+            sn_out[k] = ((1.0 + d_m1) * sn0) as f32;
+        }
     }
 
     /// Advances one conservative midpoint SAV step for a bank carrying [`ModalNonlinearity`].
@@ -110,7 +155,9 @@ impl ModalBank {
             return diss;
         }
         let h = 0.5 * dt;
-        let r_old = match self.eval_sav_gradient() {
+        // Evaluate SAV gradient at linear midpoint predictor (q_mid, p_mid) for exact O(dt^2) accuracy
+        // while preserving exact Theorem 1 skew-symmetric discrete energy conservation.
+        let r_old = match self.eval_sav_gradient_on(true) {
             Some((_, _, r)) => r,
             None => return 0.0,
         };
