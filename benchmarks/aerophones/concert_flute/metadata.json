@@ -1,0 +1,78 @@
+{
+  "instrument": "concert_flute",
+  "family": "aerophones",
+  "title": "Tchaikovsky Dance of the Reed Flutes (URMP 03_Dance_fl_cl) - Concert Flute",
+  "dataset": "URMP (University of Rochester Multi-Modal Music Performance)",
+  "source_piece": "03_Dance_fl_cl",
+  "source_audio_file": "AuSep_1_fl_03_Dance.wav",
+  "source_notes_file": "Notes_1_fl_03_Dance.txt",
+  "doi": "10.5061/dryad.ng3r749",
+  "url": "https://huggingface.co/datasets/Eredis02/URMP/tree/main/03_Dance_fl_cl",
+  "license": "CC0-1.0",
+  "excerpt_window_s": [
+    3.0,
+    23.0
+  ],
+  "note_count": 40,
+  "midi_range": [
+    62,
+    77
+  ],
+  "rms_snr_db": 9.16,
+  "peak_snr_db": 26.01,
+  "duration_s": 20.0,
+  "audio": {
+    "master_lufs": -18.0,
+    "master_true_peak_dbfs": -1.0,
+    "duration_s": 20.0,
+    "sample_rate": 48000,
+    "channels": 1,
+    "preprocessing": "2nd-order zero-phase 40 Hz Butterworth HPF (booth HVAC rumble removal) + scalar -18.0 LUFS norm"
+  },
+  "baselines": {
+    "stk_flute": {
+      "tier": "Open-Source Engineering SOTA #1 (STK)",
+      "upstream": {
+        "repo": "https://github.com/thestk/stk.git",
+        "commit": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+        "path": "benchmarks/_upstream/stk",
+        "lib": "benchmarks/_upstream/bin/libstk_full.a"
+      },
+      "upstream_model": "stk::Flute (src/Flute.cpp, canonical jetRatio=0.32 + 1.0155 freq calibration)",
+      "adapter": "benchmarks/aerophones/concert_flute/baselines/stk_flute_render.cpp",
+      "render_wav": "benchmarks/aerophones/concert_flute/renders/stk_flute.wav",
+      "metrics_json": "benchmarks/aerophones/concert_flute/metrics/stk_flute.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/aerophones/concert_flute/baselines/stk_flute_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_flute",
+      "run_cmd": "benchmarks/_upstream/bin/stk_flute benchmarks/aerophones/concert_flute/score.mid out.wav 20.0"
+    },
+    "faust_flute": {
+      "tier": "Open-Source Engineering SOTA #2 (GRAME FAUST 2.95.5)",
+      "upstream": {
+        "compiler": "FAUST 2.95.5 (benchmarks/_upstream/bin/faust)",
+        "repo": "https://github.com/grame-cncm/faustlibraries.git",
+        "commit": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+        "path": "benchmarks/_upstream/faustlibraries/physmodels.lib"
+      },
+      "upstream_model": "pm.flute_ui_MIDI",
+      "dsp": "benchmarks/aerophones/concert_flute/baselines/faust_flute.dsp",
+      "adapter": "benchmarks/aerophones/concert_flute/baselines/faust_flute_render.cpp",
+      "render_wav": "benchmarks/aerophones/concert_flute/renders/faust_flute.wav",
+      "metrics_json": "benchmarks/aerophones/concert_flute/metrics/faust_flute.json",
+      "build_cmd": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustFlute benchmarks/aerophones/concert_flute/baselines/faust_flute.dsp -o benchmarks/_upstream/build/faust_gen/FaustFlute.h && g++ -O3 -march=native -std=c++17 benchmarks/aerophones/concert_flute/baselines/faust_flute_render.cpp -lm -o benchmarks/_upstream/bin/faust_flute",
+      "run_cmd": "benchmarks/_upstream/bin/faust_flute benchmarks/aerophones/concert_flute/score.mid out.wav 20.0"
+    },
+    "openwind_flute": {
+      "tier": "Academic SOTA (Auvray-Ernoult-Fabre-Lagree JASA 2014 / Chabassier et al., Inria OpenWInD 0.12.4)",
+      "upstream": {
+        "repo": "https://gitlab.inria.fr/openwind/openwind",
+        "pypi": "openwind==0.12.4",
+        "venv": "benchmarks/.venv/bin/python"
+      },
+      "upstream_model": "openwind.simulate + Player(\"SOPRANO_RECORDER\") (TemporalFlute, radiation_category=\"window\") + losses=\"diffrepr\"",
+      "adapter": "benchmarks/aerophones/concert_flute/baselines/openwind_flute_adapter.py",
+      "render_wav": "benchmarks/aerophones/concert_flute/renders/openwind_flute.wav",
+      "metrics_json": "benchmarks/aerophones/concert_flute/metrics/openwind_flute.json",
+      "run_cmd": "benchmarks/.venv/bin/python benchmarks/aerophones/concert_flute/baselines/openwind_flute_adapter.py --midi benchmarks/aerophones/concert_flute/score.mid --out benchmarks/aerophones/concert_flute/renders/openwind_flute.wav --duration 20.0 --workers 8"
+    }
+  }
+}

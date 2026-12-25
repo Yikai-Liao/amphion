@@ -1,0 +1,81 @@
+{
+  "instrument": "trumpet",
+  "family": "aerophones",
+  "title": "Joplin The Entertainer (URMP 05_Entertainer_tpt_tpt) - Bb Trumpet",
+  "dataset": "URMP (University of Rochester Multi-Modal Music Performance)",
+  "source_piece": "05_Entertainer_tpt_tpt",
+  "source_audio_file": "AuSep_1_tpt_05_Entertainer.wav",
+  "source_notes_file": "Notes_1_tpt_05_Entertainer.txt",
+  "doi": "10.5061/dryad.ng3r749",
+  "url": "https://huggingface.co/datasets/Eredis02/URMP/tree/main/05_Entertainer_tpt_tpt",
+  "license": "CC0-1.0 (https://spdx.org/licenses/CC0-1.0.html)",
+  "excerpt_window_s": [
+    2.0,
+    22.0
+  ],
+  "note_count": 55,
+  "midi_range": [
+    57,
+    75
+  ],
+  "rms_snr_db": 33.69,
+  "peak_snr_db": 47.45,
+  "audio": {
+    "raw_lufs": -36.9,
+    "raw_true_peak_dbfs": -23.8,
+    "applied_scalar_gain_db": 18.9,
+    "master_lufs": -18.0,
+    "master_true_peak_dbfs": -4.9,
+    "duration_s": 20.0,
+    "sample_rate": 48000,
+    "channels": 1
+  },
+  "midi_alignment_method": "Direct ground-truth human-verified URMP Notes_*.txt onset/pitch/duration; per-note MIDI velocities extracted monotonically from local master.wav RMS.",
+  "baselines": {
+    "stk_brass": {
+      "tier": "Open-Source Engineering SOTA #1 (STK)",
+      "upstream": {
+        "repo": "https://github.com/thestk/stk.git",
+        "commit": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+        "path": "benchmarks/_upstream/stk",
+        "lib": "benchmarks/_upstream/bin/libstk_full.a"
+      },
+      "upstream_model": "stk::Brass (src/Brass.cpp, per-MIDI non-DC-saturating CC2/amp map)",
+      "adapter": "benchmarks/aerophones/trumpet/baselines/stk_brass_render.cpp",
+      "render_wav": "benchmarks/aerophones/trumpet/renders/stk_brass.wav",
+      "metrics_json": "benchmarks/aerophones/trumpet/metrics/stk_brass.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/aerophones/trumpet/baselines/stk_brass_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_brass",
+      "run_cmd": "benchmarks/_upstream/bin/stk_brass benchmarks/aerophones/trumpet/score.mid out.wav 20.0"
+    },
+    "faust_brass": {
+      "tier": "Open-Source Engineering SOTA #2 (GRAME FAUST 2.95.5)",
+      "upstream": {
+        "compiler": "FAUST 2.95.5 (benchmarks/_upstream/bin/faust)",
+        "repo": "https://github.com/grame-cncm/faustlibraries.git",
+        "commit": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+        "path": "benchmarks/_upstream/faustlibraries/physmodels.lib"
+      },
+      "upstream_model": "pm.brass_ui_MIDI",
+      "dsp": "benchmarks/aerophones/trumpet/baselines/faust_brass.dsp",
+      "adapter": "benchmarks/aerophones/trumpet/baselines/faust_brass_render.cpp",
+      "render_wav": "benchmarks/aerophones/trumpet/renders/faust_brass.wav",
+      "metrics_json": "benchmarks/aerophones/trumpet/metrics/faust_brass.json",
+      "build_cmd": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustBrass benchmarks/aerophones/trumpet/baselines/faust_brass.dsp -o benchmarks/_upstream/build/faust_gen/FaustBrass.h && g++ -O3 -march=native -std=c++17 benchmarks/aerophones/trumpet/baselines/faust_brass_render.cpp -lm -o benchmarks/_upstream/bin/faust_brass",
+      "run_cmd": "benchmarks/_upstream/bin/faust_brass benchmarks/aerophones/trumpet/score.mid out.wav 20.0"
+    },
+    "ness_brass_trumpet": {
+      "tier": "Academic SOTA (Bilbao & Chick 2013 / Harrison 2018, Edinburgh NeSS 3-Valve Brass FDTD)",
+      "upstream": {
+        "repo": "https://github.com/Edinburgh-Acoustics-and-Audio-Group/ness.git",
+        "commit": "14c7b47e4cb32eda09bc75ad938cff90d5ff245b",
+        "path": "benchmarks/_upstream/ness",
+        "bin": "benchmarks/_upstream/bin/ness-framework"
+      },
+      "upstream_model": "BrassInstrument + InputLips (1D nonlinear Webster-Euler horn + 3 physical valves, examples/instrument_brass.m bore with physical Bb valve slides)",
+      "adapter": "benchmarks/aerophones/trumpet/baselines/midi_to_ness_brass.py",
+      "render_wav": "benchmarks/aerophones/trumpet/renders/ness_brass_trumpet.wav",
+      "metrics_json": "benchmarks/aerophones/trumpet/metrics/ness_brass_trumpet.json",
+      "run_cmd": "benchmarks/.venv/bin/python benchmarks/aerophones/trumpet/baselines/midi_to_ness_brass.py --midi benchmarks/aerophones/trumpet/score.mid --out benchmarks/aerophones/trumpet/renders/ness_brass_trumpet.wav --duration 20.0"
+    }
+  }
+}

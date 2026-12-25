@@ -1,0 +1,80 @@
+{
+  "instrument": "bowed_cello",
+  "family": "chordophones",
+  "title": "Holst Jupiter (URMP 01_Jupiter_vn_vc) - Bowed Cello",
+  "dataset": "URMP (University of Rochester Multi-Modal Music Performance)",
+  "source_piece": "01_Jupiter_vn_vc",
+  "source_audio_file": "AuSep_2_vc_01_Jupiter.wav",
+  "source_notes_file": "Notes_2_vc_01_Jupiter.txt",
+  "doi": "10.5061/dryad.ng3r749",
+  "url": "https://huggingface.co/datasets/Eredis02/URMP/tree/main/01_Jupiter_vn_vc",
+  "license": "CC0-1.0 (https://spdx.org/licenses/CC0-1.0.html)",
+  "excerpt_window_s": [
+    5.5,
+    26.5
+  ],
+  "note_count": 18,
+  "midi_range": [
+    45,
+    57
+  ],
+  "rms_snr_db": 22.24,
+  "peak_snr_db": 37.57,
+  "audio": {
+    "raw_lufs": -29.8,
+    "raw_true_peak_dbfs": -14.2,
+    "applied_scalar_gain_db": 11.8,
+    "master_lufs": -18.0,
+    "master_true_peak_dbfs": -2.4,
+    "duration_s": 21.0,
+    "sample_rate": 48000,
+    "channels": 1
+  },
+  "midi_alignment_method": "Direct ground-truth human-verified URMP Notes_*.txt onset/pitch/duration; per-note MIDI velocities extracted monotonically from local master.wav RMS.",
+  "baselines": {
+    "stk_bowed": {
+      "tier": "Open-Source Engineering SOTA",
+      "upstream": {
+        "repo": "https://github.com/thestk/stk.git",
+        "commit": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+        "path": "benchmarks/_upstream/stk",
+        "lib": "benchmarks/_upstream/bin/libstk_full.a"
+      },
+      "upstream_model": "stk::Bowed (src/Bowed.cpp, Esteban Maestre violin body biquads)",
+      "adapter": "benchmarks/chordophones/bowed_cello/baselines/stk_bowed_render.cpp",
+      "render_wav": "benchmarks/chordophones/bowed_cello/renders/stk_bowed.wav",
+      "metrics_json": "benchmarks/chordophones/bowed_cello/metrics/stk_bowed.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/chordophones/bowed_cello/baselines/stk_bowed_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_bowed",
+      "run_cmd": "benchmarks/_upstream/bin/stk_bowed benchmarks/chordophones/bowed_cello/score.mid out.wav 21.0"
+    },
+    "artifastring_cello": {
+      "tier": "Academic SOTA (Graham Percival PhD 2013)",
+      "upstream": {
+        "repo": "https://github.com/gperciva/artifastring.git",
+        "commit": "78ed7f58b37f6dfe8421f66232cd8cce74d61fe5",
+        "path": "benchmarks/_upstream/artifastring",
+        "lib": "benchmarks/_upstream/bin/libartifastring.a"
+      },
+      "upstream_model": "ArtifastringInstrument(Cello, 0) + measured FFT cello body IR (BODY_CELLO_S_1) + midi2pos() + bow_accel()",
+      "adapter": "benchmarks/chordophones/bowed_cello/baselines/artifastring_cello_adapter.cpp",
+      "render_wav": "benchmarks/chordophones/bowed_cello/renders/artifastring_cello.wav",
+      "metrics_json": "benchmarks/chordophones/bowed_cello/metrics/artifastring_cello.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -Ibenchmarks/_upstream/artifastring -Ibenchmarks/_upstream/artifastring/artifastring benchmarks/chordophones/bowed_cello/baselines/artifastring_cello_adapter.cpp benchmarks/_upstream/bin/libartifastring.a -lfftw3f -lm -o benchmarks/_upstream/bin/artifastring_cello",
+      "run_cmd": "benchmarks/_upstream/bin/artifastring_cello benchmarks/chordophones/bowed_cello/score.mid out_44k.wav 21.0 # resampled 44.1->48kHz via ffmpeg & -18.0 LUFS scalar norm"
+    },
+    "amphion_bowed_cello_simd": {
+      "tier": "Amphion Existing Engine (pre-Wave-2C baseline @ 45b3852)",
+      "run_cmd": "target/release/amphion render-midi --archetype bowed_cello --midi benchmarks/chordophones/bowed_cello/score.mid --out renders/amphion_bowed_cello_simd.wav --backend simd",
+      "render_wav": "benchmarks/chordophones/bowed_cello/renders/amphion_bowed_cello_simd.wav",
+      "metrics_json": "benchmarks/chordophones/bowed_cello/metrics/amphion_bowed_cello_simd.json",
+      "telemetry_json": "benchmarks/chordophones/bowed_cello/metrics/amphion_bowed_cello_simd_telemetry.json"
+    },
+    "amphion_bowed_cello_gpu": {
+      "tier": "Amphion Existing Engine GPU (pre-Wave-2C baseline @ 45b3852)",
+      "run_cmd": "target/release/amphion render-midi --archetype bowed_cello --midi benchmarks/chordophones/bowed_cello/score.mid --out renders/amphion_bowed_cello_gpu.wav --backend gpu",
+      "render_wav": "benchmarks/chordophones/bowed_cello/renders/amphion_bowed_cello_gpu.wav",
+      "metrics_json": "benchmarks/chordophones/bowed_cello/metrics/amphion_bowed_cello_gpu.json",
+      "telemetry_json": "benchmarks/chordophones/bowed_cello/metrics/amphion_bowed_cello_gpu_telemetry.json"
+    }
+  }
+}

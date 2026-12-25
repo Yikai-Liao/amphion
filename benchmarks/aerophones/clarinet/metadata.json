@@ -1,0 +1,80 @@
+{
+  "instrument": "clarinet",
+  "family": "aerophones",
+  "title": "Faure Pavane (URMP 19_Pavane_cl_vn_vc) - Bb Clarinet",
+  "dataset": "URMP (University of Rochester Multi-Modal Music Performance)",
+  "source_piece": "19_Pavane_cl_vn_vc",
+  "source_audio_file": "AuSep_1_cl_19_Pavane.wav",
+  "source_notes_file": "Notes_1_cl_19_Pavane.txt",
+  "doi": "10.5061/dryad.ng3r749",
+  "url": "https://huggingface.co/datasets/Eredis02/URMP/tree/main/19_Pavane_cl_vn_vc",
+  "license": "CC0-1.0 (https://spdx.org/licenses/CC0-1.0.html)",
+  "excerpt_window_s": [
+    6.0,
+    27.5
+  ],
+  "note_count": 21,
+  "midi_range": [
+    52,
+    62
+  ],
+  "rms_snr_db": 17.52,
+  "peak_snr_db": 29.91,
+  "audio": {
+    "raw_lufs": -39.8,
+    "raw_true_peak_dbfs": -27.3,
+    "applied_scalar_gain_db": 21.8,
+    "master_lufs": -18.0,
+    "master_true_peak_dbfs": -5.5,
+    "duration_s": 21.5,
+    "sample_rate": 48000,
+    "channels": 1
+  },
+  "midi_alignment_method": "Direct ground-truth human-verified URMP Notes_*.txt onset/pitch/duration; per-note MIDI velocities extracted monotonically from local master.wav RMS.",
+  "baselines": {
+    "stk_clarinet": {
+      "tier": "Open-Source Engineering SOTA #1 (STK)",
+      "upstream": {
+        "repo": "https://github.com/thestk/stk.git",
+        "commit": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+        "path": "benchmarks/_upstream/stk",
+        "lib": "benchmarks/_upstream/bin/libstk_full.a"
+      },
+      "upstream_model": "stk::Clarinet (src/Clarinet.cpp)",
+      "adapter": "benchmarks/aerophones/clarinet/baselines/stk_clarinet_render.cpp",
+      "render_wav": "benchmarks/aerophones/clarinet/renders/stk_clarinet.wav",
+      "metrics_json": "benchmarks/aerophones/clarinet/metrics/stk_clarinet.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/aerophones/clarinet/baselines/stk_clarinet_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_clarinet",
+      "run_cmd": "benchmarks/_upstream/bin/stk_clarinet benchmarks/aerophones/clarinet/score.mid out.wav 21.5"
+    },
+    "faust_clarinet": {
+      "tier": "Open-Source Engineering SOTA #2 (GRAME FAUST 2.95.5)",
+      "upstream": {
+        "compiler": "FAUST 2.95.5 (benchmarks/_upstream/bin/faust)",
+        "repo": "https://github.com/grame-cncm/faustlibraries.git",
+        "commit": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+        "path": "benchmarks/_upstream/faustlibraries/physmodels.lib"
+      },
+      "upstream_model": "pm.clarinet_ui_MIDI",
+      "dsp": "benchmarks/aerophones/clarinet/baselines/faust_clarinet.dsp",
+      "adapter": "benchmarks/aerophones/clarinet/baselines/faust_clarinet_render.cpp",
+      "render_wav": "benchmarks/aerophones/clarinet/renders/faust_clarinet.wav",
+      "metrics_json": "benchmarks/aerophones/clarinet/metrics/faust_clarinet.json",
+      "build_cmd": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustClarinet benchmarks/aerophones/clarinet/baselines/faust_clarinet.dsp -o benchmarks/_upstream/build/faust_gen/FaustClarinet.h && g++ -O3 -march=native -std=c++17 benchmarks/aerophones/clarinet/baselines/faust_clarinet_render.cpp -lm -o benchmarks/_upstream/bin/faust_clarinet",
+      "run_cmd": "benchmarks/_upstream/bin/faust_clarinet benchmarks/aerophones/clarinet/score.mid out.wav 21.5"
+    },
+    "openwind_clarinet": {
+      "tier": "Academic SOTA (Chabassier et al., Inria OpenWInD 0.12.4 FEM + Theta-Scheme)",
+      "upstream": {
+        "repo": "https://gitlab.inria.fr/openwind/openwind",
+        "pypi": "openwind==0.12.4",
+        "venv": "benchmarks/.venv/bin/python"
+      },
+      "upstream_model": "openwind.simulate + Player(\"CLARINET\") + losses=\"diffrepr\" (cylindrical bore r=7.45mm + 40mm bell)",
+      "adapter": "benchmarks/aerophones/clarinet/baselines/openwind_clarinet_adapter.py",
+      "render_wav": "benchmarks/aerophones/clarinet/renders/openwind_clarinet.wav",
+      "metrics_json": "benchmarks/aerophones/clarinet/metrics/openwind_clarinet.json",
+      "run_cmd": "benchmarks/.venv/bin/python benchmarks/aerophones/clarinet/baselines/openwind_clarinet_adapter.py --midi benchmarks/aerophones/clarinet/score.mid --out benchmarks/aerophones/clarinet/renders/openwind_clarinet.wav --duration 21.5 --workers 8"
+    }
+  }
+}

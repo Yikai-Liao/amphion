@@ -1,0 +1,16 @@
+{
+  "active_modes": 1048292,
+  "backend": "gpu",
+  "dc_mean": [
+    -0.0007878587751100234,
+    0.00010064703912531892
+  ],
+  "deadline_misses": 0,
+  "frames": 1053600,
+  "gpu_blocks_used": 4134,
+  "integrated_lufs": -18.00000180906985,
+  "mean_gpu_shader_ns": 1412940.201015965,
+  "sample_rate": 48000,
+  "total_hamiltonian_energy_j": 2.5762744783292835,
+  "true_peak": 0.37826108932495117
+}
