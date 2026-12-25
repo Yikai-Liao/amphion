@@ -1,0 +1,456 @@
+//! Pure-Rust WAV audio I/O, SMF MIDI score parsing, and generic instrument rendering.
+//!
+//! # Information Hiding & Contract
+//! - **Hides**: `hound` sample format decoding (16/24/32-bit PCM & 32-bit float),
+//!   `midly` Format 0/1 tempo-map integration, sustain-pedal note-lifetime resolution,
+//!   and event-splitting block scheduling across arbitrary `block_size`.
+//! - **Contract**: All returned audio buffers contain strictly finite `f64` samples in
+//!   normalized `[-1, 1]` scale; rendering invokes `Instrument::prepare` and `reset`.
+//! - **Failure**: Returns descriptive `Err(String)` on invalid/unreadable WAV/MIDI files
+//!   or non-finite PCM data.
+
+use amphion_core::instruments::Instrument;
+use midly::{
+    Format, MetaMessage, MidiMessage, Smf, Timing,
+    TrackEventKind::{Meta, Midi},
+};
+use std::fs;
+use std::path::Path;
+
+/// Stereo and downmixed mono audio buffer in `f64` precision.
+#[derive(Clone, Debug)]
+pub struct AudioBuffer {
+    /// Left channel samples.
+    pub left: Vec<f64>,
+    /// Right channel samples.
+    pub right: Vec<f64>,
+    /// Mono average `0.5 * (left + right)` samples.
+    pub mono: Vec<f64>,
+    /// Sample rate in hertz.
+    pub sample_rate_hz: u32,
+    /// Original source channel count before mono/stereo normalization.
+    pub channels_original: u16,
+}
+
+impl AudioBuffer {
+    /// Constructs a dual-mono [`AudioBuffer`] from a mono sample vector.
+    pub fn from_mono(mono: Vec<f64>, sample_rate_hz: u32) -> Self {
+        Self {
+            left: mono.clone(),
+            right: mono.clone(),
+            mono,
+            sample_rate_hz,
+            channels_original: 1,
+        }
+    }
+
+    /// Constructs a stereo [`AudioBuffer`] and computes its mono downmix.
+    pub fn from_stereo(left: Vec<f64>, right: Vec<f64>, sample_rate_hz: u32) -> Self {
+        let len = left.len().min(right.len());
+        let left = left[..len].to_vec();
+        let right = right[..len].to_vec();
+        let mono = left
+            .iter()
+            .zip(&right)
+            .map(|(&l, &r)| 0.5 * (l + r))
+            .collect();
+        Self {
+            left,
+            right,
+            mono,
+            sample_rate_hz,
+            channels_original: 2,
+        }
+    }
+
+    /// Returns frame count.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.mono.len()
+    }
+
+    /// Returns `true` when the buffer contains zero frames.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.mono.is_empty()
+    }
+
+    /// Returns audio duration in seconds.
+    #[inline]
+    pub fn duration_s(&self) -> f64 {
+        self.mono.len() as f64 / f64::from(self.sample_rate_hz.max(1))
+    }
+
+    /// Returns a scaled copy multiplied by `linear_gain`.
+    pub fn scaled(&self, linear_gain: f64) -> Self {
+        Self {
+            left: self.left.iter().map(|&v| v * linear_gain).collect(),
+            right: self.right.iter().map(|&v| v * linear_gain).collect(),
+            mono: self.mono.iter().map(|&v| v * linear_gain).collect(),
+            sample_rate_hz: self.sample_rate_hz,
+            channels_original: self.channels_original,
+        }
+    }
+}
+
+/// Resolved note lifetime extracted from a MIDI score (respecting tempo and CC64 sustain).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreNote {
+    /// Note onset time in seconds.
+    pub start_s: f64,
+    /// Note release time in seconds (clamped to evaluation duration).
+    pub end_s: f64,
+    /// MIDI note number `0..=127`.
+    pub note: u8,
+    /// MIDI velocity `1..=127`.
+    pub velocity: u8,
+    /// Zero-based MIDI channel `0..=15` (`9` = GM percussion).
+    pub channel: u8,
+}
+
+/// Instrument-driving MIDI event payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiEventKind {
+    /// Note-on event with MIDI key `0..=127` and velocity `1..=127`.
+    NoteOn {
+        /// MIDI key number.
+        note: u8,
+        /// MIDI velocity (`1..=127`).
+        velocity: u8,
+    },
+    /// Note-off event for MIDI key `0..=127`.
+    NoteOff {
+        /// MIDI key number.
+        note: u8,
+    },
+    /// Sustain pedal (CC64) normalized in `[0.0, 1.0]`.
+    Pedal {
+        /// Normalized pedal position.
+        value: f64,
+    },
+    /// Expression / breath / bow pressure (CC11 or CC2) normalized in `[0.0, 1.0]`.
+    Expression {
+        /// Normalized expression level.
+        value: f64,
+    },
+    /// Pitch bend offset in semitones (default `±2.0` semitone range).
+    PitchBend {
+        /// Semitone offset.
+        semitones: f64,
+    },
+    /// All-notes-off / all-sound-off (CC120 / CC123).
+    AllNotesOff,
+}
+
+/// Time-stamped MIDI event in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiEvent {
+    /// Event timestamp in seconds from start of score.
+    pub seconds: f64,
+    /// Zero-based MIDI channel `0..=15`.
+    pub channel: u8,
+    /// Decoded event payload.
+    pub kind: MidiEventKind,
+}
+
+/// Converts a 12-TET MIDI note number to frequency in hertz (`A4 = 69 -> 440 Hz`).
+#[inline]
+pub fn midi_to_hz(note: u8) -> f64 {
+    440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+}
+
+/// Loads a mono or multi-channel WAV file (16/24/32-bit int or 32-bit float) into [`AudioBuffer`].
+pub fn load_wav(path: &Path) -> Result<AudioBuffer, String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| format!("failed to open WAV '{}': {e}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 {
+        return Err(format!("invalid WAV header in '{}'", path.display()));
+    }
+    let raw: Vec<f64> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|r| r.map(f64::from))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("WAV float decode error: {e}"))?,
+        (hound::SampleFormat::Int, bits @ (8 | 16 | 24 | 32)) => {
+            let scale = 1.0 / (1_u64 << (bits - 1)) as f64;
+            reader
+                .samples::<i32>()
+                .map(|r| r.map(|v| f64::from(v) * scale))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("WAV int decode error: {e}"))?
+        }
+        _ => {
+            return Err(format!(
+                "unsupported WAV format ({:?}, {}-bit) in '{}'",
+                spec.sample_format,
+                spec.bits_per_sample,
+                path.display()
+            ));
+        }
+    };
+    if raw.is_empty() {
+        return Err(format!("empty WAV file '{}'", path.display()));
+    }
+    if !raw.iter().all(|v| v.is_finite()) {
+        return Err(format!("non-finite PCM samples in '{}'", path.display()));
+    }
+    let ch = usize::from(spec.channels);
+    let frames = raw.len() / ch;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    let mut mono = Vec::with_capacity(frames);
+    for frame in raw.chunks_exact(ch) {
+        let l = frame[0];
+        let r = if ch >= 2 { frame[1] } else { frame[0] };
+        let m = frame.iter().sum::<f64>() / ch as f64;
+        left.push(l);
+        right.push(r);
+        mono.push(m);
+    }
+    Ok(AudioBuffer {
+        left,
+        right,
+        mono,
+        sample_rate_hz: spec.sample_rate,
+        channels_original: spec.channels,
+    })
+}
+
+/// Writes stereo `f32` slices as a 24-bit PCM WAV file.
+pub fn write_wav_f32(
+    path: &Path,
+    left: &[f32],
+    right: &[f32],
+    sample_rate_hz: u32,
+) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: sample_rate_hz,
+        bits_per_sample: 24,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .map_err(|e| format!("failed to create WAV '{}': {e}", path.display()))?;
+    for (&l, &r) in left.iter().zip(right) {
+        for s in [l, r] {
+            let quantized = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+            writer
+                .write_sample(quantized)
+                .map_err(|e| format!("WAV write error: {e}"))?;
+        }
+    }
+    writer
+        .finalize()
+        .map_err(|e| format!("WAV finalize error: {e}"))
+}
+
+/// Parses Format 0 or 1 SMF MIDI bytes into time-ordered [`MidiEvent`]s.
+pub fn parse_midi_events_bytes(data: &[u8]) -> Result<Vec<MidiEvent>, String> {
+    let smf = Smf::parse(data).map_err(|e| format!("MIDI parse error: {e}"))?;
+    let Timing::Metrical(ppq) = smf.header.timing else {
+        return Err("only metrical PPQ MIDI timing is supported".into());
+    };
+    if ppq.as_int() == 0 || smf.header.format == Format::Sequential {
+        return Err("only Format 0 and 1 MIDI files with positive PPQ are supported".into());
+    }
+    let mut timed = Vec::new();
+    for track in smf.tracks {
+        let mut tick = 0_u64;
+        for ev in track {
+            tick += u64::from(ev.delta.as_int());
+            if matches!(ev.kind, Meta(MetaMessage::Tempo(_)) | Midi { .. }) {
+                timed.push((tick, ev.kind));
+            }
+        }
+    }
+    timed.sort_by_key(|(tick, _)| *tick);
+    let mut prev_tick = 0_u64;
+    let mut seconds = 0.0_f64;
+    let mut tempo_us = 500_000_u32;
+    let mut events = Vec::new();
+    for (tick, kind) in timed {
+        seconds +=
+            (tick - prev_tick) as f64 * f64::from(tempo_us) / 1_000_000.0 / f64::from(ppq.as_int());
+        prev_tick = tick;
+        match kind {
+            Meta(MetaMessage::Tempo(t)) if t.as_int() > 0 => tempo_us = t.as_int(),
+            Midi { channel, message } => {
+                if let Some(ev_kind) = decode_midi_message(message) {
+                    events.push(MidiEvent {
+                        seconds,
+                        channel: channel.as_int(),
+                        kind: ev_kind,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(events)
+}
+
+fn decode_midi_message(msg: MidiMessage) -> Option<MidiEventKind> {
+    match msg {
+        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => Some(MidiEventKind::NoteOn {
+            note: key.as_int(),
+            velocity: vel.as_int(),
+        }),
+        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+            Some(MidiEventKind::NoteOff { note: key.as_int() })
+        }
+        MidiMessage::Controller { controller, value } => match controller.as_int() {
+            64 => Some(MidiEventKind::Pedal {
+                value: f64::from(value.as_int()) / 127.0,
+            }),
+            2 | 11 => Some(MidiEventKind::Expression {
+                value: f64::from(value.as_int()) / 127.0,
+            }),
+            120 | 123 => Some(MidiEventKind::AllNotesOff),
+            _ => None,
+        },
+        MidiMessage::PitchBend { bend } => Some(MidiEventKind::PitchBend {
+            semitones: bend.as_f64() * 2.0,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses a `.mid` file on disk into time-ordered [`MidiEvent`]s.
+pub fn parse_midi_events(path: &Path) -> Result<Vec<MidiEvent>, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read MIDI '{}': {e}", path.display()))?;
+    parse_midi_events_bytes(&bytes)
+}
+
+/// Resolves note lifetimes from [`MidiEvent`]s, honoring CC64 sustain and CC120/123.
+pub fn extract_score_notes(events: &[MidiEvent], duration_s: f64) -> Vec<ScoreNote> {
+    let mut notes: Vec<ScoreNote> = Vec::new();
+    let mut held: Vec<bool> = Vec::new();
+    let mut pedal = [false; 16];
+
+    for ev in events {
+        let ch = usize::from(ev.channel.min(15));
+        match ev.kind {
+            MidiEventKind::NoteOn { note, velocity } => {
+                for prev in &mut notes {
+                    if prev.channel == ev.channel && prev.note == note && prev.end_s.is_infinite() {
+                        prev.end_s = ev.seconds;
+                    }
+                }
+                notes.push(ScoreNote {
+                    start_s: ev.seconds,
+                    end_s: f64::INFINITY,
+                    note,
+                    velocity,
+                    channel: ev.channel,
+                });
+                held.push(true);
+            }
+            MidiEventKind::NoteOff { note } => {
+                for (idx, prev) in notes.iter_mut().enumerate() {
+                    if prev.channel == ev.channel && prev.note == note && prev.end_s.is_infinite() {
+                        held[idx] = false;
+                        if !pedal[ch] {
+                            prev.end_s = ev.seconds;
+                        }
+                    }
+                }
+            }
+            MidiEventKind::Pedal { value } => {
+                pedal[ch] = value >= 0.5;
+                if !pedal[ch] {
+                    for (idx, prev) in notes.iter_mut().enumerate() {
+                        if prev.channel == ev.channel && !held[idx] && prev.end_s.is_infinite() {
+                            prev.end_s = ev.seconds;
+                        }
+                    }
+                }
+            }
+            MidiEventKind::AllNotesOff => {
+                for (idx, prev) in notes.iter_mut().enumerate() {
+                    if prev.channel == ev.channel && prev.end_s.is_infinite() {
+                        prev.end_s = ev.seconds;
+                        held[idx] = false;
+                    }
+                }
+            }
+            MidiEventKind::Expression { .. } | MidiEventKind::PitchBend { .. } => {}
+        }
+    }
+    for n in &mut notes {
+        n.end_s = n.end_s.min(duration_s);
+    }
+    notes
+}
+
+/// Parses a `.mid` file directly into resolved [`ScoreNote`] lifetimes.
+pub fn parse_midi_notes(path: &Path, duration_s: f64) -> Result<Vec<ScoreNote>, String> {
+    let events = parse_midi_events(path)?;
+    Ok(extract_score_notes(&events, duration_s))
+}
+
+/// Renders `events` through any [`Instrument`] with sample-accurate event splitting.
+pub fn render_instrument_events(
+    inst: &mut dyn Instrument,
+    events: &[MidiEvent],
+    sample_rate_hz: u32,
+    total_frames: usize,
+    block_size: usize,
+) -> Result<AudioBuffer, String> {
+    let blk = block_size.max(1);
+    inst.prepare(f64::from(sample_rate_hz), blk)
+        .map_err(str::to_string)?;
+    inst.reset();
+
+    let mut left = vec![0.0_f64; total_frames];
+    let mut right = vec![0.0_f64; total_frames];
+    let mut tmp_l = vec![0.0_f32; blk];
+    let mut tmp_r = vec![0.0_f32; blk];
+    let mut ev_idx = 0_usize;
+    let mut offset = 0_usize;
+    let sr_f = f64::from(sample_rate_hz);
+
+    while offset < total_frames {
+        while ev_idx < events.len() && ((events[ev_idx].seconds * sr_f).round() as usize) <= offset
+        {
+            dispatch_event(inst, events[ev_idx]);
+            ev_idx += 1;
+        }
+        let next_ev = events
+            .get(ev_idx)
+            .map_or(total_frames, |e| (e.seconds * sr_f).round() as usize);
+        let end = (offset + blk)
+            .min(total_frames)
+            .min(next_ev.max(offset + 1));
+        let n = end - offset;
+        tmp_l[..n].fill(0.0);
+        tmp_r[..n].fill(0.0);
+        inst.process_block(&mut tmp_l[..n], &mut tmp_r[..n]);
+        for i in 0..n {
+            left[offset + i] = f64::from(tmp_l[i]);
+            right[offset + i] = f64::from(tmp_r[i]);
+        }
+        offset = end;
+    }
+
+    Ok(AudioBuffer::from_stereo(left, right, sample_rate_hz))
+}
+
+fn dispatch_event(inst: &mut dyn Instrument, ev: MidiEvent) {
+    match ev.kind {
+        MidiEventKind::NoteOn { note, velocity } => {
+            inst.note_on(note, f64::from(velocity) / 127.0);
+        }
+        MidiEventKind::NoteOff { note } => inst.note_off(note),
+        MidiEventKind::Pedal { value } => inst.set_pedal(value),
+        MidiEventKind::Expression { value } => inst.set_expression(value),
+        MidiEventKind::PitchBend { semitones } => inst.set_pitch_bend(semitones),
+        MidiEventKind::AllNotesOff => {
+            for note in 0..128_u8 {
+                inst.note_off(note);
+            }
+        }
+    }
+}
