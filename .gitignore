@@ -11,3 +11,10 @@ crates/amphion-piano/data/*.json
 crates/amphion-piano/smd/
 crates/amphion-piano/out*/
 crates/amphion-piano/closeups*/
+benchmarks/.venv/
+benchmarks/**/tools/
+**/__pycache__/
+*.pyc
+*.ogg
+*.m4a
+*.webm
