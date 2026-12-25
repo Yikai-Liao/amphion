@@ -1,16 +1,16 @@
 {
-  "active_modes": 255680,
+  "active_modes": 339136,
   "backend": "simd",
   "dc_mean": [
-    8.894342813716979e-6,
-    -2.2216637585952353e-6
+    0.00009582976165826312,
+    -0.000010612561183822349
   ],
   "deadline_misses": 0,
-  "frames": 1036800,
+  "frames": 1361350,
   "gpu_blocks_used": 0,
-  "integrated_lufs": -21.534624436524574,
+  "integrated_lufs": -16.55943420188555,
   "mean_gpu_shader_ns": 0.0,
   "sample_rate": 48000,
-  "total_hamiltonian_energy_j": 0.993360151076448,
+  "total_hamiltonian_energy_j": 7.586397631119026,
   "true_peak": 0.8912509083747864
 }

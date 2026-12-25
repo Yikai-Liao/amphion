@@ -36,5 +36,80 @@
     "first_onset_s": 0.1579,
     "last_onset_s": 18.134,
     "alignment_method": "Sample-accurate 12%-of-local-peak transient backtracking verified against master.wav (<2 ms error)."
-  }
+  },
+  "upstream_baselines": [
+    {
+      "model_id": "oss_plaits_snare",
+      "label": "Mutable Instruments Plaits AnalogSnareDrum (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/pichenettes/eurorack",
+      "commit_sha": "f4cfa7697095a28d292bff758beb51deb49b5a86 (stmlib@e3bd7c9cc00e4364166f9905c0509b6ffd0535ec)",
+      "tool_version": "eurorack HEAD f4cfa769 (MIT)",
+      "upstream_component": "plaits::AnalogSnareDrum (5-mode shell resonator + snare-wire bandpass noise)",
+      "adapter_files": [
+        "benchmarks/membranophones/snare_drum/baselines/oss_plaits_snare.cpp"
+      ],
+      "command_line": "g++ -O3 -std=c++17 -DTEST -Ibenchmarks/_upstream/eurorack benchmarks/membranophones/snare_drum/baselines/oss_plaits_snare.cpp benchmarks/_upstream/eurorack/stmlib/dsp/units.cc benchmarks/_upstream/eurorack/plaits/resources.cc -o /tmp/oss_plaits_snare && /tmp/oss_plaits_snare benchmarks/membranophones/snare_drum/events.txt benchmarks/membranophones/snare_drum/renders/oss_plaits_snare.wav 19.15",
+      "rtf": 0.0401,
+      "hardware": "CPU (g++ -O3, unmodified pichenettes/eurorack C++)"
+    },
+    {
+      "model_id": "acad_ness_3d_dualhead_drum",
+      "label": "Edinburgh NESS 3D GPU Dual-Head Drum bassdrum (Academic SOTA, Snares-Off)",
+      "category": "Academic SOTA",
+      "repo_url": "https://github.com/Edinburgh-Acoustics-and-Audio-Group/ness",
+      "commit_sha": "14c7b47e4cb32eda09bc75ad938cff90d5ff245b",
+      "tool_version": "NESS v0.1.1 (MIT C++/CUDA)",
+      "upstream_component": "MultiPlate3D bassdrum (dual circular coupled membranes drumtop+drumbottom + cylindrical shell + 3D AirboxIndexed, external top/bottom mics; no snare-wire bed in NESS v0.1.1)",
+      "adapter_files": [
+        "benchmarks/membranophones/snare_drum/baselines/render_ness_dualhead_drum.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/membranophones/snare_drum/baselines/render_ness_dualhead_drum.py",
+      "rtf": 4.2309,
+      "hardware": "GPU CUDA (RTX 2080 Ti, ness-framework-gpu SR=16000 -linear -iterinv 4 -max_threads 1)"
+    },
+    {
+      "model_id": "oss_modaldish_leather_vst3",
+      "label": "Olivier Doare ModalDish v0.2.2 VST3 [PERC] 2-Leather (OSS Eng. SOTA, Snares-Off)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/odoare/ModalDish",
+      "commit_sha": "cfa2499689cb142381582103b765b1f4d69faffe",
+      "tool_version": "ModalDish v0.2.2 (AGPL-3.0) + pedalboard 0.9.26",
+      "upstream_component": "ModalDish Instrument.vst3 + Source/Presets/[PERC] 2-Leather.xml (f1=205 Hz, no snare wires)",
+      "adapter_files": [
+        "benchmarks/membranophones/snare_drum/baselines/render_modaldish_leather_vst3.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/membranophones/snare_drum/baselines/render_modaldish_leather_vst3.py",
+      "rtf": 0.1421,
+      "hardware": "CPU (unmodified ModalDish Instrument.vst3 via pedalboard 0.9.26)"
+    },
+    {
+      "model_id": "oss_stk_mesh2d_pure",
+      "label": "Pure Unmodified STK Mesh2D (OSS Eng. SOTA, Snares-Off)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/thestk/stk",
+      "commit_sha": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+      "tool_version": "STK git HEAD 6aacd357",
+      "upstream_component": "stk::Mesh2D (pure unmodified 11x10 2D waveguide membrane, zero hand-bolted snare bed)",
+      "adapter_files": [
+        "benchmarks/membranophones/snare_drum/baselines/oss_stk_mesh2d_pure.cpp"
+      ],
+      "command_line": "g++ -O3 -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/membranophones/snare_drum/baselines/oss_stk_mesh2d_pure.cpp benchmarks/_upstream/stk/src/{Mesh2D,OnePole,Stk}.cpp -o /tmp/oss_stk_mesh2d_pure && /tmp/oss_stk_mesh2d_pure benchmarks/membranophones/snare_drum/events.txt benchmarks/membranophones/snare_drum/renders/oss_stk_mesh2d_pure.wav 19.15",
+      "rtf": 0.001,
+      "hardware": "CPU (g++ -O3, libstk upstream C++)"
+    },
+    {
+      "model_id": "amphion_snare_membrane",
+      "label": "Amphion Legacy snare_membrane (HEAD 45b3852, SIMD)",
+      "category": "Amphion Legacy",
+      "repo_url": "local://crates/amphion-core (legacy snare.rs)",
+      "commit_sha": "45b3852",
+      "tool_version": "amphion-cli 0.1.0",
+      "upstream_component": "Archetype::SnareMembrane (legacy modal + unfiltered noise)",
+      "adapter_files": [],
+      "command_line": "target/release/amphion render-midi --archetype snare_membrane --backend simd --midi benchmarks/membranophones/snare_drum/score.mid --out benchmarks/membranophones/snare_drum/renders/amphion_snare_membrane.wav --tail-seconds 1.0 --telemetry benchmarks/membranophones/snare_drum/metrics/amphion_snare_membrane_telemetry.json",
+      "rtf": 0.1001,
+      "hardware": "CPU (SIMD)"
+    }
+  ]
 }

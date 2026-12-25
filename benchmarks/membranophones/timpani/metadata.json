@@ -1,65 +1,111 @@
 {
-  "instrument": "Timpani",
+  "instrument": "Orchestral Timpani",
   "family": "Membranophones",
   "slug": "timpani",
   "master_source": {
-    "title": "Timpani F major triad.ogg (Adams Universal 4-kettle timpani with Remo Renaissance heads)",
-    "author": "Schrauber5",
-    "platform": "Wikimedia Commons",
-    "source_url": "https://commons.wikimedia.org/wiki/File:Timpani_F_major_triad.ogg",
-    "download_url": "https://upload.wikimedia.org/wikipedia/commons/c/c4/Timpani_F_major_triad.ogg",
-    "license": "CC BY-SA 4.0",
+    "title": "Elliott Carter \u2014 Eight Pieces for Four Timpani: VIII. March",
+    "performer": "Jenny Marasti",
+    "platform": "YouTube",
+    "source_url": "https://www.youtube.com/watch?v=JoZ0AL_1Nvs",
     "excerpt_window_s": [
-      1.05,
-      9.664
+      4.2,
+      26.7
     ],
-    "recording_notes": "Live 4-kettle timpani arpeggio (F2 -> A2 -> C3 -> F3) displaying textbook baffled-kettle air-loaded modal series (1.00 : 1.505 : 1.99 : 2.46 : 2.93) and cross-kettle sympathetic ring. Trimmed 1.05s pre-strike handling noise and tailed cleanly to 10.00s."
+    "recording_notes": "Genuine concert solo timpani repertoire performance of Elliott Carter's March for four kettles (G2, B2, C#3, E3) with crisp rhythmic march phrasing, dynamic accents, syncopation, and baffled-kettle harmonic resonance."
   },
   "audio_verification": {
-    "duration_s": 10.0,
+    "duration_s": 22.5,
     "sample_rate_hz": 48000,
     "channels": 2,
     "peak_dbfs": -1.0,
-    "rms_dbfs": -19.83,
-    "crest_factor_db": 18.83,
-    "dynamic_range_p95_p05_db": 166.71
+    "rms_dbfs": -22.14,
+    "crest_factor_db": 21.14
   },
-  "master_sha256": "e7ad3f5ea00c6c4412e19597ee9f195fca6900190fe8cfb854f5deae12286450",
+  "master_sha256": "2991baf33ec0b026b6d5989f6fdb39925f502efd8ed5daf9a98786d4b40932fc",
   "score_verification": {
     "midi_channel": 1,
-    "notes": [
-      {
-        "onset_s": 0.3931,
-        "midi": 41,
-        "pitch": "F2",
-        "velocity": 92
-      },
-      {
-        "onset_s": 1.7324,
-        "midi": 45,
-        "pitch": "A2",
-        "velocity": 102
-      },
-      {
-        "onset_s": 3.0567,
-        "midi": 48,
-        "pitch": "C3",
-        "velocity": 112
-      },
-      {
-        "onset_s": 4.5093,
-        "midi": 53,
-        "pitch": "F3",
-        "velocity": 86
-      }
+    "note_count": 56,
+    "kettle_pitches_midi": [
+      43,
+      47,
+      49,
+      52
     ],
-    "verified_modal_ratios_avg": [
-      1.0,
-      1.505,
-      1.99,
-      2.46,
-      2.93
+    "kettle_counts": {
+      "C\u266f3": 19,
+      "E3": 9,
+      "G2": 20,
+      "B2": 8
+    },
+    "velocity_range": [
+      45,
+      120
     ],
-    "alignment_method": "4th-order 250 Hz high-pass mallet transient peak backtracking (<2 ms precision, immune to prior kettle bass decay)."
-  }
+    "first_onset_s": 1.3416,
+    "last_onset_s": 21.397,
+    "alignment_method": "300 Hz HP mallet-transient backtracking + pre/post delta 3-partial baffled-kettle template classification."
+  },
+  "upstream_baselines": [
+    {
+      "model_id": "acad_ness_3d_timpani",
+      "label": "Edinburgh NESS 3D GPU Airbox + Drumshell + 4 Circular Membranes (Academic SOTA)",
+      "category": "Academic SOTA",
+      "repo_url": "https://github.com/Edinburgh-Acoustics-and-Audio-Group/ness",
+      "commit_sha": "14c7b47e4cb32eda09bc75ad938cff90d5ff245b",
+      "tool_version": "NESS v0.1.1 (MIT C++/CUDA)",
+      "upstream_component": "MultiPlate3D: AirboxIndexed + drumshell + circular PlateEmbedded membrane (4 kettles G2/B2/C#3/E3 calibrated +/-2.5c, external overhead mics)",
+      "adapter_files": [
+        "benchmarks/membranophones/timpani/baselines/render_ness_3d_timpani.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/membranophones/timpani/baselines/render_ness_3d_timpani.py",
+      "rtf": 12.338,
+      "hardware": "GPU CUDA (RTX 2080 Ti, ness-framework-gpu SR=8000 -linear -iterinv 4)"
+    },
+    {
+      "model_id": "acad_jaxdiffmodal_timpani",
+      "label": "rodrigodzf/jaxdiffmodal Tension-Modulated 4-Kettle Membrane (Academic SOTA)",
+      "category": "Academic SOTA",
+      "repo_url": "https://github.com/rodrigodzf/jaxdiffmodal",
+      "commit_sha": "6980979dfb8a07b8664bddf7cf3e3d2f097d5ff0",
+      "tool_version": "jaxdiffmodal HEAD 6980979d + jax 0.12.2",
+      "upstream_component": "jaxdiffmodal.ftm.Membrane + make_tm_nl_fn + solve_sv_one_step (4 nonlinear kettles G2/B2/C#3/E3)",
+      "adapter_files": [
+        "benchmarks/membranophones/timpani/baselines/render_jaxdiffmodal_timpani.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/membranophones/timpani/baselines/render_jaxdiffmodal_timpani.py",
+      "rtf": 0.1212,
+      "hardware": "CPU (JAX 0.12.2)"
+    },
+    {
+      "model_id": "oss_stk_mesh2d",
+      "label": "STK Mesh2D 4-Kettle Sub-Rate Interpolated (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/thestk/stk",
+      "commit_sha": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+      "tool_version": "STK git HEAD 6aacd357",
+      "upstream_component": "stk::Mesh2D (11x10 rectilinear 2D waveguide mesh x 4 kettles)",
+      "adapter_files": [
+        "benchmarks/membranophones/timpani/baselines/oss_stk_mesh2d.cpp"
+      ],
+      "command_line": "g++ -O3 -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/membranophones/timpani/baselines/oss_stk_mesh2d.cpp benchmarks/_upstream/stk/src/{Mesh2D,OnePole,Stk}.cpp -o /tmp/oss_stk_mesh2d_timpani && /tmp/oss_stk_mesh2d_timpani benchmarks/membranophones/timpani/events.txt benchmarks/membranophones/timpani/renders/oss_stk_mesh2d.wav 22.5",
+      "rtf": 0.0061,
+      "hardware": "CPU (g++ -O3, libstk upstream C++)"
+    },
+    {
+      "model_id": "oss_faust_djembe",
+      "label": "Faust 2.95.5 + faustlibraries pm.djembe (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/grame-cncm/faustlibraries",
+      "commit_sha": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+      "tool_version": "FAUST Version 2.95.5",
+      "upstream_component": "physmodels.lib: pm.djembe (nearest modal membranophone in faustlibraries)",
+      "adapter_files": [
+        "benchmarks/membranophones/timpani/baselines/oss_faust_djembe.dsp",
+        "benchmarks/membranophones/timpani/baselines/oss_faust_djembe_driver.cpp"
+      ],
+      "command_line": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustDjembe benchmarks/membranophones/timpani/baselines/oss_faust_djembe.dsp -o /tmp/faust_djembe_dsp.h && g++ -O3 -std=c++17 -I/tmp benchmarks/membranophones/timpani/baselines/oss_faust_djembe_driver.cpp -o /tmp/oss_faust_djembe && /tmp/oss_faust_djembe benchmarks/membranophones/timpani/events.txt benchmarks/membranophones/timpani/renders/oss_faust_djembe.wav 22.5",
+      "rtf": 0.0544,
+      "hardware": "CPU (single-thread C++ generated by faust)"
+    }
+  ]
 }

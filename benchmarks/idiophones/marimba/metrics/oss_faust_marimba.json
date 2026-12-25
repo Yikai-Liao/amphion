@@ -1,0 +1,291 @@
+{
+  "schema_version": "amphion-eval-acoustics-v1",
+  "mode": "pitched",
+  "candidate_path": "/home/lyk/code/amphion/benchmarks/idiophones/marimba/renders/oss_faust_marimba.wav",
+  "reference_path": "/home/lyk/code/amphion/benchmarks/idiophones/marimba/master.wav",
+  "midi_path": "/home/lyk/code/amphion/benchmarks/idiophones/marimba/score.mid",
+  "candidate_levels": {
+    "duration_s": 28.08,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "frames": 1347840,
+    "integrated_lufs": -16.473,
+    "rms_dbfs": -19.623,
+    "active_rms_dbfs": -19.495,
+    "sample_peak_dbfs": -1.0,
+    "true_peak_dbtp": -0.942,
+    "dc_mean": [
+      9e-08,
+      7e-08
+    ]
+  },
+  "reference_levels": {
+    "duration_s": 28.08,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "frames": 1347840,
+    "integrated_lufs": -12.021,
+    "rms_dbfs": -15.547,
+    "active_rms_dbfs": -15.539,
+    "sample_peak_dbfs": -1.0,
+    "true_peak_dbtp": -0.995,
+    "dc_mean": [
+      3.085e-05,
+      3.04e-05
+    ]
+  },
+  "loudness_matching": {
+    "method": "bs1770_lufs",
+    "gain_applied_db": 4.452
+  },
+  "distance_raw": {
+    "mr_stft": {
+      "scales": [
+        {
+          "window_samples": 512,
+          "hop_samples": 128,
+          "log_magnitude_mae_db": 13.4642,
+          "spectral_convergence": 0.844042
+        },
+        {
+          "window_samples": 1024,
+          "hop_samples": 256,
+          "log_magnitude_mae_db": 12.0439,
+          "spectral_convergence": 0.874227
+        },
+        {
+          "window_samples": 4096,
+          "hop_samples": 1024,
+          "log_magnitude_mae_db": 11.3045,
+          "spectral_convergence": 0.916973
+        }
+      ],
+      "mean_log_magnitude_mae_db": 12.2709,
+      "mean_spectral_convergence": 0.878414
+    },
+    "erb_24band": {
+      "erb_mae_db": 24.4515,
+      "erb_active_mae_db": 24.4515,
+      "per_band_signed_err_db": [
+        -22.789,
+        -13.193,
+        -13.372,
+        -16.129,
+        -25.393,
+        -19.167,
+        -5.434,
+        0.668,
+        0.874,
+        -13.349,
+        6.663,
+        17.609,
+        18.965,
+        26.567,
+        17.678,
+        22.479,
+        16.48,
+        20.283,
+        10.465,
+        4.203,
+        -3.544,
+        -7.68,
+        -4.775,
+        -6.339
+      ]
+    },
+    "octave_10band": {
+      "mae_db": 17.9125,
+      "signed_band_err_db": {
+        "60-120Hz": 3.565,
+        "120-250Hz": -6.849,
+        "250-500Hz": -7.984,
+        "500-1000Hz": 3.095,
+        "1000-1600Hz": 8.694,
+        "1600-2500Hz": 21.059,
+        "2500-4000Hz": 27.887,
+        "4000-6000Hz": 42.726,
+        "6000-9000Hz": 33.144,
+        "9000-13000Hz": 24.121
+      }
+    }
+  },
+  "distance_loudness_matched": {
+    "mr_stft": {
+      "scales": [
+        {
+          "window_samples": 512,
+          "hop_samples": 128,
+          "log_magnitude_mae_db": 13.91,
+          "spectral_convergence": 0.978335
+        },
+        {
+          "window_samples": 1024,
+          "hop_samples": 256,
+          "log_magnitude_mae_db": 12.4231,
+          "spectral_convergence": 1.021632
+        },
+        {
+          "window_samples": 4096,
+          "hop_samples": 1024,
+          "log_magnitude_mae_db": 12.2805,
+          "spectral_convergence": 1.082388
+        }
+      ],
+      "mean_log_magnitude_mae_db": 12.8712,
+      "mean_spectral_convergence": 1.027452
+    },
+    "erb_24band": {
+      "erb_mae_db": 24.8895,
+      "erb_active_mae_db": 24.8895,
+      "per_band_signed_err_db": [
+        -18.439,
+        -8.835,
+        -9.015,
+        -11.82,
+        -21.037,
+        -14.811,
+        -1.087,
+        4.992,
+        5.224,
+        -9.145,
+        10.93,
+        21.938,
+        23.287,
+        30.889,
+        21.992,
+        26.806,
+        20.813,
+        24.612,
+        14.795,
+        8.531,
+        0.777,
+        -3.356,
+        -0.452,
+        -2.018
+      ]
+    },
+    "octave_10band": {
+      "mae_db": 20.5837,
+      "signed_band_err_db": {
+        "60-120Hz": 8.017,
+        "120-250Hz": -2.397,
+        "250-500Hz": -3.532,
+        "500-1000Hz": 7.547,
+        "1000-1600Hz": 13.146,
+        "1600-2500Hz": 25.511,
+        "2500-4000Hz": 32.339,
+        "4000-6000Hz": 47.178,
+        "6000-9000Hz": 37.596,
+        "9000-13000Hz": 28.573
+      }
+    }
+  },
+  "pitch_fidelity": {
+    "mode": "pitched",
+    "hop_seconds": 0.05,
+    "frame_count": 562,
+    "mean_frame_chroma_cosine_similarity": 0.61706,
+    "reference_chroma_cosine_similarity": 0.61706,
+    "score_chroma_cosine_similarity": 0.82805,
+    "pitch_cent_error_p90": 8.931,
+    "pitch_cent_error_median": 0.817,
+    "tuning_observation_count": 683,
+    "tuning_gate_applicable": true,
+    "tuning_gate_pass": true,
+    "chroma_gate_pass": false
+  },
+  "onsets": {
+    "midi_onsets": {
+      "expected_note_count": 128,
+      "detected_note_count": 128,
+      "missed_note_count": 0,
+      "onset_recall_rate": 1.0,
+      "onset_timing_mae_ms": 8.433,
+      "onset_timing_median_ms": 3.896,
+      "onset_timing_bias_ms": 8.433,
+      "velocity_to_onset_rank_correlation": 0.1396
+    },
+    "reference_onsets": {
+      "onset_envelope_correlation": 0.1647,
+      "reference_detected_onsets": 129,
+      "candidate_detected_onsets": 128,
+      "matched_onsets_50ms": 92,
+      "reference_onset_recall_50ms": 0.7132,
+      "reference_onset_timing_mae_ms": 19.674
+    }
+  },
+  "timbre_evolution": {
+    "centroid_trajectory": {
+      "active_frames": 1282,
+      "candidate_mean_centroid_hz": 650.86,
+      "reference_mean_centroid_hz": 227.93,
+      "centroid_mae_hz": 440.77,
+      "centroid_mae_cents": 1618.59
+    },
+    "note_evolution": {
+      "measurable_notes": 91,
+      "candidate_mean_early_to_late_centroid_ratio": 2.372,
+      "reference_mean_early_to_late_centroid_ratio": 1.0264,
+      "candidate_mean_harmonic_retention": 0.2906,
+      "candidate_mean_steady_hnr_db": 0.562,
+      "reference_mean_steady_hnr_db": 2.819,
+      "candidate_mean_harmonic_count": 2.79
+    },
+    "spectral_bloom": {
+      "candidate": {
+        "strikes_measured": 72,
+        "attack_centroid_hz": 1121.53,
+        "bloom_centroid_hz": 468.76,
+        "centroid_bloom_ratio": 0.418,
+        "hf_bloom_db": -7.825
+      },
+      "reference": {
+        "strikes_measured": 72,
+        "attack_centroid_hz": 223.74,
+        "bloom_centroid_hz": 231.74,
+        "centroid_bloom_ratio": 1.0357,
+        "hf_bloom_db": -0.181
+      },
+      "centroid_bloom_ratio_diff": -0.6177
+    }
+  },
+  "artifacts": {
+    "dc_offset_db": -122.482,
+    "subsonic_ratio_db": -58.796,
+    "ultrasonic_nyquist_ratio_db": -71.373,
+    "clipping_sample_fraction": 0.0,
+    "audible_signal_present": true,
+    "dc_gate_pass": true,
+    "ultrasonic_gate_pass": true,
+    "ultrasonic_strict_gate_pass": true,
+    "readme_limits_db": {
+      "dc": -60.0,
+      "subsonic": -30.0,
+      "ultrasonic": -30.0
+    }
+  },
+  "summary": {
+    "mode": "pitched",
+    "candidate_lufs": -16.473,
+    "reference_lufs": -12.021,
+    "chroma_cosine": 0.61706,
+    "pitch_cent_error_p90": 8.931,
+    "dc_gate_pass": true,
+    "ultrasonic_gate_pass": true,
+    "centroid_bloom_ratio_cand": 0.418,
+    "gain_matched_db": 4.452,
+    "mr_stft_mae_db_raw": 12.2709,
+    "mr_stft_mae_db_matched": 12.8712,
+    "mr_stft_sc_raw": 0.878414,
+    "mr_stft_sc_matched": 1.027452,
+    "erb_24_mae_db_raw": 24.4515,
+    "erb_24_mae_db_matched": 24.8895,
+    "erb_24_active_mae_db_matched": 24.8895,
+    "octave_10_mae_db_raw": 17.9125,
+    "octave_10_mae_db_matched": 20.5837,
+    "centroid_bloom_ratio_ref": 1.0357,
+    "onset_recall": 1.0,
+    "onset_timing_mae_ms": 8.433,
+    "velocity_rank_corr": 0.1396
+  }
+}

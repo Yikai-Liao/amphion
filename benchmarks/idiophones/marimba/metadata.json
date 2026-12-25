@@ -3,86 +3,102 @@
   "family": "Idiophones",
   "slug": "marimba",
   "master_source": {
-    "title": "University of Iowa MIS 2012 Concert Marimba (Marimba.yarn.mf.C4B4.aif, 24-bit/96kHz anechoic stereo)",
-    "author": "Lawrence Fritts, University of Iowa Electronic Music Studios",
-    "platform": "University of Iowa MIS",
-    "source_url": "https://theremin.music.uiowa.edu/MIS-Pitches-2012/MISMarimba2012.html",
-    "download_url": "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/Marimba/Marimba.yarn.mf.C4B4.aif",
-    "license": "Unrestricted Public Use (University of Iowa EMS MIS free/unrestricted statement)",
+    "title": "J. S. Bach \u2014 Cello Suite No. 1 in G Major, BWV 1007: I. Pr\u00e9lude (arr. Solo Concert Rosewood Marimba)",
+    "performer": "Pius Cheung",
+    "platform": "YouTube",
+    "source_url": "https://www.youtube.com/watch?v=NwdLsiy9oG4",
     "excerpt_window_s": [
-      0.0,
-      22.5
+      2.8,
+      30.88
     ],
-    "recording_notes": "Uninterrupted 22.50s continuous excerpt (C4 through F4 chromatic rosewood bars struck with yarn mallets in 27,000 cu ft anechoic chamber, 24-bit/96kHz source cleanly resampled to 48kHz). Concert marimba tuned to orchestral A4 = 443.4 Hz (+13 cents uniformly vs A440); exact 1 : 4.00 arch-undercut overtone ratio verified across all 6 bars."
+    "recording_notes": "Genuine concert solo rosewood marimba performance of Bach BWV 1007 Prelude bars 1-8 (128 sixteenth notes, G2-D4 full 5-octave rosewood register with resonator tube sustain and expressive rubato)."
   },
   "audio_verification": {
-    "duration_s": 22.5,
+    "duration_s": 28.08,
     "sample_rate_hz": 48000,
     "channels": 2,
     "peak_dbfs": -1.0,
-    "rms_dbfs": -20.26,
-    "crest_factor_db": 19.26,
-    "dynamic_range_p95_p05_db": 45.6
+    "rms_dbfs": -15.55,
+    "crest_factor_db": 14.55
   },
-  "master_sha256": "e0e3e89f87559fb80c9d8d4801b907998d3ccac19ce1ea752e3ab5057f1e11a6",
+  "master_sha256": "b407a06c4774472e239f4e2f8f4e48dce7ae307b753fb03e93afba76aea23cb3",
   "score_verification": {
     "midi_channel": 1,
-    "notes": [
-      {
-        "onset_s": 0.471,
-        "midi": 60,
-        "pitch": "C4",
-        "measured_f0_hz": 263.67,
-        "cents_vs_a440": 13.5,
-        "measured_f2_over_f0": 3.997,
-        "velocity": 88
-      },
-      {
-        "onset_s": 4.0446,
-        "midi": 61,
-        "pitch": "C#4",
-        "measured_f0_hz": 279.79,
-        "cents_vs_a440": 16.2,
-        "measured_f2_over_f0": 3.997,
-        "velocity": 88
-      },
-      {
-        "onset_s": 7.9842,
-        "midi": 62,
-        "pitch": "D4",
-        "measured_f0_hz": 295.9,
-        "cents_vs_a440": 13.1,
-        "measured_f2_over_f0": 4.002,
-        "velocity": 87
-      },
-      {
-        "onset_s": 11.7831,
-        "midi": 63,
-        "pitch": "D#4",
-        "measured_f0_hz": 312.74,
-        "cents_vs_a440": 9.0,
-        "measured_f2_over_f0": 4.007,
-        "velocity": 88
-      },
-      {
-        "onset_s": 15.8366,
-        "midi": 64,
-        "pitch": "E4",
-        "measured_f0_hz": 332.52,
-        "cents_vs_a440": 15.1,
-        "measured_f2_over_f0": 4.0,
-        "velocity": 88
-      },
-      {
-        "onset_s": 19.4677,
-        "midi": 65,
-        "pitch": "F4",
-        "measured_f0_hz": 352.29,
-        "cents_vs_a440": 15.1,
-        "measured_f2_over_f0": 4.006,
-        "velocity": 87
-      }
+    "note_count": 128,
+    "pitch_range_midi": [
+      40,
+      62
     ],
-    "concert_tuning_a4_hz": 443.49
-  }
+    "velocity_range": [
+      56,
+      112
+    ],
+    "first_onset_s": 0.3668,
+    "last_onset_s": 26.7309,
+    "acoustic_top3_pitch_match": "92/128",
+    "alignment_method": "Exact Bach BWV 1007 bars 1-8 score aligned via 5 ms pitch+overtone DP score follower with transient backtracking."
+  },
+  "upstream_baselines": [
+    {
+      "model_id": "oss_faust_marimba",
+      "label": "Faust 2.95.5 + faustlibraries physmodels.lib Marimba (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/grame-cncm/faustlibraries",
+      "commit_sha": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+      "tool_version": "FAUST Version 2.95.5",
+      "upstream_component": "physmodels.lib: pm.strikeModel : pm.marimbaBarModel : pm.marimbaResTube",
+      "adapter_files": [
+        "benchmarks/idiophones/marimba/baselines/oss_faust_marimba.dsp",
+        "benchmarks/idiophones/marimba/baselines/oss_faust_marimba_driver.cpp"
+      ],
+      "command_line": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustMarimbaBar benchmarks/idiophones/marimba/baselines/oss_faust_marimba.dsp -o /tmp/faust_marimba_dsp.h && g++ -O3 -std=c++17 -I/tmp benchmarks/idiophones/marimba/baselines/oss_faust_marimba_driver.cpp -o /tmp/oss_faust_marimba && /tmp/oss_faust_marimba benchmarks/idiophones/marimba/events.txt benchmarks/idiophones/marimba/renders/oss_faust_marimba.wav 28.08",
+      "rtf": 1.5893,
+      "hardware": "CPU (single-thread C++ generated by faust)"
+    },
+    {
+      "model_id": "oss_csound_cook_marimba",
+      "label": "Csound 7.0 Perry Cook marimba Opcode + STK marmstk1.raw (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/csound/csound",
+      "commit_sha": "csound-7.0.0-beta.10 (nixpkgs) + thestk/stk@6aacd357d76250bb7da2b1ddf675651828784bbc",
+      "tool_version": "Csound 7.0 (double samples)",
+      "upstream_component": "marimba opcode + stk/rawwaves/marmstk1.raw",
+      "adapter_files": [
+        "benchmarks/idiophones/marimba/baselines/render_csound_marimba.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/idiophones/marimba/baselines/render_csound_marimba.py",
+      "rtf": 0.0235,
+      "hardware": "CPU (Csound 7.0 double samples)"
+    },
+    {
+      "model_id": "oss_stk_modalbar",
+      "label": "STK ModalBar Preset 0 + marmstk1.raw (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/thestk/stk",
+      "commit_sha": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+      "tool_version": "STK git HEAD 6aacd357",
+      "upstream_component": "stk::ModalBar (Preset 0 = Marimba) + rawwaves/marmstk1.raw",
+      "adapter_files": [
+        "benchmarks/idiophones/marimba/baselines/oss_stk_modalbar.cpp"
+      ],
+      "command_line": "g++ -O3 -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/idiophones/marimba/baselines/oss_stk_modalbar.cpp benchmarks/_upstream/stk/src/{ModalBar,Modal,BiQuad,FileWvIn,FileRead,OnePole,SineWave,Envelope,Stk}.cpp -o /tmp/oss_stk_modalbar && /tmp/oss_stk_modalbar benchmarks/idiophones/marimba/events.txt benchmarks/idiophones/marimba/renders/oss_stk_modalbar.wav 28.08 benchmarks/_upstream/stk/rawwaves/",
+      "rtf": 0.02,
+      "hardware": "CPU (g++ -O3, libstk upstream C++)"
+    },
+    {
+      "model_id": "acad_csound_bilbao_barmodel",
+      "label": "Csound 7.0 Stefan Bilbao barmodel 1D FDTD Bar (Academic SOTA)",
+      "category": "Academic SOTA",
+      "repo_url": "https://github.com/csound/csound",
+      "commit_sha": "csound-7.0.0-beta.10 (nixpkgs)",
+      "tool_version": "Csound 7.0 (double samples)",
+      "upstream_component": "barmodel opcode (Stefan Bilbao 1D free-free Euler-Bernoulli FDTD bar, calibrated k_per_hz=0.310161)",
+      "adapter_files": [
+        "benchmarks/idiophones/marimba/baselines/render_csound_marimba.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/idiophones/marimba/baselines/render_csound_marimba.py",
+      "rtf": 0.0318,
+      "hardware": "CPU (Csound 7.0 double samples)"
+    }
+  ]
 }

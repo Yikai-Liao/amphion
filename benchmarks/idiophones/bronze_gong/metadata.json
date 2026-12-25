@@ -1,49 +1,82 @@
 {
-  "instrument": "Bronze Gong (28-inch Orchestral Tam-Tam)",
+  "instrument": "Bronze Gong (Orchestral Tam-Tam)",
   "family": "Idiophones",
   "slug": "bronze_gong",
   "master_source": {
-    "title": "University of Iowa MIS 28-inch Tam-Tam (28tamtam.mf.aif + 28tamtam.ff.aif, gain-locked anechoic session)",
-    "author": "Lawrence Fritts, University of Iowa Electronic Music Studios",
-    "platform": "University of Iowa MIS",
-    "source_url": "https://theremin.music.uiowa.edu/MISgongtamtams.html",
-    "download_urls": [
-      "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/gongs%20%26%20tamtams/28tamtam.mf.aif",
-      "https://theremin.music.uiowa.edu/sound%20files/MIS/Percussion/gongs%20%26%20tamtams/28tamtam.ff.aif"
+    "title": "Static March \u2014 Original Solo Composition for Orchestral Tam-Tam",
+    "performer": "Ian Fisher",
+    "platform": "YouTube",
+    "source_url": "https://www.youtube.com/watch?v=vw4PEyucS40",
+    "excerpt_window_s": [
+      0.0,
+      25.5
     ],
-    "license": "Unrestricted Public Use (University of Iowa EMS MIS free/unrestricted statement)",
-    "recording_notes": "Recorded in 27,000 cu ft anechoic chamber with fixed mic gain across dynamics. Composed as a gain-locked two-dynamic strike pair (mf at t=0.300s, ff at t=6.800s; exact physical -10.7 dB peak ratio preserved) so baselines are tested on both temporal spectral bloom (centroid 918 -> 1371 Hz from 0.1s to 0.8s) and velocity-triggered nonlinear cascade (+29.8 dB HF >1.5 kHz jump between mf and ff)."
+    "recording_notes": "Genuine continuous solo musical composition for orchestral bronze tam-tam (0.0-25.5s): starts from silence with soft marching pulses (pp), builds through an expressive crescendo into a massive fortissimo nonlinear bronze crash bloom (~16.4-19.5s, +31.5 dB HF bloom), and settles through a resonant decrescendo coda."
   },
   "audio_verification": {
-    "duration_s": 20.0,
+    "duration_s": 25.5,
     "sample_rate_hz": 48000,
     "channels": 2,
-    "peak_dbfs": -1.11,
-    "rms_dbfs": -21.97,
-    "crest_factor_db": 20.86,
-    "dynamic_range_p95_p05_db": 17.25
+    "peak_dbfs": -1.0,
+    "rms_dbfs": -23.77,
+    "crest_factor_db": 22.77
   },
-  "master_sha256": "453a04692f18d19fcaa8bffbd922d8b8dacdd325b5e09f8d936de2f7f6cbe939",
+  "master_sha256": "b848fd37a03aeb00a4aacb2f69337b5de30c20e49209af892aaba851e2acf4b2",
   "score_verification": {
     "midi_channel": 1,
-    "strikes": [
-      {
-        "onset_s": 0.3,
-        "midi": 43,
-        "dynamic": "mf",
-        "velocity": 64
-      },
-      {
-        "onset_s": 6.8,
-        "midi": 43,
-        "dynamic": "ff",
-        "velocity": 120
-      }
+    "midi_note": 36,
+    "strike_count": 33,
+    "velocity_range": [
+      24,
+      124
     ],
-    "measured_mf_vs_ff_peak_db": -10.66,
-    "measured_ff_centroid_bloom_hz": [
-      918.2,
-      1370.5
-    ]
-  }
+    "first_onset_s": 0.2773,
+    "last_onset_s": 23.8613,
+    "alignment_method": "40-320 Hz beater-impact spectral envelope onset detection with broadband dynamic-arc velocity mapping (pp -> ff bloom -> pp)."
+  },
+  "upstream_baselines": [
+    {
+      "model_id": "oss_modaldish_vst3",
+      "label": "Olivier Doare ModalDish v0.2.2 VST3 [GONG] 1-Large (OSS Eng. SOTA)",
+      "category": "OSS Engineering SOTA",
+      "repo_url": "https://github.com/odoare/ModalDish",
+      "commit_sha": "cfa2499689cb142381582103b765b1f4d69faffe",
+      "tool_version": "ModalDish v0.2.2 (AGPL-3.0) + pedalboard 0.9.26",
+      "upstream_component": "ModalDish Instrument.vst3 + Source/Presets/[GONG] 1-Large.xml (1,024 FEM+Berry modes, f1=42 Hz)",
+      "adapter_files": [
+        "benchmarks/idiophones/bronze_gong/baselines/render_modaldish_vst3.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/idiophones/bronze_gong/baselines/render_modaldish_vst3.py",
+      "rtf": 0.1886,
+      "hardware": "CPU (unmodified ModalDish Instrument.vst3 via pedalboard 0.9.26)"
+    },
+    {
+      "model_id": "acad_jaxdiffmodal_vkplate",
+      "label": "rodrigodzf/jaxdiffmodal 144m+20-Airy FvK Plate (Academic SOTA)",
+      "category": "Academic SOTA",
+      "repo_url": "https://github.com/rodrigodzf/jaxdiffmodal",
+      "commit_sha": "6980979dfb8a07b8664bddf7cf3e3d2f097d5ff0 (with Nemus-Project/magpie-python@9779bbd9f461de55c196ca7080c12ea6a6056407)",
+      "tool_version": "jaxdiffmodal HEAD 6980979d + jax 0.12.2",
+      "upstream_component": "jaxdiffmodal.ftm.Plate + jaxdiffmodal.time_integrators.solve_sv_one_step + make_vk_nl_fn (144 flexural + 20 Airy modes)",
+      "adapter_files": [
+        "benchmarks/idiophones/bronze_gong/baselines/render_jaxdiffmodal_vkplate.py"
+      ],
+      "command_line": "benchmarks/.venv/bin/python benchmarks/idiophones/bronze_gong/baselines/render_jaxdiffmodal_vkplate.py",
+      "rtf": 1.9832,
+      "hardware": "CPU (JAX 0.12.2 + Nemus-Project/magpie-python 0.0.5)"
+    },
+    {
+      "model_id": "amphion_bronze_gong",
+      "label": "Amphion Legacy bronze_gong (HEAD 45b3852, SIMD)",
+      "category": "Amphion Legacy",
+      "repo_url": "local://crates/amphion-core (legacy gong.rs)",
+      "commit_sha": "45b3852",
+      "tool_version": "amphion-cli 0.1.0",
+      "upstream_component": "Archetype::BronzeGong (legacy 64-mode tanh^3)",
+      "adapter_files": [],
+      "command_line": "target/release/amphion render-midi --archetype bronze_gong --backend simd --midi benchmarks/idiophones/bronze_gong/score.mid --out benchmarks/idiophones/bronze_gong/renders/amphion_bronze_gong.wav --tail-seconds 2.0 --telemetry benchmarks/idiophones/bronze_gong/metrics/amphion_bronze_gong_telemetry.json",
+      "rtf": 0.1739,
+      "hardware": "CPU (SIMD)"
+    }
+  ]
 }
