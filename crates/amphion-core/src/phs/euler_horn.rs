@@ -3,7 +3,7 @@
 
 use crate::phs::waveguide::{
     C_AIR, DIFFUSIVE_FREQS_HZ, DIFFUSIVE_WEIGHTS, GAMMA_AIR, LevineSchwingerPort, NU_AIR, RHO_AIR,
-    VISCOTHERMAL_POLES,
+    SQRT_PRANDTL, VISCOTHERMAL_POLES,
 };
 use crate::phs::{PassiveSubsystem, PrimitiveUsageCounters};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -181,25 +181,34 @@ impl NonlinearEulerHorn1D {
     }
 
     fn step_viscothermal_half(&mut self, half_dt: f64) {
+        let thermal_ratio = (GAMMA_AIR - 1.0) / SQRT_PRANDTL;
+        let h = 0.5 * half_dt;
         for i in 0..self.n_cells {
-            let coeff = self.visc_coeff[i];
-            let mut v = self.mom[i] / self.rho[i].max(0.1 * RHO_AIR);
-            let mut damp = 0.0_f64;
+            let cv = self.visc_coeff[i];
+            let ct = cv * thermal_ratio;
+            let rho_i = self.rho[i].max(0.1 * RHO_AIR);
+            let v_old = self.mom[i] / rho_i;
+            let drho_old = self.rho[i] - RHO_AIR;
+            let (mut sum_a, mut sum_au, mut sum_ap) = (0.0_f64, 0.0_f64, 0.0_f64);
             for m in 0..VISCOTHERMAL_POLES {
-                let w = self.omega_d[m];
-                let b = coeff * DIFFUSIVE_WEIGHTS[m].sqrt();
-                let denom = 2.0 + half_dt * w;
-                let psi_old = self.psi_u[i][m];
-                let psi_new = ((2.0 - half_dt * w) * psi_old + half_dt * b * 2.0 * v) / denom;
-                self.psi_u[i][m] = psi_new;
-                damp += b * 0.5 * (psi_new + psi_old);
-                let drho = self.rho[i] - RHO_AIR;
-                let psip_old = self.psi_p[i][m];
-                let psip_new = ((2.0 - half_dt * w) * psip_old + half_dt * b * 2.0 * drho) / denom;
-                self.psi_p[i][m] = psip_new;
+                let a = (2.0 * DIFFUSIVE_WEIGHTS[m]) / (2.0 + half_dt * self.omega_d[m]);
+                sum_a += a;
+                sum_au += a * self.psi_u[i][m];
+                sum_ap += a * self.psi_p[i][m];
             }
-            v = (v - half_dt * damp).clamp(-0.5 * C_AIR, 0.5 * C_AIR);
-            self.mom[i] = self.rho[i] * v;
+            let v_bar = (v_old + h * cv * sum_au) / (1.0 + h * cv * sum_a);
+            let drho_bar = (drho_old + h * ct * sum_ap) / (1.0 + h * ct * sum_a);
+            for m in 0..VISCOTHERMAL_POLES {
+                let hw = half_dt * self.omega_d[m];
+                let inv_d = 1.0 / (2.0 + hw);
+                self.psi_u[i][m] = ((2.0 - hw) * self.psi_u[i][m] + 2.0 * hw * v_bar) * inv_d;
+                self.psi_p[i][m] = ((2.0 - hw) * self.psi_p[i][m] + 2.0 * hw * drho_bar) * inv_d;
+            }
+            let v_new = (2.0 * v_bar - v_old).clamp(-0.5 * C_AIR, 0.5 * C_AIR);
+            let rho_new =
+                (RHO_AIR + (2.0 * drho_bar - drho_old)).clamp(0.4 * RHO_AIR, 2.5 * RHO_AIR);
+            self.rho[i] = rho_new;
+            self.mom[i] = rho_new * v_new;
         }
     }
 

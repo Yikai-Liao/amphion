@@ -87,7 +87,7 @@ impl ElastoPlasticBowRibbon {
             sigma_2: 0.08,
             mu_s: 1.10,
             mu_d: 0.35,
-            v_stribeck: 0.05,
+            v_stribeck: 0.15,
             breakaway_ratio: 0.70,
             bow_force_n: 0.8,
             bow_vel_m_s: 0.2,
@@ -283,7 +283,12 @@ impl ElastoPlasticBowRibbon {
                 + gamma[i] * (self.sigma_0 - 0.25 * sigma1[i] * gamma[i]).max(0.0) * z_mid * z_mid
                 + sigma2_eff * v_rel_mid[i] * v_rel_mid[i];
             power.bristle_dissipated_j += dt * d_quad;
-            if gamma[i] < 1.0 {
+            let f_bi = (self.weights[i] * self.bow_force_n).max(0.0);
+            let ratio = v_rel_mid[i] / self.v_stribeck.max(1e-6);
+            let mu = self.mu_d + (self.mu_s - self.mu_d) * (-ratio * ratio).exp();
+            let z_ss = (f_bi * mu / self.sigma_0).max(1e-12);
+            let alpha_i = dupont_alpha(z_old[i], v_rel_mid[i], self.breakaway_ratio * z_ss, z_ss);
+            if alpha_i < 0.5 || v_rel_mid[i].abs() < 0.10 * self.bow_vel_m_s.abs() {
                 stick_count += 1;
             }
             bank.scatter_midpoint_simd(&accesses[i], f_i, dt);

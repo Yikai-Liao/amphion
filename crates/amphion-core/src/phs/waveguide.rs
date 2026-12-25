@@ -23,9 +23,18 @@ pub const SQRT_PRANDTL: f64 = 0.841;
 /// boundary layers across 50 Hz .. 10 kHz (Thibault & Chabassier 2021).
 pub const VISCOTHERMAL_POLES: usize = 5;
 
-pub(crate) const DIFFUSIVE_FREQS_HZ: [f64; VISCOTHERMAL_POLES] =
-    [55.0, 220.0, 880.0, 3_520.0, 14_080.0];
-pub(crate) const DIFFUSIVE_WEIGHTS: [f64; VISCOTHERMAL_POLES] = [0.22, 0.36, 0.58, 0.92, 1.45];
+/// Optimal 5-pole Thibault & Chabassier (2021) diffusive poles `f_m` (Hz) matching Zwikker-Kosten
+/// across 50 Hz .. 10 kHz within `< 0.27 cents` phase speed and `< 2.1%` attenuation error.
+pub(crate) const DIFFUSIVE_FREQS_HZ: [f64; VISCOTHERMAL_POLES] = [
+    14.777_612,
+    139.529_904,
+    707.119_798,
+    3_583.573_077,
+    33_835.833_462,
+];
+/// Positive quadrature weights `mu_m > 0` (`s^{-1/2}`) paired with [`DIFFUSIVE_FREQS_HZ`].
+pub(crate) const DIFFUSIVE_WEIGHTS: [f64; VISCOTHERMAL_POLES] =
+    [11.734_193, 15.891_462, 33.970_307, 80.535_233, 561.486_968];
 
 /// Passive 1D acoustic wave propagation medium, cavity, or unitary FDN network.
 #[derive(Clone, Debug)]
@@ -72,9 +81,7 @@ impl LevineSchwingerPort {
 
     /// Resets inductive flow state to zero.
     pub fn reset(&mut self) {
-        self.v_state = 0.0;
-        self.v_prev = 0.0;
-        self.last_radiated_p = 0.0;
+        (self.v_state, self.v_prev, self.last_radiated_p) = (0.0, 0.0, 0.0);
     }
 
     /// Exact staggered inductive energy `0.5 * L_rad * v^{n+1/2} * v^{n-1/2}`.
@@ -137,10 +144,7 @@ impl ToneholeNode {
 
     /// Clears dynamic tonehole states.
     pub fn reset(&mut self) {
-        self.shunt_u = 0.0;
-        self.shunt_u_prev = 0.0;
-        self.cavity_p = 0.0;
-        self.rad_v = 0.0;
+        (self.shunt_u, self.shunt_u_prev, self.cavity_p, self.rad_v) = (0.0, 0.0, 0.0, 0.0);
     }
 }
 
@@ -196,19 +200,11 @@ impl LossyBore1D {
         }
         let n_cells = radii_m.len() - 1;
         let dx = length_m / n_cells as f64;
-        let mut area_p = vec![0.0_f64; n_cells + 1].into_boxed_slice();
-        let mut area_u = vec![0.0_f64; n_cells].into_boxed_slice();
-        for (i, &r) in radii_m.iter().enumerate() {
-            let rr = r.max(5e-4);
-            area_p[i] = PI * rr * rr;
-        }
-        for i in 0..n_cells {
-            area_u[i] = 0.5 * (area_p[i] + area_p[i + 1]);
-        }
-        let mut omega_d = [0.0_f64; VISCOTHERMAL_POLES];
-        for m in 0..VISCOTHERMAL_POLES {
-            omega_d[m] = TAU * DIFFUSIVE_FREQS_HZ[m];
-        }
+        let area_p: Box<[f64]> = radii_m.iter().map(|&r| PI * r.max(5e-4).powi(2)).collect();
+        let area_u: Box<[f64]> = (0..n_cells)
+            .map(|i| 0.5 * (area_p[i] + area_p[i + 1]))
+            .collect();
+        let omega_d = DIFFUSIVE_FREQS_HZ.map(|f| TAU * f);
         let mut bore = Self {
             n_cells,
             dx,
@@ -239,24 +235,33 @@ impl LossyBore1D {
         RHO_AIR * C_AIR / self.area_p[0]
     }
 
+    /// Evaluates the 5-pole diffusive approximation `sum_m mu_m * (j*w)/(j*w + w_m)` to `sqrt(j*w)`.
+    #[inline]
+    pub fn diffusive_sqrt_jw(omega: f64) -> (f64, f64) {
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        let w2 = omega * omega;
+        for m in 0..VISCOTHERMAL_POLES {
+            let wm = TAU * DIFFUSIVE_FREQS_HZ[m];
+            let inv = DIFFUSIVE_WEIGHTS[m] / (w2 + wm * wm);
+            re += w2 * inv;
+            im += omega * wm * inv;
+        }
+        (re, im)
+    }
+
     /// Returns implicit entrance diagonal `a_0` and unconstrained next pressure `p0_free` for `u_f`.
     ///
     /// Allows reed and lip valves to eliminate entrance pumping flow implicitly in closed form.
     #[inline]
     pub fn entrance_implicit_params(&self, u_f: f64, dt: f64) -> (f64, f64) {
         let c0 = self.cell_compliance(0);
-        let mut diag_add = 0.0_f64;
-        let mut rhs_psi = 0.0_f64;
-        if !self.lossless_audit {
-            for m in 0..VISCOTHERMAL_POLES {
-                let b = self.beta_p[0][m];
-                let denom = 2.0 + dt * self.omega_d[m];
-                diag_add += (dt * b * b) / denom;
-                rhs_psi += (2.0 * b / denom) * self.psi_p[0][m];
-            }
-        }
+        let (diag_add, rhs_psi) = if self.lossless_audit {
+            (0.0, 0.0)
+        } else {
+            diffusive_diagonal(&self.beta_p[0], &self.omega_d, &self.psi_p[0], dt)
+        };
         let a0 = c0 / dt + diag_add;
-        let p0_free = ((c0 / dt - diag_add) * self.p[0] + (u_f - self.u[0]) - rhs_psi) / a0;
+        let p0_free = ((c0 / dt - diag_add) * self.p[0] + (u_f - self.u[0]) + rhs_psi) / a0;
         (a0, p0_free)
     }
 
@@ -325,30 +330,18 @@ impl LossyBore1D {
                 }
             }
             let p_old = self.p[l];
-            let mut diag_add = if l == n && !self.lossless_audit {
-                0.5 / self.rad_end.r_rad
+            let (mut diag_add, rhs_psi) = if self.lossless_audit {
+                (0.0, 0.0)
             } else {
-                0.0
+                diffusive_diagonal(&self.beta_p[l], &self.omega_d, &self.psi_p[l], dt)
             };
-            let mut rhs_psi = 0.0_f64;
-            if !self.lossless_audit {
-                for m in 0..VISCOTHERMAL_POLES {
-                    let b = self.beta_p[l][m];
-                    let denom = 2.0 + dt * self.omega_d[m];
-                    diag_add += (dt * b * b) / denom;
-                    rhs_psi += (2.0 * b / denom) * self.psi_p[l][m];
-                }
+            if l == n && !self.lossless_audit {
+                diag_add += 0.5 / self.rad_end.r_rad;
             }
-            let p_new = ((c_l / dt - diag_add) * p_old + flux - rhs_psi) / (c_l / dt + diag_add);
+            let p_new = ((c_l / dt - diag_add) * p_old + flux + rhs_psi) / (c_l / dt + diag_add);
             self.p[l] = p_new;
             if !self.lossless_audit {
-                let p_sum = p_new + p_old;
-                for m in 0..VISCOTHERMAL_POLES {
-                    let denom = 2.0 + dt * self.omega_d[m];
-                    self.psi_p[l][m] = ((2.0 - dt * self.omega_d[m]) * self.psi_p[l][m]
-                        + dt * self.beta_p[l][m] * p_sum)
-                        / denom;
-                }
+                advance_diffusive_states(&mut self.psi_p[l], &self.omega_d, p_new + p_old, dt);
             }
         }
         for i in 0..self.toneholes.len() {
@@ -368,26 +361,15 @@ impl LossyBore1D {
             let l_j = self.link_inertance(j);
             let dp = self.p[j] - self.p[j + 1];
             let u_old = self.u[j];
-            let mut diag_add = 0.0_f64;
-            let mut rhs_psi = 0.0_f64;
-            if !self.lossless_audit {
-                for m in 0..VISCOTHERMAL_POLES {
-                    let b = self.beta_u[j][m];
-                    let denom = 2.0 + dt * self.omega_d[m];
-                    diag_add += (dt * b * b) / denom;
-                    rhs_psi += (2.0 * b / denom) * self.psi_u[j][m];
-                }
-            }
-            let u_new = ((l_j / dt - diag_add) * u_old + dp - rhs_psi) / (l_j / dt + diag_add);
+            let (diag_add, rhs_psi) = if self.lossless_audit {
+                (0.0, 0.0)
+            } else {
+                diffusive_diagonal(&self.beta_u[j], &self.omega_d, &self.psi_u[j], dt)
+            };
+            let u_new = ((l_j / dt - diag_add) * u_old + dp + rhs_psi) / (l_j / dt + diag_add);
             self.u[j] = u_new;
             if !self.lossless_audit {
-                let u_sum = u_new + u_old;
-                for m in 0..VISCOTHERMAL_POLES {
-                    let denom = 2.0 + dt * self.omega_d[m];
-                    self.psi_u[j][m] = ((2.0 - dt * self.omega_d[m]) * self.psi_u[j][m]
-                        + dt * self.beta_u[j][m] * u_sum)
-                        / denom;
-                }
+                advance_diffusive_states(&mut self.psi_u[j], &self.omega_d, u_new + u_old, dt);
             }
         }
         self.rad_end.v_state += (dt / self.rad_end.l_rad) * self.p[n];
@@ -407,7 +389,7 @@ impl LossyBore1D {
     }
 
     fn rebuild_viscothermal_weights(&mut self) {
-        let th_const = (GAMMA_AIR - 1.0) * (NU_AIR / (SQRT_PRANDTL * SQRT_PRANDTL)).sqrt();
+        let th_const = ((GAMMA_AIR - 1.0) / SQRT_PRANDTL) * NU_AIR.sqrt();
         let vis_const = NU_AIR.sqrt();
         for l in 0..=self.n_cells {
             let h_eff = if l == 0 || l == self.n_cells {
@@ -416,16 +398,16 @@ impl LossyBore1D {
                 self.dx
             };
             let r = (self.area_p[l] / PI).sqrt();
-            let base = h_eff * (2.0 * self.area_p[l] / (r * RHO_AIR * C_AIR * C_AIR)) * th_const;
+            let kt = h_eff * (2.0 * self.area_p[l] / (r * RHO_AIR * C_AIR * C_AIR)) * th_const;
             for m in 0..VISCOTHERMAL_POLES {
-                self.beta_p[l][m] = (base * DIFFUSIVE_WEIGHTS[m] * self.omega_d[m].sqrt()).sqrt();
+                self.beta_p[l][m] = kt * DIFFUSIVE_WEIGHTS[m];
             }
         }
         for j in 0..self.n_cells {
             let r = (self.area_u[j] / PI).sqrt();
-            let base = self.dx * (2.0 * RHO_AIR / (r * self.area_u[j])) * vis_const;
+            let kv = self.dx * (2.0 * RHO_AIR / (r * self.area_u[j])) * vis_const;
             for m in 0..VISCOTHERMAL_POLES {
-                self.beta_u[j][m] = (base * DIFFUSIVE_WEIGHTS[m] * self.omega_d[m].sqrt()).sqrt();
+                self.beta_u[j][m] = kv * DIFFUSIVE_WEIGHTS[m];
             }
         }
     }
@@ -477,17 +459,40 @@ impl PassiveSubsystem for LossyBore1D {
             }
         }
         if !self.lossless_audit {
-            for row in self.psi_p.iter() {
-                for &v in row {
-                    e += 0.5 * v * v;
-                }
-            }
-            for row in self.psi_u.iter() {
-                for &v in row {
-                    e += 0.5 * v * v;
-                }
-            }
+            e += diffusive_energy(&self.beta_p, &self.psi_p, &self.omega_d);
+            e += diffusive_energy(&self.beta_u, &self.psi_u, &self.omega_d);
         }
         e
+    }
+}
+
+/// Five-pole viscothermal diffusive array per staggered bore node.
+type PoleRow = [f64; VISCOTHERMAL_POLES];
+
+#[inline]
+fn diffusive_energy(beta: &[PoleRow], psi: &[PoleRow], omega: &PoleRow) -> f64 {
+    beta.iter().zip(psi).fold(0.0, |acc, (b, p)| {
+        acc + (0..VISCOTHERMAL_POLES)
+            .map(|m| 0.5 * (b[m] / omega[m]) * p[m] * p[m])
+            .sum::<f64>()
+    })
+}
+
+#[inline]
+fn diffusive_diagonal(beta: &PoleRow, omega: &PoleRow, psi: &PoleRow, dt: f64) -> (f64, f64) {
+    let (mut diag, mut rhs) = (0.0_f64, 0.0_f64);
+    for m in 0..VISCOTHERMAL_POLES {
+        let g = beta[m] / (1.0 + 0.5 * dt * omega[m]);
+        diag += 0.5 * g;
+        rhs += g * psi[m];
+    }
+    (diag, rhs)
+}
+
+#[inline]
+fn advance_diffusive_states(psi: &mut PoleRow, omega: &PoleRow, x_sum: f64, dt: f64) {
+    for m in 0..VISCOTHERMAL_POLES {
+        let hw = 0.5 * dt * omega[m];
+        psi[m] = ((1.0 - hw) * psi[m] + hw * x_sum) / (1.0 + hw);
     }
 }
