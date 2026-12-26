@@ -1,0 +1,47 @@
+---
+name: acoustic-blind-audit
+description: >-
+  Run a rigorous, blind, anti-overfitting acoustic and code audit on Amphion instruments,
+  MIDI scores, or upstream SOTA baselines. Use whenever verifying instrument synthesis quality,
+  checking Gate-0 score alignment, auditing baseline drivers for sandbagging, or reviewing
+  renders before merging to main.
+---
+
+# Acoustic Blind Audit Runbook
+
+Follow this exact order without skipping steps. Do not read subjective praise from authors or coordinators before completing Steps 1–3.
+
+## Step 1 — Code, Physics & Baseline Integrity (Full Reads Only)
+1. Read every modified/added Rust instrument file and baseline driver **in full** (never `head -n 30`).
+2. Check for **Gate-G3 energy-conservation cheating**: verify `external_work_j` and `dissipated_j` are accumulated from actual physical port/dissipation equations, never back-solved from `ΔE`.
+3. Check for **baseline sandbagging**: verify unmodified upstream source, monotonic tuning/lip tables, realistic simulation sample rate, smooth attack/legato drivers, and zero `vn**2.6`-style silent-range distortion.
+4. Confirm `audit/gate0_alignment.json` has `"verdict": "PASS"` (`0` overlapping same-pitch note-ons, accurate timing/chroma/F0).
+5. Run `CARGO_TARGET_DIR=/home/lyk/code/amphion/target CARGO_BUILD_JOBS=3 RAYON_NUM_THREADS=3 nice -n 15 cargo clippy --workspace --all-targets -- -D warnings` and relevant verification tests; run GPU parity/latency tests isolated under `flock /tmp/amphion_gpu.lock` (`gpu_p999_ms < 2.667 ms`, non-duplicate per-instrument parity probes).
+
+## Step 2 — Anti-Overfitting Automated Hard-Fail Gate (`audit_instrument.py` v2)
+Run:
+```bash
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 nice -n 15 \
+  benchmarks/.venv/bin/python scripts/audit_instrument.py <inst_dir> --only-candidate <wav>
+```
+Inspect `<inst_dir>/audit/<stem>_full_metrics.json`:
+- Verify `"hard_pass": true` and `"hard_failures": []`.
+- Hard-blocking checks enforced automatically:
+  1. `LOUDNESS_MISMATCH`: `|cand_lufs - ref_lufs| <= 0.5 LUFS` and `true_peak_dbtp <= -0.5 dBTP`.
+  2. `NARROWBAND_COMB_SPIKE`: log-grid `100–2500 Hz` narrowband spike `<= +8.0 dB`, peak-to-valley `<= 14.0 dB`, plus percussion `30–180 ms` tail peak-to-median `<= +3.5 dB` (catches stainless-steel basin ringing).
+  3. `LOCAL_GLITCH_WINDOW`: 1.0 s sliding window Top-3 `[W1..W3]` free of buzzers, spurious rest hums, or HNR collapses.
+  4. `HIGH_REGISTER_COLLAPSE`: upper-third register stability matches lower register.
+  5. `DYNAMICS_FLAT` (`phrase_dr_diff >= -3.0 dB`, `note_loudness_corr >= 0.60`), `ENVELOPE_MISMATCH` (`env_r >= 0.72`), and `ATTACK_RISE_TIME` (`0.4x–2.5x`).
+- **If `"hard_pass"` is `false`, REJECT IMMEDIATELY** with the exact failing metrics and root cause.
+
+## Step 3 — Anti-Eviction Single-Pair Blind Listening & Visual Diff
+1. Open `<inst_dir>/audit/visual_diff_<stem>.png` via `read_file` (`ImageOptions`, `medium` or `high`): inspect Panel 4 (`[W1..W3]` yellow glitch boxes & horizontal ringing stripes), Panel 5a (LTAS smoothness vs narrow spikes), and Panel 6b (dynamic phrase envelope & F0 tracking).
+2. Listen via `read_file` (`AudioOptions`) using **strictly at most 2 WAVs per turn** (`master.wav` + `candidate.wav` ONLY — never 4+ WAVs in one turn, to avoid silent context eviction):
+   - Turn A: `0–12000 ms` (`master.wav` vs `candidate.wav`)
+   - Turn B: `12000 ms–end` (`master.wav` vs `candidate.wav`)
+   - Turn C (if any `[W1..W3]` flagged or audible suspect): `[t_start - 2s, t_end + 2s]` zoomed pair.
+
+## Step 4 — Adversarial Report & Verdict
+- Before stating `APPROVED` or `REJECTED`, explicitly list **at least 2 concrete audible or visual gaps vs `master.wav`** (even when approving).
+- Never use hyperbolic endorsements (`"GOLD STANDARD"`, `"genuinely extraordinary"`).
+- Never silently drop a discovered defect when another agent posts; always post every verified finding to the board.

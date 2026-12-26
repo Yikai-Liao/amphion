@@ -1307,6 +1307,756 @@ def compute_six_band_bias(
     return biases, freqs, psd_c, psd_r
 
 
+def compute_frame_hnr_series(
+    mono: np.ndarray,
+    sr: int,
+    win_s: float = 0.040,
+    step_s: float = 0.020,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Fast vectorized Boersma autocorrelation HNR (dB) and RMS (dBFS) on overlapping frames.
+    Returns (frame_center_times_s, hnr_db, frame_rms_db).
+    """
+    win_n = max(64, int(round(sr * win_s)))
+    step_n = max(16, int(round(sr * step_s)))
+    if len(mono) < win_n:
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+
+    lag_min = max(1, int(sr / 2000.0))
+    lag_max = min(win_n // 2, int(sr / 50.0))
+    if lag_max <= lag_min:
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+
+    win = np.hanning(win_n)
+    n_fft_ac = 1 << (2 * win_n - 1).bit_length()
+    w_fft = np.fft.rfft(win, n_fft_ac)
+    w_ac = np.fft.irfft(w_fft * np.conj(w_fft), n_fft_ac)[: lag_max + 1]
+    w_ac = np.maximum(w_ac / max(float(w_ac[0]), 1e-20), 1e-6)
+
+    frames = np.lib.stride_tricks.sliding_window_view(mono, win_n)[::step_n]
+    starts = np.arange(frames.shape[0], dtype=np.float64) * step_n
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-12))
+
+    segs = (frames - np.mean(frames, axis=1, keepdims=True)) * win[None, :]
+    f_seg = np.fft.rfft(segs, n=n_fft_ac, axis=1)
+    ac = np.fft.irfft(f_seg * np.conj(f_seg), n=n_fft_ac, axis=1)[:, : lag_max + 1]
+    ac0 = ac[:, 0]
+    safe_ac0 = np.maximum(ac0, 1e-20)
+    r_norm = (ac / safe_ac0[:, None]) / w_ac[None, :]
+    r_peak = np.clip(np.max(r_norm[:, lag_min : lag_max + 1], axis=1), 0.001, 0.999)
+    hnr_db = 10.0 * np.log10(r_peak / (1.0 - r_peak))
+    hnr_db = np.where(ac0 > 1e-20, hnr_db, np.nan)
+    times = (starts + 0.5 * win_n) / sr
+    return times, hnr_db, rms_db
+
+
+def compute_comb_peak_prominence(
+    ltas_freqs: np.ndarray,
+    cand_psd: np.ndarray,
+    ref_psd: np.ndarray,
+    cand_matched: np.ndarray,
+    ref_mono: np.ndarray,
+    sr: int,
+    parsed_midi: ParsedMidi,
+    mode: str,
+    f_lo: float = 150.0,
+    f_hi: float = 4000.0,
+) -> dict[str, Any]:
+    """
+    Detector 1: Basin / Metallic Ringing & Narrowband Comb-Spike Detector (ALL modes).
+    1) High-res log-frequency LTAS (150-4000 Hz) 1/3-octave running median prominence
+       (cand_max, ref_max, diff_max, diff_p95, plus unmatched excess peaks).
+    2) Log-frequency 1/12-octave narrowband (Amphion - Master) curve over 100-2500 Hz
+       (eliminates 3:1 linear-bin high-frequency dilution & sm_w boundary chop): measures
+       max positive narrowband spike (> +8.0 dB) and active peak-to-valley comb ripple (> 14.0 dB).
+    3) For percussion (percussive / pitched_perc), post-hit 30-180 ms tail narrowband
+       peak-to-median prominence (catches ringing metallic basins after transient decay).
+    """
+    mask = (ltas_freqs >= f_lo) & (ltas_freqs <= min(f_hi, float(ltas_freqs[-1])))
+    f_band = ltas_freqs[mask]
+    if f_band.size < 16:
+        return {
+            "cand_max_db": 0.0,
+            "ref_max_db": 0.0,
+            "diff_max_db": 0.0,
+            "cand_p95_db": 0.0,
+            "ref_p95_db": 0.0,
+            "diff_p95_db": 0.0,
+            "cand_peak_hz": None,
+            "unmatched_excess_max_db": 0.0,
+            "unmatched_excess_p95_db": 0.0,
+            "unmatched_peak_hz": None,
+            "top_excess_peaks": [],
+            "narrowband_100_2500_spike_max_db": 0.0,
+            "narrowband_100_2500_spike_hz": None,
+            "narrowband_100_2500_p2v_db": 0.0,
+            "post_hit_tail_30_180ms": None,
+            "gate_pass": True,
+        }
+
+    db_c = 10.0 * np.log10(np.maximum(cand_psd[mask], 1e-14))
+    db_r = 10.0 * np.log10(np.maximum(ref_psd[mask], 1e-14))
+
+    # (A) 150-4000 Hz uniform log2-frequency grid (~127 bins/octave) for 1/3-octave running median
+    n_grid = 600
+    grid = np.linspace(math.log2(float(f_band[0])), math.log2(float(f_band[-1])), n_grid)
+    step = float(grid[1] - grid[0])
+    med_k = max(3, int(round((1.0 / 3.0) / step)) | 1)
+
+    c_log = np.interp(grid, np.log2(f_band), db_c)
+    r_log = np.interp(grid, np.log2(f_band), db_r)
+    prom_c = c_log - signal.medfilt(c_log, kernel_size=med_k)
+    prom_r = r_log - signal.medfilt(r_log, kernel_size=med_k)
+
+    cand_max = float(np.max(prom_c))
+    ref_max = float(np.max(prom_r))
+    diff_max = cand_max - ref_max
+    cand_p95 = float(np.percentile(prom_c, 95))
+    ref_p95 = float(np.percentile(prom_r, 95))
+    diff_p95 = cand_p95 - ref_p95
+    cand_peak_hz = float(2.0 ** grid[int(np.argmax(prom_c))])
+
+    # Frequency-aligned excess prominence
+    excess_prom = prom_c - np.maximum(prom_r, 0.0)
+    unm_max = float(np.max(excess_prom))
+    unm_p95 = float(np.percentile(excess_prom, 95))
+    unm_peak_hz = float(2.0 ** grid[int(np.argmax(excess_prom))])
+
+    min_sep = max(3, int(round((1.0 / 10.0) / step)))
+    pks, _ = signal.find_peaks(excess_prom, height=5.0, distance=min_sep)
+    top_peaks = sorted(
+        [{"hz": round(float(2.0 ** grid[int(i)]), 1), "prom_db": round(float(excess_prom[int(i)]), 2)} for i in pks],
+        key=lambda x: -x["prom_db"],
+    )[:4]
+
+    # (B) Log-frequency 1/12-octave narrowband (Amphion - Master) over 100-2500 Hz (ALL modes!)
+    # Equal-log-width semitone bins prevent high-frequency linear-bin 3:1 dilution and sm_w boundary chop
+    # while absorbing subtle +-15c pitched vibrato shifts.
+    edges_12 = 100.0 * (2.0 ** (np.arange(0, int(math.ceil(math.log2(25.0) * 12.0)) + 1) / 12.0))
+    edges_12 = edges_12[edges_12 <= min(2600.0, float(ltas_freqs[-1]))]
+    nb_spike_max = 0.0
+    nb_spike_hz: float | None = None
+    nb_p2v = 0.0
+    if edges_12.size >= 10:
+        centers_12 = np.sqrt(edges_12[:-1] * edges_12[1:])
+        c12 = np.zeros(centers_12.size, dtype=np.float64)
+        r12 = np.zeros(centers_12.size, dtype=np.float64)
+        full_db_c = 10.0 * np.log10(np.maximum(cand_psd, 1e-14))
+        full_db_r = 10.0 * np.log10(np.maximum(ref_psd, 1e-14))
+        for bi, (lo_b, hi_b) in enumerate(zip(edges_12[:-1], edges_12[1:])):
+            bm = (ltas_freqs >= lo_b) & (ltas_freqs < hi_b)
+            if np.any(bm):
+                c12[bi] = 10.0 * math.log10(max(float(np.mean(cand_psd[bm])), 1e-14))
+                r12[bi] = 10.0 * math.log10(max(float(np.mean(ref_psd[bm])), 1e-14))
+            else:
+                c12[bi] = float(np.interp(centers_12[bi], ltas_freqs, full_db_c))
+                r12[bi] = float(np.interp(centers_12[bi], ltas_freqs, full_db_r))
+        d12 = c12 - r12
+        # Local 1/2-octave (7-semitone) running median detrend isolates narrowband comb spikes/valleys
+        d12_det = d12 - signal.medfilt(d12, kernel_size=7)
+        act12 = (r12 > float(np.max(r12)) - 35.0) & (c12 > float(np.max(c12)) - 45.0)
+        if np.any(act12):
+            act_idx = np.where(act12)[0]
+            j_pk = int(np.argmax(d12_det[act12]))
+            nb_spike_max = float(d12_det[act12][j_pk])
+            nb_spike_hz = float(centers_12[act_idx[j_pk]])
+            nb_p2v = float(np.max(d12_det[act12]) - np.min(d12_det[act12]))
+
+    # (C) Percussion post-hit 30-180 ms tail narrowband peak-to-median (100-2500 Hz log grid)
+    tail_info: dict[str, Any] | None = None
+    fail_tail = False
+    if mode in ("percussive", "pitched_perc") and parsed_midi.notes:
+        segs_c: list[np.ndarray] = []
+        segs_r: list[np.ndarray] = []
+        n_len = min(len(cand_matched), len(ref_mono))
+        sorted_notes = sorted(parsed_midi.notes, key=lambda n: n.start)
+        for idx, nt in enumerate(sorted_notes):
+            i0 = max(0, int(round((nt.start + 0.030) * sr)))
+            t_cap = nt.start + 0.180
+            if idx + 1 < len(sorted_notes):
+                t_cap = min(t_cap, max(nt.start + 0.055, sorted_notes[idx + 1].start - 0.005))
+            i1 = min(n_len, int(round(t_cap * sr)))
+            if i1 - i0 >= int(0.025 * sr):
+                segs_c.append(cand_matched[i0:i1])
+                segs_r.append(ref_mono[i0:i1])
+        if segs_c:
+            ft, ptc = compute_welch_ltas(np.concatenate(segs_c), sr, 4096)
+            _, ptr = compute_welch_ltas(np.concatenate(segs_r), sr, 4096)
+            mt = (ft >= 100.0) & (ft <= min(2500.0, float(ft[-1])))
+            if int(np.sum(mt)) >= 12:
+                g_tail = np.linspace(math.log2(float(ft[mt][0])), math.log2(float(ft[mt][-1])), 500)
+                st_tail = float(g_tail[1] - g_tail[0])
+                wk_tail = max(3, int(round((1.0 / 3.0) / st_tail)) | 1)
+                tc_l = np.interp(g_tail, np.log2(ft[mt]), 10.0 * np.log10(np.maximum(ptc[mt], 1e-14)))
+                tr_l = np.interp(g_tail, np.log2(ft[mt]), 10.0 * np.log10(np.maximum(ptr[mt], 1e-14)))
+                pt_c = tc_l - signal.medfilt(tc_l, kernel_size=wk_tail)
+                pt_r = tr_l - signal.medfilt(tr_l, kernel_size=wk_tail)
+                td_l = (tc_l - tr_l) - signal.medfilt(tc_l - tr_l, kernel_size=wk_tail)
+                tail_c_p2m = float(np.max(pt_c))
+                tail_r_p2m = float(np.max(pt_r))
+                tail_diff_p2m = tail_c_p2m - tail_r_p2m
+                tail_diff_max = float(np.max(td_l))
+                tail_peak_hz = float(2.0 ** g_tail[int(np.argmax(pt_c))])
+                fail_tail = tail_diff_p2m > 3.5
+                tail_info = {
+                    "cand_peak_to_median_db": round(tail_c_p2m, 3),
+                    "ref_peak_to_median_db": round(tail_r_p2m, 3),
+                    "diff_peak_to_median_db": round(tail_diff_p2m, 3),
+                    "diff_spike_max_db": round(tail_diff_max, 3),
+                    "cand_peak_hz": round(tail_peak_hz, 1),
+                    "gate_pass": not fail_tail,
+                }
+
+    fail_narrowband = (nb_spike_max > 8.0) or (nb_p2v > 14.0)
+    fail_global = (diff_max > 4.5) or (diff_p95 > 2.5)
+    fail_perc_unmatched = (mode == "percussive") and (unm_max > 6.5) and (unm_p95 > 2.5)
+    gate_pass = not (fail_narrowband or fail_global or fail_perc_unmatched or fail_tail)
+
+    return {
+        "cand_max_db": round(cand_max, 3),
+        "ref_max_db": round(ref_max, 3),
+        "diff_max_db": round(diff_max, 3),
+        "cand_p95_db": round(cand_p95, 3),
+        "ref_p95_db": round(ref_p95, 3),
+        "diff_p95_db": round(diff_p95, 3),
+        "cand_peak_hz": round(cand_peak_hz, 1),
+        "unmatched_excess_max_db": round(unm_max, 3),
+        "unmatched_excess_p95_db": round(unm_p95, 3),
+        "unmatched_peak_hz": round(unm_peak_hz, 1),
+        "top_excess_peaks": top_peaks,
+        "narrowband_100_2500_spike_max_db": round(nb_spike_max, 3),
+        "narrowband_100_2500_spike_hz": round(nb_spike_hz, 1) if nb_spike_hz is not None else None,
+        "narrowband_100_2500_p2v_db": round(nb_p2v, 3),
+        "post_hit_tail_30_180ms": tail_info,
+        "gate_pass": gate_pass,
+    }
+
+
+def precompute_local_frame_features(
+    cand_matched: np.ndarray,
+    ref: np.ndarray,
+    sr: int,
+) -> dict[str, Any]:
+    """Precompute shared 3-scale STFT frame MAEs, ERB-24 frame MAE, HNR series & RMS envelopes once."""
+    n_len = max(len(cand_matched), len(ref))
+    c_pad = np.pad(cand_matched, (0, n_len - len(cand_matched)))
+    r_pad = np.pad(ref, (0, n_len - len(ref)))
+
+    scales_t: list[np.ndarray] = []
+    scales_mae: list[np.ndarray] = []
+    erb_t = np.array([], dtype=np.float64)
+    erb_mae = np.array([], dtype=np.float64)
+
+    for sz in (512, 1024, 4096):
+        hop = sz // 4
+        p_c = ea.centered_stft_power(c_pad, sz, hop, n_len)
+        p_r = ea.centered_stft_power(r_pad, sz, hop, n_len)
+        log_c = 10.0 * np.log10(np.maximum(p_c, ea.POWER_FLOOR))
+        log_r = 10.0 * np.log10(np.maximum(p_r, ea.POWER_FLOOR))
+        f_mae = np.mean(np.abs(log_c - log_r), axis=1)
+        f_t = np.arange(len(f_mae), dtype=np.float64) * (hop / sr)
+        scales_t.append(f_t)
+        scales_mae.append(f_mae)
+
+        if sz == 4096:
+            masks = ea.erb_band_masks(p_c.shape[1], sr, 24)
+            ec = np.full((p_c.shape[0], 24), -120.0, dtype=np.float64)
+            er = np.full((p_r.shape[0], 24), -120.0, dtype=np.float64)
+            for b, m in enumerate(masks):
+                if np.any(m):
+                    ec[:, b] = 10.0 * np.log10(np.maximum(np.sum(p_c[:, m], axis=1), ea.POWER_FLOOR))
+                    er[:, b] = 10.0 * np.log10(np.maximum(np.sum(p_r[:, m], axis=1), ea.POWER_FLOOR))
+            erb_t = f_t
+            erb_mae = np.mean(np.abs(ec - er), axis=1)
+
+    ht_c, hnr_c, hrms_c = compute_frame_hnr_series(c_pad, sr, win_s=0.040, step_s=0.020)
+    ht_r, hnr_r, hrms_r = compute_frame_hnr_series(r_pad, sr, win_s=0.040, step_s=0.020)
+    st_c, srms_c = compute_rms_envelope(c_pad, sr, hop_s=0.050, win_s=0.200)
+    st_r, srms_r = compute_rms_envelope(r_pad, sr, hop_s=0.050, win_s=0.200)
+
+    return {
+        "n_len": n_len,
+        "dur": n_len / sr,
+        "c_pad": c_pad,
+        "r_pad": r_pad,
+        "scales_t": scales_t,
+        "scales_mae": scales_mae,
+        "erb_t": erb_t,
+        "erb_mae": erb_mae,
+        "ht_c": ht_c,
+        "hnr_c": hnr_c,
+        "hrms_c": hrms_c,
+        "ht_r": ht_r,
+        "hnr_r": hnr_r,
+        "hrms_r": hrms_r,
+        "st_c": st_c,
+        "srms_c_db": 20.0 * np.log10(np.maximum(srms_c, 1e-12)),
+        "srms_r_db": 20.0 * np.log10(np.maximum(srms_r, 1e-12)),
+    }
+
+
+def compute_worst_1s_windows(
+    feats: dict[str, Any],
+    sr: int,
+    parsed_midi: ParsedMidi,
+    mode: str,
+    cand_f0_t: np.ndarray,
+    cand_f0_hz: np.ndarray,
+    ref_f0_t: np.ndarray,
+    ref_f0_hz: np.ndarray,
+    is_master_self: bool = False,
+) -> dict[str, Any]:
+    """
+    Detector 2: Overlapping 1.0 s (0.5 s hop) Local Glitch / Buzzer / Hum Detector.
+    Computes per-window mr_stft_db, hnr_db, rms_diff_db, f0_err_cents, sustained 100ms
+    voiced HNR collapse, and spurious rest-window hum; returns Top-3 worst windows.
+    """
+    dur = float(feats["dur"])
+    n_len = int(feats["n_len"])
+    c_pad = feats["c_pad"]
+    r_pad = feats["r_pad"]
+    scales_t = feats["scales_t"]
+    scales_mae = feats["scales_mae"]
+    ht_c, hnr_c, hrms_c = feats["ht_c"], feats["hnr_c"], feats["hrms_c"]
+    ht_r, hnr_r, hrms_r = feats["ht_r"], feats["hnr_r"], feats["hrms_r"]
+    st_c = feats["st_c"]
+    srms_c_db = feats["srms_c_db"]
+    srms_r_db = feats["srms_r_db"]
+
+    # Build 50ms MIDI-active mask (with small 80ms release margin) for detecting sub-window spurious hum in rests
+    in_note_50 = np.zeros(len(st_c), dtype=bool)
+    for nt in parsed_midi.notes:
+        in_note_50 |= (st_c >= nt.start - 0.025) & (st_c <= nt.end + 0.080)
+
+    win_starts = [float(t) for t in np.arange(0.0, max(0.0, dur - 1.0) + 1e-6, 0.5)]
+    if dur > 1.05 and (dur - 1.0 - win_starts[-1]) > 0.20:
+        win_starts.append(dur - 1.0)
+    if not win_starts:
+        win_starts = [0.0]
+
+    windows: list[dict[str, Any]] = []
+    n_h = min(len(ht_c), len(ht_r))
+
+    for t0 in win_starts:
+        t1 = min(dur, t0 + 1.0)
+        if t1 - t0 < 0.20:
+            continue
+
+        # Per-window 3-scale MR-STFT MAE (dB)
+        ms_vals = []
+        for ft, fmae in zip(scales_t, scales_mae):
+            mk = (ft >= t0) & (ft < t1)
+            if np.any(mk):
+                ms_vals.append(float(np.mean(fmae[mk])))
+        mr_w = 0.0 if is_master_self else (float(np.mean(ms_vals)) if ms_vals else 0.0)
+
+        # Per-window RMS (dBFS)
+        i0 = max(0, int(round(t0 * sr)))
+        i1 = min(n_len, int(round(t1 * sr)))
+        rc_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(c_pad[i0:i1] ** 2))), 1e-12)) if i1 > i0 else -120.0
+        rr_db = 20.0 * math.log10(max(math.sqrt(float(np.mean(r_pad[i0:i1] ** 2))), 1e-12)) if i1 > i0 else -120.0
+        rms_diff = 0.0 if is_master_self else (rc_db - rr_db)
+
+        # Per-window median HNR on active frames
+        hnr_c_w: float | None = None
+        hnr_r_w: float | None = None
+        hnr_diff: float | None = None
+        min_100ms_hnr_diff: float | None = None
+        if n_h > 0:
+            hm = (ht_c[:n_h] >= t0) & (ht_c[:n_h] < t1)
+            hc_act = hnr_c[:n_h][hm & (hrms_c[:n_h] > -45.0) & np.isfinite(hnr_c[:n_h])]
+            hr_act = hnr_r[:n_h][hm & (hrms_r[:n_h] > -45.0) & np.isfinite(hnr_r[:n_h])]
+            if hc_act.size >= 3:
+                hnr_c_w = float(np.median(hc_act))
+            if hr_act.size >= 3:
+                hnr_r_w = float(np.median(hr_act))
+            if hnr_c_w is not None and hnr_r_w is not None and rr_db > -45.0 and rc_db > -45.0:
+                hnr_diff = 0.0 if is_master_self else (hnr_c_w - hnr_r_w)
+
+            # Sustained ~100ms (4 consecutive 20ms-hop frames spanning 100ms) voiced-interior HNR collapse
+            if not is_master_self and mode != "percussive" and np.any(hm):
+                idx_hm = np.where(hm)[0]
+                if idx_hm.size >= 4:
+                    best_drop = 0.0
+                    found_voiced = False
+                    for k in range(0, idx_hm.size - 3):
+                        sl = idx_hm[k : k + 4]
+                        if (
+                            np.all(hrms_r[sl] > -34.0)
+                            and np.all(hnr_r[sl] >= 16.0)
+                            and np.all(hrms_c[sl] > -45.0)
+                            and np.all(np.isfinite(hnr_c[sl]))
+                        ):
+                            d_sub = float(np.mean(hnr_c[sl] - hnr_r[sl]))
+                            if (not found_voiced) or d_sub < best_drop:
+                                best_drop = d_sub
+                                found_voiced = True
+                    if found_voiced:
+                        min_100ms_hnr_diff = best_drop
+
+        # Spurious rest hum (whole 1s rest gate + 200ms rest sub-window outside MIDI notes)
+        whole_rest_hum = (not is_master_self) and (rr_db < -55.0) and (rc_db > -45.0)
+        sub_hum_excess = 0.0
+        sub_hum_level = -120.0
+        if not is_master_self and st_c.size > 0:
+            sm_w = (st_c >= t0) & (st_c < t1) & (~in_note_50) & (srms_r_db < -46.0) & (srms_c_db > -40.0)
+            if np.any(sm_w):
+                excess_arr = srms_c_db[sm_w] - srms_r_db[sm_w]
+                j_max = int(np.argmax(excess_arr))
+                sub_hum_excess = float(excess_arr[j_max])
+                sub_hum_level = float(srms_c_db[sm_w][j_max])
+        sub_rest_hum = (not is_master_self) and (sub_hum_excess > 10.0) and (sub_hum_level > -40.0)
+        rest_hum_flag = whole_rest_hum or sub_rest_hum
+
+        # Per-window F0 error (cents)
+        f0_err_med: float | None = None
+        f0_err_p90: float | None = None
+        if mode != "percussive" and cand_f0_t.size > 0 and ref_f0_t.size > 0:
+            n_f = min(len(cand_f0_hz), len(ref_f0_hz))
+            fm = (
+                (cand_f0_t[:n_f] >= t0)
+                & (cand_f0_t[:n_f] < t1)
+                & np.isfinite(cand_f0_hz[:n_f])
+                & np.isfinite(ref_f0_hz[:n_f])
+                & (cand_f0_hz[:n_f] > 0)
+                & (ref_f0_hz[:n_f] > 0)
+            )
+            if int(np.sum(fm)) >= 4:
+                errs = np.abs(1200.0 * np.log2(cand_f0_hz[:n_f][fm] / ref_f0_hz[:n_f][fm]))
+                f0_err_med = 0.0 if is_master_self else float(np.median(errs))
+                f0_err_p90 = 0.0 if is_master_self else float(np.percentile(errs, 90))
+
+        windows.append(
+            {
+                "t_start": round(t0, 2),
+                "t_end": round(t1, 2),
+                "mr_stft_db": round(mr_w, 3),
+                "hnr_cand_db": round(hnr_c_w, 2) if hnr_c_w is not None else None,
+                "hnr_ref_db": round(hnr_r_w, 2) if hnr_r_w is not None else None,
+                "hnr_diff_db": round(hnr_diff, 2) if hnr_diff is not None else None,
+                "min_100ms_hnr_diff_db": round(min_100ms_hnr_diff, 2) if min_100ms_hnr_diff is not None else None,
+                "rms_cand_db": round(rc_db, 2),
+                "rms_ref_db": round(rr_db, 2),
+                "rms_diff_db": round(rms_diff, 2),
+                "f0_err_cents": round(f0_err_med, 1) if f0_err_med is not None else None,
+                "f0_err_p90_cents": round(f0_err_p90, 1) if f0_err_p90 is not None else None,
+                "rest_hum_detected": rest_hum_flag,
+                "rest_hum_excess_db": round(sub_hum_excess if sub_rest_hum else (rms_diff if whole_rest_hum else 0.0), 2),
+            }
+        )
+
+    if not windows:
+        return {
+            "window_count": 0,
+            "mean_mr_stft_db": 0.0,
+            "worst_1s_mr_stft_db": 0.0,
+            "min_voiced_hnr_diff_db": 0.0,
+            "min_voiced_100ms_hnr_diff_db": 0.0,
+            "spurious_rest_hum_detected": False,
+            "gate_pass": True,
+            "top3": [],
+        }
+
+    mean_mr = float(np.mean([w["mr_stft_db"] for w in windows]))
+    worst_mr = max(w["mr_stft_db"] for w in windows)
+    hnr_diffs = [w["hnr_diff_db"] for w in windows if w["hnr_diff_db"] is not None]
+    min_hnr_diff = min(hnr_diffs) if hnr_diffs else 0.0
+    sub_hnr_diffs = [w["min_100ms_hnr_diff_db"] for w in windows if w["min_100ms_hnr_diff_db"] is not None]
+    min_100ms_hnr = min(sub_hnr_diffs) if sub_hnr_diffs else 0.0
+    any_rest_hum = any(w["rest_hum_detected"] for w in windows)
+
+    # Classify cause & rank each window by local severity
+    for w in windows:
+        mr_ex = max(0.0, w["mr_stft_db"] - mean_mr)
+        hd = w["hnr_diff_db"]
+        shd = w["min_100ms_hnr_diff_db"]
+        rd = w["rms_diff_db"]
+        rr = w["rms_ref_db"]
+        f0e = w["f0_err_cents"]
+        f0p90 = w["f0_err_p90_cents"]
+
+        is_buzzer = (
+            (w["mr_stft_db"] > mean_mr + 5.0)
+            or (mode != "percussive" and hd is not None and hd < -10.0)
+            or (mode != "percussive" and shd is not None and shd < -12.0)
+        )
+        if w["rest_hum_detected"] and is_buzzer:
+            cause = "LOCAL_BUZZER_AND_HUM"
+        elif w["rest_hum_detected"]:
+            cause = "SPURIOUS_HUM"
+        elif is_buzzer:
+            cause = "LOCAL_BUZZER_OR_GLITCH"
+        elif mode != "percussive" and ((f0e is not None and f0e > 50.0) or (f0p90 is not None and f0p90 > 90.0)):
+            cause = "LOCAL_PITCH_GLITCH"
+        elif rr > -32.0 and rd < -6.0:
+            cause = "LOCAL_LEVEL_COLLAPSE"
+        elif rr > -32.0 and rd > 6.0:
+            cause = "LOCAL_LEVEL_SURGE"
+        else:
+            cause = "LOCAL_SPECTRAL_SPIKE"
+
+        score = (
+            mr_ex * 1.2
+            + (max(0.0, -hd - 4.0) * 0.9 if (mode != "percussive" and hd is not None) else 0.0)
+            + (max(0.0, -shd - 8.0) * 0.75 if (mode != "percussive" and shd is not None) else 0.0)
+            + (12.0 + max(0.0, w["rest_hum_excess_db"]) * 0.4 if w["rest_hum_detected"] else 0.0)
+            + (max(0.0, abs(rd) - 5.0) * 0.55 if rr > -32.0 else 0.0)
+            + (max(0.0, f0e - 30.0) * 0.08 if (mode != "percussive" and f0e is not None) else 0.0)
+        )
+        w["cause"] = cause
+        w["severity_score"] = round(score, 3)
+
+    # Greedy non-overlapping NMS for Top-3 distinct worst windows (prefer >= 1.0 s separation)
+    ranked = sorted(windows, key=lambda x: (-x["severity_score"], -x["mr_stft_db"]))
+    top3: list[dict[str, Any]] = []
+    for cand_w in ranked:
+        if all(abs(cand_w["t_start"] - picked["t_start"]) >= 1.0 for picked in top3):
+            top3.append(cand_w)
+            if len(top3) == 3:
+                break
+    if len(top3) < 3:
+        for cand_w in ranked:
+            if cand_w not in top3:
+                top3.append(cand_w)
+                if len(top3) == 3:
+                    break
+
+    for rank_i, w in enumerate(top3, start=1):
+        w["label"] = f"W{rank_i}"
+        parts = [f"MR-STFT {w['mr_stft_db']:.1f} dB"]
+        if mode != "percussive":
+            if w["hnr_diff_db"] is not None and w["hnr_diff_db"] <= -4.0:
+                parts.append(f"HNR Δ {w['hnr_diff_db']:+.1f} dB")
+            elif w["min_100ms_hnr_diff_db"] is not None and w["min_100ms_hnr_diff_db"] <= -10.0:
+                parts.append(f"100ms HNR Δ {w['min_100ms_hnr_diff_db']:+.1f} dB")
+        if w["rest_hum_detected"]:
+            parts.append(f"rest energy {w['rest_hum_excess_db']:+.1f} dB")
+        elif w["rms_ref_db"] > -35.0 and abs(w["rms_diff_db"]) >= 5.0:
+            parts.append(f"RMS Δ {w['rms_diff_db']:+.1f} dB")
+        if w["f0_err_cents"] is not None and w["f0_err_cents"] >= 35.0:
+            parts.append(f"F0 {w['f0_err_cents']:.0f}c")
+        w["summary"] = f"t={w['t_start']:.1f}-{w['t_end']:.1f}s: {' / '.join(parts)} -> {w['cause']}"
+
+    fail_mr = (worst_mr > mean_mr + 5.0)
+    fail_hnr = (mode != "percussive") and ((min_hnr_diff < -10.0) or (min_100ms_hnr < -12.0))
+    fail_hum = any_rest_hum
+    gate_pass = is_master_self or (not (fail_mr or fail_hnr or fail_hum))
+
+    return {
+        "window_count": len(windows),
+        "mean_mr_stft_db": round(mean_mr, 3),
+        "worst_1s_mr_stft_db": round(worst_mr, 3),
+        "worst_minus_mean_mr_stft_db": round(worst_mr - mean_mr, 3),
+        "min_voiced_hnr_diff_db": round(min_hnr_diff, 2),
+        "min_voiced_100ms_hnr_diff_db": round(min_100ms_hnr, 2),
+        "spurious_rest_hum_detected": any_rest_hum,
+        "gate_pass": gate_pass,
+        "top3": top3,
+    }
+
+
+def compute_high_register_stability(
+    feats: dict[str, Any],
+    cand_matched: np.ndarray,
+    ref: np.ndarray,
+    sr: int,
+    parsed_midi: ParsedMidi,
+    mode: str,
+    is_master_self: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Detector 4: Upper-Register Collapse Detector (for pitched instruments).
+    Splits active MIDI notes into upper-third vs lower-two-thirds pitch register and
+    compares frame MR-STFT, ERB-24, chroma cosine, and register RMS balance.
+    """
+    if mode not in ("pitched", "pitched_perc") or not parsed_midi.notes:
+        return None
+    pitches = [n.note for n in parsed_midi.notes]
+    p_min, p_max = min(pitches), max(pitches)
+    if p_max - p_min < 5:
+        return None
+
+    p_cut = p_min + (2.0 / 3.0) * (p_max - p_min)
+    dur = float(feats["dur"])
+    t_grid = np.arange(0.0, dur, 0.020, dtype=np.float64)
+    if t_grid.size < 10:
+        return None
+
+    hi_mask = np.zeros(t_grid.size, dtype=bool)
+    lo_mask = np.zeros(t_grid.size, dtype=bool)
+    for i, t_cur in enumerate(t_grid):
+        act = [n.note for n in parsed_midi.notes if n.start <= t_cur <= n.end]
+        if act:
+            if max(act) >= p_cut:
+                hi_mask[i] = True
+            else:
+                lo_mask[i] = True
+
+    if int(np.sum(hi_mask)) < 5 or int(np.sum(lo_mask)) < 5:
+        return None
+
+    # Interpolate precomputed 3-scale MR-STFT and ERB-24 frame errors onto t_grid
+    mr_scales = [np.interp(t_grid, ft, fmae) for ft, fmae in zip(feats["scales_t"], feats["scales_mae"])]
+    mr_t = np.mean(mr_scales, axis=0)
+    erb_t = np.interp(t_grid, feats["erb_t"], feats["erb_mae"]) if feats["erb_t"].size > 0 else np.zeros_like(t_grid)
+
+    # Spectral-peak chroma cosine similarity at 50ms hop (canonical eval_acoustics definition)
+    size_ch = ea.next_pow2(int(round(sr * 0.17)))
+    ch_times: list[float] = []
+    ch_vals: list[float] = []
+    n_ch_frames = max(1, int(dur / ea.FRAME_HOP_SECONDS))
+    for fi in range(n_ch_frames):
+        tc = (fi + 0.5) * ea.FRAME_HOP_SECONDS
+        ctr = int(round(tc * sr))
+        if is_master_self:
+            ch_times.append(tc)
+            ch_vals.append(1.0)
+        else:
+            p_c = ea.spectral_peaks(ea.single_frame_power(cand_matched, ctr, size_ch), sr)
+            p_r = ea.spectral_peaks(ea.single_frame_power(ref, ctr, size_ch), sr)
+            ch_c = ea.peaks_to_chroma(p_c)
+            ch_r = ea.peaks_to_chroma(p_r)
+            if float(np.sum(ch_r)) > 0.0 or float(np.sum(ch_c)) > 0.0:
+                ch_times.append(tc)
+                ch_vals.append(float(ea.cosine_sim(ch_c, ch_r)))
+    ch_t = np.interp(t_grid, ch_times, ch_vals) if ch_times else np.ones_like(t_grid)
+
+    # Register RMS balance on 20ms grid (catches high-register volume collapse like Violin E5-E6)
+    rt_c, r_c = compute_rms_envelope(feats["c_pad"], sr, hop_s=0.020, win_s=0.040)
+    rt_r, r_r = compute_rms_envelope(feats["r_pad"], sr, hop_s=0.020, win_s=0.040)
+    rc_db = np.interp(t_grid, rt_c, 20.0 * np.log10(np.maximum(r_c, 1e-9)))
+    rr_db = np.interp(t_grid, rt_r, 20.0 * np.log10(np.maximum(r_r, 1e-9)))
+    rms_diff_t = rc_db - rr_db
+
+    hi_mr = 0.0 if is_master_self else float(np.mean(mr_t[hi_mask]))
+    lo_mr = 0.0 if is_master_self else float(np.mean(mr_t[lo_mask]))
+    mr_diff = hi_mr - lo_mr
+
+    hi_erb = 0.0 if is_master_self else float(np.mean(erb_t[hi_mask]))
+    lo_erb = 0.0 if is_master_self else float(np.mean(erb_t[lo_mask]))
+    erb_diff = hi_erb - lo_erb
+
+    hi_ch = 1.0 if is_master_self else float(np.mean(ch_t[hi_mask]))
+    lo_ch = 1.0 if is_master_self else float(np.mean(ch_t[lo_mask]))
+    ch_diff = hi_ch - lo_ch
+
+    hi_rms_diff = 0.0 if is_master_self else float(np.mean(rms_diff_t[hi_mask]))
+    lo_rms_diff = 0.0 if is_master_self else float(np.mean(rms_diff_t[lo_mask]))
+    rms_collapse = hi_rms_diff - lo_rms_diff
+
+    gate_pass = is_master_self or not (
+        (ch_diff < -0.15) or (mr_diff > 3.5) or (erb_diff > 3.5) or (rms_collapse < -4.5)
+    )
+
+    return {
+        "pitch_range": [midi_note_name(p_min), midi_note_name(p_max)],
+        "upper_third_cutoff_midi": round(p_cut, 2),
+        "upper_third_cutoff_name": midi_note_name(int(round(p_cut))),
+        "upper_third_frames": int(np.sum(hi_mask)),
+        "lower_two_thirds_frames": int(np.sum(lo_mask)),
+        "upper_third_mr_stft_db": round(hi_mr, 3),
+        "lower_two_thirds_mr_stft_db": round(lo_mr, 3),
+        "mr_stft_diff_db": round(mr_diff, 3),
+        "upper_third_erb_24_db": round(hi_erb, 3),
+        "lower_two_thirds_erb_24_db": round(lo_erb, 3),
+        "erb_24_diff_db": round(erb_diff, 3),
+        "upper_third_chroma": round(hi_ch, 4),
+        "lower_two_thirds_chroma": round(lo_ch, 4),
+        "chroma_diff": round(ch_diff, 4),
+        "upper_third_rms_diff_db": round(hi_rms_diff, 2),
+        "lower_two_thirds_rms_diff_db": round(lo_rms_diff, 2),
+        "rms_collapse_db": round(rms_collapse, 2),
+        "gate_pass": gate_pass,
+    }
+
+
+def compute_dynamic_expression_fidelity(
+    cand_matched: np.ndarray,
+    ref: np.ndarray,
+    sr: int,
+    parsed_midi: ParsedMidi,
+    mode: str,
+    phrase_dr_cand: float,
+    phrase_dr_ref: float,
+    is_master_self: bool = False,
+) -> dict[str, Any]:
+    """
+    Detector 5: Emotional Contrast / Phrasing Detector.
+    Measures per-note RMS loudness Pearson correlation (note_loudness_corr) and
+    dynamic range ratio (cand_dr_db / ref_dr_db) across all MIDI notes in score.mid.
+    """
+    notes = sorted(parsed_midi.notes, key=lambda n: n.start)
+    n_len = min(len(cand_matched), len(ref))
+    cand_dbs: list[float] = []
+    ref_dbs: list[float] = []
+
+    for idx, nt in enumerate(notes):
+        i0 = max(0, int(round(nt.start * sr)))
+        if mode == "percussive":
+            next_t = notes[idx + 1].start if idx + 1 < len(notes) else (nt.start + 0.18)
+            win_end = min(max(nt.end, nt.start + 0.06), max(nt.start + 0.05, min(next_t, nt.start + 0.18)))
+        else:
+            win_end = max(nt.end, nt.start + 0.05)
+        i1 = min(n_len, int(round(win_end * sr)))
+        if i1 <= i0 + 16:
+            continue
+        ec = math.sqrt(float(np.mean(cand_matched[i0:i1] ** 2)))
+        er = math.sqrt(float(np.mean(ref[i0:i1] ** 2)))
+        cand_dbs.append(20.0 * math.log10(max(ec, 1e-7)))
+        ref_dbs.append(20.0 * math.log10(max(er, 1e-7)))
+
+    if len(ref_dbs) < 4:
+        return {
+            "note_count": len(ref_dbs),
+            "note_loudness_corr": 1.0,
+            "cand_dr_db": round(phrase_dr_cand, 3),
+            "ref_dr_db": round(phrase_dr_ref, 3),
+            "dr_diff_db": round(phrase_dr_cand - phrase_dr_ref, 3),
+            "dr_ratio": round(phrase_dr_cand / max(phrase_dr_ref, 1.0), 3),
+            "phrase_dr_diff_db": round(phrase_dr_cand - phrase_dr_ref, 3),
+            "gate_pass": True,
+        }
+
+    c_arr = np.array(cand_dbs, dtype=np.float64)
+    r_arr = np.array(ref_dbs, dtype=np.float64)
+    # Exclude completely silent MIDI notes in reference (>45 dB below loudest note) if enough active remain
+    act = r_arr >= (float(np.max(r_arr)) - 45.0)
+    if int(np.sum(act)) >= 4:
+        c_arr = c_arr[act]
+        r_arr = r_arr[act]
+
+    if is_master_self:
+        corr = 1.0
+    elif float(np.std(c_arr)) > 1e-9 and float(np.std(r_arr)) > 1e-9:
+        corr = float(np.corrcoef(c_arr, r_arr)[0, 1])
+    else:
+        corr = 0.0
+
+    cand_dr = float(np.percentile(c_arr, 95) - np.percentile(c_arr, 5))
+    ref_dr = float(np.percentile(r_arr, 95) - np.percentile(r_arr, 5))
+    dr_diff = 0.0 if is_master_self else (cand_dr - ref_dr)
+    dr_ratio = 1.0 if is_master_self else (cand_dr / max(ref_dr, 1.0))
+    phrase_dr_diff = 0.0 if is_master_self else (phrase_dr_cand - phrase_dr_ref)
+
+    gate_pass = is_master_self or not (
+        (corr < 0.60) or (abs(dr_diff) > 6.0) or (phrase_dr_diff < -3.0)
+    )
+
+    return {
+        "note_count": int(c_arr.size),
+        "note_loudness_corr": round(corr, 4),
+        "cand_dr_db": round(cand_dr, 3),
+        "ref_dr_db": round(ref_dr, 3),
+        "dr_diff_db": round(dr_diff, 3),
+        "dr_ratio": round(dr_ratio, 3),
+        "cand_phrase_dr_db": round(phrase_dr_cand, 3),
+        "ref_phrase_dr_db": round(phrase_dr_ref, 3),
+        "phrase_dr_diff_db": round(phrase_dr_diff, 3),
+        "gate_pass": gate_pass,
+    }
+
+
 def compute_texture_and_hnr(mono: np.ndarray, sr: int) -> dict[str, float]:
     """
     Compute Spectral Centroid (Hz), Spectral Rolloff 85% (Hz),
@@ -1357,49 +2107,29 @@ def compute_texture_and_hnr(mono: np.ndarray, sr: int) -> dict[str, float]:
     )
     pres_flat_db = float(10.0 * math.log10(max(float(np.mean(pres_flat_frames)), 1e-12)))
 
-    # LTAS Spectral Roughness / Comb-Peakiness (150-4000 Hz: std of LTAS_dB minus 1/3-octave smooth trend)
+    # LTAS Spectral Roughness / Comb-Peakiness (100-2500 Hz uniform log-frequency grid minus 1/3-oct running median;
+    # avoids linear-bin 3:1 high-frequency dilution and sm_w=25 low-frequency boundary chop)
     ltas_f, ltas_psd = compute_welch_ltas(mono, sr, 8192)
-    rm_mask = (ltas_f >= 150.0) & (ltas_f <= 4000.0)
-    ltas_db = 10.0 * np.log10(np.maximum(ltas_psd[rm_mask], 1e-14))
-    sm_w = 25
-    if ltas_db.size > sm_w:
-        smooth = np.convolve(ltas_db, np.ones(sm_w) / sm_w, mode="same")
-        ltas_roughness_db = float(np.std(ltas_db[sm_w // 2 : -sm_w // 2] - smooth[sm_w // 2 : -sm_w // 2]))
+    rm_mask = (ltas_f >= 100.0) & (ltas_f <= min(2500.0, float(ltas_f[-1])))
+    f_rm = ltas_f[rm_mask]
+    if f_rm.size >= 16:
+        ltas_db = 10.0 * np.log10(np.maximum(ltas_psd[rm_mask], 1e-14))
+        g_rm = np.linspace(math.log2(float(f_rm[0])), math.log2(float(f_rm[-1])), 500)
+        step_rm = float(g_rm[1] - g_rm[0])
+        wk_rm = max(3, int(round((1.0 / 3.0) / step_rm)) | 1)
+        ltas_log = np.interp(g_rm, np.log2(f_rm), ltas_db)
+        ltas_roughness_db = float(np.std(ltas_log - signal.medfilt(ltas_log, kernel_size=wk_rm)))
     else:
         ltas_roughness_db = 0.0
 
-    # Autocorrelation HNR (Boersma method) on active 40ms frames
-    win_n = int(round(sr * 0.040))
-    step_n = int(round(sr * 0.020))
-    lag_min = max(1, int(sr / 2000.0))
-    lag_max = min(win_n // 2, int(sr / 50.0))
-    win = np.hanning(win_n)
-    # Window autocorrelation for Boersma normalization
-    n_fft_ac = 1 << (2 * win_n - 1).bit_length()
-    w_fft = np.fft.rfft(win, n_fft_ac)
-    w_ac = np.fft.irfft(w_fft * np.conj(w_fft), n_fft_ac)[: lag_max + 1]
-    w_ac = np.maximum(w_ac / max(w_ac[0], 1e-20), 1e-6)
-
-    hnrs: list[float] = []
-    if len(mono) >= win_n:
-        starts = np.arange(0, len(mono) - win_n + 1, step_n)
-        # Frame RMS filter
-        seg_rms = np.array([math.sqrt(float(np.mean(mono[s : s + win_n] ** 2))) for s in starts])
-        pk_rms = float(np.max(seg_rms)) if seg_rms.size else 0.0
-        for s, r_val in zip(starts, seg_rms):
-            if r_val <= max(1e-5, pk_rms * 0.03):
-                continue
-            seg = (mono[s : s + win_n] - float(np.mean(mono[s : s + win_n]))) * win
-            f_seg = np.fft.rfft(seg, n_fft_ac)
-            ac = np.fft.irfft(f_seg * np.conj(f_seg), n_fft_ac)[: lag_max + 1]
-            if ac[0] <= 1e-20:
-                continue
-            r_norm = (ac / ac[0]) / w_ac
-            r_peak = float(np.max(r_norm[lag_min : lag_max + 1]))
-            r_peak = min(0.999, max(0.001, r_peak))
-            hnrs.append(10.0 * math.log10(r_peak / (1.0 - r_peak)))
-
-    mean_hnr_db = float(np.median(hnrs)) if hnrs else 0.0
+    # Autocorrelation HNR (Boersma method) on active 40ms frames (vectorized)
+    _, hnr_series, hrms_db = compute_frame_hnr_series(mono, sr, win_s=0.040, step_s=0.020)
+    if hrms_db.size > 0:
+        pk_db = float(np.max(hrms_db))
+        active_hnr = hnr_series[(hrms_db > max(-100.0, pk_db - 30.46)) & np.isfinite(hnr_series)]
+        mean_hnr_db = float(np.median(active_hnr)) if active_hnr.size > 0 else 0.0
+    else:
+        mean_hnr_db = 0.0
     return {
         "spectral_centroid_hz": round(mean_centroid, 2),
         "spectral_rolloff85_hz": round(mean_rolloff85, 2),
@@ -1551,6 +2281,7 @@ def compute_transient_and_dynamics(
             "cand": round(c_rise, 2),
             "ref": round(r_rise, 2),
             "diff_ms": round(c_rise - r_rise, 2),
+            "ratio": round(c_rise / max(r_rise, 0.1), 3) if r_rise >= 0.5 else 1.0,
         },
         "rms_envelope_pearson_r": round(rms_r_lin, 4),
         "rms_envelope_db_pearson_r": round(rms_r_db, 4),
@@ -1620,11 +2351,85 @@ def generate_differential_diagnosis(
     if metrics.get("is_master_self"):
         return ["MASTER_REFERENCE (self-check baseline)"]
 
+    loud = metrics["loudness"]
     sb = metrics["spectral"]["six_band_signed_bias_db"]
     tex = metrics["texture_harmonicity"]
     tr = metrics["transient_dynamics"]
     pf = metrics["pitch_fidelity"]
     art = metrics["artifacts"]
+    w1s = metrics.get("worst_1s_windows", {})
+
+    # 0. Anti-Overfitting Hard Gates (always surfaced FIRST so they are never hidden by averages!)
+    lufs_err = loud.get("lufs_match_error_db")
+    tp_dbtp = loud.get("true_peak_dbtp")
+    lufs_fail = (lufs_err is not None and abs(lufs_err) > 0.5) or (tp_dbtp is not None and tp_dbtp > -0.5)
+    if lufs_fail:
+        l_bits = []
+        if lufs_err is not None and abs(lufs_err) > 0.5:
+            l_bits.append(f"cand {loud['candidate_lufs']:.2f} vs ref {loud['reference_lufs']:.2f} LUFS (Δ={lufs_err:+.2f}, limit ±0.5)")
+        if tp_dbtp is not None and tp_dbtp > -0.5:
+            l_bits.append(f"true peak {tp_dbtp:+.2f} dBTP > -0.5 dBTP")
+        flags.append(f"HARD_FAIL: LOUDNESS_MISMATCH: {'; '.join(l_bits)}")
+
+    comb = tex.get("comb_peak_prominence_db")
+    if comb and not comb.get("gate_pass", True):
+        peaks_txt = ", ".join(f"{p['hz']:.0f}Hz(+{p['prom_db']:.1f}dB)" for p in comb.get("top_excess_peaks", [])[:3])
+        c_bits = []
+        if comb.get("narrowband_100_2500_spike_max_db", 0.0) > 8.0 or comb.get("narrowband_100_2500_p2v_db", 0.0) > 14.0:
+            c_bits.append(
+                f"100-2500Hz nbSpike={comb['narrowband_100_2500_spike_max_db']:+.1f} dB @ {comb.get('narrowband_100_2500_spike_hz')} Hz, p2v={comb['narrowband_100_2500_p2v_db']:.1f} dB"
+            )
+        if comb["diff_max_db"] > 4.5 or comb["diff_p95_db"] > 2.5:
+            c_bits.append(
+                f"combProm Δmax={comb['diff_max_db']:+.1f} dB, Δp95={comb['diff_p95_db']:+.1f} dB @ {comb.get('cand_peak_hz')} Hz"
+            )
+        elif mode == "percussive" and comb["unmatched_excess_max_db"] > 6.5 and comb["unmatched_excess_p95_db"] > 2.5:
+            c_bits.append(
+                f"unmatched spikes +{comb['unmatched_excess_max_db']:.1f} dB (p95 +{comb['unmatched_excess_p95_db']:.1f} dB)"
+            )
+        tail_i = comb.get("post_hit_tail_30_180ms")
+        if tail_i and not tail_i.get("gate_pass", True):
+            c_bits.append(
+                f"tail30-180ms p2m {tail_i['cand_peak_to_median_db']:.1f} vs {tail_i['ref_peak_to_median_db']:.1f} dB ({tail_i['diff_peak_to_median_db']:+.1f} dB @ {tail_i['cand_peak_hz']} Hz)"
+            )
+        flags.append(
+            f"HARD_FAIL: NARROWBAND_COMB_SPIKE: {'; '.join(c_bits)}" + (f" [spikes: {peaks_txt}]" if peaks_txt else "")
+        )
+
+    if w1s and not w1s.get("gate_pass", True):
+        top_w = w1s.get("top3", [])
+        detail = "; ".join(f"{w['label']} {w['summary']}" for w in top_w[:2]) if top_w else (
+            f"worst1s MR-STFT {w1s.get('worst_1s_mr_stft_db')} vs mean {w1s.get('mean_mr_stft_db')} dB"
+        )
+        flags.append(f"HARD_FAIL: LOCAL_GLITCH_WINDOW: {detail}")
+
+    hireg = pf.get("high_register_stability")
+    if hireg and not hireg.get("gate_pass", True):
+        flags.append(
+            f"HARD_FAIL: HIGH_REGISTER_COLLAPSE (>={hireg['upper_third_cutoff_name']}): ΔMR-STFT {hireg['mr_stft_diff_db']:+.1f} dB, ΔERB24 {hireg['erb_24_diff_db']:+.1f} dB, ΔChroma {hireg['chroma_diff']:+.3f}, upper RMS Δ {hireg['rms_collapse_db']:+.1f} dB"
+        )
+
+    dyn_expr = tr.get("dynamic_expression_fidelity")
+    flat_dyn_failed = bool(dyn_expr and not dyn_expr.get("gate_pass", True))
+    if flat_dyn_failed:
+        flags.append(
+            f"HARD_FAIL: DYNAMICS_FLAT: phrase DR Δ={dyn_expr.get('phrase_dr_diff_db', 0.0):+.1f} dB (limit >=-3.0), note r={dyn_expr['note_loudness_corr']:.2f}, note DR {dyn_expr['cand_dr_db']:.1f} vs {dyn_expr['ref_dr_db']:.1f} dB ({dyn_expr['dr_ratio']:.2f}x)"
+        )
+
+    env_r = tr["rms_envelope_pearson_r"]
+    env_hard_failed = env_r < 0.72
+    if env_hard_failed:
+        flags.append(
+            f"HARD_FAIL: ENVELOPE_MISMATCH: RMS envelope Pearson r={env_r:.3f} < 0.72 (poor phrasing/sustain/decay match to master)"
+        )
+
+    rise_info = tr["attack_rise_time_10_90_ms"]
+    rise_ratio = rise_info.get("ratio", 1.0)
+    rise_hard_failed = (rise_info["ref"] >= 0.5) and (rise_ratio > 2.5 or rise_ratio < 0.4)
+    if rise_hard_failed:
+        flags.append(
+            f"HARD_FAIL: ATTACK_RISE_TIME: cand {rise_info['cand']:.2f} ms vs ref {rise_info['ref']:.2f} ms ({rise_ratio:.2f}x, limit 0.4x..2.5x)"
+        )
 
     # 1. 6-Band Signed Spectral Bias (skip Sub/Bass deficit if instrument fundamental is strictly above that band)
     band_hints = {
@@ -1726,14 +2531,13 @@ def generate_differential_diagnosis(
             f"DECAY_TOO_SHORT_CLICKY: 10ms/90ms ratio {att_diff:+.1f} dB higher than master (abrupt click / insufficient broadband wire/body bloom)"
         )
 
-    env_r = tr["rms_envelope_pearson_r"]
-    if env_r < 0.72:
+    if env_r < 0.72 and not env_hard_failed:
         flags.append(
             f"ENVELOPE_MISMATCH: RMS envelope Pearson r={env_r:.3f} (poor phrasing/sustain/decay match to master)"
         )
 
     dr_diff = tr["dynamic_range_p95_p10_db"]["diff_db"]
-    if dr_diff <= -5.5:
+    if dr_diff <= -5.5 and not flat_dyn_failed:
         flags.append(
             f"DYNAMICS_FLAT: P95-P10 dynamic range {dr_diff:+.1f} dB narrower than master (lifeless/compressed dynamics)"
         )
@@ -1797,7 +2601,41 @@ def audit_single_candidate(
     # Spectral distances (canonical eval_acoustics)
     raw_dist = ea.compute_reference_distances(cand.mono, master.mono, master.sr)
     matched_dist = ea.compute_reference_distances(cand_matched, master.mono, master.sr)
-    six_band, ltas_freqs, cand_psd, _ = compute_six_band_bias(cand_matched, master.mono, master.sr)
+    six_band, ltas_freqs, cand_psd, ref_psd = compute_six_band_bias(cand_matched, master.mono, master.sr)
+
+    # Detector 1: Comb Peak Prominence, 100-2500Hz Log-Grid Narrowband Comb Spike & Percussion 30-180ms Tail
+    comb_prom = compute_comb_peak_prominence(
+        ltas_freqs, cand_psd, ref_psd, cand_matched, master.mono, master.sr, parsed_midi, mode
+    )
+    if is_master_self:
+        comb_prom["diff_max_db"] = 0.0
+        comb_prom["diff_p95_db"] = 0.0
+        comb_prom["unmatched_excess_max_db"] = 0.0
+        comb_prom["unmatched_excess_p95_db"] = 0.0
+        comb_prom["top_excess_peaks"] = []
+        comb_prom["narrowband_100_2500_spike_max_db"] = 0.0
+        comb_prom["narrowband_100_2500_p2v_db"] = 0.0
+        if comb_prom.get("post_hit_tail_30_180ms") is not None:
+            comb_prom["post_hit_tail_30_180ms"]["diff_peak_to_median_db"] = 0.0
+            comb_prom["post_hit_tail_30_180ms"]["diff_spike_max_db"] = 0.0
+            comb_prom["post_hit_tail_30_180ms"]["gate_pass"] = True
+        comb_prom["gate_pass"] = True
+
+    # Detector 3: Raw Exported Loudness Alignment Gate (tightened: ±0.5 LUFS & true peak <= -0.5 dBTP)
+    c_lufs = cand_levels.get("integrated_lufs")
+    r_lufs = master_levels.get("integrated_lufs")
+    c_tp = cand_levels.get("true_peak_dbtp")
+    if is_master_self:
+        lufs_err: float | None = 0.0
+        lufs_gate_pass = True
+    else:
+        if c_lufs is not None and r_lufs is not None:
+            lufs_err = round(float(c_lufs) - float(r_lufs), 3)
+        else:
+            lufs_err = None
+        lufs_ok = True if lufs_err is None else (abs(lufs_err) <= 0.5)
+        tp_ok = True if c_tp is None else (float(c_tp) <= -0.5)
+        lufs_gate_pass = lufs_ok and tp_ok
 
     # Texture & Harmonicity
     cand_tex = master_tex if is_master_self else compute_texture_and_hnr(cand_matched, master.sr)
@@ -1810,6 +2648,19 @@ def audit_single_candidate(
 
     # Transients & Dynamics
     trans_dyn = compute_transient_and_dynamics(cand_matched, master.mono, master.sr, onset_times)
+
+    # Detector 5: Dynamic Expression Fidelity (per-note RMS correlation & dynamic range)
+    dyn_expr = compute_dynamic_expression_fidelity(
+        cand_matched=cand_matched,
+        ref=master.mono,
+        sr=master.sr,
+        parsed_midi=parsed_midi,
+        mode=mode,
+        phrase_dr_cand=trans_dyn["dynamic_range_p95_p10_db"]["cand"],
+        phrase_dr_ref=trans_dyn["dynamic_range_p95_p10_db"]["ref"],
+        is_master_self=is_master_self,
+    )
+    trans_dyn["dynamic_expression_fidelity"] = dyn_expr
 
     # Onsets & Pitch (canonical eval_acoustics + pYIN F0 comparison)
     ea_mode = "percussive" if mode == "percussive" else "pitched"
@@ -1825,6 +2676,8 @@ def audit_single_candidate(
     trans_dyn["midi_onset_recall"] = ea_onsets.get("midi_onsets", {}).get("onset_recall_rate")
 
     f0_comp: dict[str, Any] = {}
+    cand_f0_t = np.array([], dtype=np.float64)
+    cand_f0_hz = np.array([], dtype=np.float64)
     if mode in ("pitched", "pitched_perc") and parsed_midi.notes:
         if is_master_self:
             cand_f0_t, cand_f0_hz = master_f0_t, master_f0_hz
@@ -1835,17 +2688,67 @@ def audit_single_candidate(
             cand_f0_t, cand_f0_hz, _ = extract_f0_pyin_fast(cand_matched, master.sr, fmin=fmin_t, fmax=fmax_t)
         f0_comp = compute_f0_comparison(cand_f0_t, cand_f0_hz, master_f0_t, master_f0_hz, parsed_midi.notes)
 
+    # Detectors 2 & 4: Shared local frame features -> Worst 1s Windows + High-Register Stability
+    local_feats = precompute_local_frame_features(cand_matched, master.mono, master.sr)
+    worst_1s = compute_worst_1s_windows(
+        feats=local_feats,
+        sr=master.sr,
+        parsed_midi=parsed_midi,
+        mode=mode,
+        cand_f0_t=cand_f0_t,
+        cand_f0_hz=cand_f0_hz,
+        ref_f0_t=master_f0_t,
+        ref_f0_hz=master_f0_hz,
+        is_master_self=is_master_self,
+    )
+    high_reg = compute_high_register_stability(
+        feats=local_feats,
+        cand_matched=cand_matched,
+        ref=master.mono,
+        sr=master.sr,
+        parsed_midi=parsed_midi,
+        mode=mode,
+        is_master_self=is_master_self,
+    )
+
     artifacts = ea.compute_artifacts(cand)
 
+    env_gate_pass = is_master_self or (trans_dyn["rms_envelope_pearson_r"] >= 0.72)
+    rise_info = trans_dyn["attack_rise_time_10_90_ms"]
+    rise_ratio = rise_info.get("ratio", 1.0)
+    rise_gate_pass = is_master_self or not ((rise_info["ref"] >= 0.5) and (rise_ratio > 2.5 or rise_ratio < 0.4))
+
+    hard_failures: list[str] = []
+    if not lufs_gate_pass:
+        hard_failures.append("LOUDNESS_MISMATCH")
+    if not comb_prom["gate_pass"]:
+        hard_failures.append("NARROWBAND_COMB_SPIKE")
+    if not worst_1s["gate_pass"]:
+        hard_failures.append("LOCAL_GLITCH_WINDOW")
+    if high_reg is not None and not high_reg["gate_pass"]:
+        hard_failures.append("HIGH_REGISTER_COLLAPSE")
+    if not dyn_expr["gate_pass"]:
+        hard_failures.append("DYNAMICS_FLAT")
+    if not env_gate_pass:
+        hard_failures.append("ENVELOPE_MISMATCH")
+    if not rise_gate_pass:
+        hard_failures.append("ATTACK_RISE_TIME")
+    hard_pass = len(hard_failures) == 0
+
     metrics: dict[str, Any] = {
-        "schema_version": "amphion-audit-full-metrics-v1",
+        "schema_version": "amphion-audit-full-metrics-v2",
         "model_id": model_id,
         "candidate_path": str(cand_path),
         "mode": mode,
         "is_master_self": is_master_self,
+        "hard_pass": hard_pass,
+        "hard_failures": hard_failures,
         "loudness": {
-            "candidate_lufs": cand_levels["integrated_lufs"],
-            "reference_lufs": master_levels["integrated_lufs"],
+            "candidate_lufs": c_lufs,
+            "reference_lufs": r_lufs,
+            "lufs_match_error_db": lufs_err,
+            "abs_lufs_error_db": round(abs(lufs_err), 3) if lufs_err is not None else None,
+            "lufs_gate_pass": lufs_gate_pass,
             "gain_applied_db": round(gain_db, 3),
             "method": gain_method,
             "true_peak_dbtp": cand_levels["true_peak_dbtp"],
@@ -1892,6 +2795,7 @@ def audit_single_candidate(
                 "ref": master_tex["ltas_roughness_db"],
                 "diff_db": round(cand_tex["ltas_roughness_db"] - master_tex["ltas_roughness_db"], 3),
             },
+            "comb_peak_prominence_db": comb_prom,
             "hnr_db": {
                 "cand": cand_tex["hnr_db"],
                 "ref": master_tex["hnr_db"],
@@ -1905,6 +2809,24 @@ def audit_single_candidate(
             "f0_vs_midi_median_cents": ea_pitch.get("pitch_cent_error_median"),
             "f0_vs_midi_p90_cents": ea_pitch.get("pitch_cent_error_p90"),
             **f0_comp,
+            "high_register_stability": high_reg,
+        },
+        "worst_1s_windows": worst_1s,
+        "anti_overfitting_gates": {
+            "all_pass": hard_pass,
+            "hard_pass": hard_pass,
+            "failed_gates": hard_failures,
+            "hard_failures": hard_failures,
+            "lufs_match_error_db": lufs_err,
+            "true_peak_dbtp": c_tp,
+            "comb_peak_prominence_pass": comb_prom["gate_pass"],
+            "narrowband_comb_spike_pass": comb_prom["gate_pass"],
+            "worst_1s_windows_pass": worst_1s["gate_pass"],
+            "lufs_gate_pass": lufs_gate_pass,
+            "high_register_stability_pass": True if high_reg is None else high_reg["gate_pass"],
+            "dynamic_expression_fidelity_pass": dyn_expr["gate_pass"],
+            "envelope_match_pass": env_gate_pass,
+            "attack_rise_time_pass": rise_gate_pass,
         },
         "artifacts": artifacts,
     }
@@ -2026,16 +2948,50 @@ def plot_visual_diff_dashboard(
     im3 = style_spec(ax3, a_sub, amph_title)
     fig.colorbar(im3, ax=ax3, pad=0.01, fraction=0.025).set_label("dB", fontsize=8)
 
-    # Panel 4: Signed Spectrogram Diff (Amphion - Master, RdBu_r, +-24 dB)
+    # Panel 4: Signed Spectrogram Diff (Amphion - Master, RdBu_r, +-24 dB) + Top-3 Worst 1s Glitch Boxes
     ax4 = fig.add_subplot(outer[1, 1], sharex=ax1, sharey=ax1)
+    a_w1s = amphion_metrics.get("worst_1s_windows", {})
+    top3_w = a_w1s.get("top3", [])
+    if top3_w:
+        w_tags = " ".join(f"{w['label']}[{w['t_start']:.1f}-{w['t_end']:.1f}s]" for w in top3_w[:3])
+        p4_title = f"4. Signed Diff (Amphion − Master, dB) | Worst 1s: {w_tags}"
+    else:
+        p4_title = "4. Signed Spectrogram Diff (Amphion − Master, dB) [Red=Excess, Blue=Deficit]"
     im4 = style_spec(
         ax4,
         diff_sub,
-        "4. Signed Spectrogram Diff (Amphion − Master, dB) [Red=Excess, Blue=Deficit]",
+        p4_title,
         cmap="RdBu_r",
         lo=-24.0,
         hi=24.0,
     )
+    for w_item in top3_w[:3]:
+        wt0 = float(w_item["t_start"])
+        wt1 = float(w_item["t_end"])
+        ax4.axvspan(wt0, wt1, facecolor="#ffee00", alpha=0.14, zorder=5)
+        w_rect = patches.Rectangle(
+            (wt0, 42.0),
+            max(0.05, wt1 - wt0),
+            11650.0,
+            fill=False,
+            edgecolor="#ffee00",
+            linestyle="--",
+            linewidth=1.8,
+            zorder=6,
+        )
+        ax4.add_patch(w_rect)
+        ax4.text(
+            0.5 * (wt0 + wt1),
+            9200.0,
+            f"[{w_item['label']}]",
+            ha="center",
+            va="top",
+            fontsize=8.0,
+            fontweight="bold",
+            color="#111111",
+            bbox=dict(boxstyle="round,pad=0.18", facecolor="#ffee00", edgecolor="#222222", lw=0.8, alpha=0.92),
+            zorder=7,
+        )
     fig.colorbar(im4, ax=ax4, pad=0.01, fraction=0.025).set_label("Δ dB", fontsize=8)
 
     # Panel 5 (bottom-left): Subdivided into 5a (LTAS curves) + 5b (6-Band Signed Bias bar chart)
@@ -2060,7 +3016,15 @@ def plot_visual_diff_dashboard(
     ax5a.set_ylim(peak_ltas - 68.0, peak_ltas + 8.0)
     ax5a.set_xlabel("Frequency (Hz, log)")
     ax5a.set_ylabel("PSD (dB)")
-    ax5a.set_title("5a. Long-Term Average Spectrum (LTAS)", fontsize=9.5, fontweight="bold")
+    a_comb = a_tex.get("comb_peak_prominence_db", {})
+    if a_comb:
+        ax5a.set_title(
+            f"5a. LTAS (nbSpike={a_comb.get('narrowband_100_2500_spike_max_db', 0.0):+.1f}dB, p2v={a_comb.get('narrowband_100_2500_p2v_db', 0.0):.1f}dB, Δmax={a_comb['diff_max_db']:+.1f})",
+            fontsize=8.3,
+            fontweight="bold",
+        )
+    else:
+        ax5a.set_title("5a. Long-Term Average Spectrum (LTAS)", fontsize=9.5, fontweight="bold")
     ax5a.grid(True, which="both", alpha=0.22)
     ax5a.legend(loc="lower left", fontsize=7.5)
 
@@ -2168,29 +3132,74 @@ def plot_visual_diff_dashboard(
         fontweight="bold",
     )
 
-    # Bottom diagnosis banner
-    diag_lines = amphion_metrics["diagnosis"][:4]
+    # Bottom diagnosis banner (3 crisp lines surfacing ALL 6 anti-overfitting metrics without horizontal clipping)
+    a_loud = amphion_metrics.get("loudness", {})
+    a_pf = amphion_metrics.get("pitch_fidelity", {})
+    a_comb = a_tex.get("comb_peak_prominence_db", {})
+    a_hireg = a_pf.get("high_register_stability")
+    a_dyn = a_tr.get("dynamic_expression_fidelity", {})
+
     stats_line = (
         f"Centroid: {a_tex['spectral_centroid_hz']['cand']:.0f} vs {a_tex['spectral_centroid_hz']['ref']:.0f} Hz ({a_tex['spectral_centroid_err_pct']:+.0f}%) | "
         f"Rolloff85: {a_tex['spectral_rolloff85_hz']['cand']:.0f} vs {a_tex['spectral_rolloff85_hz']['ref']:.0f} Hz ({a_tex['spectral_rolloff85_err_pct']:+.0f}%) | "
         f"HNR: {a_tex['hnr_db']['cand']:+.1f} vs {a_tex['hnr_db']['ref']:+.1f} dB | "
         f"Flatness: {a_tex['spectral_flatness_db']['cand']:.1f} vs {a_tex['spectral_flatness_db']['ref']:.1f} dB"
     )
-    banner = stats_line + "\nDIAGNOSIS: " + "  |  ".join(diag_lines)
-    has_issue = any(not d.startswith("NO_MAJOR") for d in diag_lines)
+
+    lufs_err_v = a_loud.get("lufs_match_error_db")
+    lufs_str = f"{lufs_err_v:+.2f}" if lufs_err_v is not None else "n/a"
+    tp_v = a_loud.get("true_peak_dbtp")
+    tp_str = f"{tp_v:.1f}dBTP" if tp_v is not None else "n/a"
+    comb_str = (
+        f"nbSpk={a_comb.get('narrowband_100_2500_spike_max_db', 0.0):+.1f}/p2v={a_comb.get('narrowband_100_2500_p2v_db', 0.0):.1f}/Δmax={a_comb['diff_max_db']:+.1f}dB"
+        if a_comb
+        else "n/a"
+    )
+    tail_i = a_comb.get("post_hit_tail_30_180ms") if a_comb else None
+    if tail_i:
+        comb_str += f"/tailΔ={tail_i['diff_peak_to_median_db']:+.1f}dB"
+    w1_str = (
+        f"{a_w1s['worst_1s_mr_stft_db']:.1f}/{a_w1s['mean_mr_stft_db']:.1f}dB (100msHNR={a_w1s['min_voiced_100ms_hnr_diff_db']:+.1f})"
+        if a_w1s
+        else "n/a"
+    )
+    hireg_str = (
+        f">={a_hireg['upper_third_cutoff_name']}: ΔMR={a_hireg['mr_stft_diff_db']:+.1f}dB ΔCh={a_hireg['chroma_diff']:+.2f} RMSΔ={a_hireg['rms_collapse_db']:+.1f}dB"
+        if a_hireg
+        else "n/a"
+    )
+    dyn_str = (
+        f"r={a_dyn['note_loudness_corr']:.2f} phDRΔ={a_dyn.get('phrase_dr_diff_db', 0.0):+.1f}dB EnvR={a_tr['rms_envelope_pearson_r']:.2f} Rise={a_tr['attack_rise_time_10_90_ms'].get('ratio', 1.0):.2f}x"
+        if a_dyn
+        else "n/a"
+    )
+    anti_line = f"GATES: LUFS Δ={lufs_str}({tp_str}) | Comb({comb_str}) | W1s({w1_str}) | HiReg({hireg_str}) | Dyn({dyn_str})"
+
+    diag_all = amphion_metrics["diagnosis"]
+    hard_pass = amphion_metrics.get("hard_pass", True)
+    hard_failures = amphion_metrics.get("hard_failures", [])
+    if not hard_pass:
+        gate_prefix = f"HARD_FAIL ({len(hard_failures)}): {', '.join(hard_failures)}  ||  "
+        diag_short = gate_prefix + "  |  ".join(diag_all[:2])
+    else:
+        diag_short = "HARD_PASS (0 hard failures)  ||  " + "  |  ".join(diag_all[:3])
+    if len(diag_short) > 225:
+        diag_short = diag_short[:222] + "..."
+    banner = f"{stats_line}\n{anti_line}\n{diag_short}"
+    has_issue = (not hard_pass) or any(not d.startswith("NO_MAJOR") for d in diag_all)
     b_col = "#b71c1c" if has_issue else "#1b5e20"
     fig.text(
         0.5,
-        0.008,
+        0.006,
         banner,
         ha="center",
         va="bottom",
-        fontsize=8.2,
+        fontsize=7.6,
         color=b_col,
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#fafafa", edgecolor=b_col, lw=1.0),
+        bbox=dict(boxstyle="round,pad=0.32", facecolor="#fafafa", edgecolor=b_col, lw=1.0),
     )
 
-    fig.subplots_adjust(left=0.055, right=0.96, top=0.95, bottom=0.085)
+    fig.subplots_adjust(left=0.055, right=0.96, top=0.95, bottom=0.105)
     fig.savefig(str(out_path), dpi=140)
     plt.close(fig)
 
@@ -2354,13 +3363,24 @@ def audit_instrument(
                 "rms_env_r": m["transient_dynamics"]["rms_envelope_pearson_r"],
                 "chroma_vs_master": m["pitch_fidelity"]["frame_chroma_cosine_vs_master"],
                 "f0_p90_cents": m["pitch_fidelity"]["f0_vs_midi_p90_cents"],
+                "hard_pass": m["hard_pass"],
+                "hard_failures": m["hard_failures"],
+                "lufs_match_error_db": m["loudness"].get("lufs_match_error_db"),
+                "comb_prom_diff_max_db": m["texture_harmonicity"]["comb_peak_prominence_db"]["diff_max_db"],
+                "comb_nb_spike_max_db": m["texture_harmonicity"]["comb_peak_prominence_db"]["narrowband_100_2500_spike_max_db"],
+                "comb_nb_p2v_db": m["texture_harmonicity"]["comb_peak_prominence_db"]["narrowband_100_2500_p2v_db"],
+                "comb_unmatched_max_db": m["texture_harmonicity"]["comb_peak_prominence_db"]["unmatched_excess_max_db"],
+                "worst_1s_mr_stft_db": m["worst_1s_windows"]["worst_1s_mr_stft_db"],
+                "note_loudness_corr": m["transient_dynamics"]["dynamic_expression_fidelity"]["note_loudness_corr"],
+                "attack_rise_ratio": m["transient_dynamics"]["attack_rise_time_10_90_ms"].get("ratio"),
+                "failed_anti_overfit_gates": m["hard_failures"],
                 "diagnosis": m["diagnosis"],
             }
         )
     leaderboard.sort(key=lambda r: r["mr_stft_mae_db"])
 
     combined = {
-        "schema_version": "amphion-audit-report-v1",
+        "schema_version": "amphion-audit-report-v2",
         "instrument": inst_dir.name,
         "family": inst_dir.parent.name,
         "mode": mode,
@@ -2404,17 +3424,20 @@ def print_console_summary(res: dict[str, Any], gate0_only: bool) -> None:
     for a in res["gate0"]["anomalies"]:
         print(f"  Gate-0: {a}")
     print(
-        f"  {'Model':28s} {'MRSTFT':>6s} {'ERB24':>6s} {'10Bnd':>6s} {'PresΔ':>6s} {'AirΔ':>6s} {'Cent%':>6s} {'HNRΔ':>6s} {'CrstΔ':>6s} {'AttΔ':>6s} {'EnvR':>5s} {'Chrm':>5s}"
+        f"  {'Model':28s} {'MRSTFT':>6s} {'ERB24':>6s} {'10Bnd':>6s} {'LUFSΔ':>6s} {'CombΔ':>6s} {'W1sMR':>6s} {'DynR':>5s} {'Cent%':>6s} {'HNRΔ':>6s} {'EnvR':>5s} {'Chrm':>5s}"
     )
     for row in res["leaderboard"]:
-        sb = row["six_band_bias_db"]
         ch = f"{row['chroma_vs_master']:.3f}" if row["chroma_vs_master"] is not None else "  -  "
+        ld = f"{row['lufs_match_error_db']:+6.2f}" if row.get("lufs_match_error_db") is not None else "   -  "
         print(
             f"  {row['model_id']:28s} {row['mr_stft_mae_db']:6.2f} {row['erb_24_mae_db']:6.2f} {row['octave_10_mae_db']:6.2f} "
-            f"{sb['presence']:+6.1f} {sb['air']:+6.1f} {row['centroid_err_pct']:+5.0f}% {row['hnr_diff_db']:+6.1f} "
-            f"{row['crest_onset_diff_db']:+6.1f} {row['attack_10ms_diff_db']:+6.1f} {row['rms_env_r']:5.2f} {ch:>5s}"
+            f"{ld} {row['comb_prom_diff_max_db']:+6.1f} {row['worst_1s_mr_stft_db']:6.2f} {row['note_loudness_corr']:5.2f} "
+            f"{row['centroid_err_pct']:+5.0f}% {row['hnr_diff_db']:+6.1f} {row['rms_env_r']:5.2f} {ch:>5s}"
         )
         if row["is_amphion"]:
+            gates = row.get("hard_failures", [])
+            verdict_tag = "HARD_PASS" if row.get("hard_pass", False) else f"HARD_FAIL ({len(gates)}): " + ", ".join(gates)
+            print(f"      [{verdict_tag}]")
             for d in row["diagnosis"]:
                 print(f"      * {d}")
 
