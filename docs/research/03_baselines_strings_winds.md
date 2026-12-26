@@ -207,3 +207,59 @@ benchmarks/.venv/bin/python benchmarks/aerophones/concert_flute/baselines/openwi
 benchmarks/.venv/bin/python benchmarks/aerophones/trumpet/baselines/midi_to_ness_brass.py \
   --midi benchmarks/aerophones/trumpet/score.mid --out benchmarks/aerophones/trumpet/renders/ness_brass_trumpet.wav --duration 20.0
 ```
+
+---
+
+## 7. Concert Violin (`benchmarks/chordophones/violin/` — 12th Benchmark Instrument)
+
+**Curator & Reproducer:** `violin-baseline`  
+**Master Recording:** Mozart *String Quintet in C major, K. 515* — Solo Concert Violin I (`URMP 44_K515_vn_vn_va_va_vc`, `AuSep_1_vn_44_K515.wav`, DOI `10.5061/dryad.ng3r749`, CC0-1.0), excerpt `122.00–142.00 s` (`20.00 s`, 48 kHz 24-bit mono, scalar-normalized to `-18.8 LUFS` / `-1.48 dBTP` after 25 Hz zero-phase Butterworth HPF removing `-19.3 dB` booth HVAC rumble; **`rms_snr = 29.9 dB`, `peak_snr = 43.7 dB`**).  
+**Musical Challenge & Gate-0 Verification:** 72 notes spanning 2 full octaves **`E4–E6` (MIDI `64–88`, D4/A4/E5 strings)** combining rapid Mozart 16th-note runs (`0.15–4.18 s`), lyrical sustained cantabile with genuine vibrato and crescendo octave leap (`4.20–11.68 s`), crisp `50–100 ms` 32nd-note turn ornaments + high `E6` (`1319 Hz`) brilliance (`11.95–17.42 s`), and a clean Mozart cadence (`18.07–19.41 s`). Human-verified `Notes_1_vn_44_K515.txt` + `F0s_1_vn_44_K515.txt` (`808` 14-bit pitchwheel events + `554` CC11 expression events) achieve **exact `0.0 ms` global & per-quarter lag** (`Q1..Q4 = 0.0 ms`), `uncovered_audio = 0.0%`, `template_chroma = 0.937`, `ea_score_chroma = 0.945`, `ea_onset_recall = 1.000`, `onset_mae = 10.98 ms` (`24.8 ms` in `eval_acoustics`), `pyin_f0_abs_median = 8.4¢`, and DC/Subsonic/Ultrasonic gates PASS (`-97.5 / -33.5 / -53.4 dB`). *(Note: `audit_instrument.py`'s global half-to-half `HF/LF` jump heuristic flags `+23.7 dB` purely because Mozart's solo violin climbs 2 octaves from `E4–Bb4` in `0–10 s` to `C6–E6` above `1 kHz` in `10–20 s` — zero accompaniment exists in the isolated `AuSep` track.)*
+
+### 7.1 Quantitative Comparison Table (4 Unmodified Upstream SOTA Engines, 20.0 s Mozart K. 515)
+
+| System (Tier & Unmodified Upstream) | MR-STFT (dB) | SC | ERB-24 (dB) | Oct-10 (dB) | Ref Chroma | Score Chroma | P50 / P90 (¢) | Onset Recall | Timing (ms) | Vel $\rho$ | DC / US | Wall (s) | RTF | Ear Rank |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|:---:|
+| **`artifastring_violin`** (Acad. SOTA #1, `gperciva/artifastring` `78ed7f58`, `Violin, 0` + `BODY_VIOLIN_S_1`) | 13.09 | 0.997 | **14.16** | 8.04 | 0.814 | 0.932 | 22.5 / 45.4 | **1.000** | 25.9 | +0.018 | PASS / PASS | 3.13 | 0.1565 | **#1** |
+| **`stk_bowed_violin`** (OSS Eng. SOTA #2, `thestk/stk` `6aacd357`, `stk::Bowed` Maestre violin body @ 44.1 kHz) | **13.01** | 0.963 | 16.68 | **6.84** | 0.798 | 0.909 | **10.4 / 29.6** | **1.000** | **22.6** | **+0.429** | PASS / PASS | 0.10 | 0.0051 | **#2** |
+| **`faust_violin`** (OSS Eng. SOTA #1, FAUST 2.95.5 `ed5bc32e`, direct `pm.violinModel`) | 14.95 | **0.824** | 16.62 | 11.57 | **0.851** | **0.975** | 17.7 / 39.7 | **1.000** | 39.0 | +0.220 | PASS / PASS | **0.09** | **0.0045** | **#3** |
+| **`efficient_bowed_violin`** (Acad. SOTA #2, `Nemus-Project/EfficientBowedString` `0b3a4014`, `ModalStiffStringProcessor` @ 4× OS) | 15.83 | 1.042 | 27.46 | 14.39 | 0.710 | 0.830 | 19.3 / 43.8 | **1.000** | 27.2 | -0.007 | PASS / PASS | 1.58 | 0.0792 | **#4** |
+
+**Signed 10-Band Octave Error (`cand − ref`, dB):**
+- `artifastring_violin`: `60-120:-9.5 | 120-250:+0.9 | 250-500:-3.3 | 500-1k:+4.4 | 1k-1.6k:-7.4 | 1.6k-2.5k:-4.5 | 2.5k-4k:-8.1 | 4k-6k:-9.0 | 6k-9k:-9.7 | 9k-13k:-23.5`
+- `stk_bowed_violin`: `60-120:-19.8 | 120-250:-7.6 | 250-500:-3.6 | 500-1k:+0.7 | 1k-1.6k:-5.1 | 1.6k-2.5k:+5.4 | 2.5k-4k:+4.6 | 4k-6k:+0.4 | 6k-9k:-8.1 | 9k-13k:-13.1`
+- `faust_violin`: `60-120:-21.9 | 120-250:-5.4 | 250-500:+2.9 | 500-1k:+1.0 | 1k-1.6k:-7.8 | 1.6k-2.5k:-12.4 | 2.5k-4k:-13.3 | 4k-6k:-14.3 | 6k-9k:-17.1 | 9k-13k:-19.5`
+- `efficient_bowed_violin`: `60-120:-52.7 | 120-250:-33.1 | 250-500:-7.9 | 500-1k:-5.8 | 1k-1.6k:-9.8 | 1.6k-2.5k:+1.2 | 2.5k-4k:+7.3 | 4k-6k:+15.3 | 6k-9k:+7.4 | 9k-13k:+3.4`
+
+### 7.2 Direct Gate G10 Listening Reviews & Upstream Pitfalls Uncovered
+
+- **`master.wav`**: Luminous, expressive conservatory solo violin — sparkling crisp 16th-note runs, warm woody mid-register (`D4`/`A4` strings), singing cantabile vibrato, brilliant `2.5–6 kHz` Stradivarius bridge-hill projection on high `E6`, and rich dynamic contrast (`29.9 dB` RMS SNR).
+- **#1 `artifastring_violin.wav` (`gperciva/artifastring`)**: **Most genuinely acoustic violin of all 4 baselines** — warm wooden resonance from `BODY_VIOLIN_S_1`, exact spectral centroid match (`+5%`), clean alternating bow strokes across rapid Mozart 16ths and soaring `E6` (achieved by tracking `beta_eff = 0.115*(1 - fpos)` and scaling bow force down in high positions). *Honest flaws:* drier anechoic body with `9–13 kHz` roll-off (`-23.5 dB`) and compressed dynamic range (`VelRho = +0.018`, `EnvR = 0.24`).
+- **#2 `stk_bowed_violin.wav` (`stk::Bowed` @ 44.1 kHz)**: Finally in its native acoustic home with Esteban Maestre's 6 measured violin body biquads — wins raw `MR-STFT (13.01 dB)`, `Oct-10 (6.84 dB)`, and `VelRho (+0.429)` once `Bowed.cpp:99`'s hardcoded `-4.0` sample delay offset is compensated via `f_in = sr/(sr/f_target + 0.92)` (eliminating a `+28¢` sharp bias on high E-string notes). *Honest flaws:* recognizable nasal/static 1990s digital-waveguide character (`Cent% = +58%`).
+- **#3 `faust_violin.wav` (FAUST 2.95.5 `pm.violinModel`)**: Best `RefChroma (0.851)`, `ScoreChroma (0.975)`, `SC (0.824)`, and `EnvR (0.48)` — clean, dead-on in tune (`P50 = 17.7¢` vs master `17.5¢`), and zero clipping once driven directly via `pm.violinModel` (bypassing `pm.violin_ui_MIDI`'s `1000 Hz` slider clamp that otherwise truncates `C6–E6`!) inside its non-slipping `bowVel ∈ [0.05, 0.28]` corridor (above `0.30`, `bowTable` collapses into slip and inverts velocity!). *Honest flaws:* dark, hollow/organ-like timbre (`PresΔ = -13.6 dB`, `AirΔ = -18.9 dB`) because upstream `pm.violinBody` is a single `fi.resonbp(500, 2, 1)` bandpass.
+- **#4 `efficient_bowed_violin.wav` (`Nemus-Project/EfficientBowedString` `ModalStiffStringProcessor.cpp`)**: Clean bare-string modal Helmholtz oscillation on all 72 notes (`OnsetRec = 1.000`) once Bilbao friction initiation respects peak friction `|eta| = 1/sqrt(2a) = 0.071 m/s` (`init_vb = 0.075 m/s` before ramping up to `<= 0.21 m/s`; starting at `v_b > 0.28 m/s` suppresses initial friction by `exp(-100*v_b^2)` and causes dropouts!) and scales `Fb` gently with `sqrt(L / 0.32)`. *Honest flaws:* bright piezo/electric bare-string edge (`PresΔ = +10.2 dB`, `Cent% = +214%`) because upstream omits a wooden violin corpus and resets modal states on length changes (no continuous within-note vibrato).
+
+### 7.3 Concert Violin SI Acoustic Reference Parameters & Amphion `ConcertViolin` Targets (for `@strings-sota`)
+
+To share the exact bowed-string + wooden-corpus + Schelleng gesture substrate with `BowedCello` (`chordophones/cello/`) with zero duplicated engine code, parameterize `ConcertViolin` (`chordophones/violin/`) with canonical Stradivarius / Desvages (2018) / Woodhouse & Galluzzo (2004) / Curtin & Rossing (2010) SI physics:
+
+| Violin String | Open Pitch / MIDI | Vibrating Length $L$ (m) | Tension $T_0$ (N) | Linear Density $\mu = \rho A$ (kg/m) | Diameter $d$ (mm) | Young's Modulus $E$ (GPa) | Schelleng Bow Force Corridor $F_b$ (N) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **G3** (silver-wound gut/synth) | `196.00 Hz` (`55`) | `0.325` | `43.9` | `2.79e-3` *(core+wind)* | `0.85` | `4.8` | `0.45 – 1.30 N` |
+| **D4** (aluminum/silver-wound) | `293.66 Hz` (`62`) | `0.325` | `51.0 – 56.9` | `1.52e-3` | `0.78 – 0.88` | `4.6` | `0.30 – 0.85 N` |
+| **A4** (aluminum-wound synth) | `440.00 Hz` (`69`) | `0.325` | `53.0 – 57.1` | `6.85e-4` | `0.60 – 0.70` | `19.5` | `0.25 – 0.70 N` |
+| **E5** (solid plain steel) | `659.25 Hz` (`76`) | `0.325` | `73.0 – 80.0` | `4.18e-4` | `0.26 – 0.33` | `180 – 200` *(eff. 62.5–92)* | `0.20 – 0.55 N` |
+
+- **Stradivarius Violin Corpus Signature Modes (Woodhouse 2004 / Gough 2015 / Bissinger 2008):**
+  - **$A_0$ (f-hole Helmholtz air mode)**: **`275 Hz`** (`270–285 Hz`, `Q ≈ 12–16`) — anchors G3/D4 warmth (`250–350 Hz`).
+  - **CBR (Center Bout Rhomboidal)**: **`~400 Hz`** (`390–420 Hz`, `Q ≈ 25–35`, weak radiator).
+  - **$B_1^-$ (First corpus bending mode)**: **`460 Hz`** (`445–475 Hz`, `Q ≈ 22–32`) — strong low-mid warmth & wolf coupling.
+  - **$B_1^+$ (Second corpus bending mode)**: **`530 Hz`** (`515–555 Hz`, `Q ≈ 20–30`) — core violin projection & "ring".
+  - **$A_1$ (Longitudinal air cavity mode)**: **`~470–490 Hz`** (coupled with $B_1^-/B_1^+$).
+  - **Transition / Corpus Mid-Modes**: `700–1400 Hz` (dense spruce/maple plate modal cluster, `Q ≈ 20–40`).
+  - **Bridge Hill (BH, fundamental bridge rocking resonance)**: **`2.4–2.8 kHz`** (broad `Q ≈ 3–5`, `+6..+10 dB` soloist projection — THIS is what separates a glowing Stradivarius concert violin from `faust_violin`'s dark `-13 dB` bandpass and `artifastring`'s `-8 dB` presence roll-off!).
+  - **Upper Wood Shimmer / Rosin Air**: `4–10 kHz` gentle spruce radiation roll-off (keeping `4–9 kHz` within `±4 dB` of `master.wav` — avoid both `artifastring`'s `-23 dB` dark drop AND `efficient_bowed`'s `+15 dB` piezo glare!).
+- **Bow Gesture & Articulation Requirements (Mozart K. 515):**
+  - Track continuous **14-bit pitchwheel** (vibrato & expressive intonation) and **CC11 expression** (cantabile swells), keep relative bowing point $\beta_{\text{eff}} \approx 0.10\text{–}0.13$ of the *stopped* vibrating length $L_{\text{eff}}$ (moving closer to bridge in high positions up to `E6`), scale bow force mildly with $L_{\text{eff}}/L_0$ so `E6` never crunches, and ensure crisp `< 15 ms` Helmholtz build-up for `50–90 ms` 32nd-note ornaments.
+- **Concrete Wave-2C Amphion `ConcertViolin` Acceptance Targets:** Beat both `artifastring_violin` and `stk_bowed_violin` by ear AND metrics (`MR-STFT < 11.5 dB`, `ERB-24 < 12.5 dB`, `Oct-10 < 5.5 dB`, `RefChroma > 0.85`, `OnsetRec = 1.000`, `TimingMAE < 20 ms`, `VelRho > +0.55`, `EnvR > 0.65`, `PresΔ` & `AirΔ` within `±5 dB`, DC/US PASS, `RTF < 0.15`).
+

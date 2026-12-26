@@ -1,0 +1,144 @@
+{
+  "instrument": "violin",
+  "family": "chordophones",
+  "title": "Mozart String Quintet in C major, K. 515 (URMP 44_K515_vn_vn_va_va_vc) - Solo Concert Violin I",
+  "composer": "Wolfgang Amadeus Mozart",
+  "dataset": "URMP (University of Rochester Multi-Modal Music Performance)",
+  "source_piece": "44_K515_vn_vn_va_va_vc",
+  "source_audio_file": "AuSep_1_vn_44_K515.wav",
+  "source_notes_file": "Notes_1_vn_44_K515.txt",
+  "source_f0_file": "F0s_1_vn_44_K515.txt",
+  "doi": "10.5061/dryad.ng3r749",
+  "url": "https://huggingface.co/datasets/Eredis02/URMP/tree/main/44_K515_vn_vn_va_va_vc",
+  "license": "CC0-1.0 (https://spdx.org/licenses/CC0-1.0.html)",
+  "tuning": "Standard Concert Violin G3 (196.00 Hz) / D4 (293.66 Hz) / A4 (440.00 Hz) / E5 (659.25 Hz); live conservatory soloist plays around ~A4=444 Hz (+16.6 cents median) with expressive vibrato",
+  "excerpt_window_s": [
+    122.0,
+    142.0
+  ],
+  "musical_profile": "20.0 s isolated solo concert Violin I passage combining rapid 16th-note Mozart runs (0.15-4.18 s, E4-Bb5 across D4/A4/E5 strings), lyrical cantabile half-notes with genuine vibrato and crescendo octave leap (4.20-11.68 s, Ab4-C6), crisp 32nd-note turn ornaments and high E6 brilliance (11.95-17.42 s), and clean Mozart cadence (18.07-19.41 s).",
+  "note_count": 72,
+  "midi_range": [
+    64,
+    88
+  ],
+  "midi_pitch_names": [
+    "E4",
+    "E6"
+  ],
+  "pitchwheel_events": 808,
+  "cc11_expression_events": 554,
+  "pitchwheel_range_semitones": 2.0,
+  "rms_snr_db": 29.88,
+  "peak_snr_db": 43.7,
+  "audio": {
+    "source_sample_rate_hz": 48000,
+    "source_codec": "PCM 24-bit mono WAV",
+    "preprocessing": "Zero-phase 2nd-order Butterworth 25 Hz HPF removing -19.3 dB URMP booth HVAC subsonic rumble (well below lowest violin string G3=196 Hz & excerpt lowest note E4=330 Hz), 5 ms / 15 ms cosine edge fades on silence, scalar-only loudness normalization (+15.50 dB).",
+    "raw_lufs": -34.3,
+    "raw_true_peak_dbfs": -17.0,
+    "applied_scalar_gain_db": 15.5,
+    "master_lufs": -18.8,
+    "master_true_peak_dbfs": -1.5,
+    "master_pyloudnorm_lufs": -15.816,
+    "master_true_peak_dbtp": -1.484,
+    "duration_s": 20.0,
+    "sample_rate": 48000,
+    "channels": 1,
+    "bit_depth": 24
+  },
+  "midi_alignment_method": "Direct ground-truth human-verified URMP Notes_1_vn_44_K515.txt onset/pitch/duration shifted by -122.000 s; per-note MIDI velocities [44..118] mapped monotonically from master.wav local RMS; continuous 14-bit pitchwheel (+-2 st RPN) from human-verified F0s_1_vn_44_K515.txt tracking real vibrato and phrasing intonation; CC11 expression from smoothed RMS envelope.",
+  "gate0_verification": {
+    "time_coverage_ratio": 1.0029,
+    "uncovered_master_audio_frac": 0.0,
+    "silent_midi_frac": 0.0,
+    "global_xcorr_lag_ms": 0.0,
+    "quarter_lags_ms": [0.0, 0.0, 0.0, 0.0],
+    "master_to_midi_onset_recall_65ms": 0.9831,
+    "onset_timing_mae_ms": 10.98,
+    "ea_midi_onset_recall": 1.0,
+    "ea_midi_onset_mae_ms": 24.837,
+    "template_chroma_cosine_both_active": 0.9374,
+    "ea_score_chroma_cosine": 0.94498,
+    "best_chroma_shift_semitones": 0,
+    "best_pitchgram_shift_semitones": 0,
+    "pyin_f0_abs_median_cents": 8.4,
+    "pyin_f0_within_50c_frac": 0.9479,
+    "pyin_f0_near_octave_err_frac": 0.0,
+    "note_on_hf_lf_jump_heuristic": "100% isolated URMP AuSep solo violin (zero accompaniment); audit_instrument.py's HF(2-12k)/LF(80-1k) +23.7 dB half-to-half check triggers solely because Mozart's solo violin climbs 2 octaves from E4-Bb4 (330-466 Hz) in 0-10s to C6-E6 (1046-1319 Hz, F0 above 1 kHz) in 10-20s."
+  },
+  "baselines": {
+    "artifastring_violin": {
+      "tier": "Academic SOTA #1 (Graham Percival PhD 2013)",
+      "upstream": {
+        "repo": "https://github.com/gperciva/artifastring.git",
+        "commit": "78ed7f58b37f6dfe8421f66232cd8cce74d61fe5",
+        "path": "benchmarks/_upstream/artifastring",
+        "lib": "benchmarks/_upstream/bin/libartifastring.a"
+      },
+      "upstream_model": "ArtifastringInstrument(Violin, 0) + measured FFT violin body IR (BODY_VIOLIN_S_1) + physical violin G3/D4/A4/E5 strings + midi2pos() + bow_accel()",
+      "adapter": "benchmarks/chordophones/violin/baselines/artifastring_violin_adapter.cpp",
+      "render_wav": "benchmarks/chordophones/violin/renders/artifastring_violin.wav",
+      "metrics_json": "benchmarks/chordophones/violin/metrics/artifastring_violin.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -Ibenchmarks/_upstream/artifastring -Ibenchmarks/_upstream/artifastring/artifastring benchmarks/chordophones/violin/baselines/artifastring_violin_adapter.cpp benchmarks/_upstream/bin/libartifastring.a -lfftw3f -lm -o benchmarks/_upstream/bin/artifastring_violin",
+      "run_cmd": "benchmarks/_upstream/bin/artifastring_violin benchmarks/chordophones/violin/score.mid out_44k.wav 20.0 # Kaiser polyphase 44.1->48kHz & -18.8 LUFS scalar norm",
+      "canonical_config": "44100 Hz native (resampled via Kaiser polyphase 160/147 beta=14.77 to 48 kHz), A4=440 Hz + score pitchwheel & CC11, violin Schelleng bow forces anchored to upstream actions/bow-violin-strings.actions (G3=1.00 N, D4=0.48 N, A4=0.42 N, E5=0.28 N), position-tracked beta_eff=0.115*(1-fpos), alternating down/up bow_accel() strokes, scalar-normalized to -18.8 LUFS.",
+      "wall_s": 3.130924,
+      "rtf": 0.156546
+    },
+    "efficient_bowed_violin": {
+      "tier": "Academic SOTA #2 (Russo & Willemsen, Nemus-Project Real-Time Modal Stiff Bowed String)",
+      "upstream": {
+        "repo": "https://github.com/Nemus-Project/EfficientBowedString.git",
+        "commit": "0b3a4014a3f588b1549e146e87f0f2dcaf86a4c2",
+        "path": "benchmarks/_upstream/EfficientBowedString",
+        "source_file": "benchmarks/_upstream/EfficientBowedString/RealTimeImpl/EfficientBowedString/Source/ModalStiffStringProcessor.cpp"
+      },
+      "upstream_model": "Unmodified ModalStiffStringProcessor (non-iterative Sherman-Morrison modal bowed string) instantiated with upstream Desvages/Russo violin SI parameters from MatlabCode/ViolinModalStrings.m (G3/D4/A4/E5, osFac=4)",
+      "adapter": "benchmarks/chordophones/violin/baselines/efficient_bowed_violin_adapter.cpp",
+      "render_wav": "benchmarks/chordophones/violin/renders/efficient_bowed_violin.wav",
+      "metrics_json": "benchmarks/chordophones/violin/metrics/efficient_bowed_violin.json",
+      "build_cmd": "clang++ -O3 -std=c++17 -fms-extensions -Wno-missing-declarations -Ibenchmarks/chordophones/violin/baselines/juce_shim -Ibenchmarks/_upstream/EfficientBowedString/RealTimeImpl/EfficientBowedString/Source benchmarks/chordophones/violin/baselines/efficient_bowed_violin_adapter.cpp benchmarks/_upstream/EfficientBowedString/RealTimeImpl/EfficientBowedString/Source/ModalStiffStringProcessor.cpp -lm -o benchmarks/_upstream/bin/efficient_bowed_violin",
+      "run_cmd": "benchmarks/_upstream/bin/efficient_bowed_violin benchmarks/chordophones/violin/score.mid out.wav 20.0 # -18.8 LUFS scalar norm",
+      "canonical_config": "48000 Hz output at 4x internal oversampling (192 kHz, matching upstream ViolinModalStrings.m osFac=4), 2 alternating voices, exact Desvages/Russo violin G3/D4/A4/E5 SI parameters with stopped length L=c/(2*f_target), peak-friction Bilbao grab init_vb=0.075 m/s ramping smoothly into [0.065, 0.21] m/s, bare string output (no added body filter), scalar-normalized to -18.8 LUFS.",
+      "wall_s": 1.584411,
+      "rtf": 0.079221
+    },
+    "faust_violin": {
+      "tier": "Open-Source Engineering SOTA #1 (GRAME FAUST 2.95.5 + physmodels.lib)",
+      "upstream": {
+        "repo": "https://github.com/grame-cncm/faustlibraries.git",
+        "commit": "ed5bc32ef5f6eae360805c9bf92357457cb77a52",
+        "compiler": "FAUST 2.95.5 (benchmarks/_upstream/bin/faust)",
+        "path": "benchmarks/_upstream/faustlibraries/physmodels.lib"
+      },
+      "upstream_model": "pm.violinModel(pm.f2l(freq), bowPress, bowVel, bowPos) (2 alternating voices, direct invocation avoiding violin_ui_MIDI's 1000 Hz slider cap so E6=1319 Hz plays unclamped)",
+      "adapter": "benchmarks/chordophones/violin/baselines/faust_violin.dsp + benchmarks/chordophones/violin/baselines/faust_violin_render.cpp",
+      "render_wav": "benchmarks/chordophones/violin/renders/faust_violin.wav",
+      "metrics_json": "benchmarks/chordophones/violin/metrics/faust_violin.json",
+      "build_cmd": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustViolin benchmarks/chordophones/violin/baselines/faust_violin.dsp -o benchmarks/_upstream/build/faust_gen/FaustViolin.h && g++ -O3 -march=native -std=c++17 benchmarks/chordophones/violin/baselines/faust_violin_render.cpp -lm -o benchmarks/_upstream/bin/faust_violin",
+      "run_cmd": "benchmarks/_upstream/bin/faust_violin benchmarks/chordophones/violin/score.mid out.wav 20.0 # -18.8 LUFS scalar norm",
+      "canonical_config": "48000 Hz native, A4=440 Hz + score pitchwheel & CC11, 2 alternating voices, bowPos=0.87 (13% from bridge, ntbd=0.87*L), non-slipping Helmholtz bowVel in [0.05, 0.28] (2.5 ms smoothing), bowPress in [0.42, 0.68], scalar-normalized to -18.8 LUFS.",
+      "wall_s": 0.089071,
+      "rtf": 0.004454
+    },
+    "stk_bowed_violin": {
+      "tier": "Open-Source Engineering SOTA #2 (STK stk::Bowed + Maestre Violin Body)",
+      "upstream": {
+        "repo": "https://github.com/thestk/stk.git",
+        "commit": "6aacd357d76250bb7da2b1ddf675651828784bbc",
+        "path": "benchmarks/_upstream/stk",
+        "lib": "benchmarks/_upstream/bin/libstk_full.a"
+      },
+      "upstream_model": "stk::Bowed (src/Bowed.cpp, Esteban Maestre 6-biquad measured violin body filters)",
+      "adapter": "benchmarks/chordophones/violin/baselines/stk_bowed_violin_render.cpp",
+      "render_wav": "benchmarks/chordophones/violin/renders/stk_bowed_violin.wav",
+      "metrics_json": "benchmarks/chordophones/violin/metrics/stk_bowed_violin.json",
+      "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/chordophones/violin/baselines/stk_bowed_violin_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_bowed_violin",
+      "run_cmd": "benchmarks/_upstream/bin/stk_bowed_violin benchmarks/chordophones/violin/score.mid out_44k.wav 20.0 # Kaiser polyphase 44.1->48kHz & -18.8 LUFS scalar norm",
+      "canonical_config": "Canonical 44100 Hz (matching Esteban Maestre's 6 violin body biquads) resampled via Kaiser polyphase (160/147 beta=14.77) to 48 kHz, 2 alternating voices, A4=440 Hz + score pitchwheel & CC11, loop-delay calibration f_in = sr/(sr/f_target + 0.92) compensating Bowed.cpp:99's hardcoded -4.0 delay offset, CC4=17 (beta=0.133), CC2 in [58, 78], CC100 in [22, 126], scalar-normalized to -18.8 LUFS.",
+      "wall_s": 0.101313,
+      "rtf": 0.005066
+    }
+  }
+}

@@ -19,3 +19,4 @@ benchmarks/**/tools/
 *.ogg
 *.m4a
 *.webm
+benchmarks/**/audit/*.png
