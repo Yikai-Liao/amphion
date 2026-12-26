@@ -7,10 +7,6 @@ tmp/
 *.wav
 *.mp3
 *.flac
-crates/amphion-piano/data/*.json
-crates/amphion-piano/smd/
-crates/amphion-piano/out*/
-crates/amphion-piano/closeups*/
 benchmarks/.venv/
 benchmarks/_upstream/
 benchmarks/**/tools/

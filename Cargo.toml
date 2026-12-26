@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/amphion-core",
     "crates/amphion-gpu",
-    "crates/amphion-piano",
     "crates/amphion-eval",
     "crates/amphion-vst3",
     "crates/amphion-cli",

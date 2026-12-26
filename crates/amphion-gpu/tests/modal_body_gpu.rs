@@ -38,7 +38,7 @@ struct PianoGpuF32Json {
 
 fn load_real_233b249_piano_tables() -> ModalBodyTables {
     let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../amphion-piano/canonical_discrete_spec.json");
+        .join("../../data/presets/piano_yamaha_c5_canonical.json");
     let text = std::fs::read_to_string(&spec_path)
         .unwrap_or_else(|e| panic!("failed reading {}: {e}", spec_path.display()));
     let parsed: PianoSpecJson = serde_json::from_str(&text).expect("parse piano spec json");
