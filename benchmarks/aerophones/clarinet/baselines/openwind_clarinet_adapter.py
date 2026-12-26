@@ -100,12 +100,12 @@ def render_single_note(task):
     note_dur = off - on
     sim_dur = note_dur + 0.09  # include natural acoustic release tail
     vn = vel / 127.0
-    # OpenWInD Player('CLARINET') Hopf threshold is ~1750 Pa; canonical default is 2000 Pa;
-    # reed-beating harshness starts >2550 Pa. Map MIDI velocity cleanly inside [1850, 2450] Pa!
-    p_peak = 1850.0 + 600.0 * vn
-    t_atk = min(0.015, note_dur * 0.15)
-    t_rel_start = max(t_atk + 0.01, note_dur - 0.020)
-    t_rel_end = note_dur + 0.025
+    # OpenWInD Player('CLARINET') Hopf threshold is ~1750 Pa; reed-beating harshness starts >2550 Pa.
+    # [1960, 2240] Pa guarantees crisp prompt oscillation on every note while staying warm & woody!
+    p_peak = 1960.0 + 280.0 * vn
+    t_atk = min(0.018, note_dur * 0.16)
+    t_rel_start = max(t_atk + 0.015, note_dur - 0.025)
+    t_rel_end = note_dur + 0.045
 
     def mouth_pressure(t):
         if t < 0.0:

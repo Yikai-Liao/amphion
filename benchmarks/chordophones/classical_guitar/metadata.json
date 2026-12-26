@@ -1,34 +1,32 @@
 {
   "instrument": "classical_guitar",
   "family": "chordophones",
-  "title": "Isaac Alb\u00e9niz \u2014 Asturias (Leyenda), Op. 47 No. 5 (Bars 1\u20138)",
-  "performer": "Michael Laucke (concert nylon-string classical guitar)",
-  "dataset": "Wikimedia Commons (Lossless FLAC)",
-  "source_audio_file": "File:Legend (Leyenda) performed by Michael Laucke.flac",
-  "url": "https://commons.wikimedia.org/wiki/File:Legend_(Leyenda)_performed_by_Michael_Laucke.flac",
-  "license": "Public Domain (PD-self by Michael Laucke)",
+  "title": "Isaac Alb\u00e9niz \u2014 Asturias (Leyenda), Op. 47 No. 5 (Bars 1\u201312, Pure Solo Concert Nylon Guitar)",
+  "performer": "Musopen Classical Guitar Soloist",
+  "dataset": "Wikimedia Commons / Musopen (Public Domain)",
+  "source_audio_file": "File:Isaac Albeniz - suite espanola op. 47 - leyenda.ogg",
+  "url": "https://commons.wikimedia.org/wiki/File:Isaac_Albeniz_-_suite_espanola_op._47_-_leyenda.ogg",
+  "license": "Public Domain (Musopen)",
   "excerpt_window_s": [
-    0.2,
-    13.85
+    0.75,
+    20.65
   ],
-  "note_count": 96,
+  "note_count": 144,
   "midi_range": [
-    40,
-    60
+    47,
+    62
   ],
   "rms_snr_db": 27.31,
   "peak_snr_db": 41.15,
   "audio": {
-    "raw_lufs": -21.0,
-    "raw_true_peak_dbfs": -8.2,
-    "applied_scalar_gain_db": 3.0,
     "master_lufs": -18.0,
-    "master_true_peak_dbfs": -5.2,
-    "duration_s": 13.65,
+    "master_true_peak_dbfs": -4.1,
+    "duration_s": 19.9,
     "sample_rate": 48000,
-    "channels": 2
+    "channels": 2,
+    "preprocessing": "2nd-order zero-phase 30 Hz Butterworth HPF + scalar -18.0 LUFS norm"
   },
-  "midi_alignment_method": "Exact published Alb\u00e9niz Asturias (E minor, Bars 1-8, 96 notes) score locked to Laucke's bar-downbeat anchors and local 1.33 ms spectral-flux onset peaks; per-note velocities estimated from local 70 ms pluck RMS.",
+  "midi_alignment_method": "Exact published Alb\u00e9niz Asturias (E minor, Bars 1-12, 144 notes) locked to all 12 verified bar downbeats + smooth thumb-beat/Spanish-lilt alignment (0 same-pitch overlaps, Gate-0 PASS); replaced castanet-contaminated Laucke excerpt.",
   "baselines": {
     "stk_guitar": {
       "tier": "Open-Source Engineering SOTA #1 (STK)",
@@ -43,7 +41,7 @@
       "render_wav": "benchmarks/chordophones/classical_guitar/renders/stk_guitar.wav",
       "metrics_json": "benchmarks/chordophones/classical_guitar/metrics/stk_guitar.json",
       "build_cmd": "g++ -O3 -march=native -std=c++17 -D__LITTLE_ENDIAN__ -Ibenchmarks/_upstream/stk/include benchmarks/chordophones/classical_guitar/baselines/stk_guitar_render.cpp benchmarks/_upstream/bin/libstk_full.a -lm -o benchmarks/_upstream/bin/stk_guitar",
-      "run_cmd": "benchmarks/_upstream/bin/stk_guitar benchmarks/chordophones/classical_guitar/score.mid out.wav 13.65"
+      "run_cmd": "benchmarks/_upstream/bin/stk_guitar benchmarks/chordophones/classical_guitar/score.mid out.wav 19.90"
     },
     "faust_nylon_guitar": {
       "tier": "Open-Source Engineering SOTA #2 (GRAME FAUST 2.95.5)",
@@ -59,7 +57,7 @@
       "render_wav": "benchmarks/chordophones/classical_guitar/renders/faust_nylon_guitar.wav",
       "metrics_json": "benchmarks/chordophones/classical_guitar/metrics/faust_nylon_guitar.json",
       "build_cmd": "benchmarks/_upstream/bin/faust -I benchmarks/_upstream/faustlibraries -cn FaustNylonGuitar benchmarks/chordophones/classical_guitar/baselines/faust_nylon_guitar.dsp -o benchmarks/_upstream/build/faust_gen/FaustNylonGuitar.h && g++ -O3 -march=native -std=c++17 benchmarks/chordophones/classical_guitar/baselines/faust_nylon_guitar_render.cpp -lm -o benchmarks/_upstream/bin/faust_nylon_guitar",
-      "run_cmd": "benchmarks/_upstream/bin/faust_nylon_guitar benchmarks/chordophones/classical_guitar/score.mid out.wav 13.65"
+      "run_cmd": "benchmarks/_upstream/bin/faust_nylon_guitar benchmarks/chordophones/classical_guitar/score.mid out.wav 19.90"
     },
     "ness_guitar": {
       "tier": "Academic SOTA (Bilbao & Torin, Edinburgh NeSS Guitar FDTD)",
@@ -73,7 +71,7 @@
       "adapter": "benchmarks/chordophones/classical_guitar/baselines/midi_to_ness_guitar.py",
       "render_wav": "benchmarks/chordophones/classical_guitar/renders/ness_guitar.wav",
       "metrics_json": "benchmarks/chordophones/classical_guitar/metrics/ness_guitar.json",
-      "run_cmd": "benchmarks/.venv/bin/python benchmarks/chordophones/classical_guitar/baselines/midi_to_ness_guitar.py --midi benchmarks/chordophones/classical_guitar/score.mid --out benchmarks/chordophones/classical_guitar/renders/ness_guitar.wav --duration 13.65"
+      "run_cmd": "benchmarks/.venv/bin/python benchmarks/chordophones/classical_guitar/baselines/midi_to_ness_guitar.py --midi benchmarks/chordophones/classical_guitar/score.mid --out benchmarks/chordophones/classical_guitar/renders/ness_guitar.wav --duration 19.90"
     }
   }
 }

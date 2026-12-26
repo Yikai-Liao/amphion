@@ -22,16 +22,15 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import butter, sosfiltfilt
 
-# Calibrated 3-valve Bb trumpet fingering & lip resonance table for upstream NESS trumpet bore
-# (Leg=1400mm from examples/instrument_brass.m with physical Bb valve slides vbl=[176, 84, 275] mm;
-#  valveopening: 1 = open/default branch, 0 = depressed/bypass branch).
+# Empirically locked 3-valve Bb trumpet fingering & lip resonance table for upstream NESS bore
+# (paired with smooth 18ms tongued attack & legato breath continuity below)
 TRUMPET_CAL = {
     57: ((1, 0, 1), 182.0),  # A3  (220.00 Hz) - V2
-    58: ((1, 1, 1), 178.0),  # Bb3 (233.08 Hz) - Open
+    58: ((1, 1, 1), 186.0),  # Bb3 (233.08 Hz) - Open
     59: ((0, 0, 0), 192.0),  # B3  (246.94 Hz) - V123
-    60: ((0, 1, 0), 192.0),  # C4  (261.63 Hz) - V13
+    60: ((0, 1, 0), 198.0),  # C4  (261.63 Hz) - V13
     61: ((1, 0, 0), 210.0),  # C#4 (277.18 Hz) - V23
-    62: ((1, 1, 0), 217.3),  # D4  (293.66 Hz) - V3
+    62: ((1, 1, 0), 218.0),  # D4  (293.66 Hz) - V3
     63: ((0, 1, 1), 248.9),  # Eb4 (311.13 Hz) - V1
     64: ((1, 0, 1), 263.7),  # E4  (329.63 Hz) - V2
     65: ((1, 1, 1), 279.4),  # F4  (349.23 Hz) - Open
@@ -95,34 +94,40 @@ rbeg=130;fbeg=6;
     for i, (on, off, midi, vel) in enumerate(notes):
         (v1, v2, v3), fl = get_cal(midi)
         vn = vel / 127.0
-        # Physical trumpet mouth pressure (2.4 - 5.2 kPa), scaling with velocity and register
-        p_note = (2300.0 + 2100.0 * vn) * (1.0 + 0.018 * max(0, midi - 60))
+        # Physical trumpet mouth pressure (2.2 - 4.4 kPa) avoiding harsh over-blown distortion
+        p_note = (2150.0 + 1850.0 * vn) * (1.0 + 0.015 * max(0, midi - 60))
 
-        # Avoid overlapping timestamps with previous note release
+        prev_off = notes[i - 1][1] if i > 0 else -1.0
         next_on = notes[i + 1][0] if i + 1 < len(notes) else dur_s
-        eff_off = min(off, next_on - 0.012) if (next_on - off) < 0.015 else off
-        eff_off = max(on + 0.025, eff_off)
+        legato_in = (i > 0) and ((on - prev_off) < 0.035)
+        legato_out = (i + 1 < len(notes)) and ((next_on - off) < 0.035)
 
-        t_pre = max(pres_pts[-1][0] + 0.001, on - 0.008)
+        eff_off = min(off, next_on - 0.008) if legato_out else off
+        eff_off = max(on + 0.030, eff_off)
+
+        t_pre = max(pres_pts[-1][0] + 0.001, on - 0.010)
         t_on = max(t_pre + 0.001, on)
-        t_atk = min(eff_off - 0.005, t_on + 0.004)
-        t_rel = max(t_atk + 0.002, eff_off - 0.008)
-        t_end = max(t_rel + 0.002, eff_off)
+        # Smooth 18 ms human tongued attack (not a 4 ms hard click!)
+        t_atk = min(eff_off - 0.008, t_on + 0.018)
+        t_rel = max(t_atk + 0.004, eff_off - 0.016)
+        t_end = max(t_rel + 0.004, eff_off)
 
-        # Move valves & lips smoothly (5 ms mechanical piston motion, avoids valve impulse spike)
-        if t_pre > lip_pts[-1][0] + 0.006:
-            lip_pts.append((t_pre - 0.005, lip_pts[-1][1]))
+        # Smooth 10 ms mechanical valve & embouchure glide
+        if t_pre > lip_pts[-1][0] + 0.012:
+            lip_pts.append((t_pre - 0.010, lip_pts[-1][1]))
             lip_pts.append((t_pre, fl))
-            valve_pts.append((t_pre - 0.005, *valve_pts[-1][1:]))
+            valve_pts.append((t_pre - 0.010, *valve_pts[-1][1:]))
             valve_pts.append((t_pre, v1, v2, v3))
         elif t_pre > lip_pts[-1][0] + 1e-4:
             lip_pts.append((t_pre, fl))
             valve_pts.append((t_pre, v1, v2, v3))
 
-        pres_pts.append((t_on - 0.001 if t_on - 0.001 > pres_pts[-1][0] else t_on, 0.0))
+        # On legato phrases dip gently for soft tongue articulation rather than dropping to 0 Pa!
+        p_dip = (p_note * 0.45) if legato_in else 0.0
+        pres_pts.append((t_on - 0.002 if t_on - 0.002 > pres_pts[-1][0] else t_on, p_dip))
         pres_pts.append((t_atk, p_note))
-        pres_pts.append((t_rel, p_note * 0.94))
-        pres_pts.append((t_end, 0.0))
+        pres_pts.append((t_rel, p_note * 0.92))
+        pres_pts.append((t_end, (p_note * 0.45) if legato_out else 0.0))
 
     lip_pts.append((dur_s, lip_pts[-1][1]))
     pres_pts.append((dur_s, 0.0))

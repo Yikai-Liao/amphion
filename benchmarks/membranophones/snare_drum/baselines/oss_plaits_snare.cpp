@@ -86,9 +86,10 @@ int main(int argc, char** argv) {
             ++ei;
         }
         // Concert 14" snare fundamental ~205 Hz (normalized f0 = 205 / 48000)
+        // Calibrated tone=0.40 (warm acoustic snare shell + crisp wire sizzle, avoiding overly metallic 0.82 glare)
         const float f0_norm = 205.0f / static_cast<float>(SR);
         for (int v = 0; v < N_VOICES; ++v) {
-            voices[v].Render(false, trig[v], v_accent[v], f0_norm, 0.82f, v_decay[v], v_snappy[v], buf, n);
+            voices[v].Render(false, trig[v], v_accent[v], f0_norm, 0.40f, v_decay[v], v_snappy[v], buf, n);
             for (size_t k = 0; k < n; ++k) {
                 out[i + k] += static_cast<double>(buf[k]) * v_gain[v];
             }

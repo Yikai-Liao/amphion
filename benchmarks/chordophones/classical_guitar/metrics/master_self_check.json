@@ -5,33 +5,33 @@
   "reference_path": "/home/lyk/code/amphion/benchmarks/chordophones/classical_guitar/master.wav",
   "midi_path": "/home/lyk/code/amphion/benchmarks/chordophones/classical_guitar/score.mid",
   "candidate_levels": {
-    "duration_s": 13.65,
+    "duration_s": 19.9,
     "sample_rate_hz": 48000,
     "channels": 2,
-    "frames": 655200,
-    "integrated_lufs": -17.997,
-    "rms_dbfs": -20.346,
-    "active_rms_dbfs": -20.376,
-    "sample_peak_dbfs": -5.209,
-    "true_peak_dbtp": -5.196,
+    "frames": 955200,
+    "integrated_lufs": -18.086,
+    "rms_dbfs": -20.347,
+    "active_rms_dbfs": -20.334,
+    "sample_peak_dbfs": -4.13,
+    "true_peak_dbtp": -4.125,
     "dc_mean": [
-      1.558e-05,
-      1.558e-05
+      1.01e-06,
+      8.1e-07
     ]
   },
   "reference_levels": {
-    "duration_s": 13.65,
+    "duration_s": 19.9,
     "sample_rate_hz": 48000,
     "channels": 2,
-    "frames": 655200,
-    "integrated_lufs": -17.997,
-    "rms_dbfs": -20.346,
-    "active_rms_dbfs": -20.376,
-    "sample_peak_dbfs": -5.209,
-    "true_peak_dbtp": -5.196,
+    "frames": 955200,
+    "integrated_lufs": -18.086,
+    "rms_dbfs": -20.347,
+    "active_rms_dbfs": -20.334,
+    "sample_peak_dbfs": -4.13,
+    "true_peak_dbtp": -4.125,
     "dc_mean": [
-      1.558e-05,
-      1.558e-05
+      1.01e-06,
+      8.1e-07
     ]
   },
   "loudness_matching": {
@@ -183,76 +183,76 @@
   "pitch_fidelity": {
     "mode": "pitched",
     "hop_seconds": 0.05,
-    "frame_count": 273,
+    "frame_count": 398,
     "mean_frame_chroma_cosine_similarity": 1.0,
     "reference_chroma_cosine_similarity": 1.0,
-    "score_chroma_cosine_similarity": 0.86774,
-    "pitch_cent_error_p90": 24.045,
-    "pitch_cent_error_median": 7.695,
-    "tuning_observation_count": 524,
+    "score_chroma_cosine_similarity": 0.72776,
+    "pitch_cent_error_p90": 43.221,
+    "pitch_cent_error_median": 9.828,
+    "tuning_observation_count": 809,
     "tuning_gate_applicable": true,
     "tuning_gate_pass": false,
     "chroma_gate_pass": true
   },
   "onsets": {
     "midi_onsets": {
-      "expected_note_count": 96,
-      "detected_note_count": 96,
+      "expected_note_count": 144,
+      "detected_note_count": 144,
       "missed_note_count": 0,
       "onset_recall_rate": 1.0,
-      "onset_timing_mae_ms": 31.783,
-      "onset_timing_median_ms": 23.323,
-      "onset_timing_bias_ms": 26.326,
-      "velocity_to_onset_rank_correlation": 0.5874
+      "onset_timing_mae_ms": 16.909,
+      "onset_timing_median_ms": 10.979,
+      "onset_timing_bias_ms": 8.143,
+      "velocity_to_onset_rank_correlation": 0.6081
     },
     "reference_onsets": {
       "onset_envelope_correlation": 1.0,
-      "reference_detected_onsets": 189,
-      "candidate_detected_onsets": 189,
-      "matched_onsets_50ms": 189,
+      "reference_detected_onsets": 197,
+      "candidate_detected_onsets": 197,
+      "matched_onsets_50ms": 197,
       "reference_onset_recall_50ms": 1.0,
       "reference_onset_timing_mae_ms": 0.0
     }
   },
   "timbre_evolution": {
     "centroid_trajectory": {
-      "active_frames": 637,
-      "candidate_mean_centroid_hz": 348.8,
-      "reference_mean_centroid_hz": 348.8,
+      "active_frames": 931,
+      "candidate_mean_centroid_hz": 295.91,
+      "reference_mean_centroid_hz": 295.91,
       "centroid_mae_hz": 0.0,
       "centroid_mae_cents": 0.0
     },
     "note_evolution": {
-      "measurable_notes": 93,
-      "candidate_mean_early_to_late_centroid_ratio": 1.0311,
-      "reference_mean_early_to_late_centroid_ratio": 1.0311,
-      "candidate_mean_harmonic_retention": 2.9441,
-      "candidate_mean_steady_hnr_db": 0.846,
-      "reference_mean_steady_hnr_db": 0.846,
-      "candidate_mean_harmonic_count": 3.88
+      "measurable_notes": 140,
+      "candidate_mean_early_to_late_centroid_ratio": 1.0032,
+      "reference_mean_early_to_late_centroid_ratio": 1.0032,
+      "candidate_mean_harmonic_retention": 0.8708,
+      "candidate_mean_steady_hnr_db": 3.989,
+      "reference_mean_steady_hnr_db": 3.989,
+      "candidate_mean_harmonic_count": 3.8
     },
     "spectral_bloom": {
       "candidate": {
-        "strikes_measured": 5,
-        "attack_centroid_hz": 326.68,
-        "bloom_centroid_hz": 378.73,
-        "centroid_bloom_ratio": 1.1593,
-        "hf_bloom_db": -1.246
+        "strikes_measured": 2,
+        "attack_centroid_hz": 245.34,
+        "bloom_centroid_hz": 233.15,
+        "centroid_bloom_ratio": 0.9503,
+        "hf_bloom_db": 9.37
       },
       "reference": {
-        "strikes_measured": 5,
-        "attack_centroid_hz": 326.68,
-        "bloom_centroid_hz": 378.73,
-        "centroid_bloom_ratio": 1.1593,
-        "hf_bloom_db": -1.246
+        "strikes_measured": 2,
+        "attack_centroid_hz": 245.34,
+        "bloom_centroid_hz": 233.15,
+        "centroid_bloom_ratio": 0.9503,
+        "hf_bloom_db": 9.37
       },
       "centroid_bloom_ratio_diff": 0.0
     }
   },
   "artifacts": {
-    "dc_offset_db": -75.805,
-    "subsonic_ratio_db": -41.964,
-    "ultrasonic_nyquist_ratio_db": -85.674,
+    "dc_offset_db": -100.502,
+    "subsonic_ratio_db": -74.466,
+    "ultrasonic_nyquist_ratio_db": -124.376,
     "clipping_sample_fraction": 0.0,
     "audible_signal_present": true,
     "dc_gate_pass": true,
@@ -266,13 +266,13 @@
   },
   "summary": {
     "mode": "pitched",
-    "candidate_lufs": -17.997,
-    "reference_lufs": -17.997,
+    "candidate_lufs": -18.086,
+    "reference_lufs": -18.086,
     "chroma_cosine": 1.0,
-    "pitch_cent_error_p90": 24.045,
+    "pitch_cent_error_p90": 43.221,
     "dc_gate_pass": true,
     "ultrasonic_gate_pass": true,
-    "centroid_bloom_ratio_cand": 1.1593,
+    "centroid_bloom_ratio_cand": 0.9503,
     "gain_matched_db": 0.0,
     "mr_stft_mae_db_raw": 0.0,
     "mr_stft_mae_db_matched": 0.0,
@@ -283,9 +283,9 @@
     "erb_24_active_mae_db_matched": 0.0,
     "octave_10_mae_db_raw": 0.0,
     "octave_10_mae_db_matched": 0.0,
-    "centroid_bloom_ratio_ref": 1.1593,
+    "centroid_bloom_ratio_ref": 0.9503,
     "onset_recall": 1.0,
-    "onset_timing_mae_ms": 31.783,
-    "velocity_rank_corr": 0.5874
+    "onset_timing_mae_ms": 16.909,
+    "velocity_rank_corr": 0.6081
   }
 }

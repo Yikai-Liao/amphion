@@ -25,14 +25,15 @@
   "score_verification": {
     "midi_channel": 1,
     "midi_note": 36,
-    "strike_count": 33,
+    "strike_count": 157,
     "velocity_range": [
-      24,
-      124
+      14,
+      127
     ],
     "first_onset_s": 0.2773,
     "last_onset_s": 23.8613,
-    "alignment_method": "40-320 Hz beater-impact spectral envelope onset detection with broadband dynamic-arc velocity mapping (pp -> ff bloom -> pp)."
+    "alignment_method": "40-320 Hz beater-impact spectral envelope onset detection with broadband dynamic-arc velocity mapping (pp -> ff bloom -> pp).",
+    "gesture_notes": "Continuous alternating two-mallet yarn roll (~5.8-7.6 Hz, 155 strokes) following Static March RMS swells + ff nonlinear climax crash bloom at 17.3-18.2s + tapering coda; 0 overlaps."
   },
   "upstream_baselines": [
     {

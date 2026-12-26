@@ -36,10 +36,11 @@ for line in (GDIR / "events.txt").read_text().splitlines():
     events.append((float(o), float(du), int(m), int(v)))
 
 # Thin B20 bronze gong plate (0.48m x 0.45m x 2.0mm -> f1 ~ 35 Hz, 144 modes span 35 Hz .. 4.1 kHz!)
+# Realistic orchestral tam-tam damping (d1=1.45, d3=0.00030 so 0-16s stays warm and 19-25.5s decays cleanly)
 plate_params = PlateParameters(
     Ts0=0.0,
-    d1=0.65,
-    d3=0.00018,
+    d1=1.45,
+    d3=0.00030,
     rho=8600.0,
     E=1.1e11,
     nu=0.34,
@@ -83,13 +84,14 @@ weights_R = evaluate_rectangular_eigenfunctions(
     selected_indices, (0.71 * plate_params.l1, 0.63 * plate_params.l2), params=plate_params
 )
 
-# Calibrated beater force driving strong authentic FvK wave turbulence at ff climax (vel=119..124)
-# while staying clean and stable (explicit SV CFL check on peak displacement).
+# Calibrated soft yarn-beater force for 157-stroke continuous roll:
+# Keeps 0-16.5s warm & linear-to-mildly-nonlinear, then crosses FvK wave-turbulence threshold
+# right at the ff climax crash (t=17.3-18.3s, vel=115..127) without premature saturation!
 force_t = np.zeros(N_STEPS, dtype=np.float64)
-for o, du, m, v in events:
+for idx, (o, du, m, v) in enumerate(events):
     vn = max(0.05, v / 127.0)
-    amp = 8.0 + 340.0 * (vn ** 2.6)
-    hit_dur = 0.006 - 0.003 * vn
+    amp = 4.0 + 72.0 * (vn ** 1.65)
+    hit_dur = 0.0130 - 0.0055 * vn
     s0 = int(round(o * SR))
     nh = max(8, int(round(hit_dur * SR)))
     end = min(N_STEPS, s0 + nh)

@@ -120,23 +120,27 @@ int main(int argc, char** argv) {
     UI ui;
     fl.init(sr);
     fl.buildUserInterface(&ui);
-    ui.set("envAttack", 5.0f);
+    ui.set("envAttack", 16.0f);
     ui.set("mouthPosition", 0.50f);
-    ui.set("vibratoFreq", 5.3f);
-    ui.set("vibratoGain", 0.25f);
+    ui.set("vibratoFreq", 5.2f);
+    ui.set("vibratoGain", 0.10f);
     ui.set("outGain", 0.9f);
     ui.set("gate", 0.0f);
 
     struct Ev { size_t samp; bool on; float freq; float gain; float out_g; };
     std::vector<Ev> evs;
-    for (const auto& nt : notes) {
+    for (size_t i = 0; i < notes.size(); ++i) {
+        const auto& nt = notes[i];
         float f = float(440.0 * std::pow(2.0, (nt.midi - 69) / 12.0));
         float vn = float(nt.velocity) / 127.0f;
-        // Keep pressure in calibrated 0.78..0.96 oscillation zone (physmodels.lib:3073) & map dynamics to outGain
-        float g = 0.78f + 0.18f * vn;
+        // Keep pressure in calibrated 0.78..0.95 oscillation zone & maintain legato breath on connected notes (<35ms gap)
+        float g = 0.78f + 0.17f * vn;
         float og = 0.25f + 0.72f * vn;
         evs.push_back({(size_t)std::llround(nt.onset_s * sr), true, f, g, og});
-        evs.push_back({(size_t)std::llround(nt.offset_s * sr), false, f, 0.0f, og});
+        bool legato_out = (i + 1 < notes.size()) && ((notes[i + 1].onset_s - nt.offset_s) < 0.035);
+        if (!legato_out) {
+            evs.push_back({(size_t)std::llround(nt.offset_s * sr), false, f, 0.0f, og});
+        }
     }
     std::stable_sort(evs.begin(), evs.end(), [](auto&a,auto&b){ return a.samp != b.samp ? a.samp < b.samp : (!a.on && b.on); });
 
