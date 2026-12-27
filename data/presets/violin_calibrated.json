@@ -3,7 +3,7 @@
   "params": [
     [
       "bow.position_beta",
-      0.0969404638530249
+      0.104
     ],
     [
       "bow.force_schelleng",
@@ -35,7 +35,7 @@
     ],
     [
       "bow.rosin_texture",
-      0.03527181220088016
+      0.052
     ],
     [
       "string.damping_scale",
@@ -43,7 +43,7 @@
     ],
     [
       "string.hf_loss_scale",
-      1.36520013808068
+      1.95
     ],
     [
       "string.torsion_couple",
@@ -71,19 +71,19 @@
     ],
     [
       "corpus.bridge_hill_hz",
-      2884.6542659559245
+      2320.0
     ],
     [
       "corpus.bridge_hill_gain",
-      0.72
+      0.52
     ],
     [
       "corpus.upper_sheen_gain",
-      0.48
+      0.14
     ],
     [
       "corpus.damping_scale",
-      1.55
+      1.45
     ],
     [
       "cavity.rad_mix",
@@ -91,11 +91,11 @@
     ],
     [
       "room.fdn_rt60_s",
-      0.52
+      1.38
     ],
     [
       "room.fdn_wet",
-      0.085
+      0.17
     ]
   ]
 }

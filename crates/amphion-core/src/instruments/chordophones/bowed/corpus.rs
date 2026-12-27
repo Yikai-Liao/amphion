@@ -39,6 +39,7 @@ pub struct BowedCorpus {
     sample_rate_hz: f64,
     fdn_port_angle: f64,
     cav_rad_scale: f64,
+    fdn_rad_scale: f64,
 }
 
 impl BowedCorpus {
@@ -88,6 +89,7 @@ impl BowedCorpus {
             sample_rate_hz,
             fdn_port_angle: profile.fdn_port_angle,
             cav_rad_scale: profile.cavity_rad_scale,
+            fdn_rad_scale: 1.0,
         };
         corpus.apply_params(profile, params, 1.0);
         Ok(corpus)
@@ -138,11 +140,8 @@ impl BowedCorpus {
 
         let sr = self.sample_rate_hz;
         for ch in 0..BOWED_FDN_CH {
-            let tau = self.fdn.lens[ch] as f64 / sr;
             let rt_ch = params.room_fdn_rt60_s * (0.88 + 0.015 * ch as f64);
-            self.fdn.gain[ch] = (-6.907_755_278_982_137 * tau / rt_ch)
-                .exp()
-                .clamp(1e-6, 0.999_999_999);
+            self.fdn.set_rt60_seconds(ch, rt_ch, sr);
         }
 
         // Signature low corpus modes scaled proportionally to `A_0`, `B_1^-`, `B_1^+`.
@@ -244,6 +243,13 @@ impl BowedCorpus {
             self.rad_r[idx] = rad_amp * (1.0 - pan);
         }
 
+        let mut fdn_rad_sq = 0.0_f64;
+        for &m in &self.fdn_modes {
+            fdn_rad_sq += 0.5 * (self.rad_l[m] * self.rad_l[m] + self.rad_r[m] * self.rad_r[m]);
+        }
+        // Physical radiation-impedance conversion from unit-energy FDN port velocity to
+        // acoustic pressure matching the 16 coupled corpus shell modes (~-22 dB studio tail at wet=0.16).
+        self.fdn_rad_scale = 88.0 * fdn_rad_sq.sqrt().max(1.0);
         let _ = self.shell_bank.prepare(self.sample_rate_hz);
         self.bridge_v_acc.eff_inv_mass = self.bridge_v_acc.phi.iter().map(|v| v * v).sum();
         self.bridge_h_acc.eff_inv_mass = self.bridge_h_acc.phi.iter().map(|v| v * v).sum();
@@ -303,7 +309,7 @@ impl BowedCorpus {
             r += self.rad_r[k] * pk;
         }
         let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * p_cav_mid;
-        let wet = params.room_fdn_wet * mic_wet_scale;
+        let wet = params.room_fdn_wet * mic_wet_scale * self.fdn_rad_scale;
         (l + cav_rad + wet * fdn_lr.0, r + cav_rad + wet * fdn_lr.1)
     }
 

@@ -161,6 +161,19 @@ impl UnitaryFdnBank {
         }
     }
 
+    /// Updates channel `ch` continuous `rt60_s` and recomputes passive feedback gain so
+    /// subsequent `prepare(sr)` calls preserve the calibrated decay time.
+    #[inline]
+    pub fn set_rt60_seconds(&mut self, ch: usize, rt60_s: f64, sample_rate_hz: f64) {
+        if ch < self.channels && rt60_s.is_finite() && rt60_s > 0.0 && sample_rate_hz > 0.0 {
+            self.rt60_seconds[ch] = rt60_s;
+            let tau = self.lens[ch] as f64 / sample_rate_hz;
+            self.gain[ch] = (-6.907_755_278_982_137 * tau / rt60_s)
+                .exp()
+                .clamp(1e-6, 0.999_999_999);
+        }
+    }
+
     /// Returns Gate G9 runtime usage counters for this unitary FDN bank.
     #[inline]
     pub fn usage_counters(&self) -> PrimitiveUsageCounters {

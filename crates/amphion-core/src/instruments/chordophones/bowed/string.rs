@@ -363,8 +363,9 @@ impl BowedString {
         beta_offset: f64,
         lossless_audit: bool,
     ) {
-        let is_legato_same = self.held || self.release_age_s < 0.06;
-        if !is_legato_same || self.note_age_s > 0.25 {
+        let is_legato_same = self.held || self.release_age_s < 0.065;
+        let reversing = !is_legato_same || self.note_age_s > 0.90;
+        if reversing {
             self.bow_dir = -self.bow_dir;
         }
         self.set_rest_damping(false);
@@ -390,17 +391,21 @@ impl BowedString {
         let expr_scale = expression.clamp(0.12, 1.5).powf(profile.expression_gamma);
         let v_mag = (self.note_vel_base * expr_scale).min(params.bow_velocity_max * 1.25);
         self.set_schelleng_targets(v_mag, profile, params, beta_offset);
-        // Violin uses light preload for graceful 6-9 ms rise; heavy cello strings need firmer grab.
+        // Smooth zero-click bow contact; slurred legato preserves continuous bow momentum
+        // with natural finger-stop articulation (stays strictly inside Schelleng corridor).
         let (f_pre, v_pre) = if profile.bow_sigma_0 > 12_000.0 {
             (0.24, 0.14)
         } else {
-            (0.06, 0.05)
+            (0.08, 0.06)
         };
         if !is_legato_same && self.cur_force < f_pre * self.target_force {
             self.cur_force = f_pre * self.target_force;
         }
         if !is_legato_same && self.cur_vel.abs() < v_pre * self.target_vel.abs() {
             self.cur_vel = v_pre * self.target_vel;
+        } else if is_legato_same && !reversing && profile.bow_sigma_0 <= 12_000.0 {
+            // Brief gentle finger-stop articulation without choking bow momentum.
+            self.cur_vel *= 0.82;
         }
     }
 
@@ -423,7 +428,7 @@ impl BowedString {
         if damped == self.rest_damped {
             return;
         }
-        const REST_DAMP_SCALE: f64 = 3.2;
+        const REST_DAMP_SCALE: f64 = 1.9;
         let factor = if damped {
             REST_DAMP_SCALE
         } else {
@@ -540,29 +545,39 @@ impl BowedString {
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
     ) {
-        let tau_v = if self.held {
+        let is_reversing = self.cur_vel * self.target_vel < 0.0;
+        let tau_v = if is_reversing {
+            profile.bow_tau_v.1 * 0.70
+        } else if self.held && self.target_vel.abs() >= self.cur_vel.abs() {
             profile.bow_tau_v.0
         } else {
             profile.bow_tau_v.1
         };
-        let tau_f = if self.held {
+        let tau_f = if self.held && self.target_force >= self.cur_force {
             profile.bow_tau_f.0
         } else {
             profile.bow_tau_f.1
         };
-        let phrase = if self.held {
-            1.0 - 0.08 * (-self.note_age_s / (4.5 * profile.bow_tau_v.0)).exp()
+        // Natural violinist détaché/cantabile bow-speed profile: accelerates smoothly over
+        // 15 ms into a crisp +20..+30 ms speaking crest, then relaxes gently into sustain
+        // (cur_force remains strictly inside the Schelleng corridor — zero scratch).
+        let bloom = if self.held && profile.bow_sigma_0 <= 12_000.0 {
+            let t = self.note_age_s;
+            let u = t / 0.022;
+            let crest = 0.48 * u * (1.0 - u).exp();
+            let settle = 0.90 + 0.10 * (-t / 0.14).exp();
+            (0.68 + 0.22 * (1.0 - (-t / 0.012).exp()) + crest).min(1.26) * settle
         } else {
             1.0
         };
-        self.cur_vel += (self.target_vel * phrase - self.cur_vel) * (-(-dt / tau_v).exp_m1());
-        let turn_dip = if self.held && self.turn_age_s < profile.bow_turn_dip_s {
-            0.68 + 0.32 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
+        self.cur_vel += (self.target_vel * bloom - self.cur_vel) * (-(-dt / tau_v).exp_m1());
+        let turn_shape = if self.held && self.turn_age_s < profile.bow_turn_dip_s {
+            0.88 + 0.12 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
         } else {
             1.0
         };
         self.cur_force +=
-            (self.target_force * turn_dip - self.cur_force) * (-(-dt / tau_f).exp_m1());
+            (self.target_force * turn_shape - self.cur_force) * (-(-dt / tau_f).exp_m1());
         if !self.held && self.cur_force < 1.0e-5 {
             (self.cur_force, self.cur_vel) = (0.0, 0.0);
         }
