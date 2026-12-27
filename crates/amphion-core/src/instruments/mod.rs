@@ -8,8 +8,14 @@ use crate::MacroParams;
 use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
 use serde::{Deserialize, Serialize};
 
+/// Bowed and plucked chordophone family (`BowedCello`, `ConcertViolin`, `ClassicalGuitar`, `Erhu`).
+pub mod chordophones;
+/// Idiophone instrument family (`BronzeGong`, `Marimba`).
+pub mod idiophones;
 /// Keyboard instrument family (`ConcertPiano`).
 pub mod keyboard;
+/// Membranophone instrument family (`SnareDrum`, `Timpani`).
+pub mod membranophones;
 
 /// Strictly bounded passive physical parameter metadata for lightweight timbre calibration.
 ///

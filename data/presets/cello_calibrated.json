@@ -1,0 +1,29 @@
+{
+  "instrument": "bowed_cello",
+  "params": [
+    ["bow.position_beta", 0.128],
+    ["bow.force_schelleng", 0.262],
+    ["bow.velocity_max", 0.41],
+    ["bow.velocity_min", 0.014],
+    ["bow.vel_gamma", 2.15],
+    ["bow.mu_static", 1.07],
+    ["bow.mu_dynamic", 0.37],
+    ["bow.v_stribeck", 0.44],
+    ["bow.rosin_texture", 0.088],
+    ["string.damping_scale", 0.92],
+    ["string.hf_loss_scale", 0.65],
+    ["string.torsion_couple", 0.40],
+    ["string.sav_alpha_scale", 1.10],
+    ["bridge.coupling_kappa", 8.5],
+    ["corpus.a0_freq_hz", 63.5],
+    ["corpus.b1_minus_hz", 130.5],
+    ["corpus.b1_plus_hz", 178.5],
+    ["corpus.bridge_hill_hz", 1850.0],
+    ["corpus.bridge_hill_gain", 1.05],
+    ["corpus.upper_sheen_gain", 3.40],
+    ["corpus.damping_scale", 1.55],
+    ["cavity.rad_mix", 0.018],
+    ["room.fdn_rt60_s", 0.34],
+    ["room.fdn_wet", 0.085]
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "instrument": "bronze_gong",
+  "params": [
+    ["shell.fundamental_hz", 70.5],
+    ["shell.max_mode_hz", 10600.0],
+    ["shell.sigma_base_s_inv", 0.74],
+    ["shell.damp_knee_hz", 600.0],
+    ["shell.damp_exponent", 1.42],
+    ["airy.gamma_scale", 12.15],
+    ["airy.freq_exponent", 0.50],
+    ["airy.shell_curv_scale", 0.24],
+    ["mallet.mass_kg", 0.18],
+    ["mallet.stiffness_k", 45000000.0],
+    ["mallet.exponent_p", 2.35],
+    ["mallet.damping_eta", 0.18],
+    ["mallet.beater_cutoff_hz", 262.0],
+    ["mallet.velocity_curve", 1.62],
+    ["rad.rolloff_exp", 1.24],
+    ["hall.fdn_coupling_rad", 0.0045]
+  ]
+}

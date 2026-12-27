@@ -1,0 +1,25 @@
+{
+  "instrument": "timpani",
+  "params": [
+    ["membrane.air_mass_coeff", 9.65],
+    ["membrane.air_mass_exp", 1.41],
+    ["membrane.flex_stiffness", 0.000165],
+    ["membrane.sigma0_s_inv", 2.40],
+    ["membrane.sigma_freq_exp", 0.73],
+    ["membrane.mono_damp_mult", 24.0],
+    ["membrane.berger_scale", 0.68],
+    ["kettle.cavity_stiff_scale", 0.90],
+    ["kettle.vent_resistance", 420.0],
+    ["mallet.mass_kg", 0.030],
+    ["mallet.stiffness_k", 11400000.0],
+    ["mallet.exponent_p", 1.90],
+    ["mallet.damping_eta", 0.25],
+    ["mallet.strike_radius_frac", 0.74],
+    ["radiation.rad_tilt", 0.20],
+    ["radiation.cavity_mix", 0.0],
+    ["hall.fdn_mix", 0.16],
+    ["hall.fdn_rt60_s", 0.74],
+    ["hall.fdn_lp_hz", 2800.0],
+    ["hall.symp_angle", 0.0026]
+  ]
+}

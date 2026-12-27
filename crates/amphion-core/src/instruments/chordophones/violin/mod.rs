@@ -1,0 +1,216 @@
+//! Multiphysics **Concert Violin** (`ConcertViolin`) parameterized by Stradivarius /
+//! Desvages (2018) / Woodhouse & Galluzzo (2004) SI specifications over the shared
+//! [`super::bowed::BowedStringInstrument`] Port-Hamiltonian narrow-waist substrate.
+
+use super::bowed::{
+    BOWED_PARAM_COUNT, BowedCorpus, BowedFamilyProfile, BowedPhysicalParams,
+    BowedStringInstrument, BowedStringSpec, NUM_BOWED_STRINGS,
+};
+use super::gpu_tables::ChordophoneGpuBodyTables;
+use crate::MacroParams;
+use crate::instruments::{
+    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
+
+/// Number of physical violin strings (`G3, D4, A4, E5`).
+pub const NUM_VIOLIN_STRINGS: usize = NUM_BOWED_STRINGS;
+/// Number of calibratable SI physical parameters for [`ConcertViolin`].
+pub const VIOLIN_PARAM_COUNT: usize = BOWED_PARAM_COUNT;
+
+/// Open violin string specification alias.
+pub type ViolinStringSpec = BowedStringSpec;
+/// Calibratable SI physical parameters alias for [`ConcertViolin`].
+pub type ViolinPhysicalParams = BowedPhysicalParams;
+/// Coupled Stradivarius violin corpus alias.
+pub type ViolinCorpus = BowedCorpus;
+
+/// Verified SI physical parameters for 4/4 concert violin strings (`G3, D4, A4, E5`, `L = 0.325 m`).
+///
+/// Volumetric densities match `mu = density * pi * r^2` from Woodhouse & Galluzzo (2004)
+/// and Desvages (2018): `G3: 2.79e-3`, `D4: 1.52e-3`, `A4: 6.85e-4`, `E5: 4.18e-4 kg/m`.
+pub const VIOLIN_STRING_SPECS: [BowedStringSpec; NUM_VIOLIN_STRINGS] = [
+    BowedStringSpec {
+        open_midi: 55,
+        open_freq_hz: 195.997_718,
+        open_length_m: 0.325,
+        radius_m: 4.25e-4,
+        density_kg_m3: 4_917.0,
+        tension_n: 43.9,
+        young_pa: 4.8e9,
+        torsion_speed_ratio: 3.8,
+    },
+    BowedStringSpec {
+        open_midi: 62,
+        open_freq_hz: 293.664_768,
+        open_length_m: 0.325,
+        radius_m: 4.10e-4,
+        density_kg_m3: 2_878.0,
+        tension_n: 53.5,
+        young_pa: 4.6e9,
+        torsion_speed_ratio: 4.1,
+    },
+    BowedStringSpec {
+        open_midi: 69,
+        open_freq_hz: 440.000_000,
+        open_length_m: 0.325,
+        radius_m: 3.25e-4,
+        density_kg_m3: 2_064.0,
+        tension_n: 55.0,
+        young_pa: 19.5e9,
+        torsion_speed_ratio: 4.4,
+    },
+    BowedStringSpec {
+        open_midi: 76,
+        open_freq_hz: 659.255_114,
+        open_length_m: 0.325,
+        radius_m: 1.50e-4,
+        density_kg_m3: 5_914.0,
+        tension_n: 76.5,
+        young_pa: 78.0e9,
+        torsion_speed_ratio: 4.8,
+    },
+];
+
+/// Strictly passive SI parameter bounds for lightweight calibration of [`ConcertViolin`].
+pub const VIOLIN_PARAM_BOUNDS: [PhysicalParamBound; VIOLIN_PARAM_COUNT] = [
+    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.075, max: 0.16, default_value: 0.112, log_scale: false },
+    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.14, max: 0.30, default_value: 0.27, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.16, max: 0.52, default_value: 0.44, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.012, max: 0.12, default_value: 0.022, log_scale: true },
+    PhysicalParamBound { name: "bow.vel_gamma", unit: "ratio", min: 0.70, max: 2.60, default_value: 1.45, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.08, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.36, log_scale: false },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.18, max: 0.65, default_value: 0.40, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.0, max: 0.18, default_value: 0.032, log_scale: false },
+    PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.35, max: 2.80, default_value: 0.82, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.10, max: 4.00, default_value: 0.52, log_scale: true },
+    PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.15, max: 0.90, default_value: 0.38, log_scale: false },
+    PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.05, max: 4.00, default_value: 0.80, log_scale: true },
+    PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 3.0, max: 55.0, default_value: 10.5, log_scale: true },
+    PhysicalParamBound { name: "corpus.a0_freq_hz", unit: "Hz", min: 255.0, max: 295.0, default_value: 275.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_minus_hz", unit: "Hz", min: 430.0, max: 490.0, default_value: 460.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_plus_hz", unit: "Hz", min: 500.0, max: 565.0, default_value: 530.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 2_000.0, max: 3_400.0, default_value: 2_550.0, log_scale: true },
+    PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.15, max: 3.50, default_value: 1.12, log_scale: true },
+    PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.05, max: 8.00, default_value: 1.65, log_scale: true },
+    PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.40, max: 2.50, default_value: 1.00, log_scale: true },
+    PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.005, max: 1.20, default_value: 0.05, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.90, default_value: 0.34, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_wet", unit: "ratio", min: 0.01, max: 0.22, default_value: 0.13, log_scale: false },
+];
+
+/// Verified Stradivarius Concert Violin geometric & acoustic profile (`A0=275, B1-=460, B1+=530, BH=2550 Hz`).
+pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
+    strings: VIOLIN_STRING_SPECS,
+    param_bounds: &VIOLIN_PARAM_BOUNDS,
+    default_active_string: 2,
+    cavity_vol_m3: 0.0020,
+    fhole_area_m2: 0.000_56,
+    cavity_rad_scale: 8.5e-5,
+    continuum_ref_hz: 520.0,
+    chest_center_hz: 1_150.0,
+    plate_lp_hz: 6_200.0,
+    upper_air_start_hz: 5_200.0,
+    corpus_f_max_hz: 17_200.0,
+    bridge_notch_hz: 8_200.0,
+    bow_sigma_0: 9_500.0,
+    bow_sigma_1: 0.14,
+    bow_sigma_2: 0.010,
+    bow_force_clamp: (0.030, 1.20),
+    ribbon_half_width_m: 0.0033,
+    stop_force_len_exp: 0.0,
+    bow_tau_v: (0.036, 0.010),
+    bow_tau_f: (0.008, 0.006),
+    bow_turn_dip_s: 0.006,
+    pitch_glide_tau_s: 0.0012,
+    auto_vibrato_semi: 0.065,
+    intonation_comp_semi: -0.070,
+    expression_gamma: 1.38,
+    fdn_primes_48k: [
+        193.0, 233.0, 277.0, 317.0, 367.0, 419.0, 467.0, 523.0, 577.0, 631.0, 683.0, 739.0,
+        797.0, 853.0, 911.0, 971.0,
+    ],
+    fdn_port_angle: 0.024,
+    output_gain: 175.0,
+};
+
+/// Multiphysics 4-string Stradivarius Concert Violin implementing [`Instrument`].
+#[derive(Clone, Debug)]
+pub struct ConcertViolin(BowedStringInstrument);
+
+impl ConcertViolin {
+    /// Constructs a new [`ConcertViolin`] with Stradivarius SI defaults at `sample_rate_hz`.
+    pub fn new(sample_rate_hz: f64) -> Result<Self, &'static str> {
+        Ok(Self(BowedStringInstrument::new(&VIOLIN_PROFILE, sample_rate_hz)?))
+    }
+
+    /// Constructs a [`ConcertViolin`] from a deserialized [`PhysicalCalibrationPreset`].
+    pub fn from_preset(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+    ) -> Result<Self, &'static str> {
+        Ok(Self(BowedStringInstrument::from_preset(
+            &VIOLIN_PROFILE,
+            sample_rate_hz,
+            preset,
+        )?))
+    }
+
+    /// Constructs a [`ConcertViolin`] from explicit [`ViolinPhysicalParams`].
+    pub fn with_params(
+        sample_rate_hz: f64,
+        params: ViolinPhysicalParams,
+    ) -> Result<Self, &'static str> {
+        Ok(Self(BowedStringInstrument::with_params(
+            &VIOLIN_PROFILE,
+            sample_rate_hz,
+            params,
+        )?))
+    }
+
+    /// Borrows the active SI physical parameters.
+    pub fn physical_params(&self) -> &ViolinPhysicalParams {
+        self.0.physical_params()
+    }
+
+    /// Borrows the coupled Stradivarius violin corpus.
+    pub fn corpus(&self) -> &ViolinCorpus {
+        self.0.corpus()
+    }
+
+    /// Exports 512-mode GPU modal-body + 16-ch FWHT FDN tables for Gate G5 verification.
+    pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
+        self.0.gpu_body_tables()
+    }
+
+    /// Steps one frame in `f64` precision.
+    pub fn step_frame_f64(&mut self) -> (f64, f64) {
+        self.0.step_frame_f64()
+    }
+}
+
+impl Instrument for ConcertViolin {
+    fn prepare(&mut self, sample_rate_hz: f64, max_block_frames: usize) -> Result<(), &'static str> {
+        self.0.prepare(sample_rate_hz, max_block_frames)
+    }
+    fn reset(&mut self) { self.0.reset(); }
+    fn note_on(&mut self, note: u8, velocity: f64) { self.0.note_on(note, velocity); }
+    fn note_off(&mut self, note: u8) { self.0.note_off(note); }
+    fn set_pedal(&mut self, pedal: f64) { self.0.set_pedal(pedal); }
+    fn set_pitch_bend(&mut self, semitones: f64) { self.0.set_pitch_bend(semitones); }
+    fn set_expression(&mut self, value: f64) { self.0.set_expression(value); }
+    fn set_macros(&mut self, params: &MacroParams) { self.0.set_macros(params); }
+    fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
+        self.0.process_block(out_left, out_right);
+    }
+    fn set_lossless_audit(&mut self, enabled: bool) { self.0.set_lossless_audit(enabled); }
+    fn energy_ledger(&self) -> EnergyLedger { self.0.energy_ledger() }
+    fn primitive_usage(&self) -> PrimitiveUsageCounters { self.0.primitive_usage() }
+    fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { self.0.body_gpu_spec() }
+    fn physical_param_specs(&self) -> &[PhysicalParamBound] { self.0.physical_param_specs() }
+    fn get_physical_params(&self, out: &mut [f64]) { self.0.get_physical_params(out); }
+    fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
+        self.0.apply_physical_params(theta)
+    }
+}
