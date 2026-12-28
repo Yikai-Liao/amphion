@@ -13,8 +13,12 @@
 //! - Acoustic physics: Timpani `1 : 1.5 : 2 : 2.5 : 2.9` baffled-kettle harmonic ratios, continuous pedal `set_pitch_bend`, cross-kettle sympathetic ring, and SnareDrum `pp -> ff` dynamic sensitivity
 
 use amphion_core::MacroParams;
+use amphion_core::instruments::membranophones::chassis::{
+    AirLoadingLaw, CylindricalShellWall, HeadGeometry, HeadTuning, HeadTuningAnchor, MembraneHead,
+    ShellCavity, ShellCavitySpec, ShellWallSpec,
+};
 use amphion_core::instruments::membranophones::membrane_basis::{
-    build_f_max_targeted_circular_modes, solve_alpha_max_for_f_max,
+    RayleighPickupSpec, build_f_max_targeted_circular_modes, solve_alpha_max_for_f_max,
 };
 use amphion_core::instruments::membranophones::{
     SnareDrum, SnarePhysicalParams, Timpani, TimpaniPhysicalParams,
@@ -767,5 +771,346 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
     if sp.exists() {
         let mut s_cal = SnareDrum::from_preset_file(&sp, SR_48K).expect("calibrated snare");
         check_strict_g3_energy_balance(&mut s_cal, 38, 0.90, 4_096, "SnareDrum(calibrated)");
+    }
+}
+
+#[test]
+fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
+    // 1. MembraneHead supports Timpani Rhaouti air-mass + (1,1) anchor with zero-alloc retuning.
+    let kettle_geom = HeadGeometry {
+        radius_m: 0.34,
+        areal_density_kg_m2: 0.28,
+        dense_modes: 80,
+        total_modes: 128,
+        max_bessel_order: 12,
+        radial_count: 8,
+        f_max_hz: 11_000.0,
+        nominal_f01_hz: 110.0,
+        nominal_flex_stiffness: 1.5e-4,
+        air_mass_01: 1.25,
+        lug_split: 0.008,
+        berger_nominal_alpha: Some(6.5e4),
+        berger_drift_lambda: 12.0,
+        piston_baffle_alpha: 0.0,
+        piston_sign: -1.0,
+    };
+    let mut kettle_tuning = HeadTuning {
+        f01_hz: 138.59, // C#3 anchored to (1,1)
+        anchor: HeadTuningAnchor::Mode11,
+        air_loading: AirLoadingLaw::RhaoutiKettle {
+            coeff: 9.65,
+            exp: 1.41,
+        },
+        sigma0_s_inv: 2.4,
+        sigma_freq_exp: 0.85,
+        mono_damp_mult: 3.0,
+        flex_stiffness: 9.5e-4,
+        berger_scale: 1.0,
+        strike_r_frac: 0.74,
+        pickup: RayleighPickupSpec {
+            radius_m: 0.34,
+            mic_r_m: 0.24,
+            mic_z_m: 0.22,
+            mic_theta: 0.4,
+            rad_tilt: 0.0,
+            ref_freq_hz: 138.59,
+            shell_shadow_hz: None,
+        },
+    };
+    let mut kettle = MembraneHead::new(kettle_geom, &kettle_tuning, &[(0.0, 0.0)], SR_48K)
+        .expect("Rhaouti kettle head");
+    let i11 = kettle
+        .modes
+        .iter()
+        .position(|m| m.m == 1 && m.n == 1 && !m.is_sine)
+        .expect("(1,1) mode");
+    let i21 = kettle
+        .modes
+        .iter()
+        .position(|m| m.m == 2 && m.n == 1 && !m.is_sine)
+        .expect("(2,1) mode");
+    assert!(
+        (kettle.bank.freq_hz[i11] - 138.59).abs() < 1.0,
+        "Mode11 anchor missed: {}",
+        kettle.bank.freq_hz[i11]
+    );
+    let ratio_21 = kettle.bank.freq_hz[i21] / kettle.bank.freq_hz[i11];
+    assert!(
+        (ratio_21 - 1.50).abs() < 0.05,
+        "Rhaouti (2,1)/(1,1) ratio {ratio_21:.3} out of timpani harmonic range"
+    );
+    let area_before = kettle.area_acc.eff_inv_mass;
+    kettle_tuning.air_loading = AirLoadingLaw::RhaoutiKettle {
+        coeff: 11.2,
+        exp: 1.41,
+    };
+    assert_no_alloc(|| {
+        kettle.apply_tuning_in_place(&kettle_tuning, SR_48K).unwrap();
+    });
+    assert!(
+        (kettle.area_acc.eff_inv_mass - area_before).abs() > 1e-6,
+        "apply_tuning_in_place must refresh area_acc when air_loading changes"
+    );
+
+    // 2. Single-pass finite-distance 3D Rayleigh preserves (1,1)/(2,1) close-mic presence (no far-field extinction!).
+    let snare_geom = HeadGeometry {
+        radius_m: 0.1778,
+        areal_density_kg_m2: 0.35,
+        dense_modes: 112,
+        total_modes: 192,
+        max_bessel_order: 13,
+        radial_count: 10,
+        f_max_hz: 16_200.0,
+        nominal_f01_hz: 204.0,
+        nominal_flex_stiffness: 1.4e-4,
+        air_mass_01: 1.08,
+        lug_split: 0.015,
+        berger_nominal_alpha: None,
+        berger_drift_lambda: 0.0,
+        piston_baffle_alpha: 4.2,
+        piston_sign: -1.0,
+    };
+    let snare_tuning = HeadTuning {
+        f01_hz: 195.0,
+        anchor: HeadTuningAnchor::Mode01,
+        air_loading: AirLoadingLaw::Monopole { air_mass_01: 1.08 },
+        sigma0_s_inv: 12.0,
+        sigma_freq_exp: 0.85,
+        mono_damp_mult: 2.0,
+        flex_stiffness: 1.0e-4,
+        berger_scale: 0.0,
+        strike_r_frac: 0.35,
+        pickup: RayleighPickupSpec {
+            radius_m: 0.1778,
+            mic_r_m: 0.130,
+            mic_z_m: 0.056,
+            mic_theta: 0.0,
+            rad_tilt: 0.0,
+            ref_freq_hz: 195.0,
+            shell_shadow_hz: None,
+        },
+    };
+    let head = MembraneHead::new(snare_geom, &snare_tuning, &[], SR_48K).expect("snare head");
+    let idx_11 = head
+        .modes
+        .iter()
+        .position(|m| m.m == 1 && m.n == 1 && !m.is_sine)
+        .unwrap();
+    let idx_21 = head
+        .modes
+        .iter()
+        .position(|m| m.m == 2 && m.n == 1 && !m.is_sine)
+        .unwrap();
+    let w01 = head.rad_weights[0].abs() * head.radiation_impedance_mag(head.bank.freq_hz[0]);
+    let w11 = head.rad_weights[idx_11].abs() * head.radiation_impedance_mag(head.bank.freq_hz[idx_11]);
+    let w21 = head.rad_weights[idx_21].abs() * head.radiation_impedance_mag(head.bank.freq_hz[idx_21]);
+    let db_11 = 20.0 * (w11 / w01.max(1e-12)).log10();
+    let db_21 = 20.0 * (w21 / w01.max(1e-12)).log10();
+    assert!(db_11 > -6.0, "3D Rayleigh (1,1) too weak: {db_11:.2} dB");
+    assert!(db_21 > -12.0, "3D Rayleigh (2,1) too weak: {db_21:.2} dB");
+
+    // 3. CylindricalShellWall cavity-pressure port & frequency-matched cavity pairing (<= 35%).
+    let cav = ShellCavity::new(
+        ShellCavitySpec {
+            radius_m: 0.1778,
+            depth_m: 0.140,
+            volume_m3_override: None,
+            vent_radius_m: 0.0035,
+            vent_length_m: 0.014,
+            vent_lp_cutoff_hz: 900.0,
+            cylindrical_mode_count: 48,
+            nom_top_f01_hz: 204.0,
+            nom_bottom_ratio: 1.31,
+            nom_top_flex: 1.4e-4,
+            nom_bottom_flex: 6.3e-5,
+            nom_top_air_mass_01: 1.08,
+            nom_bottom_air_mass_01: 1.06,
+        },
+        0.8,
+        45_000.0,
+        0.03,
+        &head.modes,
+        Some(&head.modes),
+        SR_48K,
+    )
+    .expect("shell cavity");
+    let cav_freqs = &cav.mode_bank.as_ref().unwrap().freq_hz[..48];
+    let shell = CylindricalShellWall::new(
+        ShellWallSpec {
+            n_modes: 32,
+            radius_m: 0.1778,
+            depth_m: 0.140,
+            areal_density_kg_m2: 4.2,
+            f_min_hz: 265.0,
+            f_max_hz: 780.0,
+            sigma0_s_inv: 26.0,
+            sigma_freq_exp: 0.45,
+            rim_couple_angle_48k: 0.012,
+            cavity_couple_angle_48k: 0.006,
+            cavity_pressure_coupling: 0.28,
+            rad_gain: 1.5,
+            mic_r_frac: 0.73,
+            mic_theta: 4.35,
+        },
+        &head.modes,
+        204.0,
+        1.4e-4,
+        1.08,
+        Some(cav_freqs),
+        SR_48K,
+    )
+    .expect("shell wall");
+    assert!(
+        shell.area_acc.eff_inv_mass > 1e-8,
+        "CylindricalShellWall must expose non-zero p_cav area_acc"
+    );
+    for (k, &ck) in shell.cavity_modes.iter().enumerate() {
+        if ck != usize::MAX {
+            let fs = shell.bank.freq_hz[k];
+            let fc = cav_freqs[ck];
+            let rel = (fc - fs).abs() / fs;
+            assert!(
+                rel <= 0.35 + 1e-9,
+                "Off-resonance shell/cavity pair: shell[{k}]={fs:.1}Hz paired with cav[{ck}]={fc:.1}Hz (rel={rel:.2})"
+            );
+        }
+    }
+
+    // 4. Invalid / NaN geometry must return Err cleanly.
+    let mut bad_geom = snare_geom;
+    bad_geom.radius_m = f64::NAN;
+    assert!(MembraneHead::new(bad_geom, &snare_tuning, &[], SR_48K).is_err());
+    assert!(
+        CylindricalShellWall::new(
+            ShellWallSpec {
+                n_modes: 8,
+                radius_m: -0.1,
+                depth_m: 0.14,
+                areal_density_kg_m2: 4.2,
+                f_min_hz: 265.0,
+                f_max_hz: 780.0,
+                sigma0_s_inv: 25.0,
+                sigma_freq_exp: 0.4,
+                rim_couple_angle_48k: 0.01,
+                cavity_couple_angle_48k: 0.005,
+                cavity_pressure_coupling: 0.2,
+                rad_gain: 1.0,
+                mic_r_frac: 0.5,
+                mic_theta: 0.0,
+            },
+            &head.modes,
+            204.0,
+            1.4e-4,
+            1.08,
+            None,
+            SR_48K,
+        )
+        .is_err()
+    );
+    assert!(
+        ShellCavity::new(
+            ShellCavitySpec {
+                radius_m: 0.1778,
+                depth_m: 0.0,
+                volume_m3_override: None,
+                vent_radius_m: 0.0035,
+                vent_length_m: 0.014,
+                vent_lp_cutoff_hz: 900.0,
+                cylindrical_mode_count: 0,
+                nom_top_f01_hz: 204.0,
+                nom_bottom_ratio: 1.3,
+                nom_top_flex: 1.4e-4,
+                nom_bottom_flex: 6e-5,
+                nom_top_air_mass_01: 1.08,
+                nom_bottom_air_mass_01: 1.06,
+            },
+            0.8,
+            45_000.0,
+            0.03,
+            &head.modes,
+            None,
+            SR_48K,
+        )
+        .is_err()
+    );
+
+    // 5. SnareDrum preserves lossless_audit across set_macros/apply_physical_params/apply_bptt_preset,
+    // and Stage-2 BPTT admittance_knots actively affects rendered output while staying strictly passive.
+    let mut s_base = SnareDrum::new(SR_48K).expect("snare");
+    s_base.note_on(38, 0.85);
+    let y_base = render_mono_blocks(&mut s_base, 2048, &[128]);
+
+    let mut s_adm = SnareDrum::new(SR_48K).expect("snare");
+    let bptt_adm = PassiveBodyBpttPreset {
+        instrument: "snare".to_string(),
+        bounds: PassiveBodyBpttBounds {
+            f_min_hz: 120.0,
+            f_max_hz: 14_000.0,
+            ..PassiveBodyBpttBounds::default()
+        },
+        damp_knots: vec![0.0; 8],
+        admittance_knots: vec![0.45; 8],
+        rad_gain_knots: vec![0.0; 8],
+        rad_parity_knots: vec![0.0; 4],
+        fdn_phi_logits: vec![0.0; 16],
+        fdn_gain_logits: vec![0.0; 16],
+        fdn_rad_log: vec![0.0; 16],
+    };
+    s_adm.apply_bptt_preset(Some(bptt_adm.clone())).expect("apply adm BPTT");
+    s_adm.note_on(38, 0.85);
+    let y_adm = render_mono_blocks(&mut s_adm, 2048, &[128]);
+    let adm_diff = y_base
+        .iter()
+        .zip(&y_adm)
+        .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        adm_diff > 1e-4,
+        "Stage-2 BPTT admittance_knots had no audible effect (diff={adm_diff:.3e})"
+    );
+
+    // Verify lossless_audit survives set_macros + apply_physical_params + apply_bptt_preset!
+    s_adm.reset();
+    s_adm.set_lossless_audit(true);
+    s_adm.set_macros(&MacroParams {
+        body_mic_distance: 0.75,
+        ..MacroParams::default()
+    });
+    let p_arr = s_adm.params().to_array();
+    s_adm.apply_physical_params(&p_arr).unwrap();
+    s_adm.apply_bptt_preset(Some(bptt_adm)).unwrap();
+    s_adm.note_on(38, 0.85);
+    let e0 = s_adm.energy_ledger().total_j();
+    let _ = render_mono_blocks(&mut s_adm, 2048, &[128]);
+    let e1 = s_adm.energy_ledger().total_j();
+    let drift = (e1 - e0).abs() / e0.max(1e-12);
+    assert!(
+        drift < 1e-11,
+        "lossless_audit lost after set_macros/apply_physical_params/apply_bptt_preset: drift={drift:.3e}"
+    );
+
+    // 6. Multi-distance (0.0 / 0.5 / 1.0) + multi-rate (44.1 / 96 kHz) strict Gate-G3 passivity.
+    for &sr in &[44_100.0, 96_000.0] {
+        for &dist in &[0.0, 0.5, 1.0] {
+            let mut s = SnareDrum::new(sr).expect("snare");
+            s.set_macros(&MacroParams {
+                body_mic_distance: dist,
+                ..MacroParams::default()
+            });
+            s.note_on(38, 0.85);
+            let e_start = s.energy_ledger().total_j().max(1e-9);
+            let mut e_prev = e_start;
+            let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+            for step in 0..512 {
+                s.process_block(&mut l1, &mut r1);
+                let led = s.energy_ledger();
+                let e_cur = led.total_j();
+                let resid = ((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / e_start;
+                assert!(
+                    resid < 1e-10,
+                    "G3 residual at sr={sr} dist={dist} step={step}: {resid:.3e}"
+                );
+                e_prev = e_cur;
+            }
+        }
     }
 }

@@ -66,7 +66,11 @@ pub(crate) fn step_snare_frame(
         .resonant
         .bank
         .current_port_displacement(&asm.resonant.area_acc);
-    let p_cav_n = asm.cavity.port.k_air * (asm.cavity.port.q_h - (v_b_n + v_r_n));
+    let v_s_n = asm
+        .shell_wall
+        .bank
+        .current_port_displacement(&asm.shell_wall.area_acc);
+    let p_cav_n = asm.cavity.port.k_air * (asm.cavity.port.q_h - (v_b_n + v_r_n + v_s_n));
     let w_stick_n = asm
         .batter
         .bank
@@ -82,6 +86,7 @@ pub(crate) fn step_snare_frame(
 
     asm.batter.bank.predict_midpoint_simd(dt);
     asm.resonant.bank.predict_midpoint_simd(dt);
+    asm.shell_wall.bank.predict_midpoint_simd(dt);
 
     let r_h_eff = if lossless { 0.0 } else { asm.cavity.port.r_h };
     let d_h = 1.0 + h * (r_h_eff / asm.cavity.port.mass_h);
@@ -130,6 +135,11 @@ pub(crate) fn step_snare_frame(
 
     let head_diss = asm.batter.post_midpoint_dissipation_j(dt, lossless)
         + asm.resonant.post_midpoint_dissipation_j(dt, lossless);
+    let shell_diss = if lossless {
+        0.0
+    } else {
+        asm.shell_wall.bank.midpoint_dissipation_j(dt)
+    };
 
     let (cav_mode_diss, cav_solves) = asm.cavity.step_cross_modes_with_dissipation(
         &mut asm.batter.bank,
@@ -138,7 +148,7 @@ pub(crate) fn step_snare_frame(
     );
     sc.dirac_counters.dirac_junction_solves += cav_solves;
 
-    let (shell_rad, shell_diss, shell_solves) = asm.shell_wall.step_coupled_with_dissipation(
+    let (shell_rad, shell_solves) = asm.shell_wall.exchange_rim_and_cavity_givens(
         &mut asm.batter.bank,
         asm.cavity.mode_bank.as_mut(),
         sr,
@@ -259,6 +269,11 @@ fn apply_modal_updates(
         }
     }
     asm.resonant.bank.reflect_state_simd();
+
+    asm.shell_wall
+        .bank
+        .scatter_midpoint_simd(&asm.shell_wall.area_acc, p_cav_mid, dt);
+    asm.shell_wall.bank.reflect_state_simd();
 }
 
 fn commit_wire_bed_and_dissipation(
@@ -401,7 +416,11 @@ pub(crate) fn compute_snare_energy_ledger(
         + asm
             .resonant
             .bank
-            .current_port_displacement(&asm.resonant.area_acc);
+            .current_port_displacement(&asm.resonant.area_acc)
+        + asm
+            .shell_wall
+            .bank
+            .current_port_displacement(&asm.shell_wall.area_acc);
     let cavity_lin = asm.cavity.energy_j(v_plates);
 
     let (stick_kin, stick_sav) = asm.stick.energy_parts_j();

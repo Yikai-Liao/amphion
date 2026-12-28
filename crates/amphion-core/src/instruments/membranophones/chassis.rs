@@ -24,7 +24,7 @@ use crate::instruments::membranophones::membrane_basis::{
     CircularMembraneMode, RayleighPickupSpec, build_baffled_piston_area_access, build_berger_gamma,
     build_f_max_targeted_circular_modes, build_point_access, eval_mode_shape,
     fill_rayleigh_radiation_weights, head_air_mass_mult, match_cylindrical_cavity_pairs,
-    update_point_access,
+    rhaouti_air_added_mass_ratio, update_baffled_piston_area_access, update_point_access,
 };
 use crate::math::{pad_to_simd, simd};
 use crate::phs::{
@@ -40,6 +40,32 @@ pub const MEMBRANOPHONE_MAX_AUDIO_HZ: f64 = 16_500.0;
 pub const MEMBRANOPHONE_MAX_SR_HZ: f64 = 96_000.0;
 /// Standard 16-channel `Fwht16` membranophone recital/concert hall FDN width.
 pub const MEMBRANOPHONE_FDN_CHANNELS: usize = 16;
+
+/// Exterior air added-mass loading law for a circular drumhead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AirLoadingLaw {
+    /// Open or cylindrical shell drumhead monopole air-mass loading (`SnareDrum`, `Tom`, `BassDrum`).
+    Monopole {
+        /// Added-mass multiplier on `(0,1)` (`>= 1.0`).
+        air_mass_01: f64,
+    },
+    /// Baffled kettle Rhaouti air added-mass ratio `mu(alpha, m) = coeff / alpha^exp` (`Timpani`, `Taiko`).
+    RhaoutiKettle {
+        /// Dimensionless air loading numerator coefficient.
+        coeff: f64,
+        /// Dimensionless Bessel-root decay exponent.
+        exp: f64,
+    },
+}
+
+/// Modal reference anchor used to tune a [`MembraneHead`]'s continuous frequency table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadTuningAnchor {
+    /// Anchor fundamental frequency to axisymmetric `(0,1)` (`SnareDrum`, `Tom`, `BassDrum`).
+    Mode01,
+    /// Anchor pitched fundamental frequency to dipole `(1,1)` (`Timpani`, pitched kettle drums).
+    Mode11,
+}
 
 /// Immutable physical geometry for one circular drumhead (`MembraneHead`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +88,7 @@ pub struct HeadGeometry {
     pub nominal_f01_hz: f64,
     /// Nominal flexural stiffness `B_s` used to size `alpha_max`.
     pub nominal_flex_stiffness: f64,
-    /// Exterior air added-mass multiplier on `(0,1)` (`>= 1.0`).
+    /// Nominal exterior air added-mass multiplier on `(0,1)` (`>= 1.0`) used to size `alpha_max`.
     pub air_mass_01: f64,
     /// Small physical lug-tension azimuthal doublet split fraction.
     pub lug_split: f64,
@@ -79,9 +105,13 @@ pub struct HeadGeometry {
 /// Live tunable SI physical parameters for one circular drumhead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeadTuning {
-    /// Fundamental `(0,1)` frequency in Hz.
+    /// Reference modal frequency in Hz (`(0,1)` for [`HeadTuningAnchor::Mode01`], `(1,1)` for [`HeadTuningAnchor::Mode11`]).
     pub f01_hz: f64,
-    /// Base amplitude decay rate `sigma_0` (`s^-1`) at `(0,1)`.
+    /// Tuning reference mode anchor.
+    pub anchor: HeadTuningAnchor,
+    /// Exterior air added-mass loading law.
+    pub air_loading: AirLoadingLaw,
+    /// Base amplitude decay rate `sigma_0` (`s^-1`) at the anchor frequency.
     pub sigma0_s_inv: f64,
     /// Frequency-dependent viscoelastic damping exponent over dimensionless `nu = alpha / alpha0`.
     pub sigma_freq_exp: f64,
@@ -93,7 +123,7 @@ pub struct HeadTuning {
     pub berger_scale: f64,
     /// Normalized nominal radial strike position `r_0 / R` (used when strike slots > 0).
     pub strike_r_frac: f64,
-    /// Single-pass analytical Rayleigh acoustic radiation pickup specification.
+    /// Single-pass finite-distance 3D Rayleigh acoustic radiation pickup specification.
     pub pickup: RayleighPickupSpec,
 }
 
@@ -135,8 +165,13 @@ impl MembraneHead {
         strike_offsets: &[(f64, f64)],
         sample_rate_hz: f64,
     ) -> Result<Self, &'static str> {
-        if geom.total_modes == 0 || geom.radius_m <= 0.0 || geom.areal_density_kg_m2 <= 0.0 {
-            return Err("MembraneHead requires positive geometry and non-zero mode count");
+        if geom.total_modes == 0
+            || !geom.radius_m.is_finite()
+            || geom.radius_m <= 0.0
+            || !geom.areal_density_kg_m2.is_finite()
+            || geom.areal_density_kg_m2 <= 0.0
+        {
+            return Err("MembraneHead requires finite positive geometry and non-zero mode count");
         }
         let modes = build_f_max_targeted_circular_modes(
             geom.dense_modes,
@@ -215,25 +250,50 @@ impl MembraneHead {
         Ok(head)
     }
 
-    /// Re-applies SI tuning, damping, Berger stiffness, strike accesses, and single-pass Rayleigh
-    /// radiation weights in place with zero heap allocations.
+    /// Re-applies SI tuning, air-mass loading, damping, Berger stiffness, piston/strike accesses,
+    /// and single-pass finite-distance 3D Rayleigh radiation weights in place with zero heap allocations.
     pub fn apply_tuning_in_place(
         &mut self,
         tuning: &HeadTuning,
         sample_rate_hz: f64,
     ) -> Result<(), &'static str> {
         let alpha0 = self.modes[0].alpha.max(1.0);
-        let f_tension_01 = tuning.f01_hz.max(15.0) * self.geom.air_mass_01.max(1.0).sqrt();
         let f_cap = self.geom.f_max_hz.min(MEMBRANOPHONE_MAX_AUDIO_HZ);
         let mono_mult = tuning.mono_damp_mult.max(0.25);
+        let flex = tuning.flex_stiffness.max(0.0);
+
+        let air_mult_for = |m: &CircularMembraneMode| -> f64 {
+            match tuning.air_loading {
+                AirLoadingLaw::Monopole { air_mass_01 } => head_air_mass_mult(m, air_mass_01),
+                AirLoadingLaw::RhaoutiKettle { coeff, exp } => {
+                    1.0 + rhaouti_air_added_mass_ratio(m.alpha, m.m, coeff, exp).max(0.0)
+                }
+            }
+        };
+
+        // Compute anchor mode dimensionless dispersion factor so anchor mode lands exactly on f01_hz.
+        let anchor_mode = match tuning.anchor {
+            HeadTuningAnchor::Mode01 => self.modes[0],
+            HeadTuningAnchor::Mode11 => self
+                .modes
+                .iter()
+                .copied()
+                .find(|m| m.m == 1 && m.n == 1 && !m.is_sine)
+                .unwrap_or(self.modes[0]),
+        };
+        let nu_anchor = anchor_mode.alpha / alpha0;
+        let anchor_factor = (nu_anchor / air_mult_for(&anchor_mode).sqrt())
+            * (1.0 + flex * nu_anchor * nu_anchor).sqrt();
+        let f_tension_base = tuning.f01_hz.max(15.0) / anchor_factor.max(1e-6);
 
         for (k, m) in self.modes.iter().enumerate() {
             let nu = m.alpha / alpha0;
-            let air_mult = head_air_mass_mult(m, self.geom.air_mass_01);
-            let f = (f_tension_01 / air_mult.sqrt())
+            let air_mult = air_mult_for(m);
+            self.bank.inv_mass[k] = 1.0 / (m.modal_mass_kg * air_mult);
+            let f = (f_tension_base / air_mult.sqrt())
                 * nu
                 * m.split_mult
-                * (1.0 + tuning.flex_stiffness.max(0.0) * nu * nu).sqrt();
+                * (1.0 + flex * nu * nu).sqrt();
             self.bank.freq_hz[k] = f.min(f_cap);
 
             let mode_rad_mult = if m.m == 0 && m.n == 1 {
@@ -243,8 +303,9 @@ impl MembraneHead {
             } else {
                 1.0
             };
+            let nu_damp = (m.alpha / anchor_mode.alpha.max(1.0)).max(0.25);
             self.bank.sigma_s_inv[k] =
-                (tuning.sigma0_s_inv * mode_rad_mult * nu.powf(tuning.sigma_freq_exp)).max(1.0);
+                (tuning.sigma0_s_inv * mode_rad_mult * nu_damp.powf(tuning.sigma_freq_exp)).max(1.0);
         }
 
         if let (Some(alpha_nom), Some(ModalNonlinearity::QuarticStretching { alpha, .. })) = (
@@ -256,6 +317,13 @@ impl MembraneHead {
         self.bank.prepare(sample_rate_hz)?;
         self.bank.sync_sav_from_state();
 
+        update_baffled_piston_area_access(
+            &mut self.area_acc,
+            &self.modes,
+            &self.bank.inv_mass,
+            self.geom.piston_sign,
+            self.geom.piston_baffle_alpha,
+        );
         for (s, &(dr, theta)) in self.strike_offsets.iter().enumerate() {
             let r = (tuning.strike_r_frac + dr).clamp(0.05, 0.88);
             update_point_access(
@@ -275,11 +343,12 @@ impl MembraneHead {
             &self.bank.inv_mass,
             tuning.pickup,
         );
-        // Physical free-standing drum-body front-to-back acoustic wrap-around short-circuit
-        // H_wrap(s) = s / (s + c_air / L_wrap) with L_wrap = 2.8 * R (~0.50 m for a 14"x5.5" drum,
-        // f_c ~ 110 Hz): suppresses unphysical 20–90 Hz velocity-step sub-bass skirts while
-        // preserving full (0,1) warmth and natural stick-impact transient rise time.
-        let omega_c = 343.2 / (2.8 * self.geom.radius_m.max(0.02));
+        // Single-pass physical free-standing drumhead acoustic radiation impedance across
+        // drum diameter D = 2*R: H_rad(s) = s / (s + c_air / (2*R)),
+        // |H_rad(j*2*pi*f)| = kD / sqrt(1 + (kD)^2) (zero duplicate rad_eff in weights,
+        // zero static post-EQ; differentiates sub-fundamental velocity steps cleanly while
+        // preserving full (0,1) warmth and natural stick-impact rise time).
+        let omega_c = 343.2 / (2.0 * self.geom.radius_m.max(0.02));
         let k_bilin = (0.5 * omega_c / sample_rate_hz.max(1000.0)).min(1.4).tan();
         self.rad_z_b0 = 1.0 / (1.0 + k_bilin);
         self.rad_z_a1 = (1.0 - k_bilin) / (1.0 + k_bilin);
@@ -349,15 +418,16 @@ impl MembraneHead {
         }
     }
 
-    /// Evaluates raw Lommel-Rayleigh surface velocity projection via adaptive SIMD.
+    /// Evaluates raw finite-distance 3D Rayleigh surface velocity projection via adaptive SIMD.
     #[inline]
     pub fn radiate(&self) -> f64 {
         simd::dot_f64(self.bank.simd_level(), &self.rad_weights, &self.bank.p)
     }
 
-    /// Evaluates exact single-pass far-field Rayleigh acoustic pressure by applying the circular
-    /// radiator's physical acoustic radiation impedance `H(s) = s / (s + 2*c_air/R)` once in the
-    /// time domain, naturally differentiating sub-fundamental velocity steps (`+6 dB/oct`).
+    /// Evaluates single-pass Rayleigh acoustic pressure by applying the drumhead's physical
+    /// finite-baffle acoustic radiation impedance `H_rad(s) = s / (s + c_air / (2*R))` ONCE in
+    /// the time domain (`|H_rad| = kD / sqrt(1 + (kD)^2)`), naturally differentiating
+    /// sub-fundamental velocity steps (`+6 dB/oct`) with zero duplicate `rad_eff`.
     #[inline]
     pub fn radiate_pressure(&mut self) -> f64 {
         let v = self.radiate();
@@ -367,10 +437,10 @@ impl MembraneHead {
         p
     }
 
-    /// Magnitude `|H_wrap(j * 2*pi*f)|` of this head's acoustic wrap-around diffraction at `freq_hz`.
+    /// Magnitude `|H_rad(j * 2*pi*f)| = kD / sqrt(1 + (kD)^2)` matching [`Self::radiate_pressure`].
     #[inline]
     pub fn radiation_impedance_mag(&self, freq_hz: f64) -> f64 {
-        let fc = 343.2 / (TAU * 2.8 * self.geom.radius_m.max(0.02));
+        let fc = 343.2 / (TAU * 2.0 * self.geom.radius_m.max(0.02));
         let r = freq_hz.max(0.0) / fc;
         r / (1.0 + r * r).sqrt()
     }
@@ -405,9 +475,11 @@ pub struct ShellWallSpec {
     pub radius_m: f64,
     /// Shell axial depth `H` (m).
     pub depth_m: f64,
-    /// Lowest cylindrical shell-wall resonance frequency (Hz, e.g. `255.0`).
+    /// Shell wall areal density `rho_wall` (`kg / m^2`, e.g. `4.2` for 6 mm maple, `8.5` for 1 mm brass).
+    pub areal_density_kg_m2: f64,
+    /// Lowest cylindrical shell-wall resonance frequency (Hz, e.g. `275.0`).
     pub f_min_hz: f64,
-    /// Highest cylindrical shell-wall resonance frequency (Hz, e.g. `860.0`).
+    /// Highest cylindrical shell-wall resonance frequency (Hz, e.g. `880.0`).
     pub f_max_hz: f64,
     /// Base amplitude decay rate `sigma_0` (`s^-1`) at `f_min_hz`.
     pub sigma0_s_inv: f64,
@@ -415,39 +487,52 @@ pub struct ShellWallSpec {
     pub sigma_freq_exp: f64,
     /// Bearing-edge rim Givens coupling angle to top head modes at 48 kHz (`rad`).
     pub rim_couple_angle_48k: f64,
-    /// Internal radial-pressure Givens coupling angle to cylindrical cavity modes at 48 kHz (`rad`).
+    /// Internal radial-pressure Givens coupling angle to frequency-matched cylindrical cavity modes at 48 kHz (`rad`).
     pub cavity_couple_angle_48k: f64,
+    /// Effective radial breathing fraction coupling lumped internal cavity pressure `p_cav` to shell wall modes (`>= 0`).
+    pub cavity_pressure_coupling: f64,
     /// Acoustic shell radiation gain scalar.
     pub rad_gain: f64,
+    /// Microphone normalized radial projection used for phase-coherent rim polarity alignment.
+    pub mic_r_frac: f64,
+    /// Microphone azimuthal angle (rad) used for phase-coherent rim polarity alignment.
+    pub mic_theta: f64,
 }
 
-/// Coupled cylindrical drum shell-wall modal resonator (`~255–860 Hz` wood/brass/copper body).
+/// Coupled cylindrical drum shell-wall modal resonator (`~275–880 Hz` wood/brass/copper body).
 ///
-/// Exchanges energy conservatively via exact orthogonal 2-way Givens wave ports with
-/// geometry-matched low-mid head rim modes and optional cylindrical air-cavity modes,
-/// filling the `250–800 Hz` wooden/metallic drum body band with smooth overlapping modal
-/// density and machine-precision Gate-G2/G3 passivity.
+/// Exchanges energy conservatively via:
+/// 1. Bidirectional internal shell cavity-pressure port [`Self::area_acc`] (directly driven by
+///    lumped `p_cav` inside the drum's Schur solve with exact Gate-G2/G3 conservation), and
+/// 2. Orthogonal 2-way Givens wave ports with geometry-matched top-head rim modes and
+///    frequency-matched (`<= 35%` detuning) cylindrical air-cavity cross-modes.
 #[derive(Clone, Debug)]
 pub struct CylindricalShellWall {
     /// Passive shell-wall modal bank.
     pub bank: ModalBank,
-    /// Geometry-invariant matched top-head rim mode index per shell mode.
+    /// Mass-normalized radial breathing volume-displacement access for enclosed `p_cav` coupling.
+    pub area_acc: ModalAccess,
+    /// Geometry-invariant matched top-head rim mode index per shell mode (`usize::MAX` if unmatched).
     pub rim_head_modes: Box<[usize]>,
-    /// Geometry-invariant matched cylindrical cavity mode index per shell mode (empty if no cavity bank).
+    /// Frequency-matched cylindrical cavity mode index per shell mode (`usize::MAX` if no mode within 35%).
     pub cavity_modes: Box<[usize]>,
     /// Analytical cylindrical Rayleigh radiation weights (`[padded_len]`).
     pub rad_weights: Box<[f64]>,
-    /// Physical bearing-edge azimuthal radiation polarities matching the front concert microphone.
+    /// Physical bearing-edge azimuthal radiation polarities matching the concert microphone.
     rad_signs: Box<[f64]>,
     /// Logical mode count.
     pub n_modes: usize,
-    /// Shell radius `R` (m) for cylindrical Rayleigh radiation.
+    /// Shell radius `R` (m).
     pub radius_m: f64,
+    /// Shell axial depth `H` (m).
+    pub depth_m: f64,
+    /// Shell wall areal density `rho_wall` (`kg / m^2`).
+    pub areal_density_kg_m2: f64,
     /// Reference lower frequency for damping law.
     pub f_min_hz: f64,
     /// Bearing-edge rim Givens coupling angle at 48 kHz.
     pub rim_couple_angle_48k: f64,
-    /// Cavity pressure Givens coupling angle at 48 kHz.
+    /// Cavity cross-mode Givens coupling angle at 48 kHz.
     pub cavity_couple_angle_48k: f64,
     /// Acoustic radiation gain scalar.
     pub rad_gain: f64,
@@ -455,14 +540,26 @@ pub struct CylindricalShellWall {
 
 impl CylindricalShellWall {
     /// Constructs a coupled cylindrical shell-wall modal bank matched to `top_modes` (and optional `cavity_freqs_hz`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: ShellWallSpec,
         top_modes: &[CircularMembraneMode],
         nom_top_f01_hz: f64,
         nom_top_flex: f64,
+        nom_top_air_mass_01: f64,
         cavity_freqs_hz: Option<&[f64]>,
         sample_rate_hz: f64,
     ) -> Result<Self, &'static str> {
+        if !spec.radius_m.is_finite()
+            || spec.radius_m <= 0.0
+            || !spec.depth_m.is_finite()
+            || spec.depth_m <= 0.0
+            || !spec.areal_density_kg_m2.is_finite()
+            || spec.areal_density_kg_m2 <= 0.0
+            || top_modes.is_empty()
+        {
+            return Err("CylindricalShellWall requires finite positive geometry, density, and non-empty top_modes");
+        }
         let nm = spec.n_modes.max(4);
         let f_lo = spec.f_min_hz.max(80.0);
         let f_hi = spec.f_max_hz.max(f_lo + 40.0).min(MEMBRANOPHONE_MAX_AUDIO_HZ);
@@ -471,7 +568,7 @@ impl CylindricalShellWall {
         for k in 0..nm {
             let u = k as f64 / (nm - 1) as f64;
             // Golden-ratio quasi-random detuning prevents periodic metallic comb lines while
-            // preserving smooth wood/brass shell body density across 255–860 Hz.
+            // preserving smooth wood/brass shell body density across ~275–880 Hz.
             let jitter = (((k as f64 * 1.618_033_988_75).fract()) - 0.5) * 0.018;
             let f = f_lo * (f_hi / f_lo).powf((u + jitter).clamp(0.0, 1.0));
             freqs.push(f);
@@ -490,12 +587,12 @@ impl CylindricalShellWall {
             sample_rate_hz,
         )?;
 
-        // Geometry-invariant 1-to-1 unique top-head rim mode matching: prevents stacking multiple
-        // shell modes onto one head mode (which would amplify Givens gyroscopic mode splitting).
-        let alpha0 = top_modes.first().map_or(2.4048, |m| m.alpha.max(1.0));
+        // Geometry-invariant 1-to-1 unique top-head rim mode matching using caller's air_mass_01.
+        let alpha0 = top_modes[0].alpha.max(1.0);
+        let air_s = nom_top_air_mass_01.max(1.0).sqrt();
         let top_nom_hz = |m: &CircularMembraneMode| -> f64 {
             let nu = m.alpha / alpha0;
-            nom_top_f01_hz * 1.08_f64.sqrt() * nu * m.split_mult * (1.0 + nom_top_flex * nu * nu).sqrt()
+            nom_top_f01_hz * air_s * nu * m.split_mult * (1.0 + nom_top_flex * nu * nu).sqrt()
         };
         let mut used_head = vec![false; top_modes.len()];
         let mut rim_head_modes = Vec::with_capacity(nm);
@@ -506,26 +603,30 @@ impl CylindricalShellWall {
                     (top_nom_hz(&top_modes[a]) - fs)
                         .abs()
                         .total_cmp(&(top_nom_hz(&top_modes[b]) - fs).abs())
-                })
-                .unwrap_or(0);
-            if best < used_head.len() {
-                used_head[best] = true;
+                });
+            if let Some(idx) = best {
+                used_head[idx] = true;
+                rim_head_modes.push(idx);
+            } else {
+                rim_head_modes.push(usize::MAX);
             }
-            rim_head_modes.push(best);
         }
 
+        // Frequency-matched cylindrical cavity mode pairing: only couple cavity modes within 35%
+        // of the shell mode's frequency so low-mid shell modes never cross-couple to >1.5 kHz air modes.
         let cavity_modes = if let Some(cf) = cavity_freqs_hz {
             let mut used_cav = vec![false; cf.len()];
             let mut cm = Vec::with_capacity(nm);
             for &fs in &freqs {
                 let best = (0..cf.len())
-                    .filter(|&i| !used_cav[i])
-                    .min_by(|&a, &b| (cf[a] - fs).abs().total_cmp(&(cf[b] - fs).abs()))
-                    .unwrap_or(0);
-                if best < used_cav.len() {
-                    used_cav[best] = true;
+                    .filter(|&i| !used_cav[i] && ((cf[i] - fs).abs() / fs.max(1.0)) <= 0.35)
+                    .min_by(|&a, &b| (cf[a] - fs).abs().total_cmp(&(cf[b] - fs).abs()));
+                if let Some(idx) = best {
+                    used_cav[idx] = true;
+                    cm.push(idx);
+                } else {
+                    cm.push(usize::MAX);
                 }
-                cm.push(best);
             }
             cm.into_boxed_slice()
         } else {
@@ -533,16 +634,34 @@ impl CylindricalShellWall {
         };
 
         let mut rad_signs = Vec::with_capacity(nm);
-        for &hk in &rim_head_modes {
+        for (k, &hk) in rim_head_modes.iter().enumerate() {
             let s = if hk < top_modes.len() {
-                let shape = eval_mode_shape(&top_modes[hk], 0.50, 4.35);
+                let shape = eval_mode_shape(&top_modes[hk], spec.mic_r_frac, spec.mic_theta);
                 if shape >= 0.0 { 1.0 } else { -1.0 }
-            } else {
+            } else if k % 2 == 0 {
                 1.0
+            } else {
+                -1.0
             };
             rad_signs.push(s);
         }
         let rad_signs = rad_signs.into_boxed_slice();
+
+        // Physical radial breathing cavity-pressure port `area_acc` derived from shell wall area
+        // `A_wall = 2 * pi * R * H` and modal mass `m_wall = 0.5 * rho_wall * A_wall`.
+        let wall_area = TAU * spec.radius_m * spec.depth_m;
+        let modal_mass = (0.5 * spec.areal_density_kg_m2 * wall_area).max(1e-4);
+        let mut area_phi = vec![0.0_f64; bank.padded_len];
+        let base_area_gain =
+            -spec.cavity_pressure_coupling.max(0.0) * (wall_area / (nm as f64).sqrt()) / modal_mass.sqrt();
+        for (k, &f) in freqs.iter().enumerate() {
+            // Smooth modal breathing taper: lower ovalizing/breathing modes couple slightly stronger
+            // to uniform cavity pressure than higher short-wavelength shell bending modes.
+            let taper = 1.0 / (1.0 + 0.35 * ((f / f_lo) - 1.0).max(0.0));
+            area_phi[k] = base_area_gain * taper;
+        }
+        let area_acc = ModalAccess::from_normalized(&area_phi, bank.padded_len);
+
         let mut rad_weights = vec![0.0_f64; bank.padded_len].into_boxed_slice();
         Self::fill_shell_rad_weights(
             &mut rad_weights,
@@ -550,16 +669,21 @@ impl CylindricalShellWall {
             &rad_signs,
             nm,
             spec.radius_m,
+            spec.depth_m,
+            spec.areal_density_kg_m2,
         );
 
         Ok(Self {
             bank,
+            area_acc,
             rim_head_modes: rim_head_modes.into_boxed_slice(),
             cavity_modes,
             rad_weights,
             rad_signs,
             n_modes: nm,
             radius_m: spec.radius_m,
+            depth_m: spec.depth_m,
+            areal_density_kg_m2: spec.areal_density_kg_m2,
             f_min_hz: f_lo,
             rim_couple_angle_48k: spec.rim_couple_angle_48k.clamp(0.0, 0.35),
             cavity_couple_angle_48k: spec.cavity_couple_angle_48k.clamp(0.0, 0.35),
@@ -573,17 +697,20 @@ impl CylindricalShellWall {
         rad_signs: &[f64],
         nm: usize,
         radius_m: f64,
+        depth_m: f64,
+        areal_density_kg_m2: f64,
     ) {
         const C_AIR: f64 = 343.2;
-        // Physical 14" maple/brass shell wall acoustic radiation scaling (fills the 395-780 Hz
-        // wooden shell body band smoothly under gentle bearing-edge rim coupling).
-        const SHELL_RAD_SCALE: f64 = 5.5;
+        let wall_area = TAU * radius_m * depth_m;
+        let modal_mass = (0.5 * areal_density_kg_m2 * wall_area).max(1e-4);
+        // Physical cylindrical acoustic radiation velocity-to-pressure scaling `(A_wall / R) / sqrt(m_wall)`.
+        let geom_scale = 2.0 * (wall_area / radius_m.max(0.02)) / modal_mass.sqrt();
         for k in 0..nm.min(out.len()).min(freqs_hz.len()) {
             let f = freqs_hz[k].max(80.0);
             let kr = (TAU * f / C_AIR) * radius_m;
             let rad_eff = kr / (1.0 + kr * kr).sqrt();
             let sgn = rad_signs.get(k).copied().unwrap_or(1.0);
-            out[k] = sgn * SHELL_RAD_SCALE * rad_eff;
+            out[k] = sgn * geom_scale * rad_eff;
         }
         let tail_start = nm.min(out.len());
         for v in &mut out[tail_start..] {
@@ -616,20 +743,21 @@ impl CylindricalShellWall {
             &self.rad_signs,
             self.n_modes,
             self.radius_m,
+            self.depth_m,
+            self.areal_density_kg_m2,
         );
         Ok(())
     }
 
-    /// Advances shell wall by one step, exchanges conservatively with `top_bank` (bearing-edge rim)
-    /// and optional `cavity_bank` (internal shell air pressure), and returns
-    /// `(shell_rad_out, shell_dissipated_j, dirac_solves)`.
-    pub fn step_coupled_with_dissipation(
+    /// Performs orthogonal 2-way Givens exchange with `top_bank` (bearing-edge rim) and
+    /// frequency-matched `cavity_bank` modes after `self.bank` has already been advanced
+    /// (e.g., via simultaneous `p_cav` Schur midpoint stepping), returning `(shell_rad_out, dirac_solves)`.
+    pub fn exchange_rim_and_cavity_givens(
         &mut self,
         top_bank: &mut ModalBank,
         mut cavity_bank: Option<&mut ModalBank>,
         sample_rate_hz: f64,
-    ) -> (f64, f64, u64) {
-        let diss = self.bank.step_exact_simd_with_dissipation(None);
+    ) -> (f64, u64) {
         let sr_scale = (48_000.0 / sample_rate_hz.max(1000.0)).sqrt();
         let ang_rim = (self.rim_couple_angle_48k * sr_scale).clamp(0.0, FRAC_PI_4);
         let (sr_s, sr_c) = ang_rim.sin_cos();
@@ -665,7 +793,25 @@ impl CylindricalShellWall {
             }
             self.bank.p[k] = ps;
         }
-        let rad = self.rad_gain * simd::dot_f64(self.bank.simd_level(), &self.rad_weights, &self.bank.p);
+        let rad = self.radiate();
+        (rad, solves)
+    }
+
+    /// Evaluates scaled cylindrical shell wall acoustic radiation via adaptive SIMD.
+    #[inline]
+    pub fn radiate(&self) -> f64 {
+        self.rad_gain * simd::dot_f64(self.bank.simd_level(), &self.rad_weights, &self.bank.p)
+    }
+
+    /// Standalone shell step (for drums not coupling `area_acc` into the lumped `p_cav` Schur port).
+    pub fn step_coupled_with_dissipation(
+        &mut self,
+        top_bank: &mut ModalBank,
+        cavity_bank: Option<&mut ModalBank>,
+        sample_rate_hz: f64,
+    ) -> (f64, f64, u64) {
+        let diss = self.bank.step_exact_simd_with_dissipation(None);
+        let (rad, solves) = self.exchange_rim_and_cavity_givens(top_bank, cavity_bank, sample_rate_hz);
         (rad, diss, solves)
     }
 
@@ -709,6 +855,12 @@ pub struct ShellCavitySpec {
     pub nom_bottom_ratio: f64,
     /// Nominal top flexural stiffness for geometry-invariant cavity pairing.
     pub nom_top_flex: f64,
+    /// Nominal bottom flexural stiffness for geometry-invariant cavity pairing.
+    pub nom_bottom_flex: f64,
+    /// Nominal top head `(0,1)` exterior air-mass multiplier.
+    pub nom_top_air_mass_01: f64,
+    /// Nominal bottom head `(0,1)` exterior air-mass multiplier.
+    pub nom_bottom_air_mass_01: f64,
 }
 
 /// Canonical 48 cylindrical Neumann roots `(a'_{m,n}, axial_order l)` for enclosed cylindrical drum shells.
@@ -764,6 +916,17 @@ impl ShellCavity {
         bottom_modes: Option<&[CircularMembraneMode]>,
         sample_rate_hz: f64,
     ) -> Result<Self, &'static str> {
+        if !spec.radius_m.is_finite()
+            || spec.radius_m <= 0.0
+            || !spec.vent_radius_m.is_finite()
+            || spec.vent_radius_m <= 0.0
+            || !spec.vent_length_m.is_finite()
+            || spec.vent_length_m <= 0.0
+            || (spec.volume_m3_override.is_none() && (!spec.depth_m.is_finite() || spec.depth_m <= 0.0))
+            || spec.volume_m3_override.is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err("ShellCavity requires finite positive radius, volume/depth, and vent geometry");
+        }
         let vol = spec
             .volume_m3_override
             .unwrap_or(PI * spec.radius_m * spec.radius_m * spec.depth_m)
@@ -806,6 +969,9 @@ impl ShellCavity {
                     spec.nom_top_f01_hz,
                     spec.nom_bottom_ratio,
                     spec.nom_top_flex,
+                    spec.nom_bottom_flex,
+                    spec.nom_top_air_mass_01,
+                    spec.nom_bottom_air_mass_01,
                     2_200.0,
                     (1_600.0, 5_800.0),
                 )
@@ -1155,7 +1321,7 @@ pub struct MembranophoneHallCoupler {
 
 impl MembranophoneHallCoupler {
     /// Builds a 16-channel `Fwht16` multi-bank [`SubspaceFdnCoupler`] with non-colliding
-    /// studio/recital reflection delays starting at `4.7 ms` (bridging `10–90 ms` early bloom
+    /// studio/recital reflection delays starting at `6.1 ms` (bridging `10–90 ms` early bloom
     /// smoothly into a diffuse broadband concert tail).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1315,27 +1481,47 @@ pub struct MembranophoneBpttBundle {
     pub fdn_coupled_modes: Vec<usize>,
 }
 
-/// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto a live [`ModalBank`] and its
-/// radiation slice in place with zero heap allocations, routing through the single authority
-/// [`PassiveBodyBpttPreset::project_mode_operators`].
+/// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto a live [`ModalBank`], its
+/// radiation slice, and optional driving-point [`ModalAccess`] ports in place with zero heap
+/// allocations, routing through [`PassiveBodyBpttPreset::project_mode_operators`].
+///
+/// Maps physical mode `k in 0..n_modes` to the exact Stage-2 BPTT bucket index
+/// `bucket_offset + (k * bucket_count) / n_modes` so `rad_parity_knots` matches training 1-to-1,
+/// and applies `admittance_knots` symmetrically to `drive_accesses` (preserving strict PHS passivity).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_bptt_to_bank_in_place(
     preset: &PassiveBodyBpttPreset,
-    mode_offset: usize,
+    bucket_offset: usize,
+    bucket_count: usize,
     n_modes: usize,
     bank: &mut ModalBank,
     rad_weights: &mut [f64],
+    drive_accesses: &mut [ModalAccess],
     sample_rate_hz: f64,
 ) -> Result<(), &'static str> {
     let n = n_modes.min(bank.padded_len).min(rad_weights.len());
+    if n == 0 {
+        return Ok(());
+    }
+    let buckets = bucket_count.max(1);
     for k in 0..n {
         let f_hz = bank.freq_hz[k];
         if f_hz <= 0.0 {
             continue;
         }
-        let (sig_proj, _adm, rad_scale) =
-            preset.project_mode_operators(mode_offset + k, f_hz, bank.sigma_s_inv[k]);
+        let bptt_idx = bucket_offset + (k * buckets) / n;
+        let (sig_proj, adm_scale, rad_scale) =
+            preset.project_mode_operators(bptt_idx, f_hz, bank.sigma_s_inv[k]);
         bank.sigma_s_inv[k] = sig_proj;
         rad_weights[k] *= rad_scale;
+        for acc in drive_accesses.iter_mut() {
+            if k < acc.phi.len() {
+                acc.phi[k] *= adm_scale;
+            }
+        }
+    }
+    for acc in drive_accesses.iter_mut() {
+        acc.eff_inv_mass = acc.phi.iter().map(|&v| v * v).sum();
     }
     bank.prepare(sample_rate_hz)?;
     bank.sync_sav_from_state();

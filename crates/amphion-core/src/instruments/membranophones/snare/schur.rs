@@ -128,7 +128,11 @@ fn fill_schur_system(
         .resonant
         .bank
         .gather_port_velocity(&asm.resonant.area_acc);
-    w_free[0] = u_h0 - u_b0 - u_r0;
+    let u_s0 = asm
+        .shell_wall
+        .bank
+        .gather_port_velocity(&asm.shell_wall.area_acc);
+    w_free[0] = u_h0 - u_b0 - u_r0 - u_s0;
     f0[0] = p_cav_n;
     sc.ws.k_port[0][0] = -h * asm.cavity.port.k_air;
 
@@ -144,6 +148,10 @@ fn fill_schur_system(
         .resonant
         .bank
         .port_mobility(&asm.resonant.area_acc, &asm.resonant.area_acc);
+    let y_saa = asm
+        .shell_wall
+        .bank
+        .port_mobility(&asm.shell_wall.area_acc, &asm.shell_wall.area_acc);
     let y_bag = simd::dot3_f64(
         level,
         &asm.batter.area_acc.phi,
@@ -156,7 +164,7 @@ fn fill_schur_system(
         &asm.batter.g_berger,
         &asm.batter.bank.inv_mid_denom,
     );
-    sc.ws.y_port[0][0] = y_h + y_baa + y_raa;
+    sc.ws.y_port[0][0] = y_h + y_baa + y_raa + y_saa;
     sc.ws.y_port[0][1] = -y_bag;
     sc.ws.y_port[1][0] = -y_bag;
     sc.ws.y_port[1][1] = y_bgg;

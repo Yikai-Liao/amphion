@@ -191,7 +191,11 @@ impl SnareDrum {
             pitch_ratio,
             self.macros.body_mic_distance,
             self.bptt_preset.as_ref(),
-        )
+        )?;
+        if self.lossless_audit {
+            self.set_lossless_audit(true);
+        }
+        Ok(())
     }
 }
 

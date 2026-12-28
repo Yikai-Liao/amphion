@@ -992,5 +992,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fdn_44.lens, fdn.lens);
+
+        // Allocation-free scalar project_mode_operators & project_fdn_channel must match project() identically.
+        let mut varied = preset.clone();
+        for (i, v) in varied.damp_knots.iter_mut().enumerate() {
+            *v = 0.22 * ((i as f64 * 0.7).sin());
+        }
+        for (i, v) in varied.admittance_knots.iter_mut().enumerate() {
+            *v = -0.18 * ((i as f64 * 0.5).cos());
+        }
+        for (i, v) in varied.rad_gain_knots.iter_mut().enumerate() {
+            *v = 0.25 * ((i as f64 * 0.9).cos());
+        }
+        for (i, v) in varied.rad_parity_knots.iter_mut().enumerate() {
+            *v = -0.15 * ((i as f64 * 1.1).sin());
+        }
+        for ch in 0..8 {
+            varied.fdn_phi_logits[ch] = 0.14 * (ch as f64 - 3.5);
+            varied.fdn_gain_logits[ch] = -0.11 * (ch as f64 - 3.0);
+            varied.fdn_rad_log[ch] = 0.09 * (ch as f64 - 4.0);
+        }
+        let ops_v = varied.project(&base);
+        for m in 0..nm {
+            let (sig, adm, rad) = varied.project_mode_operators(m, base.freq_hz[m], base.sigma_s_inv[m]);
+            assert!((sig - ops_v.sigma_s_inv[m]).abs() < 1e-12);
+            assert!((base.bw_v[m] * adm - ops_v.bw_v[m]).abs() < 1e-12);
+            assert!((base.rad_l[m] * rad - ops_v.rad_l[m]).abs() < 1e-12);
+        }
+        for ch in 0..8 {
+            let (phi, gain, rscale) =
+                varied.project_fdn_channel(ch, base.fdn_phi[ch], base.fdn_gain[ch]);
+            assert!((phi - ops_v.fdn_phi[ch]).abs() < 1e-12);
+            assert!((gain - ops_v.fdn_gain[ch]).abs() < 1e-12);
+            assert!((base.fdn_rad_l[ch] * rscale - ops_v.fdn_rad_l[ch]).abs() < 1e-12);
+        }
     }
 }

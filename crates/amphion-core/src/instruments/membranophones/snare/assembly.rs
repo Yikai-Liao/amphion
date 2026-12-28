@@ -2,6 +2,7 @@
 //! built strictly on the shared [`crate::instruments::membranophones::chassis`].
 
 use super::builders::{
+    BPTT_BATTER_BUCKETS, BPTT_RESONANT_BUCKETS, BPTT_SHELL_BUCKETS, BPTT_WIRE_BUCKETS,
     HALL_WET_SCALE_MULT, SNARE_STRIKE_OFFSETS, batter_tuning, build_hall_coupler, build_wire_bed,
     build_wire_coil_bank, build_wire_accesses, fill_wire_rad_weights, hall_port_angles,
     resonant_tuning, update_wire_bed_in_place, wire_coil_sigma,
@@ -19,8 +20,8 @@ use crate::phs::{ModalAccess, ModalBank, PassiveSubsystem, UnilateralBarrierBedS
 pub const BATTER_MODES: usize = 192;
 /// Number of circular Bessel modes on the thinner resonant bottom head (`88` dense + `56` upper).
 pub const RESONANT_MODES: usize = 144;
-/// Number of coupled cylindrical wooden shell-wall body modes (`395–780 Hz`, dense overlapping wood shell modes matched 1-to-1).
-pub const SHELL_WALL_MODES: usize = 24;
+/// Number of coupled cylindrical wooden shell-wall body modes (`310–820 Hz`, dense overlapping wood shell modes driven by cavity pressure + rim).
+pub const SHELL_WALL_MODES: usize = 32;
 /// Number of cylindrical air-cavity acoustic modes coupled across the shell (`300 Hz – 5.8 kHz`).
 pub const CAVITY_MODES: usize = 48;
 /// Number of simultaneous unilateral snare-wire contact points along the snare bed.
@@ -121,6 +122,9 @@ impl SnareAssembly {
                 nom_top_f01_hz: 204.0,
                 nom_bottom_ratio: 1.31,
                 nom_top_flex: 1.4e-4,
+                nom_bottom_flex: 1.4e-4 * 0.45,
+                nom_top_air_mass_01: 1.08,
+                nom_bottom_air_mass_01: 1.06,
             },
             params.cavity_coupling_scale,
             params.cavity_vent_resistance,
@@ -139,17 +143,23 @@ impl SnareAssembly {
                 n_modes: SHELL_WALL_MODES,
                 radius_m: SNARE_RADIUS_M,
                 depth_m: SNARE_DEPTH_M,
-                f_min_hz: 415.0,
-                f_max_hz: 790.0,
+                // 6 mm 7-ply maple drum shell (~4.2 kg/m^2 areal density), ovalizing/bending modes 310-820 Hz.
+                areal_density_kg_m2: 4.2,
+                f_min_hz: 310.0,
+                f_max_hz: 820.0,
                 sigma0_s_inv: params.shell_wall_sigma0_s_inv,
                 sigma_freq_exp: 0.45,
                 rim_couple_angle_48k: params.shell_wall_rim_couple,
                 cavity_couple_angle_48k: 0.45 * params.shell_wall_rim_couple,
+                cavity_pressure_coupling: 0.08,
                 rad_gain: params.shell_wall_rad_gain,
+                mic_r_frac: 0.135 / SNARE_RADIUS_M,
+                mic_theta: 4.35,
             },
             &batter.modes,
             204.0,
             1.4e-4,
+            1.08,
             cav_freqs_opt,
             sample_rate_hz,
         )?;
@@ -272,38 +282,52 @@ impl SnareAssembly {
         )?;
         self.hall.set_body_mic_distance(body_mic_distance);
 
-        // Apply optional strictly passive Stage-2 BPTT overlay in place (zero allocations).
+        // Apply optional strictly passive Stage-2 BPTT overlay in place (zero allocations),
+        // aligning bucket offsets 1-to-1 with `build_snare_bptt_bundle` and passively scaling
+        // strike admittance so `admittance_knots` and `rad_parity_knots` match training exactly.
         if let Some(bptt) = bptt_preset {
+            let mut off = 0_usize;
             apply_bptt_to_bank_in_place(
                 bptt,
-                0,
+                off,
+                BPTT_BATTER_BUCKETS,
                 BATTER_MODES,
                 &mut self.batter.bank,
                 &mut self.batter.rad_weights,
+                &mut self.batter.strike_accesses,
                 sample_rate_hz,
             )?;
+            off += BPTT_BATTER_BUCKETS;
             apply_bptt_to_bank_in_place(
                 bptt,
-                BATTER_MODES,
+                off,
+                BPTT_SHELL_BUCKETS,
                 SHELL_WALL_MODES,
                 &mut self.shell_wall.bank,
                 &mut self.shell_wall.rad_weights,
+                &mut [],
                 sample_rate_hz,
             )?;
+            off += BPTT_SHELL_BUCKETS;
             apply_bptt_to_bank_in_place(
                 bptt,
-                BATTER_MODES + SHELL_WALL_MODES,
+                off,
+                BPTT_RESONANT_BUCKETS,
                 RESONANT_MODES,
                 &mut self.resonant.bank,
                 &mut self.resonant.rad_weights,
+                &mut [],
                 sample_rate_hz,
             )?;
+            off += BPTT_RESONANT_BUCKETS;
             apply_bptt_to_bank_in_place(
                 bptt,
-                BATTER_MODES + SHELL_WALL_MODES + RESONANT_MODES,
+                off,
+                BPTT_WIRE_BUCKETS,
                 WIRE_COIL_MODES,
                 &mut self.wire_coil_bank,
                 &mut self.wire_rad_w,
+                &mut [],
                 sample_rate_hz,
             )?;
             apply_bptt_to_hall_in_place(bptt, &mut self.hall, sample_rate_hz);
