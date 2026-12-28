@@ -5,14 +5,18 @@
 pub mod corpus;
 /// Shared physical parameter schema and family geometry profiles.
 pub mod params;
+mod schur;
 /// Stiff 2-polarization transverse + torsional bowed string with 3-pt Dupont bow ribbon.
 pub mod string;
 
 pub use corpus::{BOWED_FDN_CH, BowedCorpus, CORPUS_MODES};
 pub use params::{
-    BOWED_PARAM_COUNT, BowedFamilyProfile, BowedPhysicalParams, BowedStringSpec, NUM_BOWED_STRINGS,
+    BOWED_PARAM_COUNT, BowedFamilyProfile, BowedLowModeSpec, BowedPhysicalParams, BowedStringSpec,
+    LOW_CORPUS_MODES, LowModeAnchor, NUM_BOWED_STRINGS,
 };
-pub use string::{BOW_RIBBON_PTS, BOWED_BANK_MODES, BowedString, HORIZ_MODES, TORS_MODES, TRANS_MODES};
+pub use string::{
+    BOW_RIBBON_PTS, BOWED_BANK_MODES, BowedString, HORIZ_MODES, TORS_MODES, TRANS_MODES,
+};
 
 use crate::MacroParams;
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
@@ -20,6 +24,7 @@ use crate::instruments::{
     BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{DiracJunction, EnergyLedger, ModalAccess, ModalBank, PrimitiveUsageCounters};
+use schur::BowedSchurSolver;
 use std::f64::consts::TAU;
 
 /// Shared 4-string violin-family multiphysics instrument parameterized by [`BowedFamilyProfile`].
@@ -31,6 +36,7 @@ pub struct BowedStringInstrument {
     params: BowedPhysicalParams,
     strings: Box<[BowedString]>,
     corpus: BowedCorpus,
+    schur: BowedSchurSolver,
     active_string: usize,
     active_note: Option<u8>,
     expression: f64,
@@ -40,7 +46,6 @@ pub struct BowedStringInstrument {
     macros: MacroParams,
     lossless_audit: bool,
     sample_counter: u64,
-    dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
     last_external_work_j: f64,
 }
@@ -66,13 +71,14 @@ impl BowedStringInstrument {
             )?);
         }
         let corpus = BowedCorpus::new(profile, &params, sample_rate_hz)?;
-        Ok(Self {
+        let mut inst = Self {
             profile,
             sample_rate_hz,
             dt: 1.0 / sample_rate_hz,
             params,
             strings: strings_vec.into_boxed_slice(),
             corpus,
+            schur: BowedSchurSolver::new(),
             active_string: profile.default_active_string.min(NUM_BOWED_STRINGS - 1),
             active_note: None,
             expression: 0.85,
@@ -82,14 +88,18 @@ impl BowedStringInstrument {
             macros: MacroParams::default(),
             lossless_audit: false,
             sample_counter: 0,
-            dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
-        })
+        };
+        inst.refresh_all_caches();
+        Ok(inst)
     }
 
     /// Constructs from `profile` defaults.
-    pub fn new(profile: &'static BowedFamilyProfile, sample_rate_hz: f64) -> Result<Self, &'static str> {
+    pub fn new(
+        profile: &'static BowedFamilyProfile,
+        sample_rate_hz: f64,
+    ) -> Result<Self, &'static str> {
         Self::with_params(
             profile,
             sample_rate_hz,
@@ -120,6 +130,24 @@ impl BowedStringInstrument {
     /// Exports CubeCL GPU-ready 512-mode corpus + 16-ch FWHT FDN tables for Gate G5.
     pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
         self.corpus.gpu_body_tables()
+    }
+
+    fn dt_sub(&self) -> f64 {
+        self.dt / self.strings[0].oversample() as f64
+    }
+
+    fn refresh_string_cache(&mut self, s: usize) {
+        let dt_sub = self.dt_sub();
+        let beta_scale = self.strings[s].bowed_bank.pitch_ratio.sqrt();
+        self.schur
+            .refresh_string_cache(s, &self.strings[s], beta_scale, dt_sub);
+    }
+
+    fn refresh_all_caches(&mut self) {
+        self.schur.refresh_corpus_cache(&self.corpus);
+        for s in 0..NUM_BOWED_STRINGS {
+            self.refresh_string_cache(s);
+        }
     }
 
     fn select_string_for_note(&self, midi: u8) -> usize {
@@ -159,6 +187,7 @@ impl BowedStringInstrument {
             return;
         }
         let use_auto_vib = !self.received_pitch_bend && self.profile.auto_vibrato_semi > 0.0;
+        let dt_sub = self.dt_sub();
         for s in 0..NUM_BOWED_STRINGS {
             let st = &mut self.strings[s];
             let open_f = f64::from(st.spec.open_midi);
@@ -170,80 +199,85 @@ impl BowedStringInstrument {
             } else {
                 0.0
             };
-            let intonation_comp = if is_active && st.held {
-                self.profile.intonation_comp_semi
-            } else {
-                0.0
-            };
+            // Keep intonation compensation latched continuously across release (no +15c release snap!).
+            let intonation_comp = st.cur_intonation_comp_semi;
             let bend = if is_active { self.pitch_bend_semi } else { 0.0 };
             let semi = (st.cur_pitch_midi - open_f) + bend + vib_semi + intonation_comp;
             let ratio = 2.0_f64.powf(semi / 12.0).clamp(0.5, 4.0);
-            st.bowed_bank.set_pitch_ratio(ratio);
-            st.horiz_bank.set_pitch_ratio(ratio);
+            let prev = st.bowed_bank.pitch_ratio;
+            if (ratio - prev).abs() > 1e-12 {
+                st.bowed_bank.set_pitch_ratio(ratio);
+                st.horiz_bank.set_pitch_ratio(ratio);
+                self.schur
+                    .refresh_string_cache(s, st, ratio.sqrt(), dt_sub);
+            }
         }
     }
 
     /// Steps one frame in `f64` precision across all 4 coupled strings, corpus, Helmholtz, and FDN.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         let dt = self.dt;
-        if self.sample_counter.is_multiple_of(8) {
+        if self.sample_counter & 7 == 0 {
             self.update_live_pitch_and_vibrato();
         }
         self.sample_counter += 1;
 
         let (_, _, _, _, bridge_mod, _, mic_wet) = self.macro_modifiers();
-        let kappa_v = self.params.bridge_coupling_kappa * bridge_mod;
-        let kappa_h = 0.45 * kappa_v;
-        let kappa_vh = 0.16 * kappa_v;
+        let c_bridge =
+            (self.params.bridge_coupling_kappa * self.profile.bridge_lever_per_kappa * bridge_mod)
+                .clamp(0.05, 4.0);
+        let c_horiz = 0.42 * c_bridge;
+
+        for s in 0..NUM_BOWED_STRINGS {
+            self.strings[s].advance_frame_controls(
+                dt,
+                self.profile,
+                &self.params,
+                s == self.active_string,
+                self.lossless_audit,
+            );
+        }
+
+        let beta_scales: [f64; NUM_BOWED_STRINGS] =
+            core::array::from_fn(|s| self.strings[s].bowed_bank.pitch_ratio.sqrt());
+        let sub_n = self.strings[0].oversample();
+        let dt_sub = dt / sub_n as f64;
 
         let mut step_work_j = 0.0_f64;
         let mut step_diss_j = 0.0_f64;
+        let mut p_cav_mid = 0.0_f64;
 
+        // 1. Exact monolithic 10-port Woodbury/Schur substeps (2x oversampled < 64 kHz):
+        //    3-pt Dupont bow + 4 vertical string bridge-slopes + corpus shell + Helmholtz A_0.
+        for _ in 0..sub_n {
+            let tel = self.schur.step_monolithic(
+                &mut self.strings,
+                beta_scales,
+                self.active_string,
+                &mut self.corpus,
+                c_bridge,
+                dt_sub,
+                self.lossless_audit,
+            );
+            step_work_j += tel.external_work_j;
+            step_diss_j += tel.dissipated_j;
+            p_cav_mid = tel.cavity_pressure_pa;
+        }
+
+        // 2. Orthogonal horizontal string polarization (Kirchhoff-Carrier SAV) + conservative
+        //    5-port horizontal bridge-slope Schur coupling into corpus rocking admittance.
         for s in 0..NUM_BOWED_STRINGS {
-            let (w, d) =
-                self.strings[s].step_local(dt, self.profile, &self.params, self.lossless_audit);
-            step_work_j += w;
-            step_diss_j += d;
+            step_diss_j += self.strings[s].step_horiz_sav(dt);
         }
+        self.schur.couple_horiz_bridge_slope_kick(
+            &mut self.strings,
+            beta_scales,
+            &mut self.corpus,
+            c_horiz,
+            dt,
+        );
 
-        for s in 0..NUM_BOWED_STRINGS {
-            let st = &mut self.strings[s];
-            couple_banks_cayley_2way(
-                &mut st.bowed_bank,
-                &st.bridge_v_acc,
-                &mut st.horiz_bank,
-                &st.bridge_h_acc,
-                kappa_vh,
-                dt,
-                &mut self.dirac_counters,
-            );
-            couple_banks_cayley_2way(
-                &mut st.bowed_bank,
-                &st.bridge_v_acc,
-                &mut self.corpus.shell_bank,
-                &self.corpus.bridge_v_acc,
-                kappa_v,
-                dt,
-                &mut self.dirac_counters,
-            );
-            couple_banks_cayley_2way(
-                &mut st.horiz_bank,
-                &st.bridge_h_acc,
-                &mut self.corpus.shell_bank,
-                &self.corpus.bridge_h_acc,
-                kappa_h,
-                dt,
-                &mut self.dirac_counters,
-            );
-        }
-
-        let e_bc_before = self.corpus.body_and_cavity_energy_j();
-        let p_cav_mid = self.corpus.step_body_and_cavity(dt);
-        let e_bc_after = self.corpus.body_and_cavity_energy_j();
-        if !self.lossless_audit {
-            step_diss_j += (e_bc_before - e_bc_after).max(0.0);
-        }
-
+        // 3. Conservative 2-way Givens wave-port exchange with close-mic studio FWHT16 FDN.
         let (fdn_lr, fdn_diss) = self.corpus.step_fdn_with_diss();
         if !self.lossless_audit {
             step_diss_j += fdn_diss;
@@ -269,10 +303,12 @@ impl BowedStringInstrument {
             self.strings[s].tune_to_midi(midi, self.profile, &self.params, beta_off);
         }
         self.corpus.apply_params(self.profile, &self.params, size_sc);
+        self.refresh_all_caches();
     }
 }
 
-/// Exact zero-work bidirectional 2-way Cayley Dirac velocity-port exchange between two [`ModalBank`]s.
+/// Exact zero-work bidirectional 2-way Cayley Dirac velocity-port exchange between two [`ModalBank`]s
+/// (retained for [`super::ClassicalGuitar`]).
 #[inline]
 pub(crate) fn couple_banks_cayley_2way(
     bank_a: &mut ModalBank,
@@ -326,6 +362,7 @@ impl Instrument for BowedStringInstrument {
             st.prepare(sample_rate_hz)?;
         }
         self.corpus.prepare(sample_rate_hz)?;
+        self.refresh_all_caches();
         Ok(())
     }
 
@@ -334,6 +371,7 @@ impl Instrument for BowedStringInstrument {
             st.reset(self.profile, &self.params);
         }
         self.corpus.reset();
+        self.schur.reset();
         self.active_string = self.profile.default_active_string.min(NUM_BOWED_STRINGS - 1);
         self.active_note = None;
         self.expression = 0.85;
@@ -343,6 +381,7 @@ impl Instrument for BowedStringInstrument {
         self.sample_counter = 0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.refresh_all_caches();
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -352,8 +391,10 @@ impl Instrument for BowedStringInstrument {
         }
         let target_s = self.select_string_for_note(note);
         let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
-        if target_s != self.active_string {
-            self.strings[self.active_string].release_bow(self.lossless_audit);
+        let old_s = self.active_string;
+        if target_s != old_s {
+            self.strings[old_s].release_bow(self.lossless_audit, self.profile, &self.params);
+            self.refresh_string_cache(old_s);
         }
         self.active_string = target_s;
         self.active_note = Some(note);
@@ -367,6 +408,7 @@ impl Instrument for BowedStringInstrument {
             beta_off,
             self.lossless_audit,
         );
+        self.refresh_string_cache(target_s);
         self.update_live_pitch_and_vibrato();
     }
 
@@ -374,7 +416,9 @@ impl Instrument for BowedStringInstrument {
         if self.active_note == Some(note) {
             self.active_note = None;
             if self.pedal < 0.5 || self.lossless_audit {
-                self.strings[self.active_string].release_bow(self.lossless_audit);
+                let s = self.active_string;
+                self.strings[s].release_bow(self.lossless_audit, self.profile, &self.params);
+                self.refresh_string_cache(s);
             }
         }
     }
@@ -383,7 +427,9 @@ impl Instrument for BowedStringInstrument {
         if pedal.is_finite() {
             self.pedal = pedal.clamp(0.0, 1.0);
             if self.pedal < 0.5 && self.active_note.is_none() {
-                self.strings[self.active_string].release_bow(self.lossless_audit);
+                let s = self.active_string;
+                self.strings[s].release_bow(self.lossless_audit, self.profile, &self.params);
+                self.refresh_string_cache(s);
             }
         }
     }
@@ -402,13 +448,15 @@ impl Instrument for BowedStringInstrument {
         if value.is_finite() {
             self.expression = value.clamp(0.0, 1.5);
             let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
-            self.strings[self.active_string].update_expression(
+            let s = self.active_string;
+            self.strings[s].update_expression(
                 self.expression,
                 self.profile,
                 &self.params,
                 beta_off,
                 self.lossless_audit,
             );
+            self.refresh_string_cache(s);
         }
     }
 
@@ -433,9 +481,10 @@ impl Instrument for BowedStringInstrument {
     fn set_lossless_audit(&mut self, enabled: bool) {
         self.lossless_audit = enabled;
         for st in self.strings.iter_mut() {
-            st.set_lossless_audit(enabled);
+            st.set_lossless_audit(enabled, self.profile, &self.params);
         }
         self.corpus.set_lossless_audit(enabled);
+        self.refresh_all_caches();
     }
 
     fn energy_ledger(&self) -> EnergyLedger {
@@ -456,7 +505,7 @@ impl Instrument for BowedStringInstrument {
     }
 
     fn primitive_usage(&self) -> PrimitiveUsageCounters {
-        let mut total = self.dirac_counters;
+        let mut total = self.schur.usage_counters();
         total.merge(self.corpus.usage_counters());
         for st in self.strings.iter() {
             total.merge(st.usage_counters());

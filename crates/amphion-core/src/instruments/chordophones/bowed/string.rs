@@ -1,11 +1,12 @@
 //! Shared stiff 2-polarization transverse + torsional bowed string built on
 //! [`ModalBank`] (`PrewarpedCayley` + `QuarticStretching` SAV) and 3-point
-//! guaranteed-passive [`ElastoPlasticBowRibbon`] (Theorem 2).
+//! guaranteed-passive [`ElastoPlasticBowRibbon`] (Theorem 2), coupled via
+//! exact physical bridge-slope (`beta_k * q_k`) Dirac Schur ports.
 
 use super::params::{BowedFamilyProfile, BowedPhysicalParams, BowedStringSpec};
 use crate::phs::{
-    BowStepPower, ElastoPlasticBowRibbon, ModalAccess, ModalBank, ModalBankSpec,
-    ModalDiscretization, ModalNonlinearity, PassiveSubsystem, PrimitiveUsageCounters,
+    ElastoPlasticBowRibbon, ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization,
+    ModalNonlinearity, PassiveSubsystem, PrimitiveUsageCounters,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -30,6 +31,8 @@ pub struct BowedString {
     pub mu_kg_m: f64,
     /// Characteristic transverse wave impedance `Z_0 = sqrt(T_0 * mu)` (`N * s / m`).
     pub z0_n_s_m: f64,
+    /// Open-string inharmonicity coefficient `B = pi^2 * E * I / (T_0 * L^2)`.
+    pub inharm_b_open: f64,
     /// Currently stopped vibrating length (`m`).
     pub active_length_m: f64,
     /// Currently active MIDI note on this string.
@@ -38,8 +41,12 @@ pub struct BowedString {
     pub cur_pitch_midi: f64,
     /// Target fingerboard MIDI pitch.
     pub target_pitch_midi: f64,
+    /// Latched bow-bristle intonation compensation (semitones) — held steady across release.
+    pub cur_intonation_comp_semi: f64,
     /// Base bow speed from `note_on` velocity before continuous `CC11` expression scaling.
     pub note_vel_base: f64,
+    /// Dynamic bow-bridge position offset (`beta_dyn`) from velocity/expression.
+    pub dyn_beta_delta: f64,
     /// Whether the player's finger is actively holding a note on this string.
     pub held: bool,
     /// Current alternating bow stroke direction (`+1.0` down-bow, `-1.0` up-bow).
@@ -52,7 +59,7 @@ pub struct BowedString {
     pub cur_vel: f64,
     /// Smoothed bow normal force (`N`).
     pub cur_force: f64,
-    /// Elapsed note hold duration (`s`) for natural vibrato & phrasing bloom.
+    /// Elapsed note hold duration (`s`) for natural vibrato & bow-grab shaping.
     pub note_age_s: f64,
     /// Time elapsed since last bow reversal (`s`).
     pub turn_age_s: f64,
@@ -66,15 +73,17 @@ pub struct BowedString {
     pub bow: ElastoPlasticBowRibbon,
     /// Pre-allocated 3-point bow surface accesses `(u_v + a_s * theta)` into `bowed_bank`.
     pub bow_accesses: [ModalAccess; BOW_RIBBON_PTS],
-    /// Pre-allocated bridge force access into `bowed_bank`.
-    pub bridge_v_acc: ModalAccess,
-    /// Pre-allocated bridge force access into `horiz_bank`.
-    pub bridge_h_acc: ModalAccess,
+    /// Exact open-string vertical bridge-slope weights `beta_k = (-1)^(k+1) sqrt(2T/L) / sqrt(1+Bk^2)`.
+    pub bridge_v_beta: Box<[f64]>,
+    /// Exact open-string horizontal bridge-slope weights for `horiz_bank`.
+    pub bridge_h_beta: Box<[f64]>,
     seed_init: u64,
     rosin_rng: u64,
     rosin_lp: f64,
     sample_rate_hz: f64,
     bow_oversample: usize,
+    decay_mod_cached: f64,
+    stopped_ratio_cached: f64,
     rest_damped: bool,
 }
 
@@ -92,25 +101,28 @@ impl BowedString {
         let bow_oversample = if sample_rate_hz < 64_000.0 { 2 } else { 1 };
         let (bowed_bank, horiz_bank) =
             build_bowed_string_banks(spec, params, sample_rate_hz, bow_oversample)?;
-        let (zb, zh) = (vec![0.0; BOWED_BANK_MODES], vec![0.0; HORIZ_MODES]);
+        let zb = vec![0.0; BOWED_BANK_MODES];
         let bow_accesses =
             core::array::from_fn(|_| ModalAccess::from_normalized(&zb, bowed_bank.padded_len));
-        let bridge_v_acc = ModalAccess::from_normalized(&zb, bowed_bank.padded_len);
-        let bridge_h_acc = ModalAccess::from_normalized(&zh, horiz_bank.padded_len);
+        let bridge_v_beta = vec![0.0; bowed_bank.padded_len].into_boxed_slice();
+        let bridge_h_beta = vec![0.0; horiz_bank.padded_len].into_boxed_slice();
         let mut bow = ElastoPlasticBowRibbon::new(BOW_RIBBON_PTS);
         bow.weights = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0];
-        bow.refinement_iters = 2;
+        bow.refinement_iters = 0; // Converged by fast 3x3 bow pre-predictor in BowedSchurSolver.
         let seed_init = 0x9E37_79B9_7F4A_7C15 ^ seed_offset.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let open_f = f64::from(spec.open_midi);
         let mut st = Self {
             spec,
             mu_kg_m,
             z0_n_s_m,
+            inharm_b_open: 0.0,
             active_length_m: spec.open_length_m,
             active_midi: spec.open_midi,
             cur_pitch_midi: open_f,
             target_pitch_midi: open_f,
+            cur_intonation_comp_semi: profile.intonation_comp_semi,
             note_vel_base: params.bow_velocity_min,
+            dyn_beta_delta: 0.0,
             held: false,
             bow_dir: 1.0,
             target_vel: 0.0,
@@ -124,13 +136,15 @@ impl BowedString {
             horiz_bank,
             bow,
             bow_accesses,
-            bridge_v_acc,
-            bridge_h_acc,
+            bridge_v_beta,
+            bridge_h_beta,
             seed_init,
             rosin_rng: seed_init,
             rosin_lp: 0.0,
             sample_rate_hz,
             bow_oversample,
+            decay_mod_cached: 1.0,
+            stopped_ratio_cached: 1.0,
             rest_damped: false,
         };
         st.apply_params(profile, params, 1.0, 1.0);
@@ -147,12 +161,20 @@ impl BowedString {
         self.horiz_bank.prepare(sample_rate_hz)
     }
 
+    /// Active oversampling factor (`2` below 64 kHz, `1` at >= 64 kHz).
+    #[inline]
+    pub fn oversample(&self) -> usize {
+        self.bow_oversample
+    }
+
     /// Resets string modal, SAV, RNG, and bow bristle state without allocating.
     pub fn reset(&mut self, profile: &BowedFamilyProfile, params: &BowedPhysicalParams) {
         self.held = false;
         self.rest_damped = false;
         self.bow_dir = 1.0;
         self.note_vel_base = params.bow_velocity_min;
+        self.dyn_beta_delta = 0.0;
+        self.cur_intonation_comp_semi = profile.intonation_comp_semi;
         (self.target_vel, self.target_force, self.cur_vel, self.cur_force) = (0.0, 0.0, 0.0, 0.0);
         (self.note_age_s, self.turn_age_s, self.release_age_s, self.rosin_lp) =
             (0.0, 1.0, 1.0, 0.0);
@@ -160,6 +182,7 @@ impl BowedString {
         self.active_midi = self.spec.open_midi;
         self.cur_pitch_midi = f64::from(self.spec.open_midi);
         self.target_pitch_midi = f64::from(self.spec.open_midi);
+        self.stopped_ratio_cached = 1.0;
         (self.bowed_bank.pitch_ratio, self.horiz_bank.pitch_ratio) = (1.0, 1.0);
         self.bowed_bank.reset();
         self.horiz_bank.reset();
@@ -212,30 +235,26 @@ impl BowedString {
         let k2 = 2.0 * w1 * w1 / (b_disp + (b_disp * b_disp + 4.0 * a_disp * w1 * w1).sqrt());
         let len = (PI / k2.sqrt()).clamp(0.10, 0.90);
         self.active_length_m = len;
+        self.inharm_b_open = (PI * PI * ei / (self.spec.tension_n * len * len)).max(0.0);
+        self.decay_mod_cached = decay_mod;
 
         for k in 0..TRANS_MODES {
             let n = (k + 1) as f64;
             let wn = (b_disp * (n * PI / len).powi(2) + a_disp * (n * PI / len).powi(4)).sqrt();
             let hz = wn / TAU;
             self.bowed_bank.freq_hz[k] = hz;
-            let sig = self.compute_transverse_sigma(wn, params, decay_mod);
-            self.bowed_bank.sigma_s_inv[k] = sig;
             if k < HORIZ_MODES {
                 self.horiz_bank.freq_hz[k] = hz * 1.0016;
-                self.horiz_bank.sigma_s_inv[k] = sig * 1.12;
             }
         }
         for m in 0..TORS_MODES {
             let idx = TRANS_MODES + m;
             let f_tors = ((m + 1) as f64) * self.spec.torsion_speed_ratio * f0;
             self.bowed_bank.freq_hz[idx] = f_tors;
-            self.bowed_bank.sigma_s_inv[idx] = (28.0 + 0.015 * TAU * f_tors) * decay_mod;
         }
         self.rest_damped = false;
-        let _ = self
-            .bowed_bank
-            .prepare(self.sample_rate_hz * self.bow_oversample as f64);
-        let _ = self.horiz_bank.prepare(self.sample_rate_hz);
+        self.stopped_ratio_cached = 1.0;
+        self.update_string_sigmas(profile, params, 1.0);
         self.rebuild_accesses(profile, params, beta_offset, 1.0);
     }
 
@@ -251,12 +270,61 @@ impl BowedString {
         self.active_midi = clamped;
         self.target_pitch_midi = f64::from(clamped);
         let ratio = 2.0_f64.powf((self.target_pitch_midi - f64::from(self.spec.open_midi)) / 12.0);
+        self.stopped_ratio_cached = ratio;
         if !self.held && self.release_age_s > 0.12 {
             self.cur_pitch_midi = self.target_pitch_midi;
             self.bowed_bank.set_pitch_ratio(ratio);
             self.horiz_bank.set_pitch_ratio(ratio);
         }
+        self.update_string_sigmas(profile, params, ratio);
         self.rebuild_accesses(profile, params, beta_offset, ratio);
+    }
+
+    /// Recomputes stopped-frequency viscoelastic, fingertip-flesh, and optional rest damping
+    /// strictly in place (zero allocation, zero multiply/divide round-trip drift).
+    pub fn update_string_sigmas(
+        &mut self,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        pitch_ratio: f64,
+    ) {
+        let ratio = pitch_ratio.clamp(0.8, 4.0);
+        let is_stopped = self.active_midi > self.spec.open_midi;
+        let decay_mod = self.decay_mod_cached;
+
+        for k in 0..TRANS_MODES {
+            let f_stopped = self.bowed_bank.freq_hz[k] * ratio;
+            let wn_stopped = TAU * f_stopped;
+            let mut sig = self.compute_transverse_sigma(wn_stopped, params, decay_mod);
+            if is_stopped && profile.fingertip_hf_damp > 0.0 {
+                // Soft human fingertip boundary damping (viscoelastic flesh loss rising with f).
+                let finger = profile.fingertip_hf_damp
+                    * (0.35 + 1.8e-4 * f_stopped + 4.5e-8 * f_stopped * f_stopped);
+                sig += finger * decay_mod;
+            }
+            if self.rest_damped {
+                let floor = profile.rest_damp_floor_s_inv * (1.0 + 4.0e-4 * f_stopped);
+                sig = (sig * profile.rest_damp_scale).max(floor);
+            }
+            sig = sig.clamp(0.22, 1_800.0);
+            self.bowed_bank.sigma_s_inv[k] = sig;
+            if k < HORIZ_MODES {
+                self.horiz_bank.sigma_s_inv[k] = (sig * 1.12).clamp(0.22, 1_800.0);
+            }
+        }
+        for m in 0..TORS_MODES {
+            let idx = TRANS_MODES + m;
+            let f_tors = self.bowed_bank.freq_hz[idx] * ratio;
+            let mut sig = (28.0 + 0.015 * TAU * f_tors) * decay_mod;
+            if self.rest_damped {
+                sig = (sig * profile.rest_damp_scale).max(profile.rest_damp_floor_s_inv * 1.5);
+            }
+            self.bowed_bank.sigma_s_inv[idx] = sig.clamp(1.0, 2_500.0);
+        }
+        let _ = self
+            .bowed_bank
+            .prepare(self.sample_rate_hz * self.bow_oversample as f64);
+        let _ = self.horiz_bank.prepare(self.sample_rate_hz);
     }
 
     fn compute_transverse_sigma(
@@ -271,10 +339,10 @@ impl BowedString {
             + 2.0 * 1.225 * (2.0 * 1.619e-5_f64).sqrt() * omega.sqrt() / (rho * r);
         let f_hz = omega / TAU;
         let sig_int = (0.24 + 1.4e-4 * f_hz + 1.6e-8 * f_hz * f_hz) * params.string_hf_loss_scale;
-        ((sig_air + sig_int) * params.string_damping_scale * decay_mod).clamp(0.22, 850.0)
+        ((sig_air + sig_int) * params.string_damping_scale * decay_mod).clamp(0.22, 1_200.0)
     }
 
-    /// Rebuilds 3-point finite-width bow ribbon and bridge accesses strictly in place.
+    /// Rebuilds 3-point finite-width bow ribbon accesses and exact physical `bridge_slope` weights.
     pub fn rebuild_accesses(
         &mut self,
         profile: &BowedFamilyProfile,
@@ -287,7 +355,7 @@ impl BowedString {
         self.active_length_m = eff_len;
         let norm_t = (2.0 / (self.mu_kg_m * eff_len)).sqrt();
         let norm_r = params.string_torsion_couple * norm_t;
-        let beta = (params.bow_position_beta + beta_offset).clamp(0.06, 0.22);
+        let beta = (params.bow_position_beta + beta_offset + self.dyn_beta_delta).clamp(0.06, 0.22);
         let half_ribbon = (profile.ribbon_half_width_m / eff_len).clamp(0.005, 0.025);
         let pts = [
             (beta - half_ribbon).max(0.025),
@@ -323,37 +391,36 @@ impl BowedString {
             acc.window = 0..self.bowed_bank.padded_len;
         }
 
-        // Bridge Dirac junction runs at host `sample_rate_hz`; strictly cull stopped modes
-        // approaching host Nyquist (`0.41 * sr`) to prevent high-position aliasing on E5..E6!
-        let max_bridge_hz = (0.41 * self.sample_rate_hz).min(19_500.0);
-        // Treble soundpost foot amplifies higher strings naturally (`(0.28 / Z_0)^0.38` clamped)
-        // so violin E-string upper positions (G#5..E6) project cleanly with soloist authority.
-        let treble_post = (0.28 / self.z0_n_s_m.max(0.10)).powf(0.38).clamp(0.85, 1.65);
-        self.bridge_v_acc.eff_inv_mass = fill_bridge_access_culled(
-            &mut self.bridge_v_acc.phi,
-            &self.bowed_bank.freq_hz,
-            &self.bowed_bank.omega_prewarped,
-            TRANS_MODES,
-            0.36 * ratio.sqrt() * treble_post,
-            profile.bridge_notch_hz / ratio.sqrt(),
-            ratio,
-            max_bridge_hz,
-        );
-        self.bridge_v_acc.window = 0..TRANS_MODES;
-        self.bridge_h_acc.eff_inv_mass = fill_bridge_access_culled(
-            &mut self.bridge_h_acc.phi,
-            &self.horiz_bank.freq_hz,
-            &self.horiz_bank.omega_prewarped,
-            HORIZ_MODES,
-            0.24 * ratio.sqrt() * treble_post,
-            (0.90 * profile.bridge_notch_hz) / ratio.sqrt(),
-            ratio,
-            max_bridge_hz,
-        );
-        self.bridge_h_acc.window = 0..HORIZ_MODES;
+        // Exact physical bridge-slope weights `beta_k = (-1)^(k+1) sqrt(2T/L_open) / sqrt(1 + B k^2)`
+        // with gentle maple-bridge inertia rolloff and strict host-Nyquist culling for high E5..E6.
+        let max_bridge_hz = (0.42 * self.sample_rate_hz).min(19_800.0);
+        let base_beta = (2.0 * self.spec.tension_n / self.spec.open_length_m).sqrt();
+        let f_notch = profile.bridge_notch_hz.max(1_000.0);
+        self.bridge_v_beta.fill(0.0);
+        for k in 0..TRANS_MODES {
+            let hz_stopped = self.bowed_bank.freq_hz[k] * ratio;
+            if self.bowed_bank.omega_prewarped[k] > 0.0 && hz_stopped < max_bridge_hz {
+                let kf = (k + 1) as f64;
+                let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let stiff = (1.0 + self.inharm_b_open * kf * kf).sqrt();
+                let notch = 1.0 / (1.0 + (hz_stopped / f_notch).powi(2)).powf(0.32);
+                self.bridge_v_beta[k] = sign * (base_beta / stiff) * notch;
+            }
+        }
+        self.bridge_h_beta.fill(0.0);
+        for k in 0..HORIZ_MODES {
+            let hz_stopped = self.horiz_bank.freq_hz[k] * ratio;
+            if self.horiz_bank.omega_prewarped[k] > 0.0 && hz_stopped < max_bridge_hz {
+                let kf = (k + 1) as f64;
+                let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let stiff = (1.0 + self.inharm_b_open * kf * kf).sqrt();
+                let notch = 1.0 / (1.0 + (hz_stopped / (0.90 * f_notch)).powi(2)).powf(0.32);
+                self.bridge_h_beta[k] = sign * (base_beta / stiff) * notch;
+            }
+        }
     }
 
-    /// Engages a lyrical bow stroke inside the Schelleng Helmholtz corridor.
+    /// Engages a lyrical or détaché bow stroke strictly inside the Schelleng Helmholtz corridor.
     pub fn engage_bow(
         &mut self,
         velocity: f64,
@@ -363,16 +430,21 @@ impl BowedString {
         beta_offset: f64,
         lossless_audit: bool,
     ) {
-        let is_legato_same = self.held || self.release_age_s < 0.065;
+        let is_legato_same = self.held
+            || (profile.slur_gap_max_s > 0.0 && self.release_age_s < profile.slur_gap_max_s);
         let reversing = !is_legato_same || self.note_age_s > 0.90;
         if reversing {
             self.bow_dir = -self.bow_dir;
         }
-        self.set_rest_damping(false);
+        self.set_rest_damping(false, profile, params);
         self.held = true;
-        (self.note_age_s, self.turn_age_s) = (0.0, 0.0);
+        self.cur_intonation_comp_semi = profile.intonation_comp_semi;
+        self.note_age_s = 0.0;
+        if reversing {
+            self.turn_age_s = 0.0;
+        }
         if lossless_audit {
-            self.release_bow(true);
+            self.release_bow(true, profile, params);
             let amp = 0.04 * velocity.clamp(0.1, 1.0);
             for k in 0..12 {
                 if self.bowed_bank.omega_prewarped[k] > 0.0 {
@@ -388,63 +460,58 @@ impl BowedString {
         let dyn_lvl = velocity.clamp(0.05, 1.0).powf(params.bow_vel_gamma);
         self.note_vel_base =
             params.bow_velocity_min + (params.bow_velocity_max - params.bow_velocity_min) * dyn_lvl;
-        let expr_scale = expression.clamp(0.12, 1.5).powf(profile.expression_gamma);
+        let expr_scale = expression.clamp(0.02, 1.5).powf(profile.expression_gamma);
         let v_mag = (self.note_vel_base * expr_scale).min(params.bow_velocity_max * 1.25);
+        self.update_dynamic_beta(v_mag, profile, params, beta_offset);
         self.set_schelleng_targets(v_mag, profile, params, beta_offset);
-        // Smooth zero-click bow contact; slurred legato preserves continuous bow momentum
-        // with natural finger-stop articulation (stays strictly inside Schelleng corridor).
-        let (f_pre, v_pre) = if profile.bow_sigma_0 > 12_000.0 {
-            (0.24, 0.14)
-        } else {
-            (0.08, 0.06)
-        };
+
+        let f_pre = profile.bow_preengage_force;
+        let v_pre = profile.bow_preengage_vel;
         if !is_legato_same && self.cur_force < f_pre * self.target_force {
             self.cur_force = f_pre * self.target_force;
         }
         if !is_legato_same && self.cur_vel.abs() < v_pre * self.target_vel.abs() {
             self.cur_vel = v_pre * self.target_vel;
-        } else if is_legato_same && !reversing && profile.bow_sigma_0 <= 12_000.0 {
-            // Brief gentle finger-stop articulation without choking bow momentum.
-            self.cur_vel *= 0.82;
+        } else if is_legato_same && !reversing && profile.slur_vel_dip < 1.0 {
+            self.cur_vel *= profile.slur_vel_dip;
         }
     }
 
-    /// Gently lifts the bow off this string and engages soft finger-lift rest damping
-    /// (zero-alloc, exact PHS ModalBank damping so silent rests stay clean without hum).
-    pub fn release_bow(&mut self, lossless_audit: bool) {
+    /// Gently lifts the bow off this string and engages passive finger/bow-lift rest damping
+    /// (zero-alloc, exact PHS ModalBank damping so silent rests settle naturally without hum).
+    pub fn release_bow(
+        &mut self,
+        lossless_audit: bool,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+    ) {
         self.held = false;
         self.release_age_s = 0.0;
         (self.target_vel, self.target_force) = (0.0, 0.0);
         if lossless_audit {
-            self.set_rest_damping(false);
-            (self.cur_vel, self.cur_force, self.bow.bow_vel_m_s, self.bow.bow_force_n) =
-                (0.0, 0.0, 0.0, 0.0);
+            self.set_rest_damping(false, profile, params);
+            (
+                self.cur_vel,
+                self.cur_force,
+                self.bow.bow_vel_m_s,
+                self.bow.bow_force_n,
+            ) = (0.0, 0.0, 0.0, 0.0);
         } else {
-            self.set_rest_damping(true);
+            self.set_rest_damping(true, profile, params);
         }
     }
 
-    fn set_rest_damping(&mut self, damped: bool) {
+    fn set_rest_damping(
+        &mut self,
+        damped: bool,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+    ) {
         if damped == self.rest_damped {
             return;
         }
-        const REST_DAMP_SCALE: f64 = 1.9;
-        let factor = if damped {
-            REST_DAMP_SCALE
-        } else {
-            1.0 / REST_DAMP_SCALE
-        };
-        for k in 0..BOWED_BANK_MODES {
-            self.bowed_bank.sigma_s_inv[k] = (self.bowed_bank.sigma_s_inv[k] * factor).max(0.15);
-        }
-        for k in 0..HORIZ_MODES {
-            self.horiz_bank.sigma_s_inv[k] = (self.horiz_bank.sigma_s_inv[k] * factor).max(0.15);
-        }
-        let _ = self
-            .bowed_bank
-            .prepare(self.sample_rate_hz * self.bow_oversample as f64);
-        let _ = self.horiz_bank.prepare(self.sample_rate_hz);
         self.rest_damped = damped;
+        self.update_string_sigmas(profile, params, self.stopped_ratio_cached);
     }
 
     /// Idempotently applies continuous `CC11` expression scaling on an actively bowed string.
@@ -458,7 +525,7 @@ impl BowedString {
     ) {
         if lossless_audit {
             if expression <= 1e-6 {
-                self.release_bow(true);
+                self.release_bow(true, profile, params);
             }
             return;
         }
@@ -469,9 +536,27 @@ impl BowedString {
             (self.target_vel, self.target_force) = (0.0, 0.0);
             return;
         }
-        let expr_scale = expression.clamp(0.08, 1.5).powf(profile.expression_gamma);
+        let expr_scale = expression.clamp(0.02, 1.5).powf(profile.expression_gamma);
         let v_mag = (self.note_vel_base * expr_scale).min(params.bow_velocity_max * 1.30);
+        self.update_dynamic_beta(v_mag, profile, params, beta_offset);
         self.set_schelleng_targets(v_mag, profile, params, beta_offset);
+    }
+
+    /// Computes idempotent dynamic bow-bridge position shift (`sul tasto` in *p*, focused in *ff*).
+    fn update_dynamic_beta(
+        &mut self,
+        v_mag: f64,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        beta_offset: f64,
+    ) {
+        let span = (params.bow_velocity_max - params.bow_velocity_min).max(0.05);
+        let v_norm = ((v_mag - params.bow_velocity_min) / span).clamp(0.0, 1.2);
+        let new_delta = -profile.dyn_beta_shift * (v_norm - 0.5);
+        if (new_delta - self.dyn_beta_delta).abs() > 5e-4 {
+            self.dyn_beta_delta = new_delta;
+            self.rebuild_accesses(profile, params, beta_offset, self.stopped_ratio_cached);
+        }
     }
 
     fn set_schelleng_targets(
@@ -481,7 +566,7 @@ impl BowedString {
         params: &BowedPhysicalParams,
         beta_off: f64,
     ) {
-        let beta = (params.bow_position_beta + beta_off).clamp(0.06, 0.22);
+        let beta = (params.bow_position_beta + beta_off + self.dyn_beta_delta).clamp(0.06, 0.22);
         let d_mu = (self.bow.mu_s - self.bow.mu_d).max(0.22);
         let len_scale = (self.active_length_m / self.spec.open_length_m)
             .clamp(0.35, 1.0)
@@ -492,14 +577,15 @@ impl BowedString {
             .clamp(profile.bow_force_clamp.0, profile.bow_force_clamp.1);
     }
 
-    /// Steps bowed-plane (2x oversampled < 64 kHz) and horizontal SAV banks.
-    pub fn step_local(
+    /// Advances bow gesture envelope, pitch tracking, and passive rosin asperity over frame `dt`.
+    pub fn advance_frame_controls(
         &mut self,
         dt: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
+        is_active: bool,
         lossless_audit: bool,
-    ) -> (f64, f64) {
+    ) {
         if self.held {
             self.note_age_s += dt;
         } else {
@@ -509,112 +595,124 @@ impl BowedString {
         let p_alpha = 1.0 - (-dt / profile.pitch_glide_tau_s.max(1e-4)).exp();
         self.cur_pitch_midi += p_alpha * (self.target_pitch_midi - self.cur_pitch_midi);
 
-        let sub_n = self.bow_oversample;
-        let dt_sub = dt / sub_n as f64;
-        let (mut work_j, mut diss_j) = (0.0_f64, 0.0_f64);
-        if lossless_audit {
+        if lossless_audit || !is_active {
+            if !is_active {
+                (self.cur_vel, self.cur_force) = (0.0, 0.0);
+            }
             (self.bow.bow_vel_m_s, self.bow.bow_force_n) = (0.0, 0.0);
-            for _ in 0..sub_n {
-                self.bowed_bank.step_exact_simd(None);
-            }
-        } else {
-            self.advance_bow_envelope(dt, profile, params);
-            if self.bow.bow_force_n > 1.0e-6 || self.bow.hamiltonian_energy_j() > 1.0e-22 {
-                for _ in 0..sub_n {
-                    let pwr: BowStepPower =
-                        self.bow
-                            .step_with_modal(&mut self.bowed_bank, &self.bow_accesses, dt_sub);
-                    work_j += pwr.external_work_j;
-                    diss_j += pwr.bristle_dissipated_j + pwr.modal_dissipated_j;
-                }
-            } else {
-                let e0 = self.bowed_bank.hamiltonian_energy_j();
-                for _ in 0..sub_n {
-                    self.bowed_bank.step_exact_simd(None);
-                }
-                diss_j += (e0 - self.bowed_bank.hamiltonian_energy_j()).max(0.0);
-            }
+            return;
         }
-        diss_j += self.horiz_bank.step_nonlinear_sav_simd(dt);
-        (work_j, diss_j)
-    }
 
-    fn advance_bow_envelope(
-        &mut self,
-        dt: f64,
-        profile: &BowedFamilyProfile,
-        params: &BowedPhysicalParams,
-    ) {
         let is_reversing = self.cur_vel * self.target_vel < 0.0;
         let tau_v = if is_reversing {
-            profile.bow_tau_v.1 * 0.70
+            profile.bow_tau_v.1 * 0.65
         } else if self.held && self.target_vel.abs() >= self.cur_vel.abs() {
             profile.bow_tau_v.0
         } else {
             profile.bow_tau_v.1
         };
-        let tau_f = if self.held && self.target_force >= self.cur_force {
+        let tau_f = if is_reversing {
+            (profile.bow_tau_f.0 * 0.65).max(0.0045)
+        } else if self.held && self.target_force >= self.cur_force {
             profile.bow_tau_f.0
         } else {
             profile.bow_tau_f.1
         };
-        // Natural violinist détaché/cantabile bow-speed profile: accelerates smoothly over
-        // 15 ms into a crisp +20..+30 ms speaking crest, then relaxes gently into sustain
-        // (cur_force remains strictly inside the Schelleng corridor — zero scratch).
-        let bloom = if self.held && profile.bow_sigma_0 <= 12_000.0 {
-            let t = self.note_age_s;
-            let u = t / 0.022;
-            let crest = 0.48 * u * (1.0 - u).exp();
-            let settle = 0.90 + 0.10 * (-t / 0.14).exp();
-            (0.68 + 0.22 * (1.0 - (-t / 0.012).exp()) + crest).min(1.26) * settle
+
+        // Clean Guettler (2002) pinch-and-draw + coordinated détaché stroke arch:
+        // when `attack_grab_force_boost > 0`, bow velocity and Schelleng normal force share the
+        // same transient articulation impulse (keeping F / F_max invariant inside the Helmholtz
+        // corridor while producing realistic ~6-10 ms violin bow speak and natural onset crest).
+        let t_grab = self.note_age_s.min(self.turn_age_s);
+        let grab_env = if self.held && !is_reversing && profile.attack_grab_force_boost > 0.0 {
+            profile.attack_grab_force_boost
+                * (-t_grab / profile.attack_grab_tau_s.max(1e-3)).exp()
         } else {
-            1.0
+            0.0
         };
-        self.cur_vel += (self.target_vel * bloom - self.cur_vel) * (-(-dt / tau_v).exp_m1());
+        let grab_boost = 1.0 + 1.15 * grab_env;
         let turn_shape = if self.held && self.turn_age_s < profile.bow_turn_dip_s {
-            0.88 + 0.12 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
+            0.78 + 0.22 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
         } else {
             1.0
         };
-        self.cur_force +=
-            (self.target_force * turn_shape - self.cur_force) * (-(-dt / tau_f).exp_m1());
+        // Protect the Schelleng Helmholtz ratio F / F_max if peak martelé force hits bow_force_clamp.1.
+        let f_peak_raw = self.target_force * grab_boost * turn_shape;
+        let clamp_scale = if f_peak_raw > profile.bow_force_clamp.1 && f_peak_raw > 1e-6 {
+            profile.bow_force_clamp.1 / f_peak_raw
+        } else {
+            1.0
+        };
+        let v_goal = self.target_vel * (1.0 + grab_env) * clamp_scale;
+        self.cur_vel += (v_goal - self.cur_vel) * (-(-dt / tau_v).exp_m1());
+        let v_track = if self.held && self.target_vel.abs() > 1e-4 {
+            if is_reversing {
+                0.64
+            } else {
+                let r = (self.cur_vel.abs() / self.target_vel.abs()).clamp(0.0, 1.45);
+                0.72 + 0.28 * r
+            }
+        } else {
+            1.0
+        };
+        let f_goal = (self.target_force * v_track * grab_boost * turn_shape)
+            .clamp(0.0, profile.bow_force_clamp.1);
+        self.cur_force += (f_goal - self.cur_force) * (-(-dt / tau_f).exp_m1());
         if !self.held && self.cur_force < 1.0e-5 {
             (self.cur_force, self.cur_vel) = (0.0, 0.0);
         }
+
         let (tex_f, tex_v) = if params.bow_rosin_texture > 0.0 && self.cur_force > 1.0e-5 {
             self.rosin_rng = self
                 .rosin_rng
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             let white = ((self.rosin_rng >> 33) as f64) * (2.0 / 2_147_483_648.0) - 1.0;
-            self.rosin_lp += (1.0 - (-TAU * 1_400.0 * dt).exp()) * (white - self.rosin_lp);
+            self.rosin_lp += (1.0 - (-TAU * 2_200.0 * dt).exp()) * (white - self.rosin_lp);
             let hp = white - self.rosin_lp;
-            (
-                1.0 + params.bow_rosin_texture * self.rosin_lp,
-                1.0 + 1.10 * params.bow_rosin_texture * hp,
-            )
+            let t_bite = self.note_age_s.min(self.turn_age_s);
+            let bite_mult = 1.0 + profile.attack_rosin_bite * (-t_bite / 0.018).exp();
+            let depth = (params.bow_rosin_texture * bite_mult).min(0.32);
+            (1.0 + depth * self.rosin_lp, 1.0 + 1.15 * depth * hp)
         } else {
             (1.0, 1.0)
         };
+        // Adaptive Gaussian Stribeck thermal softening: keeps v_s ~ 1.3..1.9 * v_b across both
+        // soft and forte dynamics (preventing soft-note and onset double-slip).
         let v_abs = self.cur_vel.abs();
         self.bow.v_stribeck = (params.bow_v_stribeck
-            * (0.68 + 0.92 * (v_abs / params.bow_velocity_max.max(0.1))))
-        .clamp(0.14, 0.85);
+            * (0.38 + 1.12 * (v_abs / params.bow_velocity_max.max(0.1))))
+        .clamp(0.10, 0.85);
         self.bow.bow_vel_m_s = self.cur_vel * tex_v;
         self.bow.bow_force_n = (self.cur_force * tex_f).max(0.0);
     }
 
+    /// Advances the horizontal polarization `QuarticStretching` SAV bank by `dt`.
+    #[inline]
+    pub fn step_horiz_sav(&mut self, dt: f64) -> f64 {
+        self.horiz_bank.step_nonlinear_sav_simd(dt)
+    }
+
     /// Sets lossless Hamiltonian audit mode across modal banks and bow ribbon.
-    pub fn set_lossless_audit(&mut self, enabled: bool) {
+    pub fn set_lossless_audit(
+        &mut self,
+        enabled: bool,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+    ) {
         if enabled {
-            self.set_rest_damping(false);
+            self.set_rest_damping(false, profile, params);
         }
         self.bowed_bank.set_lossless_audit(enabled);
         self.horiz_bank.set_lossless_audit(enabled);
         self.bow.lossless_audit = enabled;
         if enabled {
-            (self.cur_vel, self.cur_force, self.bow.bow_vel_m_s, self.bow.bow_force_n) =
-                (0.0, 0.0, 0.0, 0.0);
+            (
+                self.cur_vel,
+                self.cur_force,
+                self.bow.bow_vel_m_s,
+                self.bow.bow_force_n,
+            ) = (0.0, 0.0, 0.0, 0.0);
         }
     }
 
@@ -677,30 +775,4 @@ fn build_bowed_string_banks(
         sample_rate_hz,
     )?;
     Ok((bowed, horiz))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_bridge_access_culled(
-    phi: &mut [f64],
-    freqs: &[f64],
-    omega: &[f64],
-    count: usize,
-    scale: f64,
-    f_notch_hz: f64,
-    pitch_ratio: f64,
-    max_stopped_hz: f64,
-) -> f64 {
-    phi.fill(0.0);
-    let mut eff = 0.0_f64;
-    for k in 0..count {
-        let hz_stopped = freqs[k] * pitch_ratio;
-        if omega[k] > 0.0 && hz_stopped < max_stopped_hz {
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let lp = 1.0 / (1.0 + (freqs[k] / f_notch_hz).powi(2)).powf(0.35);
-            let s = sign * (scale * lp / ((k + 1) as f64).powf(0.16));
-            phi[k] = s;
-            eff += s * s;
-        }
-    }
-    eff
 }

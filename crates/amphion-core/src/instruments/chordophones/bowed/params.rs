@@ -30,6 +30,39 @@ pub struct BowedStringSpec {
     pub torsion_speed_ratio: f64,
 }
 
+/// Number of signature low arched-plate corpus modes parameterized explicitly per family.
+pub const LOW_CORPUS_MODES: usize = 8;
+
+/// Calibrated low-corpus resonance anchoring a signature arched-plate mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowModeAnchor {
+    /// Scales proportionally to calibrated Helmholtz `corpus.a0_freq_hz` (`B_0` / neck modes).
+    A0,
+    /// Scales proportionally to calibrated `corpus.b1_minus_hz` (`CBR`, `B_1^-`).
+    B1Minus,
+    /// Scales proportionally to calibrated `corpus.b1_plus_hz` (`B_1^+`, wood valley, lower plate).
+    B1Plus,
+}
+
+/// Physical template for one signature low arched-plate corpus mode.
+#[derive(Clone, Copy, Debug)]
+pub struct BowedLowModeSpec {
+    /// Calibrated low resonance anchoring this mode's frequency.
+    pub anchor: LowModeAnchor,
+    /// Frequency multiplier relative to `anchor`.
+    pub freq_ratio: f64,
+    /// Nominal wooden shell quality factor `Q` (before `corpus.damping_scale`).
+    pub q_factor: f64,
+    /// Signed mass-normalized vertical bridge driving-point shape (`kg^(-1/2)`).
+    pub bridge_v: f64,
+    /// Mass-normalized horizontal bridge rocking coupling multiplier relative to `|bridge_v|`.
+    pub bridge_h_ratio: f64,
+    /// Mass-normalized pneumatic plate piston breathing area `A_eff / sqrt(m_k)` (`m^2 / kg^(1/2)`).
+    pub cavity_area: f64,
+    /// Signed Rayleigh acoustic far-field radiation weight.
+    pub rad: f64,
+}
+
 /// Static acoustic & geometric profile distinguishing [`super::super::BowedCello`]
 /// from [`super::super::ConcertViolin`] while sharing one exact PHS engine.
 #[derive(Clone, Copy, Debug)]
@@ -40,17 +73,37 @@ pub struct BowedFamilyProfile {
     pub param_bounds: &'static [PhysicalParamBound; BOWED_PARAM_COUNT],
     /// Default active string index on startup (`2` = D3 cello / A4 violin).
     pub default_active_string: usize,
+    /// Signature low arched-plate structural modes (no fake `A_0` structural mode).
+    pub low_modes: [BowedLowModeSpec; LOW_CORPUS_MODES],
     /// Air cavity internal volume (`m^3`).
     pub cavity_vol_m3: f64,
-    /// Combined f-hole aperture area (`m^2`).
+    /// Combined two f-hole aperture area (`m^2`, `~11–13 cm^2` violin, `~20–24 cm^2` cello).
     pub fhole_area_m2: f64,
-    /// Helmholtz f-hole radiation scalar multiplier.
+    /// Helmholtz f-hole quality factor `Q_{A0}` before `corpus.damping_scale`.
+    pub cavity_q: f64,
+    /// Helmholtz f-hole monopole radiation scalar multiplier.
     pub cavity_rad_scale: f64,
     /// Reference frequency (`Hz`) anchoring Skudrzyk modal continuum scaling.
     pub continuum_ref_hz: f64,
-    /// Warm lower-chest/body prominence center frequency (`Hz`).
+    /// Nominal upper-plate wooden shell quality factor `Q` around `1 kHz`.
+    pub continuum_q_base: f64,
+    /// High-frequency wood viscoelastic `Q` reduction factor at `2.5 kHz`.
+    pub continuum_q_hf_drop: f64,
+    /// Upper continuum driving-point bridge mobility scale (`kg^(-1/2)`).
+    pub continuum_bridge_scale: f64,
+    /// Upper continuum acoustic radiation scale.
+    pub continuum_rad_scale: f64,
+    /// Mid-body warmth prominence center frequency (`Hz`).
     pub chest_center_hz: f64,
-    /// Smooth spruce-plate high-frequency rolloff corner (`Hz`).
+    /// Mid-body prominence weight in upper shell continuum.
+    pub continuum_mid_weight: f64,
+    /// Bridge Hill log-frequency width (nepers).
+    pub continuum_bh_width: f64,
+    /// Bridge Hill modal weight in upper shell continuum.
+    pub continuum_bh_weight: f64,
+    /// Bridge inertia / maple-bridge driving-point rolloff corner (`Hz`).
+    pub continuum_bridge_lp_hz: f64,
+    /// Smooth spruce-plate high-frequency radiation rolloff corner (`Hz`).
     pub plate_lp_hz: f64,
     /// Upper rosin/spruce air zone start frequency (`Hz`).
     pub upper_air_start_hz: f64,
@@ -58,6 +111,8 @@ pub struct BowedFamilyProfile {
     pub corpus_f_max_hz: f64,
     /// Maple bridge string-notch rolloff reference (`Hz`).
     pub bridge_notch_hz: f64,
+    /// Conversion from calibrated `bridge.coupling_kappa` to dimensionless bridge lever ratio `c_b`.
+    pub bridge_lever_per_kappa: f64,
     /// Dupont bow bristle elastic stiffness `sigma_0` (`N / m`).
     pub bow_sigma_0: f64,
     /// Dupont bow bristle nominal damping `sigma_1_base` (`N * s / m`).
@@ -66,7 +121,7 @@ pub struct BowedFamilyProfile {
     pub bow_sigma_2: f64,
     /// Minimum and maximum normal bow force clamp (`N`).
     pub bow_force_clamp: (f64, f64),
-    /// Half-width of finite-width horsehair ribbon (`m`, `~4.5 mm` cello, `~3.5 mm` violin).
+    /// Half-width of finite-width horsehair ribbon (`m`, `~4.5 mm` cello, `~3.3 mm` violin).
     pub ribbon_half_width_m: f64,
     /// Stopped-string length exponent scaling bow force on high positions (`0.0`..`0.5`).
     pub stop_force_len_exp: f64,
@@ -74,6 +129,28 @@ pub struct BowedFamilyProfile {
     pub bow_tau_v: (f64, f64),
     /// Attack/release bow force smoothing time constants `(attack_s, release_s)`.
     pub bow_tau_f: (f64, f64),
+    /// Initial pre-engaged bow force fraction on non-slurred strokes.
+    pub bow_preengage_force: f64,
+    /// Initial pre-engaged bow velocity fraction on non-slurred strokes.
+    pub bow_preengage_vel: f64,
+    /// Maximum inter-note release gap (`s`) treated as a same-bow slur (`0.0` = overlap only).
+    pub slur_gap_max_s: f64,
+    /// Brief velocity dip multiplier on true slurred finger-stop transitions (`1.0` = none).
+    pub slur_vel_dip: f64,
+    /// Brief initial bow-grab normal-force boost fraction (`0.0..0.25`, stays inside Schelleng corridor).
+    pub attack_grab_force_boost: f64,
+    /// Decay time constant (`s`) of initial bow-grab rosin bite.
+    pub attack_grab_tau_s: f64,
+    /// Extra transient rosin micro-asperity multiplier during initial bow grab/reversal.
+    pub attack_rosin_bite: f64,
+    /// Mild dynamic bow-bridge `beta` shift toward bridge on forte (`0.0..0.04`).
+    pub dyn_beta_shift: f64,
+    /// Left-hand stopped fingertip viscoelastic HF damping multiplier.
+    pub fingertip_hf_damp: f64,
+    /// Passive rest-damping multiplicative scale when bow lifts off string.
+    pub rest_damp_scale: f64,
+    /// Passive rest-damping minimum fundamental decay rate (`s^-1`, `~30 => RT60 ~ 0.23 s`).
+    pub rest_damp_floor_s_inv: f64,
     /// Brief bow-turn dip duration (`s`).
     pub bow_turn_dip_s: f64,
     /// Left-hand continuous pitch tracking time constant (`s`).
@@ -86,6 +163,10 @@ pub struct BowedFamilyProfile {
     pub expression_gamma: f64,
     /// Prime FDN delay-line lengths at `48 kHz`.
     pub fdn_primes_48k: [f64; 16],
+    /// Corpus mode indices coupled 2-way via Givens wave ports to the 16-ch studio FDN.
+    pub fdn_modes: [usize; 16],
+    /// Built-in 1-pole HF air absorption cutoff (`Hz`) inside `UnitaryFdnBank` (`0.0` = bypass).
+    pub fdn_lp_cutoff_hz: f64,
     /// Base unitary FDN Givens port coupling angle (`rad`).
     pub fdn_port_angle: f64,
     /// Direct concert studio output gain (calibrated for ~-18 LUFS VST3 direct-out headroom).
