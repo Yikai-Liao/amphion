@@ -173,7 +173,7 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
         name: "snare.wire_stiffness_k",
         unit: "N/m^p",
         min: 2.0e6,
-        max: 1.5e8,
+        max: 2.5e8,
         default_value: 4.6e6,
         log_scale: true,
     },
@@ -196,8 +196,8 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
     PhysicalParamBound {
         name: "snare.coil_couple_angle",
         unit: "rad",
-        min: 0.010,
-        max: 0.35,
+        min: 0.006,
+        max: 0.055,
         default_value: 0.0182,
         log_scale: true,
     },
@@ -220,9 +220,9 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
     PhysicalParamBound {
         name: "snare.coil_rad_tilt",
         unit: "ratio",
-        min: -0.75,
+        min: -0.85,
         max: 1.00,
-        default_value: -0.06,
+        default_value: -0.14,
         log_scale: false,
     },
     PhysicalParamBound {
@@ -253,7 +253,7 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
         name: "hall.fdn_lp_hz",
         unit: "Hz",
         min: 1_800.0,
-        max: 14_000.0,
+        max: 16_000.0,
         default_value: 6_600.0,
         log_scale: true,
     },
@@ -463,7 +463,7 @@ impl SnarePhysicalParams {
             .map(|(s, v)| (s.name.to_string(), s.sanitize(v)))
             .collect();
         PhysicalCalibrationPreset {
-            instrument: "snare_drum".to_string(),
+            instrument: "snare".to_string(),
             params,
         }
     }

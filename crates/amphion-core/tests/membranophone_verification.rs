@@ -14,12 +14,15 @@
 
 use amphion_core::MacroParams;
 use amphion_core::instruments::membranophones::chassis::{
-    AirLoadingLaw, CylindricalShellWall, HeadGeometry, HeadTuning, HeadTuningAnchor, MembraneHead,
-    ShellCavity, ShellCavitySpec, ShellWallSpec,
+    AirLoadingLaw, CylindricalShellWall, HeadDampingProfile, HeadGeometry, HeadRadiationProjection,
+    HeadTuning, HeadTuningAnchor, MEMBRANOPHONE_FDN_CHANNELS, MembranophoneHallCoupler,
+    MembraneHead, ShellCavity, ShellCavitySpec, ShellWallSpec, StickKinematics,
 };
 use amphion_core::instruments::membranophones::membrane_basis::{
-    RayleighPickupSpec, build_f_max_targeted_circular_modes, solve_alpha_max_for_f_max,
+    CircularMembraneMode, RayleighPickupSpec, build_f_max_targeted_circular_modes,
+    eval_rayleigh_surface_integral, fill_rayleigh_radiation_weights, solve_alpha_max_for_f_max,
 };
+use amphion_core::math::geometry::bessel_j;
 use amphion_core::instruments::membranophones::{
     SnareDrum, SnarePhysicalParams, Timpani, TimpaniPhysicalParams,
 };
@@ -266,6 +269,7 @@ fn gate_g1_g5_bounds_presets_and_gpu_specs() {
     let mut snare = SnareDrum::new(SR_48K).expect("new snare");
     check_g1_bounds(&mut snare, "SnareDrum");
     let s_preset = snare.to_preset();
+    assert_eq!(s_preset.instrument, "snare");
     let s_rt = SnarePhysicalParams::from_preset(&s_preset).expect("snare preset round-trip");
     assert_eq!(s_rt, *snare.params());
     let s_gpu = snare.body_gpu_spec().expect("snare BodyGpuSpec");
@@ -793,6 +797,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
         berger_drift_lambda: 12.0,
         piston_baffle_alpha: 0.0,
         piston_sign: -1.0,
+        strike_tip_radius_m: 0.018,
     };
     let mut kettle_tuning = HeadTuning {
         f01_hz: 138.59, // C#3 anchored to (1,1)
@@ -801,9 +806,10 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
             coeff: 9.65,
             exp: 1.41,
         },
-        sigma0_s_inv: 2.4,
+        sigma0_s_inv: 0.72,
         sigma_freq_exp: 0.85,
         mono_damp_mult: 3.0,
+        damping: HeadDampingProfile::timpani_kettle(),
         flex_stiffness: 9.5e-4,
         berger_scale: 1.0,
         strike_r_frac: 0.74,
@@ -816,6 +822,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
             ref_freq_hz: 138.59,
             shell_shadow_hz: None,
         },
+        rad_projection: HeadRadiationProjection::timpani_kettle(),
     };
     let mut kettle = MembraneHead::new(kettle_geom, &kettle_tuning, &[(0.0, 0.0)], SR_48K)
         .expect("Rhaouti kettle head");
@@ -829,6 +836,20 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
         .iter()
         .position(|m| m.m == 2 && m.n == 1 && !m.is_sine)
         .expect("(2,1) mode");
+    // Verify Timpani chassis hooks: <1.0 damping floor, upper 260 clamp, and (0,1) baffle zeroing.
+    assert!(
+        kettle.bank.sigma_s_inv[i11] < 1.0 && kettle.bank.sigma_s_inv[i11] >= 0.50,
+        "Timpani (1,1) damping should honor 0.50 floor without 1.0 clamp: {}",
+        kettle.bank.sigma_s_inv[i11]
+    );
+    assert!(
+        kettle.bank.sigma_s_inv.iter().all(|&s| s <= 260.0 + 1e-9),
+        "Timpani damping exceeded 260.0 upper clamp"
+    );
+    assert_eq!(
+        kettle.rad_weights[0], 0.0,
+        "HeadRadiationProjection::timpani_kettle must zero (0,1) far-field radiation"
+    );
     assert!(
         (kettle.bank.freq_hz[i11] - 138.59).abs() < 1.0,
         "Mode11 anchor missed: {}",
@@ -869,6 +890,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
         berger_drift_lambda: 0.0,
         piston_baffle_alpha: 4.2,
         piston_sign: -1.0,
+        strike_tip_radius_m: 0.005,
     };
     let snare_tuning = HeadTuning {
         f01_hz: 195.0,
@@ -877,6 +899,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
         sigma0_s_inv: 12.0,
         sigma_freq_exp: 0.85,
         mono_damp_mult: 2.0,
+        damping: HeadDampingProfile::cylindrical_shell(),
         flex_stiffness: 1.0e-4,
         berger_scale: 0.0,
         strike_r_frac: 0.35,
@@ -889,6 +912,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
             ref_freq_hz: 195.0,
             shell_shadow_hz: None,
         },
+        rad_projection: HeadRadiationProjection::identity(),
     };
     let head = MembraneHead::new(snare_geom, &snare_tuning, &[], SR_48K).expect("snare head");
     let idx_11 = head
@@ -1113,4 +1137,409 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
             }
         }
     }
+
+    // 7. StickKinematics configurable velocity exponent + MembranophoneHallCoupler custom delays.
+    let k_timp = StickKinematics {
+        v_min_m_s: 0.28,
+        v_max_m_s: 5.28,
+        velocity_exp: 1.26,
+    };
+    let v_mid = k_timp.impact_velocity_m_s(0.5).unwrap();
+    let expected = 0.28 + 5.0 * 0.5_f64.powf(1.26);
+    assert!(
+        (v_mid - expected).abs() < 1e-12,
+        "StickKinematics velocity_exp mismatch: got {v_mid}, expected {expected}"
+    );
+    let custom_delays = [
+        11.3, 13.7, 16.3, 19.1, 22.3, 25.7, 29.3, 33.1, 37.3, 41.9, 46.7, 52.1, 57.7, 63.1, 69.1,
+        75.7,
+    ];
+    let banks = [0_usize; MEMBRANOPHONE_FDN_CHANNELS];
+    let basis: Vec<Vec<f64>> = (0..MEMBRANOPHONE_FDN_CHANNELS)
+        .map(|c| {
+            let mut v = vec![0.0_f64; head.bank.padded_len];
+            v[c] = 1.0;
+            v
+        })
+        .collect();
+    let hall = MembranophoneHallCoupler::new(
+        &banks,
+        &basis,
+        [0.02; MEMBRANOPHONE_FDN_CHANNELS],
+        Some(&custom_delays),
+        1.2,
+        4_000.0,
+        1.0,
+        SR_48K,
+    )
+    .expect("custom-delay hall coupler");
+    let expected_len0 = (11.3e-3 * SR_48K).round() as usize;
+    assert!(
+        (hall.coupler.fdn().lens[0] as isize - expected_len0 as isize).abs() <= 2,
+        "Custom FDN delay[0] mismatch: got {} vs {expected_len0}",
+        hall.coupler.fdn().lens[0]
+    );
+    let mut bad_delays = custom_delays;
+    bad_delays[3] = -1.0;
+    assert!(
+        MembranophoneHallCoupler::new(
+            &banks,
+            &basis,
+            [0.02; MEMBRANOPHONE_FDN_CHANNELS],
+            Some(&bad_delays),
+            1.2,
+            4_000.0,
+            1.0,
+            SR_48K,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn snare_rest_tail_rsav_relaxation_zero_rebounds_and_g3() {
+    let r_floor = (2.0 * 1.0e-12_f64).sqrt();
+
+    // Verify on both wet (default) and pure dry (body_mic_distance = 0.0) renders.
+    for &(dist, label) in &[(0.5, "wet"), (0.0, "dry")] {
+        let mut snare = SnareDrum::new(SR_48K).expect("snare");
+        snare.set_macros(&MacroParams {
+            body_mic_distance: dist,
+            ..MacroParams::default()
+        });
+        snare.reset();
+        snare.note_on(38, 0.92);
+
+        // Step 1.05 seconds frame-by-frame to check exact Gate-G3 energy balance across active
+        // collisions, Hunt-Crossley unloading, separation, and quiet rest-tail r-SAV relaxation.
+        let total_frames = (1.05 * SR_48K) as usize;
+        let e_start = snare.energy_ledger().total_j().max(1e-12);
+        let mut e_prev = e_start;
+        let mut mono = Vec::with_capacity(total_frames);
+        let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+        let mut max_g3_resid = 0.0_f64;
+
+        for step in 0..total_frames {
+            snare.process_block(&mut l1, &mut r1);
+            mono.push(0.5 * (f64::from(l1[0]) + f64::from(r1[0])));
+            let led = snare.energy_ledger();
+            let e_cur = led.total_j();
+            assert!(
+                led.dissipated_j >= -1e-15,
+                "{label} negative dissipation at step {step}: {:.3e}",
+                led.dissipated_j
+            );
+            let resid =
+                ((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / e_start;
+            max_g3_resid = max_g3_resid.max(resid);
+            assert!(
+                resid < 1e-10,
+                "{label} Gate-G3 balance residual {resid:.3e} >= 1e-10 at step {step}"
+            );
+            e_prev = e_cur;
+
+            // After 20 ms stick has separated cleanly; stick r_sav must converge to sqrt(2*C_0).
+            if step == (0.020 * SR_48K) as usize {
+                let err_stick = (snare.stick_sav_r() - r_floor).abs() / r_floor;
+                assert!(
+                    err_stick < 1e-9,
+                    "{label} stick r_sav did not relax to sqrt(2*C0) on separation: got {:.6e} vs {:.6e}",
+                    snare.stick_sav_r(),
+                    r_floor
+                );
+            }
+        }
+        assert!(max_g3_resid < 1e-10);
+
+        // At 1.0 s post-strike (quiet rest), wire_bed r_sav must also sit right on sqrt(2*C_0).
+        let err_wire = (snare.wire_bed_sav_r() - r_floor).abs() / r_floor;
+        assert!(
+            err_wire < 1e-6,
+            "{label} wire_bed r_sav trapped in rest tail: got {:.6e} vs {:.6e}",
+            snare.wire_bed_sav_r(),
+            r_floor
+        );
+
+        // Check 25 ms RMS windows across 0.30..1.00 s: strictly zero > 3.0 dB rebounds!
+        let win = (0.025 * SR_48K) as usize;
+        let s0 = (0.30 * SR_48K) as usize;
+        let s1 = (1.00 * SR_48K) as usize;
+        let mut prev_db: Option<f64> = None;
+        let mut running_min_db = f64::INFINITY;
+        let mut max_rebound_db = 0.0_f64;
+        let mut s = s0;
+        while s + win <= s1 {
+            let rms = (mono[s..s + win].iter().map(|v| v * v).sum::<f64>() / win as f64).sqrt();
+            let db = 20.0 * rms.max(1e-12).log10();
+            if let Some(p) = prev_db {
+                // Only flag audible rebounds above -95 dBFS noise floor.
+                if db > -95.0 {
+                    max_rebound_db = max_rebound_db.max(db - p);
+                    max_rebound_db = max_rebound_db.max(db - running_min_db);
+                }
+            }
+            running_min_db = running_min_db.min(db);
+            prev_db = Some(db);
+            s += win;
+        }
+        assert!(
+            max_rebound_db <= 3.0,
+            "{label} rest-tail (0.30-1.00 s) had phantom wire-rattle rebound of +{max_rebound_db:.2} dB (> 3.0 dB)"
+        );
+    }
+}
+
+/// Independent 256×256 composite midpoint/Gauss-Legendre reference for the 3D Rayleigh integral.
+fn reference_rayleigh_256x256(
+    m: usize,
+    alpha: f64,
+    k_wave: f64,
+    radius: f64,
+    r_mic: f64,
+    z_mic: f64,
+) -> (f64, f64) {
+    // 256-point midpoint radially (32x composite 8-point GL is even tighter, here 512 radial x 256 azim
+    // gives < 1e-6 accuracy up to alpha = 180 independently of GL16).
+    let nr = 512_usize;
+    let nth = 256_usize;
+    let dr = 1.0 / nr as f64;
+    let dth = PI / nth as f64;
+    let r0 = r_mic.hypot(z_mic);
+    let mut cos_th = vec![0.0_f64; nth];
+    let mut cos_m = vec![0.0_f64; nth];
+    for j in 0..nth {
+        let th = (j as f64 + 0.5) * dth;
+        cos_th[j] = th.cos();
+        cos_m[j] = (m as f64 * th).cos();
+    }
+    let mut re = 0.0_f64;
+    let mut im = 0.0_f64;
+    for i in 0..nr {
+        let rho = (i as f64 + 0.5) * dr;
+        let rad_w = bessel_j(m, alpha * rho) * rho * dr;
+        let rr = rho * radius;
+        let base = rr * rr + r_mic * r_mic + z_mic * z_mic;
+        let cross = 2.0 * rr * r_mic;
+        let mut are = 0.0_f64;
+        let mut aim = 0.0_f64;
+        for j in 0..nth {
+            let d = (base - cross * cos_th[j]).max(1e-12).sqrt();
+            let (sn, cs) = (k_wave * (d - r0)).sin_cos();
+            let w = cos_m[j] / d;
+            are += w * cs;
+            aim -= w * sn;
+        }
+        re += rad_w * are;
+        im += rad_w * aim;
+    }
+    let scale = 2.0 * dth * radius * radius;
+    (re * scale, im * scale)
+}
+
+#[test]
+fn rayleigh_high_alpha_accuracy_and_jk_head_presence() {
+    const C_AIR: f64 = 343.2;
+    const TAU: f64 = 2.0 * PI;
+
+    // 1. High-alpha accuracy (< 0.5 dB vs independent high-res reference) across alpha = 90, 115, 140, 165
+    // covering both Snare (R=0.1778 m) and Timpani (R=0.34 m), plus close-mic and on-axis mic!
+    let cases = [
+        ("snare_a90", 12_usize, 90.0_f64, 9_000.0_f64, 0.1778, 0.135, 0.120),
+        ("snare_a115", 15, 115.0, 12_500.0, 0.1778, 0.135, 0.120),
+        ("snare_a140", 18, 140.0, 15_800.0, 0.1778, 0.135, 0.120),
+        ("timpani_a165", 20, 165.0, 10_800.0, 0.340, 0.240, 0.220),
+        ("close_a140", 15, 140.0, 15_800.0, 0.1778, 0.130, 0.045),
+        ("on_axis_a140", 0, 140.0, 15_800.0, 0.1778, 0.0, 0.120),
+    ];
+    for &(label, m, alpha, f_hz, radius, r_mic, z_mic) in &cases {
+        let k_wave = TAU * f_hz / C_AIR;
+        let (re_ref, im_ref) = reference_rayleigh_256x256(m, alpha, k_wave, radius, r_mic, z_mic);
+        let (re_got, im_got) = eval_rayleigh_surface_integral(m, alpha, k_wave, radius, r_mic, z_mic);
+        let mag_ref = re_ref.hypot(im_ref);
+        let mag_got = re_got.hypot(im_got);
+        let err_db = (20.0 * ((mag_got + 1e-30) / (mag_ref + 1e-30)).log10()).abs();
+        assert!(
+            err_db < 0.5,
+            "Rayleigh quadrature error on {label} (m={m}, alpha={alpha}) = {err_db:.4} dB >= 0.5 dB \
+             (ref={mag_ref:.6e}, got={mag_got:.6e})"
+        );
+        if re_ref.abs() > 1e-6 * mag_ref {
+            assert_eq!(
+                re_ref >= 0.0,
+                re_got >= 0.0,
+                "Rayleigh quadrature sign inversion on {label}"
+            );
+        }
+    }
+
+    // 2. Verify fill_rayleigh_radiation_weights restores physical j*k scaling paired cleanly with
+    // MembraneHead::radiation_impedance_mag (|H_rad| * sqrt(1 + (kR)^2) == kR), eliminating the
+    // -45 dB high-frequency drumhead collapse above 1.6 kHz.
+    let modes = vec![
+        CircularMembraneMode {
+            m: 0,
+            n: 1,
+            alpha: 2.404_825_557_695_773,
+            is_sine: false,
+            split_mult: 1.0,
+            modal_mass_kg: 0.010,
+            volume_area_m2: 0.04,
+            weyl_mult: 1.0,
+        },
+        CircularMembraneMode {
+            m: 12,
+            n: 20,
+            alpha: 90.0,
+            is_sine: false,
+            split_mult: 1.0,
+            modal_mass_kg: 0.010 * (2.4048 / 90.0),
+            volume_area_m2: 0.0,
+            weyl_mult: 1.0,
+        },
+        CircularMembraneMode {
+            m: 18,
+            n: 30,
+            alpha: 140.0,
+            is_sine: false,
+            split_mult: 1.0,
+            modal_mass_kg: 0.010 * (2.4048 / 140.0),
+            volume_area_m2: 0.0,
+            weyl_mult: 1.0,
+        },
+    ];
+    let freqs = [195.4_f64, 9_000.0, 15_800.0];
+    let inv_m: Vec<f64> = modes.iter().map(|m| 1.0 / m.modal_mass_kg).collect();
+    let mut w = [0.0_f64; 3];
+    let spec = RayleighPickupSpec {
+        radius_m: 0.1778,
+        mic_r_m: 0.135,
+        mic_z_m: 0.120,
+        mic_theta: 0.0,
+        rad_tilt: 0.0,
+        ref_freq_hz: 195.4,
+        shell_shadow_hz: None,
+    };
+    fill_rayleigh_radiation_weights(&mut w, &modes, &freqs, &inv_m, spec);
+    let h_rad = |f: f64| {
+        let kr = (TAU * f / C_AIR) * 0.1778;
+        kr / (1.0 + kr * kr).sqrt()
+    };
+    let p01 = (w[0] * h_rad(freqs[0])).abs();
+    let p9k = (w[1] * h_rad(freqs[1])).abs();
+    let p15k = (w[2] * h_rad(freqs[2])).abs();
+    let db_9k = 20.0 * (p9k / p01.max(1e-30)).log10();
+    let db_15k = 20.0 * (p15k / p01.max(1e-30)).log10();
+    assert!(
+        db_9k > -28.0 && db_15k > -24.0,
+        "Physical Rayleigh j*k head presence collapsed: 9kHz={db_9k:.1} dB, 15.8kHz={db_15k:.1} dB rel (0,1)"
+    );
+
+    // 3. Dry single-strike body vs wire spectral separation on live SnareDrum:
+    // Because `snare_coil_rad_gain` scales wire radiation linearly with zero physics feedback,
+    // two dry renders at gain=0.15 and gain=1.15 separate exact `body(t)` and `wire(t)`.
+    let sp = preset_path("snare_calibrated.json");
+    let base_p = if sp.exists() {
+        SnarePhysicalParams::load_preset_file(&sp).expect("load snare_calibrated")
+    } else {
+        SnarePhysicalParams::default()
+    };
+    let m_dry = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+    let mut s_lo = SnareDrum::from_params(
+        SnarePhysicalParams {
+            snare_coil_rad_gain: 0.15,
+            ..base_p
+        },
+        SR_48K,
+    )
+    .expect("snare lo");
+    let mut s_hi = SnareDrum::from_params(
+        SnarePhysicalParams {
+            snare_coil_rad_gain: 1.15,
+            ..base_p
+        },
+        SR_48K,
+    )
+    .expect("snare hi");
+    s_lo.set_macros(&m_dry);
+    s_hi.set_macros(&m_dry);
+    s_lo.note_on(38, 0.90);
+    s_hi.note_on(38, 0.90);
+    let n_fft = 16_384_usize;
+    let y_lo = render_mono_blocks(&mut s_lo, n_fft, &[128]);
+    let y_hi = render_mono_blocks(&mut s_hi, n_fft, &[128]);
+    let mut body = vec![0.0_f64; n_fft];
+    let mut wire = vec![0.0_f64; n_fft];
+    for i in 0..n_fft {
+        let w_unit = y_hi[i] - y_lo[i];
+        body[i] = y_lo[i] - 0.15 * w_unit;
+        wire[i] = base_p.snare_coil_rad_gain * w_unit;
+    }
+    let body_onset_pk = body[..240].iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    let wire_onset_pk = wire[..240].iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    let mut b_re = body.clone();
+    let mut b_im = vec![0.0_f64; n_fft];
+    let mut w_re = wire.clone();
+    let mut w_im = vec![0.0_f64; n_fft];
+    for i in 0..n_fft {
+        // Right-tapered Tukey/half-Hann window: unity on onset + active decay (0..75%),
+        // smoothly tapering the tail (75..100%) without erasing the 0..5 ms stick-on-head attack!
+        let win = if i < (3 * n_fft) / 4 {
+            1.0
+        } else {
+            let u = (i - (3 * n_fft) / 4) as f64 / (n_fft / 4) as f64;
+            0.5 * (1.0 + (PI * u).cos())
+        };
+        b_re[i] *= win;
+        w_re[i] *= win;
+    }
+    fft_radix2(&mut b_re, &mut b_im);
+    fft_radix2(&mut w_re, &mut w_im);
+    let band_pow = |re: &[f64], im: &[f64], f_lo: f64, f_hi: f64| -> f64 {
+        let mut s = 0.0_f64;
+        for k in 1..=(n_fft / 2) {
+            let f = k as f64 * SR_48K / n_fft as f64;
+            if f >= f_lo && f < f_hi {
+                s += re[k] * re[k] + im[k] * im[k];
+            }
+        }
+        s
+    };
+    let b_tot = band_pow(&b_re, &b_im, 80.0, 18_000.0).max(1e-30);
+    let w_tot = band_pow(&w_re, &w_im, 80.0, 18_000.0).max(1e-30);
+    let b_hf = band_pow(&b_re, &b_im, 1_600.0, 16_000.0);
+    let body_hf_rel_db = 10.0 * (b_hf / b_tot).max(1e-15).log10();
+    eprintln!(
+        "[body vs wire] onset_5ms_pk: body={body_onset_pk:.4e} wire={wire_onset_pk:.4e} | \
+         tot_db: body-wire={:+.1} dB | body_hf(1.6-16k)_rel_body_tot={body_hf_rel_db:+.1} dB",
+        10.0 * (b_tot / w_tot).log10()
+    );
+    for &(fa, fb) in &[
+        (100.0, 250.0),
+        (250.0, 630.0),
+        (630.0, 1000.0),
+        (1000.0, 1600.0),
+        (1600.0, 2500.0),
+        (2500.0, 6300.0),
+        (6300.0, 10000.0),
+        (10000.0, 16000.0),
+    ] {
+        let pb = band_pow(&b_re, &b_im, fa, fb);
+        let pw = band_pow(&w_re, &w_im, fa, fb);
+        let pt = b_tot + w_tot;
+        eprintln!(
+            "  {:5.0}-{:5.0} Hz: body={:+6.1} dB  wire={:+6.1} dB  (body-wire={:+6.1} dB)",
+            fa,
+            fb,
+            10.0 * (pb / pt).max(1e-15).log10(),
+            10.0 * (pw / pt).max(1e-15).log10(),
+            10.0 * ((pb + 1e-30) / (pw + 1e-30)).log10()
+        );
+    }
+    assert!(
+        body_hf_rel_db > -25.0,
+        "Drumhead body above 1.6 kHz collapsed to {body_hf_rel_db:.1} dB (expected > -25 dB)"
+    );
 }

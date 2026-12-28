@@ -100,6 +100,109 @@ pub struct HeadGeometry {
     pub piston_baffle_alpha: f64,
     /// Sign of piston volume displacement (`-1.0` when `+w` compresses enclosed cavity).
     pub piston_sign: f64,
+    /// Physical finite contact-patch radius of the striking bead/mallet tip in meters
+    /// (`~0.005` for a 10 mm hickory snare bead, `~0.018` for a 36 mm timpani felt mallet,
+    /// `0.0` for un-struck resonant heads), regularizing the 2D membrane point-force singularity.
+    pub strike_tip_radius_m: f64,
+}
+
+/// Physical per-`(m, n)` modal damping envelope and safety bounds for a [`MembraneHead`].
+///
+/// Supports both open/cylindrical drum shells ([`Self::cylindrical_shell`]) and baffled
+/// copper kettle timpani ([`Self::timpani_kettle`]) without `Archetype` branches or hardcoded
+/// damping floors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadDampingProfile {
+    /// Lower damping clamp `sigma_min` (`s^-1`, e.g. `0.25` open shell, `0.50` timpani kettle).
+    pub sigma_min_s_inv: f64,
+    /// Optional upper damping clamp `sigma_max` (`s^-1`, e.g. `Some(260.0)` for timpani calfskin).
+    pub sigma_max_s_inv: Option<f64>,
+    /// Multiplier on higher axisymmetric `(0, n >= 2)` modes (`None` uses open-shell default
+    /// `1.0 + 0.25 * (mono_damp_mult - 1.0).max(0.0)`).
+    pub axisym_upper_mult: Option<f64>,
+    /// Multiplier on higher radial overtone `(m >= 1, n >= 2)` modes (`1.0` open; `1.85` kettle).
+    pub radial_overtone_mult: f64,
+    /// Base multiplier on high azimuthal rim modes `(m >= 3, n == 1)` (`1.0` open; `1.35` kettle).
+    pub high_azimuthal_base_mult: f64,
+    /// Linear slope per azimuthal order above `m = 3` (`0.0` open; `0.14` kettle).
+    pub high_azimuthal_slope: f64,
+}
+
+impl HeadDampingProfile {
+    /// Default damping profile for open/cylindrical shells (`SnareDrum`, `Tom`, `BassDrum`).
+    #[inline]
+    pub const fn cylindrical_shell() -> Self {
+        Self {
+            sigma_min_s_inv: 0.25,
+            sigma_max_s_inv: None,
+            axisym_upper_mult: None,
+            radial_overtone_mult: 1.0,
+            high_azimuthal_base_mult: 1.0,
+            high_azimuthal_slope: 0.0,
+        }
+    }
+
+    /// Baffled parabolic copper kettle damping profile for orchestral `Timpani` (`0.50..260 s^-1`,
+    /// strong axisymmetric/radial-overtone suppression so `(1,1)` and `(2,1)` ring cleanly).
+    #[inline]
+    pub const fn timpani_kettle() -> Self {
+        Self {
+            sigma_min_s_inv: 0.50,
+            sigma_max_s_inv: Some(260.0),
+            axisym_upper_mult: Some(2.8),
+            radial_overtone_mult: 1.85,
+            high_azimuthal_base_mult: 1.35,
+            high_azimuthal_slope: 0.14,
+        }
+    }
+}
+
+impl Default for HeadDampingProfile {
+    #[inline]
+    fn default() -> Self {
+        Self::cylindrical_shell()
+    }
+}
+
+/// Optional bowl/baffle acoustic projection multipliers on low preferred circular modes
+/// (`(1.0, 1.0, 1.0)` identity for cylindrical shells; parabolic copper bowl projection for `Timpani`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadRadiationProjection {
+    /// Radiation multiplier on axisymmetric `(0,1)` mode (`1.0` cylindrical shell; `0.0` baffled kettle).
+    pub mode01_scale: f64,
+    /// Radiation multiplier on preferred dipole `(1,1)` fundamental (`1.0` cylindrical; `1.65` kettle).
+    pub mode11_scale: f64,
+    /// Radiation multiplier on preferred quadrupole `(2,1)` fifth (`1.0` cylindrical; `1.05` kettle).
+    pub mode21_scale: f64,
+}
+
+impl HeadRadiationProjection {
+    /// Identity projection (pure analytical Rayleigh weights with zero modal rescaling).
+    #[inline]
+    pub const fn identity() -> Self {
+        Self {
+            mode01_scale: 1.0,
+            mode11_scale: 1.0,
+            mode21_scale: 1.0,
+        }
+    }
+
+    /// Parabolic copper kettle projection suppressing `(0,1)` while projecting `(1,1)` and `(2,1)`.
+    #[inline]
+    pub const fn timpani_kettle() -> Self {
+        Self {
+            mode01_scale: 0.0,
+            mode11_scale: 1.65,
+            mode21_scale: 1.05,
+        }
+    }
+}
+
+impl Default for HeadRadiationProjection {
+    #[inline]
+    fn default() -> Self {
+        Self::identity()
+    }
 }
 
 /// Live tunable SI physical parameters for one circular drumhead.
@@ -117,6 +220,8 @@ pub struct HeadTuning {
     pub sigma_freq_exp: f64,
     /// Physical acoustic radiation damping multiplier on the axisymmetric `(0,1)` cavity thump.
     pub mono_damp_mult: f64,
+    /// Per-`(m, n)` modal damping envelope and lower/upper safety clamps.
+    pub damping: HeadDampingProfile,
     /// Flexural bending stiffness dispersion coefficient `B_s`.
     pub flex_stiffness: f64,
     /// Multiplier on nominal Berger quartic stretching stiffness (`0.0` if linear head).
@@ -125,6 +230,8 @@ pub struct HeadTuning {
     pub strike_r_frac: f64,
     /// Single-pass finite-distance 3D Rayleigh acoustic radiation pickup specification.
     pub pickup: RayleighPickupSpec,
+    /// Optional bowl/baffle acoustic projection multipliers on `(0,1)`, `(1,1)`, `(2,1)`.
+    pub rad_projection: HeadRadiationProjection,
 }
 
 /// Complete circular drumhead subsystem (`ModalBank` + optional Berger SAV + accesses + Rayleigh pickup).
@@ -142,13 +249,13 @@ pub struct MembraneHead {
     pub strike_accesses: Box<[ModalAccess]>,
     /// Fixed deterministic `(dr, theta)` offsets for alternating strike slots.
     strike_offsets: Box<[(f64, f64)]>,
-    /// Single-pass analytical Lommel-Rayleigh surface velocity projection weights (`[padded_len]`).
+    /// Single-pass analytical 3D Rayleigh acoustic pressure projection weights (`[padded_len]`).
     pub rad_weights: Box<[f64]>,
     /// Pre-allocated Berger SAV gradient scratch (`[padded_len]`).
     pub g_berger: Box<[f64]>,
-    /// Bilinear feedforward coefficient for physical 1-pole Rayleigh radiation impedance `s / (s + 2*c_air/R)`.
+    /// Bilinear feedforward coefficient for physical 1-pole Rayleigh radiation impedance `s / (s + c_air / R)`.
     rad_z_b0: f64,
-    /// Bilinear feedback pole for physical 1-pole Rayleigh radiation impedance.
+    /// Bilinear feedback pole for physical 1-pole Rayleigh radiation impedance `s / (s + c_air / R)`.
     rad_z_a1: f64,
     /// Previous surface radiation velocity sample for time-domain Rayleigh pressure differentiation.
     rad_z_prev_v: f64,
@@ -204,10 +311,11 @@ impl MembraneHead {
                 r_sav: 0.0,
             }
         });
+        let sigma_floor = tuning.damping.sigma_min_s_inv.max(0.05);
         let bank = ModalBank::from_spec(
             ModalBankSpec {
                 freq_hz: vec![tuning.f01_hz.max(20.0); n],
-                sigma_s_inv: vec![tuning.sigma0_s_inv.max(1.0); n],
+                sigma_s_inv: vec![tuning.sigma0_s_inv.max(sigma_floor); n],
                 inv_mass: inv_m,
                 discretization: ModalDiscretization::PrewarpedCayley,
                 nonlinear,
@@ -225,7 +333,10 @@ impl MembraneHead {
             .iter()
             .map(|&(dr, theta)| {
                 let r = (tuning.strike_r_frac + dr).clamp(0.05, 0.88);
-                build_point_access(&modes, &bank.inv_mass, bank.padded_len, r, theta, 1.0)
+                let mut acc =
+                    build_point_access(&modes, &bank.inv_mass, bank.padded_len, r, theta, 1.0);
+                apply_strike_tip_aperture(&mut acc, &modes, geom.radius_m, geom.strike_tip_radius_m);
+                acc
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -286,6 +397,7 @@ impl MembraneHead {
             * (1.0 + flex * nu_anchor * nu_anchor).sqrt();
         let f_tension_base = tuning.f01_hz.max(15.0) / anchor_factor.max(1e-6);
 
+        let sigma_min = tuning.damping.sigma_min_s_inv.max(0.05);
         for (k, m) in self.modes.iter().enumerate() {
             let nu = m.alpha / alpha0;
             let air_mult = air_mult_for(m);
@@ -299,13 +411,27 @@ impl MembraneHead {
             let mode_rad_mult = if m.m == 0 && m.n == 1 {
                 mono_mult
             } else if m.m == 0 {
-                1.0 + 0.25 * (mono_mult - 1.0).max(0.0)
+                tuning
+                    .damping
+                    .axisym_upper_mult
+                    .unwrap_or_else(|| 1.0 + 0.25 * (mono_mult - 1.0).max(0.0))
+                    .max(0.1)
+            } else if m.n > 1 {
+                tuning.damping.radial_overtone_mult.max(0.1)
+            } else if m.m >= 3 {
+                (tuning.damping.high_azimuthal_base_mult
+                    + tuning.damping.high_azimuthal_slope * (m.m - 3) as f64)
+                    .max(0.1)
             } else {
                 1.0
             };
             let nu_damp = (m.alpha / anchor_mode.alpha.max(1.0)).max(0.25);
-            self.bank.sigma_s_inv[k] =
-                (tuning.sigma0_s_inv * mode_rad_mult * nu_damp.powf(tuning.sigma_freq_exp)).max(1.0);
+            let mut sig = (tuning.sigma0_s_inv * mode_rad_mult * nu_damp.powf(tuning.sigma_freq_exp))
+                .max(sigma_min);
+            if let Some(s_max) = tuning.damping.sigma_max_s_inv {
+                sig = sig.min(s_max.max(sigma_min));
+            }
+            self.bank.sigma_s_inv[k] = sig;
         }
 
         if let (Some(alpha_nom), Some(ModalNonlinearity::QuarticStretching { alpha, .. })) = (
@@ -334,6 +460,12 @@ impl MembraneHead {
                 theta,
                 1.0,
             );
+            apply_strike_tip_aperture(
+                &mut self.strike_accesses[s],
+                &self.modes,
+                self.geom.radius_m,
+                self.geom.strike_tip_radius_m,
+            );
         }
 
         fill_rayleigh_radiation_weights(
@@ -343,12 +475,24 @@ impl MembraneHead {
             &self.bank.inv_mass,
             tuning.pickup,
         );
-        // Single-pass physical free-standing drumhead acoustic radiation impedance across
-        // drum diameter D = 2*R: H_rad(s) = s / (s + c_air / (2*R)),
-        // |H_rad(j*2*pi*f)| = kD / sqrt(1 + (kD)^2) (zero duplicate rad_eff in weights,
-        // zero static post-EQ; differentiates sub-fundamental velocity steps cleanly while
-        // preserving full (0,1) warmth and natural stick-impact rise time).
-        let omega_c = 343.2 / (2.0 * self.geom.radius_m.max(0.02));
+        let proj = tuning.rad_projection;
+        if proj != HeadRadiationProjection::identity() {
+            for (k, m) in self.modes.iter().enumerate() {
+                if m.m == 0 && m.n == 1 {
+                    self.rad_weights[k] *= proj.mode01_scale;
+                } else if m.m == 1 && m.n == 1 {
+                    self.rad_weights[k] *= proj.mode11_scale;
+                } else if m.m == 2 && m.n == 1 {
+                    self.rad_weights[k] *= proj.mode21_scale;
+                }
+            }
+        }
+        // Single-pass physical circular drumhead acoustic radiation impedance across radius R:
+        // `H_rad(s) = s / (s + c_air / R)`, `|H_rad(j*2*pi*f)| = kR / sqrt(1 + (kR)^2)`.
+        // Paired with `sqrt(1 + (kR)^2)` in `fill_rayleigh_radiation_weights`, the combined
+        // modal pressure transfer equals exact physical Rayleigh `kR * |Z_{m,n}|` identically
+        // at every frequency while dynamically differentiating sub-fundamental velocity steps.
+        let omega_c = 343.2 / self.geom.radius_m.max(0.02);
         let k_bilin = (0.5 * omega_c / sample_rate_hz.max(1000.0)).min(1.4).tan();
         self.rad_z_b0 = 1.0 / (1.0 + k_bilin);
         self.rad_z_a1 = (1.0 - k_bilin) / (1.0 + k_bilin);
@@ -425,9 +569,9 @@ impl MembraneHead {
     }
 
     /// Evaluates single-pass Rayleigh acoustic pressure by applying the drumhead's physical
-    /// finite-baffle acoustic radiation impedance `H_rad(s) = s / (s + c_air / (2*R))` ONCE in
-    /// the time domain (`|H_rad| = kD / sqrt(1 + (kD)^2)`), naturally differentiating
-    /// sub-fundamental velocity steps (`+6 dB/oct`) with zero duplicate `rad_eff`.
+    /// finite-baffle acoustic radiation impedance `H_rad(s) = s / (s + c_air / R)` ONCE in
+    /// the time domain (`|H_rad| = kR / sqrt(1 + (kR)^2)`), paired identically with
+    /// `sqrt(1 + (kR)^2)` in `rad_weights` for exact Rayleigh `kR * |Z_{m,n}|` pressure scaling.
     #[inline]
     pub fn radiate_pressure(&mut self) -> f64 {
         let v = self.radiate();
@@ -437,10 +581,10 @@ impl MembraneHead {
         p
     }
 
-    /// Magnitude `|H_rad(j * 2*pi*f)| = kD / sqrt(1 + (kD)^2)` matching [`Self::radiate_pressure`].
+    /// Magnitude `|H_rad(j * 2*pi*f)| = kR / sqrt(1 + (kR)^2)` matching [`Self::radiate_pressure`].
     #[inline]
     pub fn radiation_impedance_mag(&self, freq_hz: f64) -> f64 {
-        let fc = 343.2 / (TAU * 2.0 * self.geom.radius_m.max(0.02));
+        let fc = 343.2 / (TAU * self.geom.radius_m.max(0.02));
         let r = freq_hz.max(0.0) / fc;
         r / (1.0 + r * r).sqrt()
     }
@@ -464,6 +608,31 @@ impl MembraneHead {
     pub fn set_lossless_audit(&mut self, enabled: bool) {
         self.bank.set_lossless_audit(enabled);
     }
+}
+
+/// Applies the physical circular contact-patch spatial aperture envelope `1 / (1 + u^2)`
+/// (`u = 0.5 * alpha * tip_radius_m / head_radius_m`) to a strike [`ModalAccess`], regularizing
+/// the 2D membrane Dirac point-force singularity passively without heap allocation.
+#[inline]
+fn apply_strike_tip_aperture(
+    access: &mut ModalAccess,
+    modes: &[CircularMembraneMode],
+    head_radius_m: f64,
+    tip_radius_m: f64,
+) {
+    if !tip_radius_m.is_finite() || tip_radius_m <= 0.0 {
+        return;
+    }
+    let ratio = 0.5 * tip_radius_m / head_radius_m.max(0.02);
+    let n = modes.len().min(access.phi.len());
+    let mut eff = 0.0_f64;
+    for k in 0..n {
+        let u = modes[k].alpha * ratio;
+        let patch = 1.0 / (1.0 + u * u);
+        access.phi[k] *= patch;
+        eff += access.phi[k] * access.phi[k];
+    }
+    access.eff_inv_mass = eff;
 }
 
 /// Physical specification for an optional coupled cylindrical wood/metal drum shell wall.
@@ -705,12 +874,17 @@ impl CylindricalShellWall {
         let modal_mass = (0.5 * areal_density_kg_m2 * wall_area).max(1e-4);
         // Physical cylindrical acoustic radiation velocity-to-pressure scaling `(A_wall / R) / sqrt(m_wall)`.
         let geom_scale = 2.0 * (wall_area / radius_m.max(0.02)) / modal_mass.sqrt();
+        let n_m1 = nm.saturating_sub(1).max(1) as f64;
         for k in 0..nm.min(out.len()).min(freqs_hz.len()) {
             let f = freqs_hz[k].max(80.0);
             let kr = (TAU * f / C_AIR) * radius_m;
             let rad_eff = kr / (1.0 + kr * kr).sqrt();
+            // Higher circumferential shell-bending modes exhibit stronger local multipole
+            // cancellation than low ovalizing modes, avoiding a sharp upper band-edge spike.
+            let u_band = k as f64 / n_m1;
+            let multipole_taper = (1.0 - 0.55 * u_band * u_band).max(0.25);
             let sgn = rad_signs.get(k).copied().unwrap_or(1.0);
-            out[k] = sgn * geom_scale * rad_eff;
+            out[k] = sgn * geom_scale * rad_eff * multipole_taper;
         }
         let tail_start = nm.min(out.len());
         for v in &mut out[tail_start..] {
@@ -1123,17 +1297,67 @@ impl ShellCavity {
     }
 }
 
+/// Applies Russo et al. (POMA 2025) downward-first passive Relaxation-SAV (r-SAV) to a
+/// unilateral contact SAV scalar `r_sav` (`UnilateralBarrierBedSav` or `MalletContactSav`).
+///
+/// - **Downward (`|r_sav| >= r_hat = sqrt(2*(V_now + C_0))`)**: snaps `r_sav -> r_hat` directly,
+///   strictly dissipating `0.5 * (r_sav^2 - r_hat^2) >= 0` with **zero** required dissipation
+///   budget (clearing trapped unloading SAV energy even during silent rests!).
+/// - **Upward (`|r_sav| < r_hat`)**: relaxes `r_sav` toward `r_hat` capped by
+///   `dissipated_budget_j >= 0`, guaranteeing `step_diss + rsav_diss >= step_diss - budget >= 0`.
+/// - **Lossless audit (`lossless == true`)**: strict no-op returning `0.0` (`Delta H == 0`).
+///
+/// Returns the signed relaxation dissipation `E_sav_before - E_sav_after` (J) to add to the
+/// subsystem's physical step dissipation for exact `< 1e-10` Gate-G3 energy balance.
+#[inline]
+pub fn relax_contact_rsav(
+    r_sav: &mut f64,
+    v_now: f64,
+    shift_c0: f64,
+    dissipated_budget_j: f64,
+    lossless: bool,
+) -> f64 {
+    if lossless {
+        return 0.0;
+    }
+    let r_hat = (2.0 * (v_now.max(0.0) + shift_c0)).max(0.0).sqrt();
+    let r_cur = *r_sav;
+    let e_before = 0.5 * r_cur * r_cur;
+    let budget = dissipated_budget_j.max(0.0);
+    let max_sq = r_cur * r_cur + 2.0 * budget;
+    let r_new = if r_hat * r_hat <= max_sq {
+        r_hat
+    } else {
+        max_sq.max(0.0).sqrt()
+    };
+    *r_sav = r_new;
+    let e_after = 0.5 * r_new * r_new;
+    e_before - e_after
+}
+
 /// Pure SI stick/mallet kinematics mapping normalized MIDI velocity `vel in [0, 1]` to impact
-/// speed in `m / s` using standard MIDI GM2/DLS2 quadratic acoustic amplitude scaling (`vel^2`).
+/// speed in `m / s` via `v_min + (v_max - v_min) * vel^velocity_exp`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StickKinematics {
     /// Minimum physical impact speed (`ppp`, `m / s`).
     pub v_min_m_s: f64,
     /// Maximum physical impact speed (`ff`, `m / s`).
     pub v_max_m_s: f64,
+    /// Velocity curve exponent `p > 0` (`2.0` = MIDI GM2/DLS2 quadratic; `1.26` = timpani mallet).
+    pub velocity_exp: f64,
 }
 
 impl StickKinematics {
+    /// Standard MIDI GM2/DLS2 quadratic velocity curve (`velocity_exp = 2.0`).
+    #[inline]
+    pub const fn quadratic(v_min_m_s: f64, v_max_m_s: f64) -> Self {
+        Self {
+            v_min_m_s,
+            v_max_m_s,
+            velocity_exp: 2.0,
+        }
+    }
+
     /// Maps a finite MIDI velocity in `[0, 1]` to physical stick/mallet impact speed (`m / s`).
     ///
     /// Returns `None` on non-finite velocities (`NaN`, `±inf`) so audio state is never poisoned.
@@ -1145,7 +1369,12 @@ impl StickKinematics {
         let vel = midi_velocity.clamp(0.015, 1.0);
         let vmin = self.v_min_m_s.max(0.005);
         let vmax = self.v_max_m_s.max(vmin + 0.05);
-        Some(vmin + (vmax - vmin) * (vel * vel))
+        let exp = if self.velocity_exp.is_finite() && self.velocity_exp > 0.0 {
+            self.velocity_exp
+        } else {
+            2.0
+        };
+        Some(vmin + (vmax - vmin) * vel.powf(exp))
     }
 }
 
@@ -1275,7 +1504,26 @@ impl DualLayerStick {
                 self.sav.vel_m_s = 0.0;
             }
         }
-        diss_j
+        // Downward-first POMA-2025 r-SAV relaxation: eliminates trapped Hunt-Crossley unloading
+        // SAV energy immediately on separation (`r_sav -> sqrt(2 * shift_c0)`) with exact Gate-G3
+        // balance and zero effect in lossless audit mode.
+        let v_now = if self.sav.active {
+            let w_s_new = head
+                .bank
+                .current_port_displacement(&head.strike_accesses[slot]);
+            let d_new = (self.sav.pos_m - w_s_new).max(0.0);
+            self.sav.potential(d_new)
+        } else {
+            0.0
+        };
+        let rsav_diss = relax_contact_rsav(
+            &mut self.sav.r_sav,
+            v_now,
+            self.sav.shift_c0,
+            0.5 * diss_j,
+            lossless,
+        );
+        diss_j + rsav_diss
     }
 
     /// Returns `(kinetic_j, sav_potential_j)` stored in this stick/mallet.
@@ -1319,28 +1567,33 @@ pub struct MembranophoneHallCoupler {
     sr: f64,
 }
 
+/// Default interleaved mutually-prime recital hall FDN delays (ms) spanning `6.1–86.3 ms`
+/// so both low/mid head+shell channels (`0..8`) and broadband wire/overtone channels (`8..16`)
+/// receive authentic early `6–35 ms` floor/wall reflections.
+pub const DEFAULT_MEMBRANOPHONE_FDN_DELAYS_MS: [f64; MEMBRANOPHONE_FDN_CHANNELS] = [
+    6.1, 13.9, 23.9, 35.3, 46.7, 58.7, 70.1, 81.1,
+    9.7, 19.1, 29.3, 40.9, 52.3, 64.1, 75.7, 86.3,
+];
+
 impl MembranophoneHallCoupler {
-    /// Builds a 16-channel `Fwht16` multi-bank [`SubspaceFdnCoupler`] with non-colliding
-    /// studio/recital reflection delays starting at `6.1 ms` (bridging `10–90 ms` early bloom
-    /// smoothly into a diffuse broadband concert tail).
+    /// Builds a 16-channel `Fwht16` multi-bank [`SubspaceFdnCoupler`] with optional caller
+    /// delay table `delays_ms` (defaults to [`DEFAULT_MEMBRANOPHONE_FDN_DELAYS_MS`] when `None`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         channel_banks: &[usize; MEMBRANOPHONE_FDN_CHANNELS],
         raw_basis: &[Vec<f64>],
         base_angles_rad: [f64; MEMBRANOPHONE_FDN_CHANNELS],
+        delays_ms: Option<&[f64; MEMBRANOPHONE_FDN_CHANNELS]>,
         rt60_s: f64,
         lp_cutoff_hz: f64,
         wet_rad_scale: f64,
         sample_rate_hz: f64,
     ) -> Result<Self, &'static str> {
-        // Interleaved mutually-prime recital hall delays (6.1–86.3 ms) so both low/mid head+shell
-        // channels (0..8) and broadband wire/overtone channels (8..16) receive authentic early
-        // 6–35 ms floor/wall reflections that bridge the 10–90 ms bloom smoothly into the tail.
-        const PRIMES_MS: [f64; MEMBRANOPHONE_FDN_CHANNELS] = [
-            6.1, 13.9, 23.9, 35.3, 46.7, 58.7, 70.1, 81.1,
-            9.7, 19.1, 29.3, 40.9, 52.3, 64.1, 75.7, 86.3,
-        ];
-        let delays: Vec<f64> = PRIMES_MS.iter().map(|&ms| ms * 1.0e-3).collect();
+        let d_ms = delays_ms.unwrap_or(&DEFAULT_MEMBRANOPHONE_FDN_DELAYS_MS);
+        if d_ms.iter().any(|&ms| !ms.is_finite() || ms <= 0.0) {
+            return Err("MembranophoneHallCoupler requires finite positive FDN delays");
+        }
+        let delays: Vec<f64> = d_ms.iter().map(|&ms| ms * 1.0e-3).collect();
         let rt60s = [rt60_s.max(0.05); MEMBRANOPHONE_FDN_CHANNELS];
         let fdn = UnitaryFdnBank::new(
             FdnMixerKind::Fwht16,

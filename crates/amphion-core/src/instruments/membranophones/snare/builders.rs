@@ -7,8 +7,8 @@ use super::assembly::{
 };
 use super::spec::SnarePhysicalParams;
 use crate::instruments::membranophones::chassis::{
-    AirLoadingLaw, HeadTuning, HeadTuningAnchor, MEMBRANOPHONE_FDN_CHANNELS,
-    MembranophoneBpttBundle, MembranophoneHallCoupler, MembraneHead,
+    AirLoadingLaw, HeadDampingProfile, HeadRadiationProjection, HeadTuning, HeadTuningAnchor,
+    MEMBRANOPHONE_FDN_CHANNELS, MembranophoneBpttBundle, MembranophoneHallCoupler, MembraneHead,
 };
 use crate::instruments::membranophones::membrane_basis::{RayleighPickupSpec, build_point_access};
 use crate::phs::{
@@ -53,6 +53,7 @@ pub(crate) fn batter_tuning(
         sigma0_s_inv: params.batter_sigma0_s_inv * decay_mult,
         sigma_freq_exp: params.batter_sigma_freq_exp,
         mono_damp_mult: params.batter_mono_damp_mult,
+        damping: HeadDampingProfile::cylindrical_shell(),
         flex_stiffness: params.batter_flex_stiffness,
         berger_scale: params.batter_berger_scale,
         strike_r_frac: params.stick_strike_radius_frac,
@@ -66,6 +67,7 @@ pub(crate) fn batter_tuning(
             ref_freq_hz: params.batter_f01_hz,
             shell_shadow_hz: None,
         },
+        rad_projection: HeadRadiationProjection::identity(),
     }
 }
 
@@ -83,6 +85,7 @@ pub(crate) fn resonant_tuning(
         sigma0_s_inv: params.resonant_sigma0_s_inv * decay_mult,
         sigma_freq_exp: params.batter_sigma_freq_exp + 0.06,
         mono_damp_mult: (0.85 * params.batter_mono_damp_mult).max(0.75),
+        damping: HeadDampingProfile::cylindrical_shell(),
         flex_stiffness: params.batter_flex_stiffness * 0.45,
         berger_scale: 0.0,
         strike_r_frac: 0.0,
@@ -96,27 +99,38 @@ pub(crate) fn resonant_tuning(
             ref_freq_hz: f01_res,
             shell_shadow_hz: Some(343.2 / (4.0 * SNARE_RADIUS_M)),
         },
+        rad_projection: HeadRadiationProjection::identity(),
     }
 }
 
+/// Lower frequency of dense helical steel wire-coil modes (`480 Hz – 16.5 kHz`).
+pub(crate) const WIRE_COIL_F_MIN_HZ: f64 = 480.0;
+/// Upper frequency of dense helical steel wire-coil modes (strictly below 18 kHz ultrasonic gate).
+pub(crate) const WIRE_COIL_F_MAX_HZ: f64 = 16_500.0;
+
 /// Frequency-dependent helical wire-coil damping maintaining smooth broadband snare sizzle
 /// across `480 Hz – 16.5 kHz` strictly below the 18 kHz ultrasonic gate.
+///
+/// Low-end wire modes (`< 1.1 kHz`) experience mild contact-friction damping against the
+/// resonant head to keep the `630–1600 Hz` valley clean without boxy resonance, while upper
+/// helical steel modes (`2.0–16.5 kHz`) sustain crisp natural snare shimmer.
 #[inline]
 pub(crate) fn wire_coil_sigma(k: usize, coil_sigma0: f64, decay_mult: f64) -> f64 {
     let u = k as f64 / (WIRE_COIL_MODES - 1) as f64;
-    (coil_sigma0 * decay_mult * (0.90 + 0.72 * u)).max(12.0)
+    let f = WIRE_COIL_F_MIN_HZ * (WIRE_COIL_F_MAX_HZ / WIRE_COIL_F_MIN_HZ).powf(u);
+    let low_contact_damp = 1.0 + 0.55 / (1.0 + (f / 1_250.0).powi(2));
+    (coil_sigma0 * decay_mult * low_contact_damp * (1.0 + 0.22 * u)).max(12.0)
 }
 
-/// Builds 1024 dense overlapping inharmonic helical steel wire modes spanning `480 Hz – 16.5 kHz`
-/// (bridging the `480–950 Hz` transverse-rattle-to-coil transition smoothly without spectral gaps).
+/// Builds 1024 dense overlapping inharmonic helical steel wire modes spanning `480 Hz – 16.5 kHz`.
 pub(crate) fn build_wire_coil_bank(
     params: &SnarePhysicalParams,
     sr: f64,
 ) -> Result<ModalBank, &'static str> {
     let mut freqs = Vec::with_capacity(WIRE_COIL_MODES);
     let mut sigmas = Vec::with_capacity(WIRE_COIL_MODES);
-    let f_min = 480.0_f64;
-    let f_max = 16_500.0_f64;
+    let f_min = WIRE_COIL_F_MIN_HZ;
+    let f_max = WIRE_COIL_F_MAX_HZ;
     for k in 0..WIRE_COIL_MODES {
         let u = k as f64 / (WIRE_COIL_MODES - 1) as f64;
         let jitter = (((k as f64 * 1.618_033_988_75).fract()) - 0.5) * 0.008;
@@ -207,11 +221,11 @@ pub(crate) fn build_wire_accesses(resonant: &MembraneHead) -> Box<[ModalAccess]>
 pub(crate) fn fill_wire_rad_weights(out: &mut [f64], bank: &ModalBank, rad_tilt: f64) {
     const INV_SQRT_WIRE_MASS: f64 = 22.36;
     for k in 0..WIRE_COIL_MODES {
-        let f = bank.freq_hz[k].max(450.0);
-        // Physical helical steel-strand acoustic dipole turnover around 780 Hz
-        // (smooth continuity across 480-16500 Hz with full 10-90 ms body/wire bloom).
-        let dipole_eff = (f / 780.0).powi(2) / (1.0 + (f / 780.0).powi(2));
-        let band_shape = dipole_eff * (f / 3_000.0).powf(rad_tilt);
+        let f = bank.freq_hz[k].max(420.0);
+        // Physical helical steel-strand acoustic dipole turnover (~1.20 kHz):
+        // keeps `630–1600 Hz` clean without boxy buildup while radiating crisp `2–16.5 kHz` sizzle.
+        let dipole_eff = (f / 1_200.0).powi(2) / (1.0 + (f / 1_200.0).powi(2));
+        let band_shape = dipole_eff * (f / 3_200.0).powf(rad_tilt);
         let hash = (k as u64)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .rotate_left(17)
@@ -314,6 +328,7 @@ pub(crate) fn build_hall_coupler(
         &CHANNEL_BANKS,
         &raw_basis,
         angles,
+        None,
         params.hall_fdn_rt60_s,
         params.hall_fdn_lp_hz,
         wet_scale,
@@ -337,8 +352,8 @@ pub(crate) fn build_snare_bptt_bundle(
     let mut rad_r = Vec::with_capacity(224);
 
     let dry_scale = 0.0155_f64;
-    let body_b = dry_scale * 0.50;
-    let body_r = -dry_scale * 0.36;
+    let body_b = dry_scale * 0.42;
+    let body_r = -dry_scale * 0.32;
     let body_s = dry_scale * 0.52 * asm.shell_wall.rad_gain;
     let wire_s = dry_scale * 0.44 * params.snare_coil_rad_gain;
 

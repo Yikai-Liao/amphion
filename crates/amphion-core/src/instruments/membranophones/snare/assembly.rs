@@ -20,13 +20,13 @@ use crate::phs::{ModalAccess, ModalBank, PassiveSubsystem, UnilateralBarrierBedS
 pub const BATTER_MODES: usize = 192;
 /// Number of circular Bessel modes on the thinner resonant bottom head (`88` dense + `56` upper).
 pub const RESONANT_MODES: usize = 144;
-/// Number of coupled cylindrical wooden shell-wall body modes (`310–820 Hz`, dense overlapping wood shell modes driven by cavity pressure + rim).
-pub const SHELL_WALL_MODES: usize = 32;
+/// Number of coupled cylindrical wooden shell-wall body modes (`290–740 Hz`, dense overlapping wood shell modes driven by cavity pressure + rim).
+pub const SHELL_WALL_MODES: usize = 40;
 /// Number of cylindrical air-cavity acoustic modes coupled across the shell (`300 Hz – 5.8 kHz`).
 pub const CAVITY_MODES: usize = 48;
 /// Number of simultaneous unilateral snare-wire contact points along the snare bed.
 pub const SNARE_WIRE_POINTS: usize = 12;
-/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`900 Hz – 16.5 kHz`).
+/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`950 Hz – 16.5 kHz`).
 pub const WIRE_COIL_MODES: usize = 1024;
 /// Number of pre-allocated alternating strike access positions (L/R organic sticking nuance).
 pub const STRIKE_SLOTS: usize = 6;
@@ -78,6 +78,7 @@ impl SnareAssembly {
             berger_drift_lambda: 18.0,
             piston_baffle_alpha: 4.2,
             piston_sign: -1.0,
+            strike_tip_radius_m: 0.004,
         };
         let resonant_geom = HeadGeometry {
             radius_m: SNARE_RADIUS_M,
@@ -95,6 +96,7 @@ impl SnareAssembly {
             berger_drift_lambda: 0.0,
             piston_baffle_alpha: 4.2,
             piston_sign: -1.0,
+            strike_tip_radius_m: 0.0,
         };
 
         let batter = MembraneHead::new(
@@ -143,9 +145,9 @@ impl SnareAssembly {
                 n_modes: SHELL_WALL_MODES,
                 radius_m: SNARE_RADIUS_M,
                 depth_m: SNARE_DEPTH_M,
-                // 6 mm 7-ply maple drum shell (~4.2 kg/m^2 areal density), ovalizing/bending modes 310-820 Hz.
+                // 6 mm 7-ply maple drum shell (~4.2 kg/m^2 areal density), ovalizing/bending modes 340-820 Hz.
                 areal_density_kg_m2: 4.2,
-                f_min_hz: 310.0,
+                f_min_hz: 340.0,
                 f_max_hz: 820.0,
                 sigma0_s_inv: params.shell_wall_sigma0_s_inv,
                 sigma_freq_exp: 0.45,
@@ -175,10 +177,7 @@ impl SnareAssembly {
             params.stick_core_stiffness_k,
             2.40,
             0.40 * params.stick_damping_eta,
-            StickKinematics {
-                v_min_m_s: params.stick_v_min_m_s,
-                v_max_m_s: params.stick_v_max_m_s,
-            },
+            StickKinematics::quadratic(params.stick_v_min_m_s, params.stick_v_max_m_s),
         );
         let wire_bed = build_wire_bed(params);
         let wire_accesses = build_wire_accesses(&resonant);
@@ -247,10 +246,8 @@ impl SnareAssembly {
             sample_rate_hz,
         )?;
 
-        self.stick.kinematics = StickKinematics {
-            v_min_m_s: params.stick_v_min_m_s,
-            v_max_m_s: params.stick_v_max_m_s,
-        };
+        self.stick.kinematics =
+            StickKinematics::quadratic(params.stick_v_min_m_s, params.stick_v_max_m_s);
         self.stick.sav.stiffness_k = (params.stick_stiffness_k * hard_scale).clamp(1e5, 5e8);
         self.stick.sav.damping_eta = params.stick_damping_eta;
         self.stick.sav.set_inner_core(
