@@ -3452,7 +3452,7 @@ def main() -> None:
     parser.add_argument("--only-candidate", type=pathlib.Path, default=None, help="Fast iteration mode: audit a single candidate WAV against master & best upstream SOTA")
     parser.add_argument("--best-baseline", type=pathlib.Path, default=None, help="Override upstream SOTA baseline WAV for 6-panel visual diff")
     parser.add_argument("--mode", choices=["auto", "pitched", "percussive", "pitched_perc"], default="auto")
-    parser.add_argument("--skip-plots", action="store_true", help="Skip PNG generation")
+    parser.add_argument("--skip-plots", "--no-plot", action="store_true", dest="skip_plots", help="Skip matplotlib figure/PNG generation")
     parser.add_argument("--out-dir", type=pathlib.Path, default=None, help="Override output audit directory")
     args = parser.parse_args()
 

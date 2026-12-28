@@ -2,7 +2,8 @@
 //! Stage-2 model-driven passive vibroacoustic BPTT (`PassiveBodyBpttPreset`) CLI.
 //!
 //! Respects host workstation resource safety by defaulting worker parallelism to
-//! `min(RAYON_NUM_THREADS, 2)` unless explicitly overridden via `--threads`.
+//! `clamp(RAYON_NUM_THREADS or available_parallelism() - 1, 1, 3)` unless
+//! explicitly overridden via `--threads`.
 //!
 //! Examples:
 //!   cargo run --release -p amphion-eval --example calibrate_sota -- \
@@ -137,31 +138,57 @@ struct CliArgs {
     threads: usize,
     seed: u64,
     use_defaults: bool,
+    repo_root: Option<PathBuf>,
     init_preset: Option<PathBuf>,
     out_stage1: Option<PathBuf>,
     out_stage2: Option<PathBuf>,
 }
 
-fn default_safe_threads() -> usize {
-    env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| n.clamp(1, 2))
-        .unwrap_or(2)
+fn resolve_repo_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(v) = env::var_os("AMPHION_REPO_ROOT").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(v));
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "cannot locate workspace root".to_string())
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn default_safe_threads() -> usize {
+    if let Some(n) = env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.clamp(1, 3);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(2)
+        .clamp(1, 3)
+}
+
+fn usage() -> &'static str {
+    "Usage: calibrate_sota <instrument> [--repo-root PATH] [--stage1-only|--stage2-only|--both] \
+     [--generations N] [--population N] [--polish N] [--bptt-steps N] [--bptt-lr F] \
+     [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
+     [--bptt-start F] [--bptt-l2 F] \
+     [--verify-fd] [--max-seconds F] [--threads N] [--seed N] [--defaults] \
+     [--init-preset PATH] [--out PATH] [--out-bptt PATH]"
+}
+
+fn parse_args() -> Result<Option<CliArgs>, String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        return Err(
-            "Usage: calibrate_sota <instrument> [--stage1-only|--stage2-only|--both] \
-             [--generations N] [--population N] [--polish N] [--bptt-steps N] [--bptt-lr F] \
-             [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
-             [--bptt-start F] [--bptt-l2 F] \
-             [--verify-fd] [--max-seconds F] [--threads N] [--seed N] [--defaults] \
-             [--init-preset PATH] [--out PATH] [--out-bptt PATH]"
-                .into(),
-        );
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return Ok(None);
+    }
+    if args.is_empty() {
+        return Err(usage().into());
     }
 
     let mut target_name = None;
@@ -183,6 +210,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut threads = default_safe_threads();
     let mut seed = 2026_1225_u64;
     let mut use_defaults = false;
+    let mut repo_root = None;
     let mut init_preset = None;
     let mut out_stage1 = None;
     let mut out_stage2 = None;
@@ -273,6 +301,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 max_seconds = next_val(&mut i, a)?
                     .parse()
                     .map_err(|e| format!("invalid --max-seconds: {e}"))?;
+                if !max_seconds.is_finite() || max_seconds < 0.0 {
+                    return Err("--max-seconds must be finite and >= 0".into());
+                }
             }
             "--threads" => {
                 threads = next_val(&mut i, a)?
@@ -286,6 +317,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
             "--defaults" => use_defaults = true,
+            "--repo-root" => repo_root = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--init-preset" => init_preset = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--out" => out_stage1 = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--out-bptt" => out_stage2 = Some(PathBuf::from(next_val(&mut i, a)?)),
@@ -298,7 +330,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     let target_name = target_name.ok_or_else(|| "missing <instrument> target name".to_string())?;
-    Ok(CliArgs {
+    Ok(Some(CliArgs {
         target_name,
         run_stage1,
         run_stage2,
@@ -318,10 +350,11 @@ fn parse_args() -> Result<CliArgs, String> {
         threads,
         seed,
         use_defaults,
+        repo_root,
         init_preset,
         out_stage1,
         out_stage2,
-    })
+    }))
 }
 
 fn build_instrument(
@@ -601,11 +634,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         .iter()
         .find(|t| t.name == cli.target_name)
         .ok_or_else(|| format!("unknown instrument target '{}'", cli.target_name))?;
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| "cannot locate workspace root".to_string())?
-        .to_path_buf();
+    let repo_root = resolve_repo_root(cli.repo_root.as_deref())?;
 
     let bench_dir = repo_root.join(spec.bench_dir);
     let master_full = load_wav(&bench_dir.join("master.wav"))?;
@@ -614,7 +643,9 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let sr_f = f64::from(sr);
 
     let max_frames = if cli.max_seconds > 0.0 {
-        ((cli.max_seconds * sr_f).round() as usize).min(master_full.len())
+        ((cli.max_seconds * sr_f).round() as usize)
+            .max(1)
+            .min(master_full.len())
     } else {
         master_full.len()
     };
@@ -622,7 +653,13 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let max_t = master.duration_s();
     let events: Vec<_> = events_full
         .into_iter()
-        .filter(|e| e.seconds <= max_t)
+        .filter(|e| {
+            if cli.max_seconds > 0.0 {
+                e.seconds < max_t
+            } else {
+                e.seconds <= max_t
+            }
+        })
         .collect();
 
     let mut active_preset: Option<PhysicalCalibrationPreset> = if cli.use_defaults {
@@ -932,7 +969,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
 }
 
 fn main() {
-    match parse_args().and_then(run) {
+    match parse_args().and_then(|opt| opt.map_or(Ok(()), run)) {
         Ok(()) => {}
         Err(err) => {
             eprintln!("{err}");

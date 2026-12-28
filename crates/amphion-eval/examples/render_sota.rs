@@ -127,6 +127,24 @@ fn build_instrument(
     Ok(inst)
 }
 
+fn resolve_repo_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(v) = env::var_os("AMPHION_REPO_ROOT").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(v));
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "cannot locate workspace root".to_string())
+}
+
+fn usage() -> &'static str {
+    "Usage: render_sota [instrument ...] [--repo-root PATH] [--defaults] [--no-bptt] [--dry] [--out PATH]"
+}
+
 fn render_one(
     spec: &TargetSpec,
     repo_root: &Path,
@@ -142,11 +160,12 @@ fn render_one(
     let frames = master.len();
 
     let si_preset = if !skip_preset {
-        let preset_txt = fs::read_to_string(repo_root.join(spec.preset_path))
-            .map_err(|e| format!("read preset {}: {e}", spec.preset_path))?;
+        let preset_path = repo_root.join(spec.preset_path);
+        let preset_txt = fs::read_to_string(&preset_path)
+            .map_err(|e| format!("read preset {}: {e}", preset_path.display()))?;
         Some(
             serde_json::from_str::<PhysicalCalibrationPreset>(&preset_txt)
-                .map_err(|e| format!("parse preset {}: {e}", spec.preset_path))?,
+                .map_err(|e| format!("parse preset {}: {e}", preset_path.display()))?,
         )
     } else {
         None
@@ -234,9 +253,14 @@ fn render_one(
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return;
+    }
     let mut skip_preset = false;
     let mut skip_bptt = false;
     let mut dry_only = false;
+    let mut repo_root_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
     let mut i = 0_usize;
@@ -245,11 +269,21 @@ fn main() {
             "--defaults" => skip_preset = true,
             "--no-bptt" => skip_bptt = true,
             "--dry" => dry_only = true,
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("--repo-root requires a directory path");
+                    std::process::exit(1);
+                };
+                repo_root_override = Some(PathBuf::from(val));
+            }
             "--out" => {
                 i += 1;
-                out_override = Some(PathBuf::from(
-                    args.get(i).expect("--out requires a file path"),
-                ));
+                let Some(val) = args.get(i) else {
+                    eprintln!("--out requires a file path");
+                    std::process::exit(1);
+                };
+                out_override = Some(PathBuf::from(val));
             }
             other if !other.starts_with("--") => names.push(other.to_string()),
             other => {
@@ -259,11 +293,13 @@ fn main() {
         }
         i += 1;
     }
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf();
+    let repo_root = match resolve_repo_root(repo_root_override.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error resolving repo root: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let selected: Vec<&TargetSpec> = if names.is_empty() {
         TARGETS.iter().collect()
