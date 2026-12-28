@@ -13,10 +13,11 @@ Follow this exact order without skipping steps. Do not read subjective praise fr
 
 ## Step 1 — Code, Physics & Baseline Integrity (Full Reads Only)
 1. Read every modified/added Rust instrument file and baseline driver **in full** (never `head -n 30`).
-2. Check for **Gate-G3 energy-conservation cheating**: verify `external_work_j` and `dissipated_j` are accumulated from actual physical port/dissipation equations, never back-solved from `ΔE`.
-3. Check for **baseline sandbagging**: verify unmodified upstream source, monotonic tuning/lip tables, realistic simulation sample rate, smooth attack/legato drivers, and zero `vn**2.6`-style silent-range distortion.
-4. Confirm `audit/gate0_alignment.json` has `"verdict": "PASS"` (`0` overlapping same-pitch note-ons, accurate timing/chroma/F0).
-5. Run `CARGO_TARGET_DIR=/home/lyk/code/amphion/target CARGO_BUILD_JOBS=3 RAYON_NUM_THREADS=3 nice -n 15 cargo clippy --workspace --all-targets -- -D warnings` and relevant verification tests; run GPU parity/latency tests isolated under `flock /tmp/amphion_gpu.lock` (`gpu_p999_ms < 2.667 ms`, non-duplicate per-instrument parity probes).
+2. **Audit for toy approximations & outdated textbook shortcuts (hard reject if quality-degrading)**: Reject any crude simplification, dimensionless hack exponent, fake noise jitter, flattened proxy body, or outdated textbook fallback that degrades acoustic realism vs modern physical-modeling SOTA and `master.wav`. Verify SI physical grounding and clean sharing via `phs/` and family chassis.
+3. Check for **Gate-G3 energy-conservation cheating**: verify `external_work_j` and `dissipated_j` are accumulated from actual physical port/dissipation equations, never back-solved from `ΔE`.
+4. Check for **baseline sandbagging**: verify unmodified upstream source, monotonic tuning/lip tables, realistic simulation sample rate, smooth attack/legato drivers, and zero `vn**2.6`-style silent-range distortion.
+5. Confirm `audit/gate0_alignment.json` has `"verdict": "PASS"` (`0` overlapping same-pitch note-ons, accurate timing/chroma/F0).
+6. Run `CARGO_TARGET_DIR=/home/lyk/code/amphion/target CARGO_BUILD_JOBS=3 RAYON_NUM_THREADS=3 nice -n 15 cargo clippy --workspace --all-targets -- -D warnings` and relevant verification tests; run GPU parity/latency tests isolated under `flock /tmp/amphion_gpu.lock` (`gpu_p999_ms < 2.667 ms`, non-duplicate per-instrument parity probes).
 
 ## Step 2 — Anti-Overfitting Automated Hard-Fail Gate (`audit_instrument.py` v2)
 Run:
