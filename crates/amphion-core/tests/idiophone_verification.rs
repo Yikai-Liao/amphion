@@ -17,8 +17,10 @@ use amphion_core::MacroParams;
 use amphion_core::instruments::idiophones::{
     BronzeGong, BronzeGongParams, GONG_AIRY_MODES, GONG_MODES, GONG_STRUCK_MODES,
     MARIMBA_MODES_PER_BAR, MARIMBA_VOICES, Marimba, MarimbaParams, apply_calibration_preset,
-    load_gong_calibrated_preset, load_marimba_calibrated_preset, midi_note_to_hz,
+    free_free_beam_mode_shape, load_gong_calibrated_preset, load_marimba_calibrated_preset,
+    mallet_patch_mode_shape, midi_note_to_hz,
 };
+use amphion_core::instruments::idiophones::marimba::bar_modes::design_bar_note;
 use amphion_core::instruments::{BodyGpuSpec, Instrument};
 use amphion_core::phs::FdnMixerKind;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
@@ -413,4 +415,226 @@ fn marimba_concert_pitch_undercut_ratios_and_sr_pitch_invariance() {
         f2_cents < 15.0,
         "Marimba G2 4x arch-undercut partial drifted {f2_cents:.2} cents (got {f2:.2} Hz)"
     );
+}
+
+#[test]
+fn marimba_exact_gate_g3_analytical_energy_balance() {
+    // Verifies genuine analytical dissipation accounting (zero algebraic back-solving):
+    // across every sample of dual-layer contact, tube exchange, and passive FDN room decay,
+    // (E_after - E_before) + dissipated_j must vanish to machine precision (< 1e-11 * E_ref).
+    let mut marimba = Marimba::new(SR_48K).expect("marimba");
+    marimba.reset();
+    marimba.note_on(47, 0.88);
+    let e0 = marimba.energy_ledger().total_j();
+    assert!(e0 > 1e-9);
+    let mut e_prev = e0;
+    let mut max_residual = 0.0_f64;
+    let mut total_diss = 0.0_f64;
+    let (mut l, mut r) = ([0.0_f32; 1], [0.0_f32; 1]);
+    for _ in 0..4_800 {
+        marimba.process_block(&mut l, &mut r);
+        let led = marimba.energy_ledger();
+        let e_cur = led.total_j();
+        assert!(led.dissipated_j >= -1e-16, "negative dissipation {}", led.dissipated_j);
+        let resid = ((e_cur - e_prev) + led.dissipated_j).abs() / e0;
+        max_residual = max_residual.max(resid);
+        total_diss += led.dissipated_j;
+        e_prev = e_cur;
+    }
+    assert!(
+        max_residual < 1e-11,
+        "Marimba Gate-G3 energy-balance residual {max_residual:.3e} >= 1e-11"
+    );
+    assert!(
+        total_diss > 0.1 * e0,
+        "expected substantial genuine dissipation, got {total_diss:.3e} vs e0={e0:.3e}"
+    );
+}
+
+#[test]
+fn marimba_free_free_beam_exact_center_nodes() {
+    // Exact Euler-Bernoulli free-free parity: antisymmetric modes (n=1 -> 4*f0, n=3 -> 17.5*f0)
+    // must have exact zero displacement at bar center xi = 0.5, while symmetric modes (n=0, 2)
+    // have strong antinodes.
+    assert!(free_free_beam_mode_shape(0, 0.5).abs() > 1.1);
+    assert!(
+        free_free_beam_mode_shape(1, 0.5).abs() < 1e-14,
+        "W_2(0.5) = {}",
+        free_free_beam_mode_shape(1, 0.5)
+    );
+    assert!(free_free_beam_mode_shape(2, 0.5).abs() > 1.1);
+    assert!(
+        free_free_beam_mode_shape(3, 0.5).abs() < 1e-14,
+        "W_4(0.5) = {}",
+        free_free_beam_mode_shape(3, 0.5)
+    );
+    assert!(mallet_patch_mode_shape(1, 0.5, 0.04).abs() < 1e-14);
+    assert!(mallet_patch_mode_shape(3, 0.5, 0.04).abs() < 1e-14);
+
+    // Dead-center bar design must have zero excitation on mode 1 (4*f0) and mode 3 (17.5*f0).
+    let p = MarimbaParams::default();
+    let d_center = design_bar_note(55, &p, 0.5, 0.5, 1.0, 1.0, 0.5);
+    assert!(d_center.phi_mallet[1].abs() < 1e-12);
+    assert!(d_center.phi_mallet[3].abs() < 1e-12);
+
+    // Symmetric off-center strikes (0.5 - delta vs 0.5 + delta) must have equal |phi_mallet[1]|.
+    let d_l = design_bar_note(55, &p, 0.47, 0.5, 1.0, 1.0, 0.5);
+    let d_r = design_bar_note(55, &p, 0.53, 0.5, 1.0, 1.0, 0.5);
+    assert!(d_l.phi_mallet[1].abs() > 1e-2);
+    assert!(
+        (d_l.phi_mallet[1].abs() - d_r.phi_mallet[1].abs()).abs() < 1e-12,
+        "asymmetric off-center W_2: {} vs {}",
+        d_l.phi_mallet[1],
+        d_r.phi_mallet[1]
+    );
+}
+
+#[test]
+fn marimba_physical_restrike_and_polyphony_zero_click_regression() {
+    // Regression test eliminating voice-stealing DC step clicks:
+    // 1. Re-striking an actively vibrating bar on the same pitch must preserve bar/tube state
+    //    continuously (bounded sample-to-sample derivative across the re-strike boundary, zero
+    //    energy wipeout).
+    // 2. Polyphony >= 32 simultaneous pitches must never steal active voices.
+    let mut marimba = Marimba::new(SR_48K).expect("marimba");
+    marimba.reset();
+    marimba.note_on(47, 0.90);
+    let pre = render_mono(&mut marimba, 1_440, &[64]);
+    let last_pre = *pre.last().unwrap();
+    let e_before_restrike = marimba.energy_ledger().total_j();
+    let max_pre_step = pre
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0_f64, f64::max);
+
+    marimba.note_on(47, 0.85);
+    let e_after_restrike = marimba.energy_ledger().total_j();
+    assert!(
+        e_after_restrike > e_before_restrike,
+        "physical re-strike must add mallet kinetic energy without wiping vibrating bar state"
+    );
+    let post = render_mono(&mut marimba, 512, &[64]);
+    let boundary_jump = (post[0] - last_pre).abs();
+    assert!(
+        boundary_jump <= max_pre_step.max(1e-4) * 2.5,
+        "DC step click at physical re-strike boundary: jump={boundary_jump:.5} vs max_pre_step={max_pre_step:.5}"
+    );
+
+    // 36 distinct simultaneous notes (> legacy 16-voice cap) must ring cleanly with zero click.
+    marimba.reset();
+    let (mut l, mut r) = ([0.0_f32; 64], [0.0_f32; 64]);
+    let mut prev = 0.0_f64;
+    let mut max_jump = 0.0_f64;
+    let mut peak = 0.0_f64;
+    for i in 0..36_u8 {
+        marimba.note_on(36 + i, 0.72);
+        marimba.process_block(&mut l, &mut r);
+        for k in 0..64 {
+            let m = 0.5 * (f64::from(l[k]) + f64::from(r[k]));
+            max_jump = max_jump.max((m - prev).abs());
+            peak = peak.max(m.abs());
+            prev = m;
+        }
+    }
+    assert!(peak > 0.05 && max_jump < peak * 0.45, "polyphonic click: jump={max_jump:.4} peak={peak:.4}");
+}
+
+#[test]
+fn marimba_true_dry_zero_reverb_leak_and_strike_counter_persistence() {
+    // 1. True dry decoupling via both `body_mic_distance == 0.0` macro and `set_room_mix(0.0)`:
+    //    FDN wave energy must remain strictly 0.0 J (zero reverb leak), and dry vs wet audio
+    //    must differ measurably.
+    let mut wet = Marimba::new(SR_48K).expect("wet");
+    let mut dry_macro = Marimba::new(SR_48K).expect("dry_macro");
+    let mut dry_api = Marimba::new(SR_48K).expect("dry_api");
+
+    let dry_m = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+    dry_macro.set_macros(&dry_m);
+    dry_api.set_room_mix(0.0);
+
+    for inst in [&mut wet, &mut dry_macro, &mut dry_api] {
+        inst.note_on(50, 0.85);
+    }
+    let y_wet = render_mono(&mut wet, 9_600, &[128]);
+    let y_dm = render_mono(&mut dry_macro, 9_600, &[128]);
+    let y_da = render_mono(&mut dry_api, 9_600, &[128]);
+
+    assert_eq!(dry_macro.energy_ledger().wave_j, 0.0, "dry macro leaked energy into FDN");
+    assert_eq!(dry_api.energy_ledger().wave_j, 0.0, "set_room_mix(0.0) leaked energy into FDN");
+    assert!(wet.energy_ledger().wave_j > 1e-10, "default studio wet must couple into FDN");
+
+    let dm_vs_da = y_dm.iter().zip(&y_da).fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+    assert!(dm_vs_da < 1e-12, "body_mic_distance=0.0 must match set_room_mix(0.0), diff={dm_vs_da:.3e}");
+
+    let wet_vs_dry = y_wet.iter().zip(&y_dm).fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+    assert!(wet_vs_dry > 1e-3, "studio wet and pure dry should differ audibly, diff={wet_vs_dry:.3e}");
+
+    // 2. Regression test for removed `strike_counter = 0` bug inside `process_block`.
+    let mut m = Marimba::new(SR_48K).expect("m");
+    let (mut l, mut r) = ([0.0_f32; 64], [0.0_f32; 64]);
+    assert_eq!(m.strike_counter(), 0);
+    m.note_on(55, 0.7);
+    m.process_block(&mut l, &mut r);
+    m.note_on(57, 0.7);
+    m.process_block(&mut l, &mut r);
+    m.note_on(59, 0.7);
+    m.process_block(&mut l, &mut r);
+    assert_eq!(m.strike_counter(), 3, "strike_counter must persist across process_block calls");
+}
+
+#[test]
+fn marimba_dual_layer_mallet_velocity_brightness_and_strict_preset_bounds() {
+    // 1. Dual-layer yarn + rubber-core mallet: higher striking velocity engages the stiffer
+    //    inner core, increasing upper-frequency attack energy relative to fundamental.
+    let mut m_pp = Marimba::new(SR_48K).expect("pp");
+    let mut m_ff = Marimba::new(SR_48K).expect("ff");
+    m_pp.note_on(55, 0.30);
+    m_ff.note_on(55, 0.96);
+    let y_pp = render_mono(&mut m_pp, 4_800, &[128]);
+    let y_ff = render_mono(&mut m_ff, 4_800, &[128]);
+
+    let band_energy = |samples: &[f64], f_lo: f64, f_hi: f64| -> f64 {
+        let mut e = 0.0_f64;
+        let steps = 16;
+        for s in 0..steps {
+            let f = f_lo + (f_hi - f_lo) * (s as f64 / (steps - 1) as f64);
+            let w = TAU * f / SR_48K;
+            let (mut cr, mut ci) = (0.0, 0.0);
+            for (n, &x) in samples.iter().enumerate() {
+                let (sn, cs) = (w * n as f64).sin_cos();
+                cr += x * cs;
+                ci += x * sn;
+            }
+            e += cr * cr + ci * ci;
+        }
+        e
+    };
+    let ratio_pp = band_energy(&y_pp[..2_400], 600.0, 3_200.0) / band_energy(&y_pp, 175.0, 220.0).max(1e-24);
+    let ratio_ff = band_energy(&y_ff[..2_400], 600.0, 3_200.0) / band_energy(&y_ff, 175.0, 220.0).max(1e-24);
+    assert!(
+        ratio_ff > ratio_pp * 1.4,
+        "dual-layer core must brighten ff vs pp: ratio_ff={ratio_ff:.4e} vs ratio_pp={ratio_pp:.4e}"
+    );
+
+    // 2. Strict raw JSON bounds check: every parameter in marimba_calibrated.json must already
+    //    lie strictly inside MARIMBA_PARAM_SPECS [min, max] before sanitization.
+    let marimba = Marimba::new(SR_48K).expect("marimba");
+    let specs = marimba.physical_param_specs();
+    let preset = load_marimba_calibrated_preset().expect("load preset");
+    assert_eq!(preset.params.len(), specs.len(), "preset param count mismatch");
+    for (name, val) in &preset.params {
+        let spec = specs
+            .iter()
+            .find(|s| s.name == name.as_str())
+            .unwrap_or_else(|| panic!("unknown preset param {name}"));
+        assert!(
+            spec.is_valid(*val),
+            "raw preset param {name} = {val} violates bounds [{}, {}]",
+            spec.min,
+            spec.max
+        );
+    }
 }

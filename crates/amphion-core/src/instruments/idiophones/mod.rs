@@ -1,24 +1,35 @@
 //! Idiophone instrument family built strictly on `amphion-core::phs`.
 //!
-//! Provides two physically grounded concert idiophones sharing zero audio-thread
-//! allocations, exact discrete Hamiltonian conservation in lossless audit mode,
-//! strict per-step dissipative monotonicity, and model-driven passive SI calibration:
+//! Provides physically grounded concert idiophones plus a reusable Layer 2.5
+//! free-bar / quarter-wave resonator-tube chassis (`free_bar`), sharing zero
+//! audio-thread allocations, exact discrete Hamiltonian conservation in lossless
+//! audit mode, strict per-step dissipative monotonicity, and passive SI calibration:
+//! - [`free_bar`]: Shared Euler-Bernoulli free-free bar eigenfunctions, finite-distance
+//!   dipole radiation, dual-layer SI mallet + Dirac-coupled quarter-wave tube voice
+//!   with physical re-strike, and orthogonal `SubspaceFdnCoupler` room bus.
 //! - [`BronzeGong`] (`gong`): 28" orchestral tam-tam powered by a 256-mode
 //!   axisymmetric shallow-shell Föppl–von Kármán `ModalBank`
 //!   (`ModalNonlinearity::FactoredAiryShell`, `N_phi = 64`), plush fleece
 //!   `MalletContactSav`, subtle concert-hall `UnitaryFdnBank`, and exact
 //!   CubeCL `AiryFvkGpuEngine` table export.
 //! - [`Marimba`] (`marimba`): 5-octave concert rosewood marimba (`C2–C7`) powered
-//!   by a 16-voice polyphonic arch-undercut Timoshenko/Euler–Bernoulli `ModalBank`
-//!   (`1.00 : 4.00 : 10.0` flexural + torsional/knock modes), soft yarn
-//!   `MalletContactSav`, bidirectional Dirac-coupled quarter-wave
-//!   `HelmholtzCavityPort` resonator tubes, and warm recital-hall `UnitaryFdnBank`.
+//!   by 64 polyphonic arch-undercut Euler-Bernoulli/Timoshenko `FreeBarVoice`s
+//!   (`1.00 : 4.00 : 10.0` flexural + torsional/surface-knock modes), dual-layer
+//!   SI yarn+core `MalletContactSav`, bidirectional Dirac-coupled quarter-wave
+//!   `HelmholtzCavityPort` resonator tubes, and close-mic studio `SubspaceFdnCoupler`.
 
+/// Reusable Layer 2.5 free-bar / quarter-wave resonator-tube idiophone chassis.
+pub mod free_bar;
 /// 28" orchestral tam-tam (`BronzeGong`) on complete-square Factored Airy-FvK shallow shell.
 pub mod gong;
 /// 5-octave concert rosewood marimba (`Marimba`) with Dirac-coupled quarter-wave resonator tubes.
 pub mod marimba;
 
+pub use free_bar::{
+    DualLayerMalletStrike, FREE_BAR_FDN_CHANNELS, FreeBarRoomBus, FreeBarStepOut, FreeBarVoice,
+    FreeBarVoiceDesign, QuarterWaveTubeAcoustics, free_free_beam_mode_shape,
+    mallet_patch_mode_shape, size_quarter_wave_tube, unbaffled_bar_dipole_rad_pa,
+};
 pub use gong::{
     BronzeGong, BronzeGongParams, GONG_AIRY_MODES, GONG_FDN_CHANNELS, GONG_MODES,
     GONG_STRUCK_MODES, GongAiryGpuExport,
