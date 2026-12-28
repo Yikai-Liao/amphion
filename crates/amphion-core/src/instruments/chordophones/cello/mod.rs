@@ -115,7 +115,7 @@ pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     cavity_vol_m3: 0.028,
     fhole_area_m2: 0.0022,
     cavity_q: 14.0,
-    cavity_rad_scale: 1.8e-4,
+    cavity_rad_scale: 2.0,
     continuum_ref_hz: 220.0,
     continuum_q_base: 22.0,
     continuum_q_hf_drop: 0.25,

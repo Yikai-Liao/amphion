@@ -106,39 +106,39 @@ pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     param_bounds: &VIOLIN_PARAM_BOUNDS,
     default_active_string: 2,
     low_modes: [
-        // 0: B_0 fingerboard-neck-scroll structural mode (~187 Hz)
-        BowedLowModeSpec { anchor: LowModeAnchor::A0, freq_ratio: 0.68, q_factor: 18.0, bridge_v: 0.28, bridge_h_ratio: 0.35, cavity_area: 0.008, rad: 0.26 },
-        // 1: CBR C-bout rhomboidal lower body mode (~350 Hz; genuine Stradivarius |Y_B| ~ 8-10 mm/(N*s), radiation-damped Q~8)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.785, q_factor: 8.0, bridge_v: 0.90, bridge_h_ratio: 0.38, cavity_area: 0.056, rad: 0.84 },
-        // 2: CBR/B1- upper shoulder (~388 Hz, opposite rad polarity bridges 350-420 Hz warmth, radiation-damped Q~8)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.870, q_factor: 8.0, bridge_v: 0.86, bridge_h_ratio: 0.38, cavity_area: 0.054, rad: -1.06 },
-        // 3: B1- main breathing mode (~448 Hz; balanced soundpost damping cures Bb4 wolf-beating while preserving radiation)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.005, q_factor: 13.5, bridge_v: 0.66, bridge_h_ratio: 0.38, cavity_area: 0.068, rad: 0.72 },
-        // 4: B1+ main breathing monopole radiator (~518 Hz; strong monopole radiation damping Q~8.5)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 0.995, q_factor: 8.5, bridge_v: 0.86, bridge_h_ratio: 0.38, cavity_area: 0.082, rad: 0.72 },
-        // 5: B1+ upper breathing companion (~580 Hz)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.120, q_factor: 13.5, bridge_v: 0.72, bridge_h_ratio: 0.38, cavity_area: 0.038, rad: 0.46 },
-        // 6: Mid-body arched plate mode (~685 Hz; opposite to B1+ supports 660-700 Hz, same sign as mode 7 places exact ~822 Hz wood valley)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.322, q_factor: 14.5, bridge_v: -0.62, bridge_h_ratio: 0.38, cavity_area: 0.008, rad: 0.78 },
-        // 7: First upper arched-plate resonance (~930 Hz, forming the authentic ~820 Hz Stradivarius wood valley with mode 6)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.795, q_factor: 16.0, bridge_v: -0.64, bridge_h_ratio: 0.38, cavity_area: 0.004, rad: 0.68 },
+        // 0: B_0 fingerboard-neck-scroll structural mode (~188 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::A0, freq_ratio: 0.68, q_factor: 18.0, bridge_v: 0.30, bridge_h_ratio: 0.35, cavity_area: 0.010, rad: 0.35 },
+        // 1: CBR C-bout rhomboidal lower body mode (~352 Hz; radiation-damped to prevent F4 forte wolf-grit)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.790, q_factor: 10.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.056, rad: 1.38 },
+        // 2: CBR/B1- upper shoulder (~399 Hz; radiation-damped to prevent G4 forte wolf-grit)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.895, q_factor: 10.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.058, rad: 1.38 },
+        // 3: B1- main breathing monopole mode (~448 Hz; balanced arched spruce radiation)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.005, q_factor: 13.5, bridge_v: 0.68, bridge_h_ratio: 0.38, cavity_area: 0.072, rad: 0.90 },
+        // 4: B1+ primary spruce-plate monopole radiator (~518 Hz; shell dominates f-hole cleanly)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.000, q_factor: 10.5, bridge_v: 0.70, bridge_h_ratio: 0.38, cavity_area: 0.094, rad: 0.86 },
+        // 5: B1+ upper breathing companion (~593 Hz; supports D5 without 550 Hz bump)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.145, q_factor: 14.0, bridge_v: 0.54, bridge_h_ratio: 0.38, cavity_area: 0.036, rad: 0.68 },
+        // 6: Mid-body arched plate mode (~692 Hz; smooth wood valley across 700-830 Hz supporting E5/G5)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.335, q_factor: 11.5, bridge_v: -0.78, bridge_h_ratio: 0.38, cavity_area: 0.008, rad: 1.52 },
+        // 7: First upper arched-plate resonance (~868 Hz; places wood valley on ~820 Hz and supports G5/A5/Bb5)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.675, q_factor: 14.5, bridge_v: -0.70, bridge_h_ratio: 0.38, cavity_area: 0.004, rad: 1.40 },
     ],
     cavity_vol_m3: 0.0020,
     fhole_area_m2: 0.0012,
     cavity_q: 15.0,
-    cavity_rad_scale: 6.4e-4,
+    cavity_rad_scale: 34.0,
     continuum_ref_hz: 520.0,
-    continuum_q_base: 21.0,
-    continuum_q_hf_drop: 0.24,
-    continuum_bridge_scale: 0.48,
-    continuum_rad_scale: 0.48,
-    chest_center_hz: 1_050.0,
+    continuum_q_base: 22.0,
+    continuum_q_hf_drop: 0.22,
+    continuum_bridge_scale: 0.34,
+    continuum_rad_scale: 0.58,
+    chest_center_hz: 1_020.0,
     continuum_mid_weight: 0.62,
-    continuum_bh_width: 0.38,
-    continuum_bh_weight: 0.58,
-    continuum_bridge_lp_hz: 9_800.0,
-    plate_lp_hz: 5_600.0,
-    upper_air_start_hz: 4_800.0,
+    continuum_bh_width: 0.36,
+    continuum_bh_weight: 0.66,
+    continuum_bridge_lp_hz: 10_000.0,
+    plate_lp_hz: 5_800.0,
+    upper_air_start_hz: 4_600.0,
     corpus_f_max_hz: 16_500.0,
     bridge_notch_hz: 11_000.0,
     bridge_lever_per_kappa: 0.045,
@@ -148,16 +148,16 @@ pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     bow_force_clamp: (0.008, 1.85),
     ribbon_half_width_m: 0.0033,
     stop_force_len_exp: 0.0,
-    bow_tau_v: (0.0075, 0.0048),
-    bow_tau_f: (0.0035, 0.0045),
+    bow_tau_v: (0.0072, 0.0046),
+    bow_tau_f: (0.0035, 0.0044),
     bow_preengage_force: 0.48,
     bow_preengage_vel: 0.03,
     slur_gap_max_s: 0.0,
     slur_vel_dip: 0.84,
-    attack_grab_force_boost: 0.295,
-    attack_grab_tau_s: 0.026,
-    attack_rosin_bite: 0.22,
-    dyn_beta_shift: 0.016,
+    attack_grab_force_boost: 0.30,
+    attack_grab_tau_s: 0.027,
+    attack_rosin_bite: 0.16,
+    dyn_beta_shift: 0.018,
     fingertip_hf_damp: 0.15,
     rest_damp_scale: 5.8,
     rest_damp_floor_s_inv: 46.0,
@@ -165,15 +165,15 @@ pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     pitch_glide_tau_s: 0.0012,
     auto_vibrato_semi: 0.065,
     intonation_comp_semi: -0.115,
-    expression_gamma: 2.70,
+    expression_gamma: 2.50,
     fdn_primes_48k: [
         787.0, 883.0, 991.0, 1093.0, 1201.0, 1319.0, 1433.0, 1553.0, 1667.0, 1789.0, 1907.0,
         2039.0, 2161.0, 2293.0, 2437.0, 2591.0,
     ],
-    fdn_modes: [3, 5, 7, 9, 11, 13, 14, 16, 19, 22, 26, 31, 37, 44, 52, 62],
-    fdn_lp_cutoff_hz: 3_400.0,
-    fdn_port_angle: 0.056,
-    output_gain: 82.0,
+    fdn_modes: [3, 5, 7, 9, 11, 13, 15, 17, 20, 23, 27, 32, 38, 45, 53, 62],
+    fdn_lp_cutoff_hz: 4_200.0,
+    fdn_port_angle: 0.060,
+    output_gain: 95.0,
 };
 
 /// Multiphysics 4-string Stradivarius Concert Violin implementing [`Instrument`].

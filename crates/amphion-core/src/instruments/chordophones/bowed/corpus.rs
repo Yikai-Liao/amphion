@@ -193,7 +193,7 @@ impl BowedCorpus {
         // 2. Arched spruce/maple upper shell continuum (`Q ~ 18..30` wood damping + mixed
         //    driving-point x radiation polarities restoring pole-zero wood formants and
         //    2–5 dB Mathews-Kohut vibrato harmonic AM shimmer).
-        let f_start = (b1p * 1.82).max(b1p + 120.0);
+        let f_start = (b1p * 1.78).max(b1p + 120.0);
         let f_end = profile.corpus_f_max_hz;
         let rem = (CORPUS_MODES - LOW_CORPUS_MODES) as f64;
         let bh_width = profile.continuum_bh_width.max(0.18);
@@ -213,29 +213,29 @@ impl BowedCorpus {
             self.shell_bank.sigma_s_inv[idx] = sigma.clamp(16.0, 9_500.0);
 
             let skudrzyk = (hz / profile.continuum_ref_hz).sqrt().clamp(0.85, 8.5);
-            let mid_body = (-0.5 * ((hz / profile.chest_center_hz).ln() / 0.42).powi(2)).exp();
+            let mid_body = (-0.5 * ((hz / profile.chest_center_hz).ln() / 0.36).powi(2)).exp();
             let bridge_hill = (-0.5 * ((hz / bh_hz).ln() / bh_width).powi(2)).exp();
             let upper_air = ((hz - profile.upper_air_start_hz)
                 / (0.75 * profile.upper_air_start_hz.max(500.0)))
             .clamp(0.0, 1.0);
             let br_lp = 1.0
-                / (1.0 + (hz / profile.continuum_bridge_lp_hz.max(500.0)).powi(2)).powf(0.42);
-            let rad_lp = 1.0 / (1.0 + (hz / profile.plate_lp_hz.max(500.0)).powi(2)).powf(0.44);
+                / (1.0 + (hz / profile.continuum_bridge_lp_hz.max(500.0)).powi(2)).powf(0.40);
+            let rad_lp = 1.0 / (1.0 + (hz / profile.plate_lp_hz.max(500.0)).powi(2)).powf(0.42);
 
             // Authentic 3D arched-shell monopole + dipole far-field radiation polarity:
             // ~2/3 monopole-aligned and ~1/3 opposite-polarity dipole modes yield genuine
             // pole-zero wood formant valleys and 2–6 dB Mathews-Kohut vibrato AM shimmer
-            // without pathological -18 dB total-cancellation canyons in the Bridge Hill.
+            // without pathological local antiresonance canyons on E6 or the Bridge Hill.
             let sgn_b = if (idx as f64 * 2.399_963_229_7).sin() >= 0.0 {
                 1.0
             } else {
                 -1.0
             };
-            let rel_rad_pol = if idx % 3 == 0 { -0.58 } else { 1.0 };
+            let rel_rad_pol = if idx % 5 == 0 { -0.28 } else { 1.0 };
             let phase_h = (idx as f64 * 1.732_050_807_5).cos();
-            let amp_var = 0.78 + 0.34 * (idx as f64 * E).cos().abs();
+            let amp_var = 0.84 + 0.26 * (idx as f64 * E).cos().abs();
 
-            let br_env = (0.46
+            let br_env = (0.40
                 + profile.continuum_mid_weight * mid_body
                 + profile.continuum_bh_weight * bridge_hill * params.corpus_bridge_hill_gain.sqrt())
                 * br_lp
@@ -245,12 +245,12 @@ impl BowedCorpus {
             self.bridge_h_acc.phi[idx] = 0.34 * br_v * phase_h;
             self.cavity_area_acc.phi[idx] = 0.0;
 
-            let rad_env = (0.48
-                + profile.continuum_mid_weight * 1.08 * mid_body
-                + profile.continuum_bh_weight * 1.15 * bridge_hill * params.corpus_bridge_hill_gain
+            let rad_env = (0.42
+                + profile.continuum_mid_weight * 1.15 * mid_body
+                + profile.continuum_bh_weight * 1.18 * bridge_hill * params.corpus_bridge_hill_gain
                 + 0.14 * params.corpus_upper_sheen_gain)
                 * rad_lp
-                + 0.28 * upper_air * params.corpus_upper_sheen_gain;
+                + 0.30 * upper_air * params.corpus_upper_sheen_gain;
             let rad_amp =
                 (sgn_b * rel_rad_pol) * profile.continuum_rad_scale * skudrzyk * rad_env * amp_var;
             let pan = 0.08 * ((idx as f64 * 1.17).sin());
@@ -328,10 +328,11 @@ impl BowedCorpus {
         (lr, (e_head_before - e_head_after).max(0.0))
     }
 
-    /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole + FDN.
+    /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole
+    /// outward volume velocity `-u_h_mid` + studio FDN.
     pub fn radiate_stereo(
         &self,
-        p_cav_mid: f64,
+        u_h_mid: f64,
         fdn_lr: (f64, f64),
         params: &BowedPhysicalParams,
         mic_wet_scale: f64,
@@ -343,7 +344,9 @@ impl BowedCorpus {
             l += self.rad_l[k] * pk;
             r += self.rad_r[k] * pk;
         }
-        let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * p_cav_mid;
+        // Outward f-hole monopole volume velocity `-u_h` matches velocity-domain `rad_k * p_k`:
+        // gives exact sub-A0 acoustic short-circuit, active A0 peak, and -12 dB/oct rolloff above A0.
+        let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid;
         let wet = params.room_fdn_wet * mic_wet_scale * self.fdn_rad_scale;
         (l + cav_rad + wet * fdn_lr.0, r + cav_rad + wet * fdn_lr.1)
     }

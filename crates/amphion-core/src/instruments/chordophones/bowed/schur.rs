@@ -25,8 +25,8 @@ pub struct BowedSchurTelemetry {
     pub external_work_j: f64,
     /// Exact physical passive dissipation across bow, strings, corpus, and cavity (`J >= 0`).
     pub dissipated_j: f64,
-    /// Midpoint pneumatic f-hole cavity pressure `p_cav_mid` (`Pa`).
-    pub cavity_pressure_pa: f64,
+    /// Midpoint f-hole neck inward volume velocity `u_h_mid = w_sol[9]` (`m^3 / s`).
+    pub cavity_flow_m3_s: f64,
 }
 
 /// Converged 3-point Dupont elasto-plastic bow linearization evaluated at the midpoint.
@@ -196,13 +196,13 @@ impl BowedSchurSolver {
             dt_sub,
             lossless,
         );
-        let (body_cav_diss, p_cav_mid) =
+        let (body_cav_diss, u_h_mid) =
             commit_corpus_and_cavity(&self.ws, corpus, p_cav_0, r_h_eff, dt_sub);
 
         BowedSchurTelemetry {
             external_work_j: ext_work,
             dissipated_j: extra_diss + bow_str_diss + body_cav_diss,
-            cavity_pressure_pa: p_cav_mid,
+            cavity_flow_m3_s: u_h_mid,
         }
     }
 
@@ -596,7 +596,7 @@ fn commit_corpus_and_cavity(
     corpus.cavity.steps_executed += 1;
     diss += dt_sub * r_h_eff * w[9] * w[9];
 
-    (diss, p_cav_mid)
+    (diss, w[9])
 }
 
 #[inline]

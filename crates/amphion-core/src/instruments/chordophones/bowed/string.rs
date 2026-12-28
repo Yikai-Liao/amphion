@@ -108,7 +108,7 @@ impl BowedString {
         let bridge_h_beta = vec![0.0; horiz_bank.padded_len].into_boxed_slice();
         let mut bow = ElastoPlasticBowRibbon::new(BOW_RIBBON_PTS);
         bow.weights = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0];
-        bow.refinement_iters = 0; // Converged by fast 3x3 bow pre-predictor in BowedSchurSolver.
+        bow.refinement_iters = 1; // 2 coupled 10-port Schur passes after 3x3 pre-predictor.
         let seed_init = 0x9E37_79B9_7F4A_7C15 ^ seed_offset.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let open_f = f64::from(spec.open_midi);
         let mut st = Self {
@@ -252,7 +252,7 @@ impl BowedString {
             let f_tors = ((m + 1) as f64) * self.spec.torsion_speed_ratio * f0;
             self.bowed_bank.freq_hz[idx] = f_tors;
         }
-        self.rest_damped = false;
+        self.rest_damped = !self.held && !self.bowed_bank.lossless_audit;
         self.stopped_ratio_cached = 1.0;
         self.update_string_sigmas(profile, params, 1.0);
         self.rebuild_accesses(profile, params, beta_offset, 1.0);
@@ -647,10 +647,10 @@ impl BowedString {
         self.cur_vel += (v_goal - self.cur_vel) * (-(-dt / tau_v).exp_m1());
         let v_track = if self.held && self.target_vel.abs() > 1e-4 {
             if is_reversing {
-                0.64
+                0.66
             } else {
                 let r = (self.cur_vel.abs() / self.target_vel.abs()).clamp(0.0, 1.45);
-                0.72 + 0.28 * r
+                0.78 + 0.22 * r
             }
         } else {
             1.0

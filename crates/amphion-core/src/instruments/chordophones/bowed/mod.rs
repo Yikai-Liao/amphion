@@ -170,7 +170,7 @@ impl BowedStringInstrument {
         let beta_offset = (m.exciter_position - 0.5) * 0.08;
         let bridge_mod = 0.50 + 1.00 * m.body_coupling;
         let size_scale = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 0.40 + 1.20 * m.body_mic_distance;
+        let mic_wet = 2.0 * m.body_mic_distance;
         (
             friction_mod,
             inharm_mod,
@@ -245,7 +245,7 @@ impl BowedStringInstrument {
 
         let mut step_work_j = 0.0_f64;
         let mut step_diss_j = 0.0_f64;
-        let mut p_cav_mid = 0.0_f64;
+        let mut u_h_mid = 0.0_f64;
 
         // 1. Exact monolithic 10-port Woodbury/Schur substeps (2x oversampled < 64 kHz):
         //    3-pt Dupont bow + 4 vertical string bridge-slopes + corpus shell + Helmholtz A_0.
@@ -261,7 +261,7 @@ impl BowedStringInstrument {
             );
             step_work_j += tel.external_work_j;
             step_diss_j += tel.dissipated_j;
-            p_cav_mid = tel.cavity_pressure_pa;
+            u_h_mid = tel.cavity_flow_m3_s;
         }
 
         // 2. Orthogonal horizontal string polarization (Kirchhoff-Carrier SAV) + conservative
@@ -288,7 +288,7 @@ impl BowedStringInstrument {
 
         let (rad_l, rad_r) = self
             .corpus
-            .radiate_stereo(p_cav_mid, fdn_lr, &self.params, mic_wet);
+            .radiate_stereo(u_h_mid, fdn_lr, &self.params, mic_wet);
         let bright_tilt = 0.70 + 0.60 * self.macros.resonator_brightness;
         let gain = self.profile.output_gain * bright_tilt;
         (rad_l * gain, rad_r * gain)

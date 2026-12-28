@@ -212,3 +212,149 @@ fn violin_zero_alloc_multi_sr_and_preset_contract() {
     v_preset.process_block(&mut l, &mut r);
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
 }
+
+#[test]
+fn violin_helmholtz_a0_coupling_dry_room_macro_and_rest_damping() {
+    // 1. Genuine pneumatic Helmholtz A0 coupling & dry room_mix = 0.0 contract.
+    let mut v_dry = ConcertViolin::new(SR_48K).expect("violin dry");
+    let mut v_wet = ConcertViolin::new(SR_48K).expect("violin wet");
+    let dry_macros = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+    v_dry.set_macros(&dry_macros);
+    v_dry.set_expression(0.85);
+    v_wet.set_expression(0.85);
+    v_dry.note_on(62, 0.82); // D4 (293.66 Hz), near A0 = 275 Hz
+    v_wet.note_on(62, 0.82);
+
+    let mut dl = [0.0_f32; 128];
+    let mut dr = [0.0_f32; 128];
+    let mut wl = [0.0_f32; 128];
+    let mut wr = [0.0_f32; 128];
+    let mut max_cav_ke = 0.0_f64;
+    let mut sus_l = Vec::new();
+    let mut sus_r = Vec::new();
+    for blk in 0..96 {
+        v_dry.process_block(&mut dl, &mut dr);
+        v_wet.process_block(&mut wl, &mut wr);
+        assert!(dl.iter().chain(&dr).all(|v| v.is_finite()));
+        assert!(wl.iter().chain(&wr).all(|v| v.is_finite()));
+        max_cav_ke = max_cav_ke.max(v_dry.corpus().cavity.kinetic_energy_j());
+        if blk >= 48 {
+            sus_l.extend_from_slice(&dl);
+            sus_r.extend_from_slice(&dr);
+        }
+    }
+    let sustain_rms = rms_stereo(&sus_l, &sus_r);
+    assert!(
+        max_cav_ke > 1e-11,
+        "A0 Helmholtz cavity was not pneumatically excited on D4: max KE={max_cav_ke:.3e} J"
+    );
+    assert!(
+        sustain_rms > 1e-3,
+        "dry room_mix=0.0 violin failed to sustain: {sustain_rms:.3e}"
+    );
+
+    // 2. Release note: dry direct tail must damp cleanly (>= 18 dB drop by 0.35..0.55 s)
+    //    with no unmuted open-G3 sympathetic drone, and strictly quieter than default room wet.
+    v_dry.note_off(62);
+    v_wet.note_off(62);
+    let (mut tail_dry_l, mut tail_dry_r) = (Vec::new(), Vec::new());
+    let (mut tail_wet_l, mut tail_wet_r) = (Vec::new(), Vec::new());
+    for blk in 0..210 {
+        v_dry.process_block(&mut dl, &mut dr);
+        v_wet.process_block(&mut wl, &mut wr);
+        assert!(dl.iter().chain(&dr).all(|v| v.is_finite()));
+        assert!(wl.iter().chain(&wr).all(|v| v.is_finite()));
+        if blk >= 132 {
+            tail_dry_l.extend_from_slice(&dl);
+            tail_dry_r.extend_from_slice(&dr);
+            tail_wet_l.extend_from_slice(&wl);
+            tail_wet_r.extend_from_slice(&wr);
+        }
+    }
+    let tail_dry_rms = rms_stereo(&tail_dry_l, &tail_dry_r);
+    let tail_wet_rms = rms_stereo(&tail_wet_l, &tail_wet_r);
+    let drop_db = 20.0 * (sustain_rms / tail_dry_rms.max(1e-12)).log10();
+    assert!(
+        drop_db >= 18.0,
+        "released dry violin tail rang excessively (drop={drop_db:.2} dB, sustain={sustain_rms:.4e}, tail={tail_dry_rms:.4e})"
+    );
+    assert!(
+        tail_dry_rms < tail_wet_rms,
+        "body_mic_distance=0.0 did not reduce room tail: dry={tail_dry_rms:.4e}, wet={tail_wet_rms:.4e}"
+    );
+}
+
+#[test]
+fn violin_extreme_edges_and_multi_sr_determinism() {
+    // 1. Extreme velocities (15/127 vs 127/127), rapid CC11->0 sweep, open G3 & high G6.
+    let mut rms_vel = [0.0_f64; 2];
+    for (i, &vel) in [15.0 / 127.0, 1.0].iter().enumerate() {
+        let mut v = ConcertViolin::new(SR_48K).expect("violin vel");
+        v.set_expression(0.85);
+        v.note_on(69, vel);
+        let (mut l, mut r) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+        let (mut sus_l, mut sus_r) = (Vec::new(), Vec::new());
+        for blk in 0..96 {
+            v.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            if blk >= 48 {
+                sus_l.extend_from_slice(&l);
+                sus_r.extend_from_slice(&r);
+            }
+        }
+        rms_vel[i] = rms_stereo(&sus_l, &sus_r);
+        // Rapid CC11 sweep down to 0.0 must remain strictly finite.
+        for step in 0..24 {
+            let cc = (1.0 - step as f64 / 23.0).max(0.0);
+            v.set_expression(cc);
+            v.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+        }
+    }
+    assert!(
+        rms_vel[1] > rms_vel[0] && rms_vel[0] > 1e-4,
+        "velocity dynamics not monotonic/audible: vel15={:.4e}, vel127={:.4e}",
+        rms_vel[0],
+        rms_vel[1]
+    );
+
+    // Open G3 (MIDI 55) and high G6 (MIDI 91) sustain cleanly.
+    for &midi in &[55_u8, 91_u8] {
+        let mut v = ConcertViolin::new(SR_48K).expect("violin range");
+        v.set_expression(0.90);
+        v.note_on(midi, 0.85);
+        let (mut l, mut r) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+        let (mut sus_l, mut sus_r) = (Vec::new(), Vec::new());
+        for blk in 0..120 {
+            v.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            if blk >= 60 {
+                sus_l.extend_from_slice(&l);
+                sus_r.extend_from_slice(&r);
+            }
+        }
+        let rms = rms_stereo(&sus_l, &sus_r);
+        assert!(rms > 1e-3, "MIDI {midi} failed to sustain cleanly: {rms:.3e}");
+    }
+
+    // 2. Bit-exact determinism across 44.1 / 48 / 96 kHz.
+    for &sr in &[44_100.0_f64, 48_000.0, 96_000.0] {
+        let mut a = ConcertViolin::new(sr).expect("violin det a");
+        let mut b = ConcertViolin::new(sr).expect("violin det b");
+        a.set_expression(0.85);
+        b.set_expression(0.85);
+        a.note_on(76, 0.80);
+        b.note_on(76, 0.80);
+        let (mut al, mut ar) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+        let (mut bl, mut br) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+        for _ in 0..24 {
+            a.process_block(&mut al, &mut ar);
+            b.process_block(&mut bl, &mut br);
+            assert_eq!(al, bl, "left determinism mismatch at {sr} Hz");
+            assert_eq!(ar, br, "right determinism mismatch at {sr} Hz");
+        }
+    }
+}
