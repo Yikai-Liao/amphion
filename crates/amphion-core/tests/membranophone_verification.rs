@@ -13,9 +13,14 @@
 //! - Acoustic physics: Timpani `1 : 1.5 : 2 : 2.5 : 2.9` baffled-kettle harmonic ratios, continuous pedal `set_pitch_bend`, cross-kettle sympathetic ring, and SnareDrum `pp -> ff` dynamic sensitivity
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::Instrument;
+use amphion_core::instruments::membranophones::membrane_basis::{
+    build_f_max_targeted_circular_modes, solve_alpha_max_for_f_max,
+};
 use amphion_core::instruments::membranophones::{
     SnareDrum, SnarePhysicalParams, Timpani, TimpaniPhysicalParams,
+};
+use amphion_core::instruments::{
+    Instrument, PassiveBodyBpttBounds, PassiveBodyBpttPreset,
 };
 use amphion_core::phs::FdnMixerKind;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
@@ -289,9 +294,62 @@ fn gate_g2_g3_lossless_and_dissipative_passivity() {
     check_g2_lossless(&mut snare, 38, 0.85, "SnareDrum");
     check_g3_dissipative(&mut snare, 38, 0.85, "SnareDrum");
 
+    // Strict first-principles Snare Gate-G3 energy-balance verification:
+    // accumulated physical dissipation must match -(E_after - E_before) without back-solving.
+    check_strict_g3_energy_balance(&mut snare, 38, 0.88, AUDIT_STEPS, "SnareDrum(default)");
+
     let mut timp = Timpani::new(SR_48K).expect("timpani");
     check_g2_lossless(&mut timp, 49, 0.82, "Timpani");
     check_g3_dissipative(&mut timp, 49, 0.82, "Timpani");
+}
+
+fn check_strict_g3_energy_balance(
+    inst: &mut dyn Instrument,
+    note: u8,
+    vel: f64,
+    steps: usize,
+    label: &str,
+) {
+    inst.prepare(SR_48K, 128).unwrap();
+    inst.set_lossless_audit(false);
+    inst.reset();
+    inst.note_on(note, vel);
+    let e_start = inst.energy_ledger().total_j();
+    assert!(
+        e_start > 1e-5,
+        "{label} initial strike energy too small: {e_start:.3e}"
+    );
+    let mut e_prev = e_start;
+    let mut cum_diss = 0.0_f64;
+    let mut max_step_resid = 0.0_f64;
+    let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+    for step in 0..steps {
+        inst.process_block(&mut l1, &mut r1);
+        let led = inst.energy_ledger();
+        let e_cur = led.total_j();
+        let resid = ((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / e_start;
+        assert!(
+            resid < 1e-10,
+            "{label} Gate-G3 step {step} energy balance residual {resid:.3e} >= 1e-10 \
+             (dE={:.6e}, diss={:.6e}, ext={:.6e})",
+            e_cur - e_prev,
+            led.dissipated_j,
+            led.external_work_j
+        );
+        max_step_resid = max_step_resid.max(resid);
+        cum_diss += led.dissipated_j;
+        e_prev = e_cur;
+    }
+    let cum_resid = ((e_prev - e_start) + cum_diss).abs() / e_start;
+    assert!(
+        cum_resid < 1e-9,
+        "{label} Gate-G3 cumulative balance residual {cum_resid:.3e} >= 1e-9 \
+         (max_step={max_step_resid:.3e}, e_start={e_start:.6e}, e_end={e_prev:.6e}, diss={cum_diss:.6e})"
+    );
+    assert!(
+        cum_diss > 0.35 * e_start,
+        "{label} cumulative dissipation {cum_diss:.3e} unexpectedly small vs E0={e_start:.3e}"
+    );
 }
 
 #[test]
@@ -439,4 +497,275 @@ fn snare_dynamic_velocity_contrast_and_generalization() {
         dyn_db > 12.0,
         "snare pp->ff dynamic range {dyn_db:.1} dB too compressed (<= 12 dB)"
     );
+}
+
+#[test]
+fn membranophone_chassis_fmax_and_bptt_overlay_invariants() {
+    // 1. f_max-targeted circular mode solver avoids mode pile-up across diverse drum tensions.
+    for &(f01, flex, f_max) in &[(98.0, 1.6e-4, 9_500.0), (204.0, 1.4e-4, 16_200.0), (265.0, 6e-5, 14_800.0)] {
+        let a_max = solve_alpha_max_for_f_max(f01, flex, 1.08, f_max, 2.404_825_557_695_773);
+        let modes = build_f_max_targeted_circular_modes(
+            80,
+            144,
+            12,
+            9,
+            f01,
+            flex,
+            1.08,
+            f_max,
+            0.1778,
+            0.35,
+            0.012,
+        );
+        let alpha0 = modes[0].alpha;
+        let last_nu = modes.last().unwrap().alpha / alpha0;
+        let f_top = f01 * 1.08_f64.sqrt() * last_nu * (1.0 + flex * last_nu * last_nu).sqrt();
+        assert!(a_max > 25.0 && f_top > 0.75 * f_max && f_top < 1.15 * f_max,
+            "f_max targeting failed: f01={f01}, f_max={f_max}, a_max={a_max:.1}, f_top={f_top:.1}");
+        // Verify top 8 modes are well separated (no ceiling pile-up).
+        let n = modes.len();
+        let spread = modes[n - 1].alpha / modes[n - 8].alpha;
+        assert!(spread > 1.08, "upper Bessel modes piled up: spread={spread:.4}");
+    }
+
+    // 2. PassiveBodyBpttPreset runtime overlay preserves strict Gate-G2, Gate-G3, and zero allocs!
+    let mut snare = SnareDrum::new(SR_48K).expect("snare");
+    let bptt = PassiveBodyBpttPreset {
+        instrument: "snare".to_string(),
+        bounds: PassiveBodyBpttBounds {
+            f_min_hz: 120.0,
+            f_max_hz: 14_000.0,
+            ..PassiveBodyBpttBounds::default()
+        },
+        damp_knots: vec![0.25, -0.15, 0.10, -0.20, 0.15, -0.10, 0.05, 0.12],
+        admittance_knots: vec![0.0; 8],
+        rad_gain_knots: vec![-0.10, 0.25, 0.18, -0.05, 0.15, 0.08, -0.12, 0.04],
+        rad_parity_knots: vec![0.10, -0.08, 0.06, -0.04],
+        fdn_phi_logits: vec![0.15; 16],
+        fdn_gain_logits: vec![-0.10; 16],
+        fdn_rad_log: vec![0.12; 16],
+    };
+    snare.apply_bptt_preset(Some(bptt)).expect("apply passive BPTT preset");
+    check_g2_lossless(&mut snare, 38, 0.85, "SnareDrum(BPTT)");
+    check_strict_g3_energy_balance(&mut snare, 38, 0.85, 4_096, "SnareDrum(BPTT)");
+
+    let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let macros = MacroParams::default();
+    assert_no_alloc(|| {
+        snare.prepare(44_100.0, 128).unwrap();
+        snare.prepare(SR_48K, 128).unwrap();
+        snare.set_macros(&macros);
+        snare.note_on(38, 0.85);
+        snare.process_block(&mut l, &mut r);
+    });
+}
+
+#[test]
+fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
+    // 1. Non-finite velocities (NaN, +/-inf) must never poison audio state.
+    let mut s_nan = SnareDrum::new(SR_48K).expect("snare");
+    s_nan.note_on(38, f64::NAN);
+    s_nan.note_on(38, f64::INFINITY);
+    s_nan.note_on(38, f64::NEG_INFINITY);
+    let y_nan = render_mono_blocks(&mut s_nan, 256, &[128]);
+    assert!(
+        y_nan.iter().all(|v| v.is_finite()) && s_nan.energy_ledger().total_j().is_finite(),
+        "Non-finite velocity poisoned state"
+    );
+
+    // 2. new(48k) == prepare(48k) == from_params(default, 48k) == new + apply_physical_params.
+    let mut s_raw = SnareDrum::new(SR_48K).expect("snare");
+    let mut s_prep = SnareDrum::new(SR_48K).expect("snare");
+    s_prep.prepare(SR_48K, 128).unwrap();
+    let p_custom = SnarePhysicalParams {
+        batter_f01_hz: 196.0,
+        shell_wall_rad_gain: 2.1,
+        hall_wire_port_angle: 0.36,
+        ..SnarePhysicalParams::default()
+    };
+    let mut s_fp = SnareDrum::from_params(p_custom, SR_48K).expect("from_params");
+    let mut s_ap = SnareDrum::new(SR_48K).expect("snare");
+    s_ap.apply_physical_params(&p_custom.to_array()).unwrap();
+
+    for s in [&mut s_raw, &mut s_prep, &mut s_fp, &mut s_ap] {
+        s.note_on(38, 0.85);
+    }
+    let y_raw = render_mono_blocks(&mut s_raw, 2048, &[128]);
+    let y_prep = render_mono_blocks(&mut s_prep, 2048, &[128]);
+    let y_fp = render_mono_blocks(&mut s_fp, 2048, &[128]);
+    let y_ap = render_mono_blocks(&mut s_ap, 2048, &[128]);
+    let d_prep = y_raw.iter().zip(&y_prep).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    let d_fp = y_fp.iter().zip(&y_ap).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(d_prep <= 1e-6, "new(48k) vs prepare(48k) diff={d_prep:.3e}");
+    assert!(d_fp <= 1e-6, "from_params vs apply_physical_params diff={d_fp:.3e}");
+
+    // 3. True dry body_mic_distance == 0.0: strictly ZERO FDN energy & ZERO hall-mix dependence!
+    let p_dry_a = SnarePhysicalParams {
+        hall_fdn_mix: 0.10,
+        hall_fdn_rt60_s: 0.30,
+        ..SnarePhysicalParams::default()
+    };
+    let p_dry_b = SnarePhysicalParams {
+        hall_fdn_mix: 0.50,
+        hall_fdn_rt60_s: 1.50,
+        ..SnarePhysicalParams::default()
+    };
+    let mut s_dry_a = SnareDrum::from_params(p_dry_a, SR_48K).expect("dry a");
+    let mut s_dry_b = SnareDrum::from_params(p_dry_b, SR_48K).expect("dry b");
+    let m_dry = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+    s_dry_a.set_macros(&m_dry);
+    s_dry_b.set_macros(&m_dry);
+    s_dry_a.note_on(38, 0.88);
+    s_dry_b.note_on(38, 0.88);
+    let y_dry_a = render_mono_blocks(&mut s_dry_a, 16_000, &[128]);
+    let y_dry_b = render_mono_blocks(&mut s_dry_b, 16_000, &[128]);
+    assert_eq!(
+        s_dry_a.energy_ledger().wave_j,
+        0.0,
+        "body_mic_distance=0.0 leaked energy into FDN: wave_j={:.3e}",
+        s_dry_a.energy_ledger().wave_j
+    );
+    let dry_diff = y_dry_a.iter().zip(&y_dry_b).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        dry_diff <= 1e-12,
+        "body_mic_distance=0.0 still depended on hall params: diff={dry_diff:.3e}"
+    );
+
+    // 4. Broadband FDN wet tail test: verify wire energy genuinely radiates into Mid/Pres/Air FDN
+    // (closing the legacy -48 dB wire-to-FDN mismatch!).
+    let mut s_wet = SnareDrum::new(SR_48K).expect("wet snare");
+    let mut s_dry = SnareDrum::new(SR_48K).expect("dry snare");
+    s_dry.set_macros(&m_dry);
+    s_wet.note_on(38, 0.90);
+    s_dry.note_on(38, 0.90);
+    let y_wet = render_mono_blocks(&mut s_wet, 24_000, &[128]);
+    let y_dry = render_mono_blocks(&mut s_dry, 24_000, &[128]);
+    // Inspect isolated wet room tail over 80–420 ms (16,384 samples starting at 3,840).
+    let n_fft = 16_384_usize;
+    let start = 3_840_usize;
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    for i in 0..n_fft {
+        let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / n_fft as f64).cos();
+        re[i] = (y_wet[start + i] - y_dry[start + i]) * w;
+    }
+    fft_radix2(&mut re, &mut im);
+    let band_pow = |f_lo: f64, f_hi: f64| -> f64 {
+        let mut p = 0.0_f64;
+        for k in 1..=(n_fft / 2) {
+            let hz = k as f64 * SR_48K / n_fft as f64;
+            if hz >= f_lo && hz < f_hi {
+                p += re[k] * re[k] + im[k] * im[k];
+            }
+        }
+        p
+    };
+    let p_tot = band_pow(20.0, 16_000.0).max(1e-30);
+    let low_mid_db = 10.0 * (band_pow(250.0, 800.0) / p_tot).max(1e-15).log10();
+    let mid_db = 10.0 * (band_pow(800.0, 2_500.0) / p_tot).max(1e-15).log10();
+    let pres_db = 10.0 * (band_pow(2_500.0, 8_000.0) / p_tot).max(1e-15).log10();
+    let air_db = 10.0 * (band_pow(8_000.0, 16_000.0) / p_tot).max(1e-15).log10();
+    assert!(
+        low_mid_db > -12.0 && mid_db > -20.0 && pres_db > -28.0 && air_db > -40.0,
+        "FDN wet tail lacks broadband shell/wire energy: LowMid={low_mid_db:.1} dB, Mid={mid_db:.1} dB, Pres={pres_db:.1} dB, Air={air_db:.1} dB"
+    );
+
+    // 5. Culled high modes (32 kHz SR and +12 st pitch bend at 44.1 kHz) must preserve exact
+    // Gate-G2 lossless conservation and Gate-G3 dissipative balance (including set_pitch_bend SAV sync!).
+    for &(sr, pb, label) in &[
+        (32_000.0, 0.0, "32kHz"),
+        (44_100.0, 12.0, "44.1kHz +12st"),
+    ] {
+        let mut s = SnareDrum::new(SR_48K).expect("snare");
+        s.prepare(sr, 128).unwrap();
+        s.set_pitch_bend(pb);
+        s.reset();
+        s.set_lossless_audit(true);
+        s.note_on(38, 0.85);
+        let e0 = s.energy_ledger().total_j();
+        let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+        let mut max_drift = 0.0_f64;
+        for _ in 0..32 {
+            s.process_block(&mut l, &mut r);
+            let e = s.energy_ledger().total_j();
+            max_drift = max_drift.max((e - e0).abs() / e0);
+        }
+        assert!(max_drift < 1e-11, "Lossless drift at {label}: {max_drift:.3e}");
+
+        // Mid-ring pitch bend must sync Berger SAV without breaking Gate-G3.
+        s.set_lossless_audit(false);
+        s.reset();
+        s.note_on(38, 0.85);
+        let _ = render_mono_blocks(&mut s, 256, &[128]);
+        s.set_pitch_bend(pb * 0.5);
+        let e_start = s.energy_ledger().total_j().max(1e-9);
+        let mut e_prev = e_start;
+        let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+        for step in 0..1_024 {
+            s.process_block(&mut l1, &mut r1);
+            let led = s.energy_ledger();
+            let e_cur = led.total_j();
+            let resid = ((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / e_start;
+            assert!(
+                resid < 1e-10,
+                "Dissipative G3 residual after mid-ring pitch bend at {label} step {step}: {resid:.3e}"
+            );
+            e_prev = e_cur;
+        }
+    }
+
+    // 6. Tight < 0.10 rapid 5–25 ms buzz-roll r_sav stability & zero phantom SAV energy test!
+    let mut s_buzz = SnareDrum::new(SR_48K).expect("buzz snare");
+    let intervals_ms = [5_usize, 8, 12, 18, 25];
+    let (mut l, mut r) = ([0.0_f32; 64], [0.0_f32; 64]);
+    let mut peak = 0.0_f32;
+    let mut max_rebound_rsav = 0.0_f64;
+    for &gap_ms in &intervals_ms {
+        s_buzz.reset();
+        let frames_per_hit = (gap_ms * 48).max(240);
+        for hit in 0..16 {
+            let vel = 0.30 + 0.042 * hit as f64;
+            s_buzz.note_on(38, vel);
+            // Immediately after strike_surface(), r_sav MUST be sqrt(2*C0) ~ 1.41e-6 (zero phantom jump!).
+            assert!(
+                s_buzz.stick_sav_r() < 1e-4,
+                "Phantom stick SAV energy on rapid {gap_ms}ms buzz-roll hit {hit}: r_sav={:.3e}",
+                s_buzz.stick_sav_r()
+            );
+            let mut done = 0_usize;
+            while done < frames_per_hit {
+                let n = (frames_per_hit - done).min(64);
+                s_buzz.process_block(&mut l[..n], &mut r[..n]);
+                for (&vl, &vr) in l[..n].iter().zip(&r[..n]) {
+                    assert!(vl.is_finite() && vr.is_finite(), "Buzz roll NaN at {gap_ms}ms hit {hit}");
+                    peak = peak.max(vl.abs().max(vr.abs()));
+                }
+                done += n;
+            }
+            // After >= 5 ms rebound, stick r_sav MUST remain tightly bounded (< 0.10)!
+            let r_end = s_buzz.stick_sav_r().abs();
+            max_rebound_rsav = max_rebound_rsav.max(r_end);
+            assert!(
+                r_end < 0.10,
+                "Rapid {gap_ms}ms buzz-roll hit {hit} stick r_sav={r_end:.4} >= 0.10"
+            );
+            assert!(
+                s_buzz.wire_bed_sav_r().abs() < 0.10,
+                "Rapid {gap_ms}ms buzz-roll hit {hit} wire_bed r_sav={:.4} >= 0.10",
+                s_buzz.wire_bed_sav_r()
+            );
+        }
+    }
+    assert!(peak > 1e-3 && peak < 2.0, "Buzz roll peak out of range: {peak}");
+    let _ = max_rebound_rsav;
+
+    // 7. Calibrated preset Gate-G3 conservation if present on disk.
+    let sp = preset_path("snare_calibrated.json");
+    if sp.exists() {
+        let mut s_cal = SnareDrum::from_preset_file(&sp, SR_48K).expect("calibrated snare");
+        check_strict_g3_energy_balance(&mut s_cal, 38, 0.90, 4_096, "SnareDrum(calibrated)");
+    }
 }

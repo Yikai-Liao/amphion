@@ -11,12 +11,15 @@
 //!   bidirectional hemispherical kettle `HelmholtzCavityPort`, Hunt-Crossley felt mallets
 //!   (`MalletContactSav`), and shared concert-hall `UnitaryFdnBank` cross-kettle resonance.
 
-/// Shared circular membrane Bessel basis, modal masses, and radiation helpers.
+/// Shared membranophone family physics chassis (heads, shell wall, cavity, dual-layer stick, FDN, BPTT).
+pub mod chassis;
+/// Shared circular membrane Bessel basis, modal masses, and Rayleigh radiation helpers.
 pub mod membrane_basis;
 /// Dual-head concert snare drum with unilateral SAV snare-wire bed.
 pub mod snare;
 /// Four-kettle orchestral timpani with baffled kettle air loading and pedal glissando.
 pub mod timpani;
 
+pub use chassis::MembranophoneBpttBundle;
 pub use snare::{SNARE_PARAM_SPECS, SnareDrum, SnarePhysicalParams};
 pub use timpani::{TIMPANI_PARAM_SPECS, Timpani, TimpaniPhysicalParams};

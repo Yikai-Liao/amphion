@@ -12,6 +12,7 @@
 
 use crate::metrics::fft::{Radix2Fft, periodic_hann};
 use amphion_core::instruments::chordophones::ChordophoneGpuBodyTables;
+use amphion_core::instruments::membranophones::MembranophoneBpttBundle;
 use amphion_core::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use amphion_core::phs::cavity_fdn::{MAX_FDN_CHANNELS, apply_unitary_mixer};
 use amphion_core::phs::{
@@ -286,6 +287,97 @@ impl ModalFdnBpttModel {
             sample_rate_hz,
             bw_v,
             bw_h,
+            modal_rad,
+            fdn,
+            coupled_modes,
+        )?;
+        Ok((model, baseline))
+    }
+
+    /// Reconstructs a differentiable [`ModalFdnBpttModel`] and its [`PassiveBodyBaseline`]
+    /// directly from a membranophone's genuine physical [`MembranophoneBpttBundle`].
+    pub fn from_membranophone_bptt_bundle(
+        bundle: &MembranophoneBpttBundle,
+        sample_rate_hz: f64,
+    ) -> Result<(Self, PassiveBodyBaseline), &'static str> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+            return Err("sample_rate_hz must be finite and positive");
+        }
+        let nm = bundle.freq_hz.len();
+        if nm == 0
+            || bundle.sigma_s_inv.len() != nm
+            || bundle.bw_v.len() != nm
+            || bundle.bw_h.len() != nm
+            || bundle.rad_l.len() != nm
+            || bundle.rad_r.len() != nm
+        {
+            return Err("MembranophoneBpttBundle modal arrays must be non-empty and equal length");
+        }
+        let bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: bundle.freq_hz.clone(),
+                sigma_s_inv: bundle.sigma_s_inv.clone(),
+                inv_mass: vec![1.0; nm],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sample_rate_hz,
+        )?;
+        let (fdn, coupled_modes) = if !bundle.fdn_delays_s.is_empty() {
+            let fc = bundle.fdn_delays_s.len();
+            if fc != bundle.mixer_kind.channels()
+                || bundle.fdn_phi_rad.len() != fc
+                || bundle.fdn_gain.len() != fc
+                || bundle.fdn_rad_l.len() != fc
+                || bundle.fdn_rad_r.len() != fc
+            {
+                return Err("MembranophoneBpttBundle FDN arrays must match mixer channels");
+            }
+            let mut rt60s = Vec::with_capacity(fc);
+            for ch in 0..fc {
+                let d_s = bundle.fdn_delays_s[ch].max(1e-4);
+                let g = bundle.fdn_gain[ch].clamp(1e-4, 0.999_95);
+                rt60s.push((-6.907_755_278_982_137 * d_s / g.ln()).clamp(0.02, 20.0));
+            }
+            let mut fdn = UnitaryFdnBank::new(
+                bundle.mixer_kind,
+                &bundle.fdn_delays_s,
+                &rt60s,
+                0.0,
+                sample_rate_hz,
+                sample_rate_hz.max(96_000.0),
+            )?;
+            for ch in 0..fc {
+                fdn.set_port_angle(ch, bundle.fdn_phi_rad[ch]);
+                fdn.gain[ch] = bundle.fdn_gain[ch].clamp(1e-4, 0.999_95);
+                fdn.rad_l[ch] = bundle.fdn_rad_l[ch];
+                fdn.rad_r[ch] = bundle.fdn_rad_r[ch];
+            }
+            let coupled = if bundle.fdn_coupled_modes.len() == fc {
+                bundle.fdn_coupled_modes.clone()
+            } else {
+                (0..fc).map(|c| (c * nm) / fc).collect()
+            };
+            (Some(fdn), coupled)
+        } else {
+            (None, Vec::new())
+        };
+        let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+            &bank,
+            nm,
+            &bundle.bw_v,
+            &bundle.bw_h,
+            &bundle.rad_l,
+            &bundle.rad_r,
+            fdn.as_ref(),
+        )?;
+        let modal_rad = baseline.modal_rad_mono();
+        let model = Self::new(
+            bank,
+            nm,
+            sample_rate_hz,
+            bundle.bw_v.clone(),
+            bundle.bw_h.clone(),
             modal_rad,
             fdn,
             coupled_modes,

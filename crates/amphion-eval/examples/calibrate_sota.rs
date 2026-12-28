@@ -16,16 +16,16 @@ use amphion_core::instruments::chordophones::{
     BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
 };
 use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
-use amphion_core::instruments::membranophones::{SnareDrum, Timpani};
+use amphion_core::instruments::membranophones::{MembranophoneBpttBundle, SnareDrum, Timpani};
 use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
 use amphion_core::phs::{
     FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
 use amphion_eval::{
-    AudioBuffer, CalibrationConfig, CalibrationTarget, ModalFdnBpttModel, PassiveBodyBaseline,
-    PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrator, Stage2BodyBpttCalibrator,
-    Stage2BpttConfig, evaluate_objective_breakdown, load_wav, parse_midi_events,
-    render_instrument_events,
+    AudioBuffer, CalibrationConfig, CalibrationTarget, MidiEvent, MidiEventKind,
+    ModalFdnBpttModel, PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttPreset,
+    PhysicalCalibrator, Stage2BodyBpttCalibrator, Stage2BpttConfig, evaluate_objective_breakdown,
+    load_wav, parse_midi_events, render_instrument_events,
 };
 use std::env;
 use std::fs;
@@ -123,6 +123,7 @@ struct CliArgs {
     generations: usize,
     population: usize,
     polish_rounds: usize,
+    initial_sigma: Option<f64>,
     bptt_steps: usize,
     bptt_lr: f64,
     bptt_knots: Option<usize>,
@@ -166,6 +167,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut generations = 24_usize;
     let mut population = 0_usize;
     let mut polish_rounds = 2_usize;
+    let mut initial_sigma: Option<f64> = None;
     let mut bptt_steps = 60_usize;
     let mut bptt_lr = 0.025_f64;
     let mut bptt_knots = None;
@@ -217,6 +219,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 polish_rounds = next_val(&mut i, a)?
                     .parse()
                     .map_err(|e| format!("invalid --polish: {e}"))?;
+            }
+            "--sigma" => {
+                initial_sigma = Some(
+                    next_val(&mut i, a)?
+                        .parse()
+                        .map_err(|e| format!("invalid --sigma: {e}"))?,
+                );
             }
             "--bptt-steps" => {
                 bptt_steps = next_val(&mut i, a)?
@@ -289,6 +298,7 @@ fn parse_args() -> Result<CliArgs, String> {
         generations,
         population,
         polish_rounds,
+        initial_sigma,
         bptt_steps,
         bptt_lr,
         bptt_knots,
@@ -362,6 +372,71 @@ fn extract_chordophone_gpu_tables(
         }
         _ => Ok(None),
     }
+}
+
+fn record_snare_excitation_and_bundle(
+    sr: u32,
+    preset: Option<&PhysicalCalibrationPreset>,
+    events: &[MidiEvent],
+    total_frames: usize,
+) -> Result<(Vec<f64>, Vec<f64>, MembranophoneBpttBundle), String> {
+    let sr_f = f64::from(sr);
+    let mut snare = SnareDrum::new(sr_f)?;
+    if let Some(p) = preset {
+        apply_calibration_preset(&mut snare, p)?;
+    }
+    snare.prepare(sr_f, 128).map_err(str::to_string)?;
+    snare.reset();
+    let bundle = snare.bptt_body_bundle();
+
+    let blk = 128_usize;
+    let mut tmp_l = vec![0.0_f32; blk];
+    let mut tmp_r = vec![0.0_f32; blk];
+    let mut drive_v = vec![0.0_f64; total_frames];
+    let mut drive_h = vec![0.0_f64; total_frames];
+    let mut ev_idx = 0_usize;
+    let mut offset = 0_usize;
+
+    while offset < total_frames {
+        while ev_idx < events.len() && ((events[ev_idx].seconds * sr_f).round() as usize) <= offset
+        {
+            match events[ev_idx].kind {
+                MidiEventKind::NoteOn { note, velocity } => {
+                    snare.note_on(note, f64::from(velocity) / 127.0);
+                }
+                MidiEventKind::NoteOff { note } => snare.note_off(note),
+                MidiEventKind::Pedal { value } => snare.set_pedal(value),
+                MidiEventKind::Expression { value } => snare.set_expression(value),
+                MidiEventKind::PitchBend { semitones } => snare.set_pitch_bend(semitones),
+                MidiEventKind::AllNotesOff => {
+                    for note in 0..128_u8 {
+                        snare.note_off(note);
+                    }
+                }
+            }
+            ev_idx += 1;
+        }
+        let next_ev = events
+            .get(ev_idx)
+            .map_or(total_frames, |e| (e.seconds * sr_f).round() as usize);
+        let end = (offset + blk)
+            .min(total_frames)
+            .min(next_ev.max(offset + 1));
+        let n = end - offset;
+        snare.process_block_with_excitation_tap(
+            &mut tmp_l[..n],
+            &mut tmp_r[..n],
+            &mut drive_v[offset..end],
+            &mut drive_h[offset..end],
+        );
+        offset = end;
+    }
+    // Convert physical force (N) to discrete impulse velocity step (N * s = kg*m/s) for ModalFdnBpttModel.
+    let dt = 1.0 / sr_f;
+    for v in &mut drive_v {
+        *v *= dt;
+    }
+    Ok((drive_v, drive_h, bundle))
 }
 
 fn build_generic_modal_body(
@@ -510,7 +585,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         }
     }
 
-    let s1_cfg = CalibrationConfig {
+    let mut s1_cfg = CalibrationConfig {
         generations: cli.generations,
         population_size: cli.population,
         polish_rounds: cli.polish_rounds,
@@ -518,6 +593,9 @@ fn run(cli: CliArgs) -> Result<(), String> {
         seed: cli.seed,
         ..CalibrationConfig::default()
     };
+    if let Some(sig) = cli.initial_sigma {
+        s1_cfg.initial_sigma = sig.clamp(0.02, 0.50);
+    }
 
     if cli.run_stage1 {
         let target = CalibrationTarget::from_audio_and_events(master.clone(), events.clone());
@@ -577,14 +655,59 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let bptt_frames = ((cli.bptt_seconds.max(0.10) * sr_f).round() as usize)
             .min(master.len())
             .min(rendered.len());
-        let (model, baseline, body_source) =
-            if let Some(tbl) = extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())? {
+        let bptt_start = find_active_window_start(&rendered.mono, bptt_frames);
+        let bptt_end = bptt_start + bptt_frames;
+
+        let (model, baseline, body_source, drive_source, drive_v_vec, drive_h_vec) =
+            if spec.name == "snare" {
+                let (tap_v, tap_h, bundle) = record_snare_excitation_and_bundle(
+                    sr,
+                    active_preset.as_ref(),
+                    &events,
+                    master.len(),
+                )?;
+                let (m, b) = ModalFdnBpttModel::from_membranophone_bptt_bundle(&bundle, sr_f)?;
+                (
+                    m,
+                    b,
+                    "snare_membranophone_bptt_bundle",
+                    "genuine_stick_and_wire_tap",
+                    tap_v[bptt_start..bptt_end].to_vec(),
+                    tap_h[bptt_start..bptt_end].to_vec(),
+                )
+            } else if let Some(tbl) =
+                extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())?
+            {
                 let (m, b) =
                     ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
-                (m, b, "chordophone_gpu_tables")
+                let dh: Vec<f64> = rendered.left[bptt_start..bptt_end]
+                    .iter()
+                    .zip(&rendered.right[bptt_start..bptt_end])
+                    .map(|(&l, &r)| 0.5 * (l - r))
+                    .collect();
+                (
+                    m,
+                    b,
+                    "chordophone_gpu_tables",
+                    "rendered_mid_side",
+                    rendered.mono[bptt_start..bptt_end].to_vec(),
+                    dh,
+                )
             } else {
                 let (m, b) = build_generic_modal_body(spec, cli.bptt_modes, sr_f)?;
-                (m, b, "generic_modal_surrogate")
+                let dh: Vec<f64> = rendered.left[bptt_start..bptt_end]
+                    .iter()
+                    .zip(&rendered.right[bptt_start..bptt_end])
+                    .map(|(&l, &r)| 0.5 * (l - r))
+                    .collect();
+                (
+                    m,
+                    b,
+                    "generic_modal_surrogate",
+                    "rendered_mid_side",
+                    rendered.mono[bptt_start..bptt_end].to_vec(),
+                    dh,
+                )
             };
 
         let n_knots = cli.bptt_knots.unwrap_or(spec.default_bptt_knots).max(1);
@@ -606,14 +729,8 @@ fn run(cli: CliArgs) -> Result<(), String> {
         };
         let mut s2 = Stage2BodyBpttCalibrator::new(model, baseline, bptt_cfg)?;
 
-        let bptt_start = find_active_window_start(&rendered.mono, bptt_frames);
-        let bptt_end = bptt_start + bptt_frames;
-        let drive_v = &rendered.mono[bptt_start..bptt_end];
-        let drive_h: Vec<f64> = rendered.left[bptt_start..bptt_end]
-            .iter()
-            .zip(&rendered.right[bptt_start..bptt_end])
-            .map(|(&l, &r)| 0.5 * (l - r))
-            .collect();
+        let drive_v = &drive_v_vec[..];
+        let drive_h = &drive_h_vec[..];
         let target_win = &master.mono[bptt_start..bptt_end];
 
         if cli.verify_fd {
@@ -660,7 +777,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         }
 
         println!(
-            "[Stage-2 BPTT | {}] src={} modes={} | D={} passive ops (knots={}, parity={}, fdn={}) | win={:.2}s steps={} lr={} (proxy_drive=rendered_mid_side)",
+            "[Stage-2 BPTT | {}] src={} modes={} | D={} passive ops (knots={}, parity={}, fdn={}) | win={:.2}s steps={} lr={} (drive={})",
             spec.name,
             body_source,
             s2.model.n_modes,
@@ -670,13 +787,39 @@ fn run(cli: CliArgs) -> Result<(), String> {
             init_bptt.fdn_phi_logits.len(),
             bptt_frames as f64 / sr_f,
             cli.bptt_steps,
-            cli.bptt_lr
+            cli.bptt_lr,
+            drive_source,
         );
-        let s2_res = s2.optimize(&init_bptt, drive_v, &drive_h, target_win)?;
+        let s2_res = s2.optimize(&init_bptt, drive_v, drive_h, target_win)?;
         println!(
             "[Stage-2 BPTT | {}] loss {:.5} -> {:.5} ({:.2}s)",
             spec.name, s2_res.initial_loss, s2_res.final_loss, s2_res.wall_time_s
         );
+        if spec.name == "snare" {
+            let mut s_full = SnareDrum::new(sr_f)?;
+            if let Some(ref p) = active_preset {
+                apply_calibration_preset(&mut s_full, p)?;
+            }
+            s_full
+                .apply_bptt_preset(Some(s2_res.preset.clone()))
+                .map_err(str::to_string)?;
+            let rendered_bptt =
+                render_instrument_events(&mut s_full, &events, sr, master.len(), 128)?;
+            let brk_bptt =
+                evaluate_objective_breakdown(&master, &events, &rendered_bptt.mono, &s1_cfg);
+            println!(
+                "[v2 Breakdown | snare+bptt] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
+                brk_bptt.total_loss,
+                brk_bptt.erb_mae_db,
+                brk_bptt.octave10_mae_db,
+                brk_bptt.stft_mae_db,
+                brk_bptt.envelope_mae_db,
+                brk_bptt.worst_1s_stft_penalty,
+                brk_bptt.narrowband_comb_penalty,
+                brk_bptt.dynamics_corr_penalty,
+                brk_bptt.register_balance_penalty,
+            );
+        }
         if let Some(ref out_bptt) = cli.out_stage2 {
             let json = serde_json::to_string_pretty(&s2_res.preset)
                 .map_err(|e| format!("serialize Stage-2 preset: {e}"))?;

@@ -408,6 +408,96 @@ impl PassiveBodyBpttPreset {
         Ok(())
     }
 
+    /// Evaluates strictly passive projected `(sigma_s_inv, adm_scale, rad_scale)` for one mode
+    /// `(mode_index, freq_hz, base_sigma)` using O(1) stack memory and zero heap allocations.
+    ///
+    /// Matches [`Self::project`] identically for arbitrary knot counts, enabling real-time
+    /// audio-thread `prepare()` / `set_macros()` overlays across all instrument families.
+    pub fn project_mode_operators(
+        &self,
+        mode_index: usize,
+        freq_hz: f64,
+        base_sigma: f64,
+    ) -> (f64, f64, f64) {
+        let nf = self.damp_knots.len();
+        if nf == 0 {
+            return (base_sigma, 1.0, 1.0);
+        }
+        let b = &self.bounds;
+        let width_f = effective_rbf_width(b, nf);
+        let lf = freq_hz.max(1.0).clamp(b.f_min_hz, b.f_max_hz).ln();
+        let l0 = b.f_min_hz.ln();
+        let l1 = b.f_max_hz.ln();
+        let (z_damp, z_adm, mut z_rad) = if nf == 1 {
+            (
+                self.damp_knots[0],
+                self.admittance_knots[0],
+                self.rad_gain_knots[0],
+            )
+        } else {
+            let inv_w = 1.0 / width_f.max(1e-4);
+            let denom = (nf - 1) as f64;
+            let (mut sw, mut sd, mut sa, mut sr) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..nf {
+                let c = l0 + (l1 - l0) * (k as f64) / denom;
+                let d = (lf - c) * inv_w;
+                let w = (-0.5 * d * d).exp();
+                sw += w;
+                sd += w * self.damp_knots[k];
+                sa += w * self.admittance_knots[k];
+                sr += w * self.rad_gain_knots[k];
+            }
+            let inv_s = 1.0 / sw.max(1e-30);
+            (sd * inv_s, sa * inv_s, sr * inv_s)
+        };
+        let np = self.rad_parity_knots.len();
+        if np > 0 {
+            let z_par = if np == 1 {
+                self.rad_parity_knots[0]
+            } else {
+                let width_p = effective_rbf_width(b, np);
+                let inv_w = 1.0 / width_p.max(1e-4);
+                let denom = (np - 1) as f64;
+                let (mut sw, mut sp) = (0.0_f64, 0.0_f64);
+                for (k, &knot) in self.rad_parity_knots.iter().enumerate() {
+                    let c = l0 + (l1 - l0) * (k as f64) / denom;
+                    let d = (lf - c) * inv_w;
+                    let w = (-0.5 * d * d).exp();
+                    sw += w;
+                    sp += w * knot;
+                }
+                sp / sw.max(1e-30)
+            };
+            z_rad += mode_dipole_parity(mode_index) * z_par;
+        }
+        let p_sig0 = (base_sigma - b.sigma_min_s_inv) / (b.sigma_max_s_inv - b.sigma_min_s_inv);
+        let sig_m = b.sigma_min_s_inv
+            + (b.sigma_max_s_inv - b.sigma_min_s_inv) * sigmoid(inv_sigmoid(p_sig0) + z_damp);
+        let adm_scale = bounded_exp(z_adm, b.max_admittance_log);
+        let rad_scale = bounded_exp(z_rad, b.max_rad_log);
+        (sig_m, adm_scale, rad_scale)
+    }
+
+    /// Evaluates strictly passive projected `(fdn_phi_rad, fdn_gain, fdn_rad_scale)` for one
+    /// FDN channel `ch` around `(base_phi, base_gain)` with zero heap allocations.
+    #[inline]
+    pub fn project_fdn_channel(&self, ch: usize, base_phi: f64, base_gain: f64) -> (f64, f64, f64) {
+        if ch >= self.fdn_phi_logits.len() {
+            return (base_phi, base_gain, 1.0);
+        }
+        let b = &self.bounds;
+        let phi_span = b.fdn_phi_max_rad - b.fdn_phi_min_rad;
+        let gain_span = b.fdn_gain_max - b.fdn_gain_min;
+        let p_phi0 = (base_phi - b.fdn_phi_min_rad) / phi_span;
+        let phi = b.fdn_phi_min_rad
+            + phi_span * sigmoid(inv_sigmoid(p_phi0) + self.fdn_phi_logits[ch]);
+        let p_gain0 = (base_gain - b.fdn_gain_min) / gain_span;
+        let gain = b.fdn_gain_min
+            + gain_span * sigmoid(inv_sigmoid(p_gain0) + self.fdn_gain_logits[ch]);
+        let rad_scale = bounded_exp(self.fdn_rad_log[ch], b.max_fdn_rad_log);
+        (phi, gain, rad_scale)
+    }
+
     /// Projects latent coordinates onto strictly passive modal and FDN physical operators.
     pub fn project(&self, baseline: &PassiveBodyBaseline) -> PassiveBodyOperators {
         let nm = baseline.n_modes();
