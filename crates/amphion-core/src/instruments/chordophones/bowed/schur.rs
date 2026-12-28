@@ -82,6 +82,7 @@ impl BowedSchurSolver {
     /// Clears dynamic relative-velocity predictor memory without allocating.
     pub fn reset(&mut self) {
         self.last_v_rel = [0.0; MAX_RIBBON_POINTS];
+        self.last_active_str = 0;
     }
 
     /// Gate G9 execution counters from [`DiracJunction::solve_schur_ports`].

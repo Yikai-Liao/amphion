@@ -28,6 +28,9 @@ pub struct BowedStringSpec {
     pub young_pa: f64,
     /// Torsional-to-transverse wave speed ratio `c_theta / c_trans`.
     pub torsion_speed_ratio: f64,
+    /// Core material viscoelastic internal loss factor `tan(delta)` (Desvages 2018:
+    /// synthetic/gut-core wound strings `~1.5e-3..2.5e-3`, solid steel `E5` `~3.5e-4`).
+    pub viscoelastic_loss_factor: f64,
 }
 
 /// Number of signature low arched-plate corpus modes parameterized explicitly per family.

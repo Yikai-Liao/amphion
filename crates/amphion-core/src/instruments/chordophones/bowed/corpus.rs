@@ -44,20 +44,24 @@ pub struct BowedCorpus {
     fdn_port_angle: f64,
     cav_rad_scale: f64,
     fdn_rad_scale: f64,
-    // Un-attenuated SI baseline FDN parameters (independent of live `room_mix`).
+    // Un-attenuated SI baseline operators (independent of live `room_mix` and BPTT overlay).
+    si_base_sigma: Box<[f64]>,
+    si_base_bv: Box<[f64]>,
+    si_base_bh: Box<[f64]>,
+    si_base_rad_l: Box<[f64]>,
+    si_base_rad_r: Box<[f64]>,
     si_base_fdn_phi: [f64; BOWED_FDN_CH],
     si_base_fdn_rt60_s: [f64; BOWED_FDN_CH],
     si_base_fdn_rad_l: [f64; BOWED_FDN_CH],
     si_base_fdn_rad_r: [f64; BOWED_FDN_CH],
-    // Pre-allocated zero-RT-alloc Stage-2 passive BPTT operator overrides.
+    // Pre-allocated zero-RT-alloc Stage-2 passive BPTT multiplicative operator ratios.
     bptt_active: bool,
     bptt_sigma_ratio: Box<[f64]>,
     bptt_adm_ratio: Box<[f64]>,
     bptt_rad_ratio: Box<[f64]>,
-    bptt_fdn_phi: [f64; BOWED_FDN_CH],
-    bptt_fdn_rt60_s: [f64; BOWED_FDN_CH],
-    bptt_fdn_rad_l: [f64; BOWED_FDN_CH],
-    bptt_fdn_rad_r: [f64; BOWED_FDN_CH],
+    bptt_fdn_phi_ratio: [f64; BOWED_FDN_CH],
+    bptt_fdn_rt60_ratio: [f64; BOWED_FDN_CH],
+    bptt_fdn_rad_ratio: [f64; BOWED_FDN_CH],
 }
 
 impl BowedCorpus {
@@ -90,9 +94,17 @@ impl BowedCorpus {
             profile.fdn_lp_cutoff_hz,
             sample_rate_hz,
         )?;
+        let fdn_mode_end = profile
+            .fdn_modes
+            .iter()
+            .copied()
+            .max()
+            .map(|m| (m + 1).div_ceil(BOWED_FDN_CH) * BOWED_FDN_CH)
+            .unwrap_or(CORPUS_MODES)
+            .clamp(BOWED_FDN_CH * 2, CORPUS_MODES);
         let mut room = SubspaceFdnCoupler::partitioned_zero_mean(
             fdn,
-            0..CORPUS_MODES,
+            0..fdn_mode_end,
             shell_bank.padded_len,
             profile.fdn_port_angle,
             1.0,
@@ -120,6 +132,11 @@ impl BowedCorpus {
             fdn_port_angle: profile.fdn_port_angle,
             cav_rad_scale: profile.cavity_rad_scale,
             fdn_rad_scale: 1.0,
+            si_base_sigma: vec![10.0; CORPUS_MODES].into_boxed_slice(),
+            si_base_bv: vec![0.0; CORPUS_MODES].into_boxed_slice(),
+            si_base_bh: vec![0.0; CORPUS_MODES].into_boxed_slice(),
+            si_base_rad_l: vec![0.0; CORPUS_MODES].into_boxed_slice(),
+            si_base_rad_r: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_fdn_phi: [profile.fdn_port_angle; BOWED_FDN_CH],
             si_base_fdn_rt60_s: [params.room_fdn_rt60_s; BOWED_FDN_CH],
             si_base_fdn_rad_l: [0.0; BOWED_FDN_CH],
@@ -128,10 +145,9 @@ impl BowedCorpus {
             bptt_sigma_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
             bptt_adm_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
             bptt_rad_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
-            bptt_fdn_phi: [profile.fdn_port_angle; BOWED_FDN_CH],
-            bptt_fdn_rt60_s: [params.room_fdn_rt60_s; BOWED_FDN_CH],
-            bptt_fdn_rad_l: [0.0; BOWED_FDN_CH],
-            bptt_fdn_rad_r: [0.0; BOWED_FDN_CH],
+            bptt_fdn_phi_ratio: [1.0; BOWED_FDN_CH],
+            bptt_fdn_rt60_ratio: [1.0; BOWED_FDN_CH],
+            bptt_fdn_rad_ratio: [1.0; BOWED_FDN_CH],
         };
         corpus.apply_params(profile, params, 1.0, 1.0);
         Ok(corpus)
@@ -177,22 +193,34 @@ impl BowedCorpus {
         room_mix: f64,
     ) {
         self.build_si_baseline_in_place(profile, params, size_scale);
+        let max_rt60 = profile
+            .param_bounds
+            .iter()
+            .find(|b| b.name == "room.fdn_rt60_s")
+            .map(|b| b.max)
+            .unwrap_or(0.95);
         if self.bptt_active {
             for k in 0..CORPUS_MODES {
                 self.shell_bank.sigma_s_inv[k] =
-                    (self.shell_bank.sigma_s_inv[k] * self.bptt_sigma_ratio[k]).clamp(0.25, 18_000.0);
-                self.bridge_v_acc.phi[k] *= self.bptt_adm_ratio[k];
-                self.bridge_h_acc.phi[k] *= self.bptt_adm_ratio[k];
-                self.rad_l[k] *= self.bptt_rad_ratio[k];
-                self.rad_r[k] *= self.bptt_rad_ratio[k];
+                    (self.si_base_sigma[k] * self.bptt_sigma_ratio[k]).clamp(0.25, 18_000.0);
+                self.bridge_v_acc.phi[k] = self.si_base_bv[k] * self.bptt_adm_ratio[k];
+                self.bridge_h_acc.phi[k] = self.si_base_bh[k] * self.bptt_adm_ratio[k];
+                self.rad_l[k] = self.si_base_rad_l[k] * self.bptt_rad_ratio[k];
+                self.rad_r[k] = self.si_base_rad_r[k] * self.bptt_rad_ratio[k];
             }
-            self.room.set_port_angles(&self.bptt_fdn_phi);
+            let mut fdn_phi = [0.0_f64; BOWED_FDN_CH];
+            let mut fdn_rl = [0.0_f64; BOWED_FDN_CH];
+            let mut fdn_rr = [0.0_f64; BOWED_FDN_CH];
             for ch in 0..BOWED_FDN_CH {
-                self.room
-                    .set_channel_rt60_seconds(ch, self.bptt_fdn_rt60_s[ch]);
+                fdn_phi[ch] = (self.si_base_fdn_phi[ch] * self.bptt_fdn_phi_ratio[ch]).clamp(0.0, 0.25);
+                let rt60 = (self.si_base_fdn_rt60_s[ch] * self.bptt_fdn_rt60_ratio[ch])
+                    .clamp(0.04, max_rt60);
+                self.room.set_channel_rt60_seconds(ch, rt60);
+                fdn_rl[ch] = self.si_base_fdn_rad_l[ch] * self.bptt_fdn_rad_ratio[ch];
+                fdn_rr[ch] = self.si_base_fdn_rad_r[ch] * self.bptt_fdn_rad_ratio[ch];
             }
-            self.room
-                .set_radiation_weights(&self.bptt_fdn_rad_l, &self.bptt_fdn_rad_r);
+            self.room.set_port_angles(&fdn_phi);
+            self.room.set_radiation_weights(&fdn_rl, &fdn_rr);
         } else {
             self.room.set_port_angles(&self.si_base_fdn_phi);
             for ch in 0..BOWED_FDN_CH {
@@ -226,40 +254,13 @@ impl BowedCorpus {
                 .clamp(1e-6, 0.999_999_999);
             fdn_gain.push(g);
         }
-        let mut sigma_s_inv = Vec::with_capacity(CORPUS_MODES);
-        let mut bw_v = Vec::with_capacity(CORPUS_MODES);
-        let mut bw_h = Vec::with_capacity(CORPUS_MODES);
-        let mut rad_l = Vec::with_capacity(CORPUS_MODES);
-        let mut rad_r = Vec::with_capacity(CORPUS_MODES);
-        for k in 0..CORPUS_MODES {
-            let sr_k = if self.bptt_active {
-                self.bptt_sigma_ratio[k].max(1e-9)
-            } else {
-                1.0
-            };
-            let ar_k = if self.bptt_active {
-                self.bptt_adm_ratio[k].max(1e-9)
-            } else {
-                1.0
-            };
-            let rr_k = if self.bptt_active {
-                self.bptt_rad_ratio[k].max(1e-9)
-            } else {
-                1.0
-            };
-            sigma_s_inv.push(self.shell_bank.sigma_s_inv[k] / sr_k);
-            bw_v.push(self.bridge_v_acc.phi[k] / ar_k);
-            bw_h.push(self.bridge_h_acc.phi[k] / ar_k);
-            rad_l.push(self.rad_l[k] / rr_k);
-            rad_r.push(self.rad_r[k] / rr_k);
-        }
         Ok(PassiveBodyBaseline {
             freq_hz: self.shell_bank.freq_hz[..CORPUS_MODES].to_vec(),
-            sigma_s_inv,
-            bw_v,
-            bw_h,
-            rad_l,
-            rad_r,
+            sigma_s_inv: self.si_base_sigma.to_vec(),
+            bw_v: self.si_base_bv.to_vec(),
+            bw_h: self.si_base_bh.to_vec(),
+            rad_l: self.si_base_rad_l.to_vec(),
+            rad_r: self.si_base_rad_r.to_vec(),
             fdn_phi: self.si_base_fdn_phi.to_vec(),
             fdn_gain,
             fdn_rad_l: self.si_base_fdn_rad_l.to_vec(),
@@ -315,18 +316,26 @@ impl BowedCorpus {
         let fdn = self.room.fdn();
         for ch in 0..BOWED_FDN_CH {
             if ch < ops.fdn_gain.len() {
-                self.bptt_fdn_phi[ch] = ops.fdn_phi[ch].clamp(0.0, 0.25);
+                let base_phi = self.si_base_fdn_phi[ch].max(1e-9);
+                self.bptt_fdn_phi_ratio[ch] = (ops.fdn_phi[ch] / base_phi).clamp(0.0, 20.0);
                 let g = ops.fdn_gain[ch].clamp(1e-6, 0.999_999);
                 let tau = fdn.lens[ch] as f64 / sr;
                 let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_rt60);
-                self.bptt_fdn_rt60_s[ch] = rt60;
-                self.bptt_fdn_rad_l[ch] = ops.fdn_rad_l[ch];
-                self.bptt_fdn_rad_r[ch] = ops.fdn_rad_r[ch];
+                let base_rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
+                self.bptt_fdn_rt60_ratio[ch] = (rt60 / base_rt60).clamp(0.05, 20.0);
+                let base_rl = self.si_base_fdn_rad_l[ch];
+                let base_rr = self.si_base_fdn_rad_r[ch];
+                self.bptt_fdn_rad_ratio[ch] = if base_rl.abs() > 1e-12 {
+                    (ops.fdn_rad_l[ch] / base_rl).clamp(0.05, 20.0)
+                } else if base_rr.abs() > 1e-12 {
+                    (ops.fdn_rad_r[ch] / base_rr).clamp(0.05, 20.0)
+                } else {
+                    1.0
+                };
             } else {
-                self.bptt_fdn_phi[ch] = self.si_base_fdn_phi[ch];
-                self.bptt_fdn_rt60_s[ch] = self.si_base_fdn_rt60_s[ch];
-                self.bptt_fdn_rad_l[ch] = self.si_base_fdn_rad_l[ch];
-                self.bptt_fdn_rad_r[ch] = self.si_base_fdn_rad_r[ch];
+                self.bptt_fdn_phi_ratio[ch] = 1.0;
+                self.bptt_fdn_rt60_ratio[ch] = 1.0;
+                self.bptt_fdn_rad_ratio[ch] = 1.0;
             }
         }
         self.bptt_active = true;
@@ -346,6 +355,9 @@ impl BowedCorpus {
         self.bptt_sigma_ratio.fill(1.0);
         self.bptt_adm_ratio.fill(1.0);
         self.bptt_rad_ratio.fill(1.0);
+        self.bptt_fdn_phi_ratio = [1.0; BOWED_FDN_CH];
+        self.bptt_fdn_rt60_ratio = [1.0; BOWED_FDN_CH];
+        self.bptt_fdn_rad_ratio = [1.0; BOWED_FDN_CH];
         self.apply_params(profile, params, size_scale, room_mix);
     }
 
@@ -472,13 +484,22 @@ impl BowedCorpus {
             self.rad_r[idx] = rad_amp * (1.0 - pan);
         }
 
+        for k in 0..CORPUS_MODES {
+            self.si_base_sigma[k] = self.shell_bank.sigma_s_inv[k];
+            self.si_base_bv[k] = self.bridge_v_acc.phi[k];
+            self.si_base_bh[k] = self.bridge_h_acc.phi[k];
+            self.si_base_rad_l[k] = self.rad_l[k];
+            self.si_base_rad_r[k] = self.rad_r[k];
+        }
+
         let mut fdn_rad_sq = 0.0_f64;
         for &m in &self.fdn_modes {
             let k = m.min(CORPUS_MODES - 1);
             fdn_rad_sq += 0.5 * (self.rad_l[k] * self.rad_l[k] + self.rad_r[k] * self.rad_r[k]);
         }
-        // Physical radiation-impedance scaling for clean close-mic studio presence.
-        self.fdn_rad_scale = 41.0 * fdn_rad_sq.sqrt().max(0.5);
+        // Physical radiation-impedance scaling for clean close-mic studio presence
+        // (~-12..-20 dB below direct corpus radiation across the coupled modal band).
+        self.fdn_rad_scale = 24.0 * fdn_rad_sq.sqrt().max(0.5);
         let norm = 1.0 / (BOWED_FDN_CH as f64).sqrt();
         let rad_gain = params.room_fdn_wet * self.fdn_rad_scale;
         for ch in 0..BOWED_FDN_CH {
@@ -577,7 +598,7 @@ impl BowedCorpus {
 
     /// Exports GPU-ready 512-mode modal body + 16-ch FWHT FDN tables for Gate G5 verification.
     pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
-        ChordophoneGpuBodyTables::from_modal_and_fdn(
+        let mut tbl = ChordophoneGpuBodyTables::from_modal_and_fdn(
             &self.shell_bank,
             &self.bridge_v_acc.phi,
             &self.bridge_h_acc.phi,
@@ -587,7 +608,15 @@ impl BowedCorpus {
             &self.fdn_modes,
             512,
             self.sample_rate_hz,
-        )
+        );
+        // Scale exported FDN radiation weights by live `room_mix` so GPU wet radiation matches
+        // `SubspaceFdnCoupler::step_modal_bank` identically across all `body_mic_distance` settings.
+        let mix = self.room.room_mix() as f32;
+        for ch in 0..tbl.fdn_channels {
+            tbl.fdn_params_f32[ch * 5 + 3] *= mix;
+            tbl.fdn_params_f32[ch * 5 + 4] *= mix;
+        }
+        tbl
     }
 
     /// CubeCL GPU body coprocessor layout specification for Gate G5.

@@ -37,6 +37,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 172.74,
         young_pa: 22.4e9,
         torsion_speed_ratio: 3.6,
+        viscoelastic_loss_factor: 2.8e-4,
     },
     BowedStringSpec {
         open_midi: 43,
@@ -47,6 +48,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 112.67,
         young_pa: 8.6e9,
         torsion_speed_ratio: 3.9,
+        viscoelastic_loss_factor: 2.5e-4,
     },
     BowedStringSpec {
         open_midi: 50,
@@ -57,6 +59,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 102.60,
         young_pa: 25.0e9,
         torsion_speed_ratio: 4.2,
+        viscoelastic_loss_factor: 2.2e-4,
     },
     BowedStringSpec {
         open_midi: 57,
@@ -67,6 +70,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 153.00,
         young_pa: 25.0e9,
         torsion_speed_ratio: 4.5,
+        viscoelastic_loss_factor: 1.8e-4,
     },
 ];
 
@@ -79,7 +83,7 @@ pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
     PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.0, max: 0.045, default_value: 0.024, log_scale: false },
     PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.07, log_scale: false },
     PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.37, log_scale: false },
-    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.20, max: 0.72, default_value: 0.44, log_scale: true },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.20, max: 0.72, default_value: 0.50, log_scale: true },
     PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.0, max: 0.20, default_value: 0.035, log_scale: false },
     PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.35, max: 2.80, default_value: 0.72, log_scale: true },
     PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.15, max: 5.00, default_value: 1.55, log_scale: true },

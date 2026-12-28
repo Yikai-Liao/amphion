@@ -777,19 +777,31 @@ fn run(cli: CliArgs) -> Result<(), String> {
             .bptt_parity_knots
             .unwrap_or(spec.default_bptt_parity_knots);
         let bounds = if spec.name == "violin" {
+            // Anchor lower sigma and upper FDN gain bounds strictly outside the SI baseline
+            // so identity initialization has zero saturated/dead-gradient modes or FDN channels.
+            let min_base_sig = baseline
+                .sigma_s_inv
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let max_base_gain = baseline
+                .fdn_gain
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
             PassiveBodyBpttBounds {
                 f_min_hz: spec.body_f_min_hz,
                 f_max_hz: 10_000.0,
                 // Keep closed-loop bowed-string Schur bridge mobility stable (`max_admittance_log`)
-                // and enforce wooden corpus damping floor (`sigma_min_s_inv`) against narrowband spikes.
-                sigma_min_s_inv: 45.0,
-                max_admittance_log: 0.06,
-                max_rad_log: 0.65,
+                // while allowing every mode and close-mic FDN channel unsaturated gradients.
+                sigma_min_s_inv: (0.65 * min_base_sig).clamp(6.0, 20.0),
+                max_admittance_log: 0.08,
+                max_rad_log: 0.55,
                 fdn_phi_min_rad: 1e-4,
-                fdn_phi_max_rad: 0.06,
+                fdn_phi_max_rad: 0.056,
                 fdn_gain_min: 0.05,
-                fdn_gain_max: 0.78,
-                max_fdn_rad_log: 0.25,
+                fdn_gain_max: (max_base_gain + 0.05).clamp(0.88, 0.96),
+                max_fdn_rad_log: 0.20,
                 ..PassiveBodyBpttBounds::default()
             }
         } else {

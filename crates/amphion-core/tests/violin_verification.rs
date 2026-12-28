@@ -660,3 +660,155 @@ fn violin_bridge_drive_tap_and_bptt_preset_zero_alloc_contract() {
         "BPTT violin lossless drift {max_drift:.3e} exceeded 1e-10"
     );
 }
+
+#[test]
+fn violin_reset_and_apply_physical_params_bit_exact_determinism() {
+    let si_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/violin_calibrated.json");
+    let si_preset: PhysicalCalibrationPreset = serde_json::from_str(
+        &std::fs::read_to_string(&si_path).expect("read violin_calibrated.json"),
+    )
+    .expect("parse violin_calibrated.json");
+
+    let custom_macros = MacroParams {
+        body_size: 0.62,
+        body_mic_distance: 0.35,
+        resonator_inharmonicity: 0.58,
+        ..MacroParams::default()
+    };
+
+    // Fresh reference instance configured directly with preset + macros.
+    let mut fresh = ConcertViolin::from_preset(SR_48K, &si_preset).expect("fresh violin");
+    fresh.set_macros(&custom_macros);
+
+    // Reused instance polluted by playing stopped high notes across all 4 strings,
+    // mutating physical parameters, then restoring the exact preset + macros + reset().
+    let mut reused = ConcertViolin::new(SR_48K).expect("reused violin");
+    reused.set_macros(&custom_macros);
+    let mut tmp_l = [0.0_f32; 128];
+    let mut tmp_r = [0.0_f32; 128];
+    for &midi in &[58_u8, 66, 73, 86, 88] {
+        reused.set_expression(0.92);
+        reused.note_on(midi, 0.85);
+        for _ in 0..8 {
+            reused.process_block(&mut tmp_l, &mut tmp_r);
+        }
+        reused.note_off(midi);
+    }
+    let mut theta = vec![0.0_f64; fresh.physical_param_specs().len()];
+    fresh.get_physical_params(&mut theta);
+    reused
+        .apply_physical_params(&theta)
+        .expect("reapply theta");
+    reused.reset();
+
+    let (mut fl, mut fr) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+    let (mut rl, mut rr) = (vec![0.0_f32; 128], vec![0.0_f32; 128]);
+    fresh.set_expression(0.88);
+    reused.set_expression(0.88);
+    fresh.note_on(86, 0.75);
+    reused.note_on(86, 0.75);
+    for blk in 0..24 {
+        fresh.process_block(&mut fl, &mut fr);
+        reused.process_block(&mut rl, &mut rr);
+        assert_eq!(
+            fl, rl,
+            "left channel diverged after reset+apply_physical_params at block {blk}"
+        );
+        assert_eq!(
+            fr, rr,
+            "right channel diverged after reset+apply_physical_params at block {blk}"
+        );
+    }
+}
+
+#[test]
+fn violin_bptt_composes_with_params_macros_and_calibrated_high_register() {
+    let si_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/violin_calibrated.json");
+    let bptt_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/violin_bptt.json");
+    let si_preset: PhysicalCalibrationPreset = serde_json::from_str(
+        &std::fs::read_to_string(&si_path).expect("read violin_calibrated.json"),
+    )
+    .expect("parse violin_calibrated.json");
+    let bptt_preset: PassiveBodyBpttPreset = serde_json::from_str(
+        &std::fs::read_to_string(&bptt_path).expect("read violin_bptt.json"),
+    )
+    .expect("parse violin_bptt.json");
+
+    let mut v =
+        ConcertViolin::from_presets(SR_48K, &si_preset, Some(&bptt_preset)).expect("from_presets");
+
+    // 1. Multiplicative BPTT composition: changing room.fdn_rt60_s and room.fdn_wet via
+    //    `apply_physical_params` must update live FDN gains & radiation weights even with BPTT active.
+    let g_before = v.corpus().fdn().gain[0];
+    let rad_before = v.corpus().fdn().rad_l[0].abs();
+    let specs = v.physical_param_specs().to_vec();
+    let mut theta = vec![0.0_f64; specs.len()];
+    v.get_physical_params(&mut theta);
+    let rt_idx = specs
+        .iter()
+        .position(|b| b.name == "room.fdn_rt60_s")
+        .expect("rt60 bound");
+    let wet_idx = specs
+        .iter()
+        .position(|b| b.name == "room.fdn_wet")
+        .expect("wet bound");
+    theta[rt_idx] = specs[rt_idx].min;
+    theta[wet_idx] = specs[wet_idx].min;
+    v.apply_physical_params(&theta)
+        .expect("apply min room params with BPTT");
+    assert!(
+        v.corpus().fdn().gain[0] < g_before - 1e-4,
+        "BPTT overwrote room.fdn_rt60_s update: before={g_before}, after={}",
+        v.corpus().fdn().gain[0]
+    );
+    assert!(
+        v.corpus().fdn().rad_l[0].abs() < rad_before * 0.5,
+        "BPTT overwrote room.fdn_wet update: before={rad_before}, after={}",
+        v.corpus().fdn().rad_l[0].abs()
+    );
+
+    // 2. Dry `body_mic_distance = 0.0` must export zero `fsin` and zero `frad_l/r` in GPU tables.
+    v.set_macros(&MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    });
+    let gpu_dry = v.gpu_body_tables();
+    for ch in 0..gpu_dry.fdn_channels {
+        let base = ch * 5;
+        assert_eq!(gpu_dry.fdn_params_f32[base], 1.0, "dry GPU fcos != 1 on ch {ch}");
+        assert_eq!(gpu_dry.fdn_params_f32[base + 1], 0.0, "dry GPU fsin != 0 on ch {ch}");
+        assert_eq!(gpu_dry.fdn_params_f32[base + 3], 0.0, "dry GPU frad_l != 0 on ch {ch}");
+        assert_eq!(gpu_dry.fdn_params_f32[base + 4], 0.0, "dry GPU frad_r != 0 on ch {ch}");
+    }
+
+    // 3. Calibrated Stage-1 + Stage-2 violin sustains multi-harmonic Helmholtz stick-slip on
+    //    soft post-10s high-register E-string notes (G5, D6 at vel=44/127, cc11=78/127).
+    for &(midi, f0_hz, name) in &[(79_u8, 783.990_872_f64, "G5"), (86_u8, 1_174.659_072_f64, "D6")] {
+        let mut vc = ConcertViolin::from_presets(SR_48K, &si_preset, Some(&bptt_preset))
+            .expect("calibrated violin");
+        vc.set_expression(78.0 / 127.0);
+        vc.note_on(midi, 44.0 / 127.0);
+        let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+        let mut mono = Vec::new();
+        for blk in 0..160 {
+            vc.process_block(&mut l, &mut r);
+            if blk >= 50 {
+                for i in 0..128 {
+                    mono.push(0.5 * (l[i] + r[i]));
+                }
+            }
+        }
+        let h1 = harmonic_peak_mag(&mono, SR_48K, f0_hz);
+        let h2 = harmonic_peak_mag(&mono, SR_48K, 2.0 * f0_hz);
+        let h3 = harmonic_peak_mag(&mono, SR_48K, 3.0 * f0_hz);
+        let h2_db = 20.0 * (h2 / h1.max(1e-12)).log10();
+        let h3_db = 20.0 * (h3 / h1.max(1e-12)).log10();
+        assert!(
+            h1 > 1e-4 && h2_db > -14.0 && h3_db > -22.0,
+            "calibrated+BPTT soft {name} starved: h1={h1:.3e}, H2={h2_db:.1} dB, H3={h3_db:.1} dB"
+        );
+    }
+}

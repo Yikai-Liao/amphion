@@ -378,8 +378,9 @@ impl Instrument for BowedStringInstrument {
     }
 
     fn reset(&mut self) {
+        let (fric, inh, dec, beta_off, _, _, _) = self.macro_modifiers();
         for st in self.strings.iter_mut() {
-            st.reset(self.profile, &self.params);
+            st.reset(self.profile, &self.params, fric, inh, dec, beta_off);
         }
         self.corpus.reset();
         self.schur.reset();
