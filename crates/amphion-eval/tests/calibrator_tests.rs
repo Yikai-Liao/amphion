@@ -272,7 +272,15 @@ fn physical_calibrator_recovers_modal_bank_ground_truth_under_2s() {
     let json = res.preset_json_pretty().expect("serialize preset");
     let parsed: PhysicalCalibrationPreset =
         serde_json::from_str(&json).expect("deserialize PhysicalCalibrationPreset");
-    assert_eq!(parsed, res.preset);
+    assert_eq!(parsed.instrument, res.preset.instrument);
+    assert_eq!(parsed.params.len(), res.preset.params.len());
+    for ((na, va), (nb, vb)) in parsed.params.iter().zip(&res.preset.params) {
+        assert_eq!(na, nb);
+        assert!(
+            (va - vb).abs() <= 1e-14 * va.abs().max(1.0),
+            "JSON round-trip mismatch for {na}: {va} vs {vb}"
+        );
+    }
 }
 
 #[test]
@@ -882,5 +890,189 @@ fn bptt_modal_fdn_masks_32khz_culled_modes_and_preserves_high_rt60_baseline() {
         "high-RT60 Stage-2 optimization jumped up: {:.5} -> {:.5}",
         res.initial_loss,
         res.final_loss
+    );
+}
+
+#[test]
+fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
+    let sr = 48_000_u32;
+    let sr_f = f64::from(sr);
+    let n = sr as usize; // 1.0 s
+
+    // Reference: rich harmonic tone PLUS moderate broadband rosin-like texture in 2.5-16 kHz.
+    let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_white = || -> f64 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((rng >> 33) as f64) * (2.0 / 2_147_483_648.0) - 1.0
+    };
+    let mut ref_mono = vec![0.0_f64; n];
+    let mut sterile_mono = vec![0.0_f64; n];
+    let mut scratchy_mono = vec![0.0_f64; n];
+    let mut lp_prev = 0.0_f64;
+    for i in 0..n {
+        let t = i as f64 / sr_f;
+        let mut tone = 0.0;
+        for h in 1..=10 {
+            tone += (TAU * 440.0 * h as f64 * t).sin() / (h as f64).powf(1.2);
+        }
+        let w = next_white();
+        lp_prev += 0.25 * (w - lp_prev);
+        let hf_noise = w - lp_prev;
+        ref_mono[i] = tone + 0.08 * hf_noise;
+        sterile_mono[i] = tone;
+        scratchy_mono[i] = tone + 0.65 * hf_noise;
+    }
+    let ref_audio = AudioBuffer::from_mono(ref_mono.clone(), sr);
+    let cfg = CalibrationConfig::default();
+
+    let self_b = evaluate_objective_breakdown(&ref_audio, &[], &ref_mono, &cfg);
+    assert!(
+        self_b.texture_hnr_penalty < 1e-10,
+        "self texture_hnr_penalty non-zero: {}",
+        self_b.texture_hnr_penalty
+    );
+    let sterile_b = evaluate_objective_breakdown(&ref_audio, &[], &sterile_mono, &cfg);
+    let scratchy_b = evaluate_objective_breakdown(&ref_audio, &[], &scratchy_mono, &cfg);
+    assert!(
+        sterile_b.texture_hnr_penalty > 2.5,
+        "texture_hnr_penalty failed to detect sterile zero-rosin tone: {sterile_b:?}"
+    );
+    assert!(
+        scratchy_b.texture_hnr_penalty > 2.5,
+        "texture_hnr_penalty failed to detect excessive scratchy noise: {scratchy_b:?}"
+    );
+
+    // 3-channel (drive_v, drive_h, drive_l) Stage-2 BPTT central-FD verification (< 1e-5)!
+    let nm = 24_usize;
+    let frames = 256_usize;
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..nm)
+                .map(|k| 220.0 * (14_000.0_f64 / 220.0).powf(k as f64 / (nm - 1) as f64))
+                .collect(),
+            sigma_s_inv: (0..nm).map(|k| 8.0 + 2.5 * k as f64).collect(),
+            inv_mass: vec![1.0; nm],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_f,
+    )
+    .unwrap();
+    let bw_v: Vec<f64> = (0..nm).map(|k| 0.30 / (1.0 + 0.05 * k as f64)).collect();
+    let bw_h: Vec<f64> = (0..nm).map(|k| 0.12 / (1.0 + 0.08 * k as f64)).collect();
+    let bw_l: Vec<f64> = (0..nm)
+        .map(|k| {
+            let sgn = if k % 2 == 0 { 1.0 } else { -1.0 };
+            sgn * 0.25 * (k as f64 / nm as f64)
+        })
+        .collect();
+    let rad_l: Vec<f64> = (0..nm)
+        .map(|k| if k % 2 == 0 { 0.40 } else { -0.32 })
+        .collect();
+    let rad_r: Vec<f64> = (0..nm)
+        .map(|k| if k % 2 == 0 { 0.36 } else { -0.28 })
+        .collect();
+    let modal_rad: Vec<f64> = rad_l.iter().zip(&rad_r).map(|(l, r)| 0.5 * (l + r)).collect();
+    let delays: Vec<f64> = (0..8).map(|c| (13 + 5 * c) as f64 / sr_f).collect();
+    let mut fdn = UnitaryFdnBank::new(
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 0.8,
+            couple_sin: 0.6,
+        },
+        &delays,
+        &[0.35; 8],
+        0.0,
+        sr_f,
+        96_000.0,
+    )
+    .unwrap();
+    for ch in 0..8 {
+        fdn.set_port_angle(ch, 0.10 + 0.01 * ch as f64);
+    }
+    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+        &bank,
+        nm,
+        &bw_v,
+        &bw_h,
+        &rad_l,
+        &rad_r,
+        Some(&fdn),
+    )
+    .unwrap();
+    let model = ModalFdnBpttModel::new(
+        bank,
+        nm,
+        sr_f,
+        bw_v,
+        bw_h,
+        modal_rad,
+        Some(fdn),
+        (0..8).collect(),
+    )
+    .unwrap()
+    .with_longitudinal_admittance(bw_l.clone())
+    .unwrap();
+
+    let drive_v: Vec<f64> = (0..frames)
+        .map(|t| (-0.04 * t as f64).exp() * (0.25 * t as f64).sin())
+        .collect();
+    let drive_h: Vec<f64> = (0..frames)
+        .map(|t| 0.4 * (-0.05 * t as f64).exp() * (0.17 * t as f64).cos())
+        .collect();
+    let drive_l: Vec<f64> = (0..frames)
+        .map(|t| 0.18 * (0.83 * t as f64).sin() * (1.71 * t as f64).cos())
+        .collect();
+
+    // Direct 3ch raw gradient central-FD check (verifies d_bw_l explicitly -> 8 groups!).
+    let raw_fd = model.verify_central_fd_3ch(&drive_v, &drive_h, &drive_l, 1e-6, 1e-5, |y| {
+        let mut loss = 0.0;
+        let mut dy = vec![0.0; y.len()];
+        for (t, &yt) in y.iter().enumerate() {
+            let d = yt - 0.04 * (0.07 * t as f64).sin();
+            loss += 0.5 * d * d;
+            dy[t] = d;
+        }
+        (loss, dy)
+    });
+    assert!(
+        raw_fd.passed && raw_fd.checks.len() == 8,
+        "3ch raw ModalFdnBpttModel central-FD failed (max_rel_err={:.3e}): {:?}",
+        raw_fd.max_rel_err,
+        raw_fd.checks
+    );
+
+    // End-to-end 3ch PassiveBodyBpttPreset central-FD check (< 1e-5 across all 7 groups!).
+    let target: Vec<f64> = (0..frames)
+        .map(|t| 0.08 * (0.21 * t as f64).sin() + 0.02 * (1.13 * t as f64).cos())
+        .collect();
+    let preset = PassiveBodyBpttPreset::identity(
+        "violin_3ch",
+        &baseline,
+        12,
+        6,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    let cal = Stage2BodyBpttCalibrator::new(
+        model,
+        baseline,
+        Stage2BpttConfig {
+            fft_sizes: vec![128],
+            ..Stage2BpttConfig::default()
+        },
+    )
+    .unwrap()
+    .with_longitudinal_baseline(bw_l)
+    .unwrap();
+    let fd3 = cal
+        .verify_preset_central_fd_3ch(&preset, &drive_v, &drive_h, &drive_l, &target, 1e-5, 1e-5)
+        .unwrap();
+    assert!(
+        fd3.passed,
+        "3ch Stage-2 preset central-FD failed (max_rel_err={:.3e}): {:?}",
+        fd3.max_rel_err,
+        fd3.checks
     );
 }

@@ -32,6 +32,8 @@ pub struct BpttGradients {
     pub d_bw_v: Vec<f64>,
     /// `dL / d(bw_h[m])` horizontal drive admittance gradients.
     pub d_bw_h: Vec<f64>,
+    /// `dL / d(bw_l[m])` longitudinal rosin-friction drive admittance gradients.
+    pub d_bw_l: Vec<f64>,
     /// `dL / d(modal_rad[m])` modal mono radiation gradients.
     pub d_modal_rad: Vec<f64>,
     /// `dL / d(fdn_phi[ch])` Givens wave-port coupling angle gradients (empty if no FDN).
@@ -81,6 +83,8 @@ pub struct ModalFdnBpttModel {
     pub bw_v: Vec<f64>,
     /// Horizontal input drive coupling weights `[n_modes]`.
     pub bw_h: Vec<f64>,
+    /// Longitudinal rosin-friction input drive coupling weights `[n_modes]`.
+    pub bw_l: Vec<f64>,
     /// Mono modal radiation tap weights `[n_modes]`.
     pub modal_rad: Vec<f64>,
     /// Optional coupled [`UnitaryFdnBank`] (`lp_alpha == 1.0` for exact linear adjoint).
@@ -122,10 +126,20 @@ impl ModalFdnBpttModel {
             sample_rate_hz,
             bw_v,
             bw_h,
+            bw_l: vec![0.0; n_modes],
             modal_rad,
             fdn,
             coupled_modes,
         })
+    }
+
+    /// Attaches a 3rd passive longitudinal bridge drive admittance vector `bw_l` (`len == n_modes`).
+    pub fn with_longitudinal_admittance(mut self, bw_l: Vec<f64>) -> Result<Self, &'static str> {
+        if bw_l.len() != self.n_modes {
+            return Err("bw_l must have length n_modes");
+        }
+        self.bw_l = bw_l;
+        Ok(self)
     }
 
     /// Reconstructs a differentiable [`ModalFdnBpttModel`] and its [`PassiveBodyBaseline`]
@@ -299,6 +313,17 @@ impl ModalFdnBpttModel {
         preset: &PassiveBodyBpttPreset,
         baseline: &PassiveBodyBaseline,
     ) -> Result<(), &'static str> {
+        self.apply_bptt_preset_with_long(preset, baseline, None)
+    }
+
+    /// Applies projected [`PassiveBodyBpttPreset`] operators including optional longitudinal
+    /// baseline admittance `base_bw_l` scaled identically by the passive admittance operator.
+    pub fn apply_bptt_preset_with_long(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+        baseline: &PassiveBodyBaseline,
+        base_bw_l: Option<&[f64]>,
+    ) -> Result<(), &'static str> {
         preset.validate()?;
         let ops = preset.project(baseline);
         let nm = self.n_modes.min(ops.sigma_s_inv.len());
@@ -306,6 +331,19 @@ impl ModalFdnBpttModel {
         self.bank.prepare(self.sample_rate_hz)?;
         self.bw_v[..nm].copy_from_slice(&ops.bw_v[..nm]);
         self.bw_h[..nm].copy_from_slice(&ops.bw_h[..nm]);
+        if let Some(bl) = base_bw_l {
+            let nl = nm.min(bl.len());
+            for m in 0..nl {
+                let adm_scale = if baseline.bw_v[m].abs() > 1e-12 {
+                    ops.bw_v[m] / baseline.bw_v[m]
+                } else if baseline.bw_h[m].abs() > 1e-12 {
+                    ops.bw_h[m] / baseline.bw_h[m]
+                } else {
+                    1.0
+                };
+                self.bw_l[m] = bl[m] * adm_scale;
+            }
+        }
         self.modal_rad[..nm].copy_from_slice(&ops.modal_rad_mono[..nm]);
         if let Some(ref mut f) = self.fdn {
             let fc = f.channels.min(ops.fdn_gain.len());
@@ -320,9 +358,15 @@ impl ModalFdnBpttModel {
         Ok(())
     }
 
-    /// Runs the forward trajectory strictly through `ModalBank::step_exact_simd` and
+    /// Runs the 2-channel forward trajectory strictly through `ModalBank::step_exact_simd` and
     /// culled-mode-safe `UnitaryFdnBank::step_coupled_modal_bank`.
     pub fn forward(&mut self, drive_v: &[f64], drive_h: &[f64]) -> Vec<f64> {
+        self.forward_3ch(drive_v, drive_h, &[])
+    }
+
+    /// Runs the 3-channel `(drive_v, drive_h, drive_l)` forward trajectory including longitudinal
+    /// rosin-friction bridge excitation.
+    pub fn forward_3ch(&mut self, drive_v: &[f64], drive_h: &[f64], drive_l: &[f64]) -> Vec<f64> {
         let frames = drive_v.len().min(drive_h.len());
         self.bank.reset();
         if let Some(ref mut f) = self.fdn {
@@ -332,15 +376,17 @@ impl ModalFdnBpttModel {
         for t in 0..frames {
             self.bank.step_exact_simd(None);
             let (fv, fh) = (drive_v[t], drive_h[t]);
+            let fl = drive_l.get(t).copied().unwrap_or(0.0);
             for m in 0..self.n_modes {
                 if self.bank.is_mode_active(m) {
-                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m] + fl * self.bw_l[m];
                 }
             }
             let mut y = 0.0_f64;
             if let Some(ref mut f) = self.fdn {
-                let ((fl, fr), _) = f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
-                y += 0.5 * (fl + fr);
+                let ((fl_out, fr_out), _) =
+                    f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
+                y += 0.5 * (fl_out + fr_out);
             }
             for m in 0..self.n_modes {
                 y += self.bank.p[m] * self.modal_rad[m];
@@ -350,11 +396,25 @@ impl ModalFdnBpttModel {
         out
     }
 
-    /// Runs forward synthesis and exact reverse-mode BPTT given `loss_and_dy(y) -> (loss, dL/dy)`.
+    /// Runs 2-channel forward synthesis and exact reverse-mode BPTT given `loss_and_dy(y) -> (loss, dL/dy)`.
     pub fn forward_and_backward<L>(
         &mut self,
         drive_v: &[f64],
         drive_h: &[f64],
+        loss_and_dy: L,
+    ) -> (f64, BpttGradients)
+    where
+        L: FnOnce(&[f64]) -> (f64, Vec<f64>),
+    {
+        self.forward_and_backward_3ch(drive_v, drive_h, &[], loss_and_dy)
+    }
+
+    /// Runs 3-channel `(drive_v, drive_h, drive_l)` forward synthesis and exact reverse-mode BPTT.
+    pub fn forward_and_backward_3ch<L>(
+        &mut self,
+        drive_v: &[f64],
+        drive_h: &[f64],
+        drive_l: &[f64],
         loss_and_dy: L,
     ) -> (f64, BpttGradients)
     where
@@ -384,9 +444,10 @@ impl ModalFdnBpttModel {
 
             self.bank.step_exact_simd(None);
             let (fv, fh) = (drive_v[t], drive_h[t]);
+            let fl = drive_l.get(t).copied().unwrap_or(0.0);
             for m in 0..nm {
                 if self.bank.is_mode_active(m) {
-                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m] + fl * self.bw_l[m];
                 }
             }
 
@@ -407,8 +468,9 @@ impl ModalFdnBpttModel {
                 }
                 apply_unitary_mixer(f.mixer, &mut mix_tmp[..fc]);
                 wm_hist[fb..fb + fc].copy_from_slice(&mix_tmp[..fc]);
-                let ((fl, fr), _) = f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
-                y += 0.5 * (fl + fr);
+                let ((fl_out, fr_out), _) =
+                    f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
+                y += 0.5 * (fl_out + fr_out);
             }
             p_post[mb..mb + nm].copy_from_slice(&self.bank.p[..nm]);
             for m in 0..nm {
@@ -422,6 +484,7 @@ impl ModalFdnBpttModel {
             frames,
             drive_v,
             drive_h,
+            drive_l,
             &dl_dy,
             &q_pre,
             &p_pre,
@@ -439,6 +502,7 @@ impl ModalFdnBpttModel {
         frames: usize,
         drive_v: &[f64],
         drive_h: &[f64],
+        drive_l: &[f64],
         dl_dy: &[f64],
         q_pre: &[f64],
         p_pre: &[f64],
@@ -458,6 +522,7 @@ impl ModalFdnBpttModel {
             d_sigma: vec![0.0; nm],
             d_bw_v: vec![0.0; nm],
             d_bw_h: vec![0.0; nm],
+            d_bw_l: vec![0.0; nm],
             d_modal_rad: vec![0.0; nm],
             d_fdn_phi: vec![0.0; fc],
             d_fdn_gain: vec![0.0; fc],
@@ -485,6 +550,7 @@ impl ModalFdnBpttModel {
                 );
             }
             let (fv, fh) = (drive_v[t], drive_h[t]);
+            let fl = drive_l.get(t).copied().unwrap_or(0.0);
             for m in 0..nm {
                 if !self.bank.is_mode_active(m) {
                     adj_q[m] = 0.0;
@@ -494,6 +560,7 @@ impl ModalFdnBpttModel {
                 let (ap, aq) = (adj_p[m], adj_q[m]);
                 g.d_bw_v[m] += ap * fv;
                 g.d_bw_h[m] += ap * fh;
+                g.d_bw_l[m] += ap * fl;
                 let (q0, p0) = (q_pre[mb + m], p_pre[mb + m]);
                 let (aqq, aqp, apq, app) = (
                     self.bank.a_qq[m],
@@ -581,9 +648,27 @@ impl ModalFdnBpttModel {
     where
         L: Fn(&[f64]) -> (f64, Vec<f64>),
     {
+        self.verify_central_fd_3ch(drive_v, drive_h, &[], eps, tol, loss_and_dy)
+    }
+
+    /// Verifies 3-channel analytical reverse-mode BPTT gradients (including `bw_l` when `drive_l`
+    /// is non-empty) against central finite differences.
+    pub fn verify_central_fd_3ch<L>(
+        &self,
+        drive_v: &[f64],
+        drive_h: &[f64],
+        drive_l: &[f64],
+        eps: f64,
+        tol: f64,
+        loss_and_dy: L,
+    ) -> BpttFdReport
+    where
+        L: Fn(&[f64]) -> (f64, Vec<f64>),
+    {
         let mut base = self.clone();
-        let (_, grads) = base.forward_and_backward(drive_v, drive_h, |y| loss_and_dy(y));
-        let mut chk = FdChecker::new(self, drive_v, drive_h, eps, &loss_and_dy);
+        let (_, grads) =
+            base.forward_and_backward_3ch(drive_v, drive_h, drive_l, |y| loss_and_dy(y));
+        let mut chk = FdChecker::new(self, drive_v, drive_h, drive_l, eps, &loss_and_dy);
         let m = 0_usize;
 
         chk.run("sigma", m, grads.d_sigma[m], |mdl, s| {
@@ -592,6 +677,9 @@ impl ModalFdnBpttModel {
         });
         chk.run("bw_v", m, grads.d_bw_v[m], |mdl, s| mdl.bw_v[m] += s * eps);
         chk.run("bw_h", m, grads.d_bw_h[m], |mdl, s| mdl.bw_h[m] += s * eps);
+        if !drive_l.is_empty() {
+            chk.run("bw_l", m, grads.d_bw_l[m], |mdl, s| mdl.bw_l[m] += s * eps);
+        }
         chk.run("modal_rad", m, grads.d_modal_rad[m], |mdl, s| {
             mdl.modal_rad[m] += s * eps;
         });
@@ -635,6 +723,7 @@ struct FdChecker<'a, L> {
     model: &'a ModalFdnBpttModel,
     drive_v: &'a [f64],
     drive_h: &'a [f64],
+    drive_l: &'a [f64],
     eps: f64,
     loss_and_dy: &'a L,
     checks: Vec<BpttFdCheck>,
@@ -646,6 +735,7 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
         model: &'a ModalFdnBpttModel,
         drive_v: &'a [f64],
         drive_h: &'a [f64],
+        drive_l: &'a [f64],
         eps: f64,
         loss_and_dy: &'a L,
     ) -> Self {
@@ -653,6 +743,7 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
             model,
             drive_v,
             drive_h,
+            drive_l,
             eps,
             loss_and_dy,
             checks: Vec::new(),
@@ -669,10 +760,12 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
     ) {
         let mut mp = self.model.clone();
         perturb(&mut mp, 1.0);
-        let (lp, _) = (self.loss_and_dy)(&mp.forward(self.drive_v, self.drive_h));
+        let (lp, _) =
+            (self.loss_and_dy)(&mp.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
         let mut mm = self.model.clone();
         perturb(&mut mm, -1.0);
-        let (lm, _) = (self.loss_and_dy)(&mm.forward(self.drive_v, self.drive_h));
+        let (lm, _) =
+            (self.loss_and_dy)(&mm.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
         let central_fd = (lp - lm) / (2.0 * self.eps);
         let rel_err =
             (analytical - central_fd).abs() / analytical.abs().max(central_fd.abs()).max(1e-8);
@@ -930,6 +1023,8 @@ pub struct Stage2BpttResult {
 pub struct Stage2BodyBpttCalibrator {
     /// Physical SI baseline around which Stage-2 operators modulate.
     pub baseline: PassiveBodyBaseline,
+    /// Optional SI baseline longitudinal bridge admittance (`[n_modes]`) for 3-channel rosin coupling.
+    pub base_bw_l: Option<Vec<f64>>,
     /// Differentiable modal + FDN forward/adjoint body engine.
     pub model: ModalFdnBpttModel,
     /// Optimization hyperparameters.
@@ -952,9 +1047,20 @@ impl Stage2BodyBpttCalibrator {
         }
         Ok(Self {
             baseline,
+            base_bw_l: None,
             model,
             config,
         })
+    }
+
+    /// Attaches the SI baseline longitudinal bridge admittance vector `[n_modes]` for 3-channel BPTT.
+    pub fn with_longitudinal_baseline(mut self, bw_l: Vec<f64>) -> Result<Self, &'static str> {
+        if bw_l.len() != self.model.n_modes {
+            return Err("longitudinal baseline length must match model.n_modes");
+        }
+        self.model.bw_l = bw_l.clone();
+        self.base_bw_l = Some(bw_l);
+        Ok(self)
     }
 
     /// Evaluates regularized MR-STFT + envelope loss and analytical preset gradients in one pass.
@@ -965,19 +1071,54 @@ impl Stage2BodyBpttCalibrator {
         drive_h: &[f64],
         target: &[f64],
     ) -> Result<(f64, Vec<f64>), &'static str> {
-        self.model.apply_bptt_preset(preset, &self.baseline)?;
+        self.loss_and_preset_grad_3ch(preset, drive_v, drive_h, &[], target)
+    }
+
+    /// Evaluates 3-channel `(drive_v, drive_h, drive_l)` regularized MR-STFT + envelope loss and
+    /// exact analytical preset gradients including longitudinal rosin-bridge admittance pullback.
+    pub fn loss_and_preset_grad_3ch(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+        drive_v: &[f64],
+        drive_h: &[f64],
+        drive_l: &[f64],
+        target: &[f64],
+    ) -> Result<(f64, Vec<f64>), &'static str> {
+        self.model
+            .apply_bptt_preset_with_long(preset, &self.baseline, self.base_bw_l.as_deref())?;
         let sr = self.model.sample_rate_hz;
         let fft_sizes = &self.config.fft_sizes;
         let w_env = self.config.weight_envelope;
         let norm_rms = self.config.normalize_rms;
-        let (spec_loss, raw_g) = self.model.forward_and_backward(drive_v, drive_h, |y| {
-            mr_stft_envelope_loss_and_grad(y, target, sr, fft_sizes, w_env, norm_rms)
-        });
+        let (spec_loss, raw_g) =
+            self.model
+                .forward_and_backward_3ch(drive_v, drive_h, drive_l, |y| {
+                    mr_stft_envelope_loss_and_grad(y, target, sr, fft_sizes, w_env, norm_rms)
+                });
+        let (d_bw_v_eff, d_bw_h_eff) = if let Some(ref bl) = self.base_bw_l {
+            let nm = self.baseline.n_modes().min(bl.len()).min(raw_g.d_bw_l.len());
+            let mut dv = raw_g.d_bw_v.clone();
+            let mut dh = raw_g.d_bw_h.clone();
+            for m in 0..nm {
+                let contrib = raw_g.d_bw_l[m] * bl[m];
+                if contrib == 0.0 {
+                    continue;
+                }
+                if self.baseline.bw_v[m].abs() > 1e-12 {
+                    dv[m] += contrib / self.baseline.bw_v[m];
+                } else if self.baseline.bw_h[m].abs() > 1e-12 {
+                    dh[m] += contrib / self.baseline.bw_h[m];
+                }
+            }
+            (dv, dh)
+        } else {
+            (raw_g.d_bw_v.clone(), raw_g.d_bw_h.clone())
+        };
         let p_grad = preset.pullback_gradients(
             &self.baseline,
             &raw_g.d_sigma,
-            &raw_g.d_bw_v,
-            &raw_g.d_bw_h,
+            &d_bw_v_eff,
+            &d_bw_h_eff,
             &raw_g.d_modal_rad,
             &raw_g.d_fdn_phi,
             &raw_g.d_fdn_gain,
@@ -1007,8 +1148,25 @@ impl Stage2BodyBpttCalibrator {
         eps: f64,
         tol: f64,
     ) -> Result<BpttFdReport, &'static str> {
+        self.verify_preset_central_fd_3ch(preset, drive_v, drive_h, &[], target, eps, tol)
+    }
+
+    /// Verifies 3-channel `(drive_v, drive_h, drive_l)` end-to-end analytical gradients of
+    /// [`PassiveBodyBpttPreset`] against central finite differences.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_preset_central_fd_3ch(
+        &self,
+        preset: &PassiveBodyBpttPreset,
+        drive_v: &[f64],
+        drive_h: &[f64],
+        drive_l: &[f64],
+        target: &[f64],
+        eps: f64,
+        tol: f64,
+    ) -> Result<BpttFdReport, &'static str> {
         let mut work = self.clone();
-        let (_, an_flat) = work.loss_and_preset_grad(preset, drive_v, drive_h, target)?;
+        let (_, an_flat) =
+            work.loss_and_preset_grad_3ch(preset, drive_v, drive_h, drive_l, target)?;
         let base_flat = preset.to_flat_vec();
 
         let nf = preset.damp_knots.len();
@@ -1060,13 +1218,15 @@ impl Stage2BodyBpttCalibrator {
             let mut f_plus = base_flat.clone();
             f_plus[flat_idx] += eps;
             p_plus.copy_from_flat_slice(&f_plus)?;
-            let (lp, _) = work.loss_and_preset_grad(&p_plus, drive_v, drive_h, target)?;
+            let (lp, _) =
+                work.loss_and_preset_grad_3ch(&p_plus, drive_v, drive_h, drive_l, target)?;
 
             let mut p_minus = preset.clone();
             let mut f_minus = base_flat.clone();
             f_minus[flat_idx] -= eps;
             p_minus.copy_from_flat_slice(&f_minus)?;
-            let (lm, _) = work.loss_and_preset_grad(&p_minus, drive_v, drive_h, target)?;
+            let (lm, _) =
+                work.loss_and_preset_grad_3ch(&p_minus, drive_v, drive_h, drive_l, target)?;
 
             let an = an_flat[flat_idx];
             let fd = (lp - lm) / (2.0 * eps);
@@ -1087,13 +1247,26 @@ impl Stage2BodyBpttCalibrator {
         })
     }
 
-    /// Runs Adam reverse-mode BPTT optimization over `init_preset`, guaranteeing every evaluated
-    /// and returned preset remains strictly passive.
+    /// Runs 2-channel Adam reverse-mode BPTT optimization over `init_preset`, guaranteeing every
+    /// evaluated and returned preset remains strictly passive.
     pub fn optimize(
         &mut self,
         init_preset: &PassiveBodyBpttPreset,
         drive_v: &[f64],
         drive_h: &[f64],
+        target: &[f64],
+    ) -> Result<Stage2BpttResult, String> {
+        self.optimize_3ch(init_preset, drive_v, drive_h, &[], target)
+    }
+
+    /// Runs 3-channel `(drive_v, drive_h, drive_l)` Adam reverse-mode BPTT optimization over
+    /// `init_preset`, guaranteeing every evaluated and returned preset remains strictly passive.
+    pub fn optimize_3ch(
+        &mut self,
+        init_preset: &PassiveBodyBpttPreset,
+        drive_v: &[f64],
+        drive_h: &[f64],
+        drive_l: &[f64],
         target: &[f64],
     ) -> Result<Stage2BpttResult, String> {
         init_preset.validate().map_err(str::to_string)?;
@@ -1110,7 +1283,7 @@ impl Stage2BodyBpttCalibrator {
 
         for step in 0..=self.config.steps {
             let (loss, grad) = self
-                .loss_and_preset_grad(&cur, drive_v, drive_h, target)
+                .loss_and_preset_grad_3ch(&cur, drive_v, drive_h, drive_l, target)
                 .map_err(str::to_string)?;
             if step == 0 {
                 initial_loss = loss;
@@ -1128,7 +1301,7 @@ impl Stage2BodyBpttCalibrator {
 
         // Leave self.model synchronized to the best discovered strictly-passive preset.
         self.model
-            .apply_bptt_preset(&best_preset, &self.baseline)
+            .apply_bptt_preset_with_long(&best_preset, &self.baseline, self.base_bw_l.as_deref())
             .map_err(str::to_string)?;
         best_preset.validate().map_err(str::to_string)?;
 

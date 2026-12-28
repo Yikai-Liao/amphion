@@ -22,9 +22,14 @@ use amphion_gpu::{
 use serde::Deserialize;
 use std::f64::consts::{PI, TAU};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 const SR_HZ: f64 = 48_000.0;
 const NUM_BANDS: usize = 16;
+
+/// Serializes live GPU hardware tests inside this binary so parallel `cargo test` threads
+/// never contend on the same desktop RTX queue and flake latency budgets.
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
 struct PianoSpecJson {
@@ -184,12 +189,13 @@ fn summarize_ms(mut samples_ns: Vec<u64>) -> (f64, f64, f64, f64, f64) {
     samples_ns.sort_unstable();
     let n = samples_ns.len();
     let mean = samples_ns.iter().map(|&v| v as f64).sum::<f64>() / (n as f64) / 1e6;
+    let last = n.saturating_sub(1);
     (
         mean,
-        (samples_ns[n / 2] as f64) / 1e6,
-        (samples_ns[(n * 99) / 100] as f64) / 1e6,
-        (samples_ns[(n * 999) / 1000] as f64) / 1e6,
-        (samples_ns[n - 1] as f64) / 1e6,
+        (samples_ns[last / 2] as f64) / 1e6,
+        (samples_ns[(last * 99) / 100] as f64) / 1e6,
+        (samples_ns[(last * 999) / 1000] as f64) / 1e6,
+        (samples_ns[last] as f64) / 1e6,
     )
 }
 
@@ -230,6 +236,7 @@ fn synthesize_drive_and_core(
 
 #[test]
 fn concert_piano_233b249_parity_pcie_3kib_lossless_and_rtx2080ti_latency() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = match GpuRuntime::auto_hardware() {
         Ok(rt) => rt,
         Err(e) if e.starts_with("no adapter:") => {
@@ -410,6 +417,7 @@ fn concert_piano_233b249_parity_pcie_3kib_lossless_and_rtx2080ti_latency() {
 
 #[test]
 fn general_bodies_27hz_bass_sustain_f32_vs_f64_across_backends() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Test all available backends in native priority order + WebGPU WGSL fallback!
     let mut backends: Vec<(&str, GpuDevicePreference)> = vec![
         ("Vulkan-SPIRV", GpuDevicePreference::VulkanSpirv(0)),
@@ -730,7 +738,8 @@ fn dump_bass27hz_f32_vs_f64_wavs(dir: &str, runtime: &GpuRuntime, tables: &Modal
 
 #[test]
 fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
-    let runtime = match GpuRuntime::auto_hardware() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let primary_runtime = match GpuRuntime::auto_hardware() {
         Ok(rt) => rt,
         Err(e) if e.starts_with("no adapter:") => {
             println!("SKIP GPU: {e}");
@@ -738,7 +747,11 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
         }
         Err(e) => panic!("{e}"),
     };
-    let info = runtime.adapter_info().clone();
+
+    let mut runtimes: Vec<(&str, GpuRuntime)> = vec![("AutoNative", primary_runtime)];
+    if let Ok(wgsl_rt) = GpuRuntime::new(GpuDevicePreference::WebGpuFallback) {
+        runtimes.push(("WebGPU-WGSL-Fallback", wgsl_rt));
+    }
 
     let si_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../data/presets/violin_calibrated.json");
@@ -753,118 +766,127 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
     )
     .expect("parse violin_bptt.json");
 
-    let cases: [(&str, ConcertViolin); 2] = [
-        ("defaults", ConcertViolin::new(SR_HZ).expect("build ConcertViolin")),
-        (
-            "calibrated+bptt",
-            ConcertViolin::from_presets(SR_HZ, &si_preset, Some(&bptt_preset))
-                .expect("build calibrated+bptt ConcertViolin"),
-        ),
-    ];
-
     let total_frames = 9_600_usize;
     let (_, _, drive) = synthesize_drive_and_core(total_frames, 0);
 
-    for (label, mut violin) in cases {
-        let chord_tbl = violin.gpu_body_tables();
-        let (cfg, tables) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, false)
-            .expect("violin GPU tables");
+    for (rt_label, runtime) in runtimes {
+        let info = runtime.adapter_info().clone();
+        let cases: [(&str, ConcertViolin); 2] = [
+            ("defaults", ConcertViolin::new(SR_HZ).expect("build ConcertViolin")),
+            (
+                "calibrated+bptt",
+                ConcertViolin::from_presets(SR_HZ, &si_preset, Some(&bptt_preset))
+                    .expect("build calibrated+bptt ConcertViolin"),
+            ),
+        ];
 
-        let mut gpu = ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("violin GPU");
-        let (up_b, rd_b) = gpu.pcie_bytes_per_block();
-        assert!(
-            up_b + rd_b <= 3_072,
-            "ConcertViolin ({label}) PCIe traffic {up_b}+{rd_b} B exceeded 3 KiB"
-        );
+        for (label, mut violin) in cases {
+            let chord_tbl = violin.gpu_body_tables();
+            let (cfg, tables) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, false)
+                .expect("violin GPU tables");
 
-        let mut cpu = ModalBodyCpuRef::new(cfg, tables.clone()).expect("violin CPU ref");
-        let (mut cpu_l, mut cpu_r) = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
-        let (mut gpu_l, mut gpu_r) = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
-        for blk in 0..(total_frames / 128) {
-            let f0 = blk * 128;
-            let drv = &drive[(f0 * 4)..((f0 + 128) * 4)];
-            cpu.process_block(
-                128,
-                &[],
-                &[],
-                drv,
-                &mut cpu_l[f0..f0 + 128],
-                &mut cpu_r[f0..f0 + 128],
+            let mut gpu =
+                ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("violin GPU");
+            let (up_b, rd_b) = gpu.pcie_bytes_per_block();
+            assert!(
+                up_b + rd_b <= 3_072,
+                "ConcertViolin ({rt_label}/{label}) PCIe traffic {up_b}+{rd_b} B exceeded 3 KiB"
             );
-            gpu.process_block(
-                &[],
-                &[],
-                drv,
-                &mut gpu_l[f0..f0 + 128],
-                &mut gpu_r[f0..f0 + 128],
-            )
-            .expect("violin GPU block");
-        }
-        let (rel_db, mae_db, max_db) = measure_parity_16band(&cpu_l, &cpu_r, &gpu_l, &gpu_r);
-        assert!(
-            mae_db < 0.05 && max_db < 0.05,
-            "ConcertViolin ({label}) GPU parity exceeded 0.05 dB: MAE={mae_db:.5}, max={max_db:.5}"
-        );
 
-        // 12,800-step lossless Hamiltonian conservation on live ConcertViolin GPU tables.
-        let (cfg_ll, _) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, true)
-            .expect("violin lossless");
-        let gpu_ll = ModalBodyGpuEngine::new(runtime.clone(), cfg_ll, &tables).expect("violin ll");
-        let mut p_seed = vec![0.0_f32; chord_tbl.upper_modes];
-        for (m, slot) in p_seed.iter_mut().take(128).enumerate() {
-            *slot = (0.15 / (1.0 + 0.04 * m as f64)) as f32;
-        }
-        let (fc, fs) = (cfg_ll.fdn_channels as usize, cfg_ll.fdn_stride as usize);
-        gpu_ll
-            .seed_state(
-                &vec![0.0_f32; chord_tbl.upper_modes],
-                &p_seed,
-                &vec![0.0_f32; fc * fs],
-                &vec![0_u32; fc],
-            )
-            .expect("seed violin ll");
-        let e0 = gpu_ll.measure_energy_j().expect("e0");
-        for _ in 0..100 {
-            gpu_ll.launch_slot(0);
-        }
-        let e1 = gpu_ll.measure_energy_j().expect("e1");
-        let drift = (e1 - e0).abs() / e0.max(1e-15);
-        assert!(
-            drift < 1e-4,
-            "ConcertViolin ({label}) f32 lossless drift {drift:.3e} >= 1e-4"
-        );
+            let mut cpu = ModalBodyCpuRef::new(cfg, tables.clone()).expect("violin CPU ref");
+            let (mut cpu_l, mut cpu_r) =
+                (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
+            let (mut gpu_l, mut gpu_r) =
+                (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
+            for blk in 0..(total_frames / 128) {
+                let f0 = blk * 128;
+                let drv = &drive[(f0 * 4)..((f0 + 128) * 4)];
+                cpu.process_block(
+                    128,
+                    &[],
+                    &[],
+                    drv,
+                    &mut cpu_l[f0..f0 + 128],
+                    &mut cpu_r[f0..f0 + 128],
+                );
+                gpu.process_block(
+                    &[],
+                    &[],
+                    drv,
+                    &mut gpu_l[f0..f0 + 128],
+                    &mut gpu_r[f0..f0 + 128],
+                )
+                .expect("violin GPU block");
+            }
+            let (rel_db, mae_db, max_db) =
+                measure_parity_16band(&cpu_l, &cpu_r, &gpu_l, &gpu_r);
+            assert!(
+                mae_db < 0.05 && max_db < 0.05,
+                "ConcertViolin ({rt_label}/{label}) GPU parity exceeded 0.05 dB: MAE={mae_db:.5}, max={max_db:.5}"
+            );
 
-        // 128-frame real-time dispatch latency (< 2.6667 ms budget at 48 kHz).
-        for _ in 0..25 {
-            gpu.benchmark_preloaded_step().expect("violin warmup");
-        }
-        let mut lat_ms = Vec::with_capacity(200);
-        for _ in 0..200 {
-            lat_ms.push(gpu.benchmark_preloaded_step().expect("violin bench"));
-        }
-        let (mean_ms, p50_ms, p99_ms, p999_ms, max_ms) = summarize_ms(lat_ms);
-        println!(
-            "[ConcertViolin Gate-G5 {label} 512m+Fwht16 ({})] PCIe={}B | parity={rel_db:.2} dB (MAE={mae_db:.5}, max={max_db:.5} dB) | lossless={drift:.3e} | lat mean={mean_ms:.3} p50={p50_ms:.3} p99={p99_ms:.3} p999={p999_ms:.3} max={max_ms:.3} ms",
-            info.backend,
-            up_b + rd_b
-        );
-        assert!(
-            p99_ms < 2.6667,
-            "ConcertViolin ({label}) GPU p99 latency {p99_ms:.3} ms >= 2.6667 ms"
-        );
+            // 12,800-step lossless Hamiltonian conservation on live ConcertViolin GPU tables.
+            let (cfg_ll, _) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, true)
+                .expect("violin lossless");
+            let gpu_ll =
+                ModalBodyGpuEngine::new(runtime.clone(), cfg_ll, &tables).expect("violin ll");
+            let mut p_seed = vec![0.0_f32; chord_tbl.upper_modes];
+            for (m, slot) in p_seed.iter_mut().take(128).enumerate() {
+                *slot = (0.15 / (1.0 + 0.04 * m as f64)) as f32;
+            }
+            let (fc, fs) = (cfg_ll.fdn_channels as usize, cfg_ll.fdn_stride as usize);
+            gpu_ll
+                .seed_state(
+                    &vec![0.0_f32; chord_tbl.upper_modes],
+                    &p_seed,
+                    &vec![0.0_f32; fc * fs],
+                    &vec![0_u32; fc],
+                )
+                .expect("seed violin ll");
+            let e0 = gpu_ll.measure_energy_j().expect("e0");
+            for _ in 0..100 {
+                gpu_ll.launch_slot(0);
+            }
+            let e1 = gpu_ll.measure_energy_j().expect("e1");
+            let drift = (e1 - e0).abs() / e0.max(1e-15);
+            assert!(
+                drift < 1e-4,
+                "ConcertViolin ({rt_label}/{label}) f32 lossless drift {drift:.3e} >= 1e-4"
+            );
 
-        // Verify dry macro (`body_mic_distance = 0.0`) exports zero FDN coupling & wet rad to GPU.
-        violin.set_macros(&MacroParams {
-            body_mic_distance: 0.0,
-            ..MacroParams::default()
-        });
-        let dry_tbl = violin.gpu_body_tables();
-        for ch in 0..dry_tbl.fdn_channels {
-            let base = ch * 5;
-            assert_eq!(dry_tbl.fdn_params_f32[base], 1.0);
-            assert_eq!(dry_tbl.fdn_params_f32[base + 1], 0.0);
-            assert_eq!(dry_tbl.fdn_params_f32[base + 3], 0.0);
-            assert_eq!(dry_tbl.fdn_params_f32[base + 4], 0.0);
+            // 128-frame real-time dispatch latency (tightened true p99.9 < 2.6667 ms budget
+            // at 48 kHz over 2,000 blocks so p99.9 is a genuine 99.9th percentile, not max).
+            for _ in 0..32 {
+                gpu.benchmark_preloaded_step().expect("violin warmup");
+            }
+            let mut lat_ms = Vec::with_capacity(2_000);
+            for _ in 0..2_000 {
+                lat_ms.push(gpu.benchmark_preloaded_step().expect("violin bench"));
+            }
+            let (mean_ms, p50_ms, p99_ms, p999_ms, max_ms) = summarize_ms(lat_ms);
+            println!(
+                "[ConcertViolin Gate-G5 {rt_label}/{label} 512m+Fwht16 ({})] PCIe={}B | parity={rel_db:.2} dB (MAE={mae_db:.5}, max={max_db:.5} dB) | lossless={drift:.3e} | lat mean={mean_ms:.3} p50={p50_ms:.3} p99={p99_ms:.3} p999={p999_ms:.3} max={max_ms:.3} ms",
+                info.backend,
+                up_b + rd_b
+            );
+            assert!(
+                p999_ms < 2.6667,
+                "ConcertViolin ({rt_label}/{label}) GPU p999 latency {p999_ms:.3} ms >= 2.6667 ms"
+            );
+
+            // Verify dry macro (`body_mic_distance = 0.0`) exports zero FDN coupling & wet rad to GPU.
+            violin.set_macros(&MacroParams {
+                body_mic_distance: 0.0,
+                ..MacroParams::default()
+            });
+            let dry_tbl = violin.gpu_body_tables();
+            for ch in 0..dry_tbl.fdn_channels {
+                let base = ch * 5;
+                assert_eq!(dry_tbl.fdn_params_f32[base], 1.0);
+                assert_eq!(dry_tbl.fdn_params_f32[base + 1], 0.0);
+                assert_eq!(dry_tbl.fdn_params_f32[base + 3], 0.0);
+                assert_eq!(dry_tbl.fdn_params_f32[base + 4], 0.0);
+            }
         }
     }
 }

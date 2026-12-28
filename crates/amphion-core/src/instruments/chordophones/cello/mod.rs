@@ -83,8 +83,15 @@ pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
     PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.0, max: 0.045, default_value: 0.024, log_scale: false },
     PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.07, log_scale: false },
     PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.37, log_scale: false },
-    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.20, max: 0.72, default_value: 0.50, log_scale: true },
-    PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.0, max: 0.20, default_value: 0.035, log_scale: false },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.08, max: 0.55, default_value: 0.22, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_cap_j_per_k", unit: "J/K", min: 8.0e-6, max: 1.5e-4, default_value: 2.6e-5, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_res_k_per_w", unit: "K/W", min: 80.0, max: 900.0, default_value: 380.0, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_softening_per_k", unit: "1/K", min: 0.005, max: 0.050, default_value: 0.022, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_stiffness_n_m", unit: "N/m", min: 8.0e3, max: 1.0e5, default_value: 3.2e4, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_damping_kg_s", unit: "kg/s", min: 0.20, max: 3.20, default_value: 1.05, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_grain_wavelength_m", unit: "m", min: 1.5e-5, max: 7.5e-5, default_value: 3.2e-5, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_asperity_depth", unit: "ratio", min: 0.02, max: 0.22, default_value: 0.08, log_scale: false },
+    PhysicalParamBound { name: "bow.rosin_long_coupling", unit: "ratio", min: 0.003, max: 0.35, default_value: 0.045, log_scale: true },
     PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.35, max: 2.80, default_value: 0.72, log_scale: true },
     PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.15, max: 5.00, default_value: 1.55, log_scale: true },
     PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.15, max: 0.95, default_value: 0.40, log_scale: false },
@@ -96,6 +103,7 @@ pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
     PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 800.0, max: 2_200.0, default_value: 1_600.0, log_scale: true },
     PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.05, max: 3.00, default_value: 0.62, log_scale: true },
     PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.02, max: 6.00, default_value: 2.20, log_scale: true },
+    PhysicalParamBound { name: "corpus.long_bridge_hp_hz", unit: "Hz", min: 600.0, max: 3_200.0, default_value: 1_350.0, log_scale: true },
     PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.40, max: 2.50, default_value: 1.08, log_scale: true },
     PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.005, max: 1.00, default_value: 0.018, log_scale: true },
     PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.95, default_value: 0.38, log_scale: true },
@@ -151,7 +159,9 @@ pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     slur_vel_dip: 1.0,
     attack_grab_force_boost: 0.0,
     attack_grab_tau_s: 0.015,
-    attack_rosin_bite: 0.4,
+    bow_hair_mass_kg: 7.0e-4,
+    thermal_stribeck_expand: 2.8,
+    long_bridge_scale: 0.28,
     fingertip_hf_damp: 0.35,
     rest_damp_scale: 2.2,
     rest_damp_floor_s_inv: 12.0,
@@ -224,6 +234,12 @@ impl BowedCello {
         self.0.last_bridge_drive()
     }
 
+    /// Returns the most recent per-frame 3-channel bridge impulses `(v, h, longitudinal_rosin)` (`N * s`).
+    #[inline]
+    pub fn last_bridge_drive_3ch(&self) -> (f64, f64, f64) {
+        self.0.last_bridge_drive_3ch()
+    }
+
     /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
     pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
         self.0.body_bptt_baseline()
@@ -245,6 +261,11 @@ impl BowedCello {
     /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
     pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
         self.0.step_frame_with_bridge_drive()
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h, bridge_impulse_l))`.
+    pub fn step_frame_with_bridge_drive_3ch(&mut self) -> ((f64, f64), (f64, f64, f64)) {
+        self.0.step_frame_with_bridge_drive_3ch()
     }
 }
 

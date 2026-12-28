@@ -812,3 +812,92 @@ fn violin_bptt_composes_with_params_macros_and_calibrated_high_register() {
         );
     }
 }
+
+#[test]
+fn violin_longitudinal_rosin_port_identity_bptt_symmetry_and_hygiene_fixes() {
+    use amphion_core::instruments::PassiveBodyBpttBounds;
+
+    // 1. 3-channel bridge drive tap: active bowing produces finite nonzero longitudinal rosin
+    //    traction `drive_l`, while lossless audit and silent rests produce strictly `0.0`.
+    let mut v = ConcertViolin::new(SR_48K).expect("violin 3ch");
+    v.set_expression(0.85);
+    v.note_on(76, 0.82);
+    let mut dl_sq = 0.0_f64;
+    for _ in 0..2048 {
+        let ((l, r), (dv, dh, dl)) = v.step_frame_with_bridge_drive_3ch();
+        assert!(l.is_finite() && r.is_finite() && dv.is_finite() && dh.is_finite() && dl.is_finite());
+        assert_eq!(v.last_bridge_drive_3ch(), (dv, dh, dl));
+        dl_sq += dl * dl;
+    }
+    assert!(
+        (dl_sq / 2048.0).sqrt() > 1e-10,
+        "longitudinal rosin bridge impulse was inactive during active bowing"
+    );
+
+    v.reset();
+    v.set_lossless_audit(true);
+    v.note_on(76, 0.80);
+    for _ in 0..128 {
+        let (_, (_, _, dl)) = v.step_frame_with_bridge_drive_3ch();
+        assert_eq!(dl, 0.0, "lossless audit must emit strictly zero longitudinal rosin impulse");
+    }
+
+    // 2. Hygiene fix #1: identity PassiveBodyBpttPreset preserves exact FDN gains across all
+    //    16 channels (even when room.fdn_rt60_s is at its upper bound 0.30 s!).
+    let mut v_id = ConcertViolin::new(SR_48K).expect("violin id");
+    let specs = v_id.physical_param_specs().to_vec();
+    let mut theta = vec![0.0_f64; specs.len()];
+    v_id.get_physical_params(&mut theta);
+    let rt_idx = specs
+        .iter()
+        .position(|b| b.name == "room.fdn_rt60_s")
+        .expect("rt60");
+    theta[rt_idx] = specs[rt_idx].max;
+    v_id.apply_physical_params(&theta).expect("apply max rt60");
+    let gains_before = v_id.corpus().fdn().gain.clone();
+    let bl_before = v_id.corpus().bridge_l_acc.phi.clone();
+    let base = v_id.body_bptt_baseline().expect("baseline");
+    let id_preset = PassiveBodyBpttPreset::identity(
+        "violin",
+        &base,
+        24,
+        12,
+        PassiveBodyBpttBounds::default(),
+    )
+    .expect("identity preset");
+    v_id.apply_body_bptt_preset(&id_preset)
+        .expect("apply identity preset");
+    for ch in 0..16 {
+        let diff = (v_id.corpus().fdn().gain[ch] - gains_before[ch]).abs();
+        assert!(
+            diff < 1e-12,
+            "identity BPTT broke FDN RT60 clamp symmetry on ch {ch}: before={}, after={} (diff={diff:.3e})",
+            gains_before[ch],
+            v_id.corpus().fdn().gain[ch]
+        );
+    }
+    for (k, (&a, &b)) in bl_before.iter().zip(v_id.corpus().bridge_l_acc.phi.iter()).enumerate() {
+        assert!((a - b).abs() < 1e-12, "identity BPTT altered bridge_l_acc[{k}]: {a} vs {b}");
+    }
+
+    // 3. Hygiene fix #2 & #3: exciter_position macro `beta_offset` + multi-SR `prepare()`
+    //    rebuild Nyquist-safe accesses cleanly with zero audio-thread allocations.
+    let mut v_sr = ConcertViolin::new(SR_48K).expect("violin sr");
+    v_sr.set_macros(&MacroParams {
+        exciter_position: 0.15,
+        ..MacroParams::default()
+    });
+    v_sr.prepare(32_000.0, 128).expect("prepare 32k");
+    v_sr.note_on(88, 0.80);
+    let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+    assert_no_alloc(|| {
+        for _ in 0..32 {
+            v_sr.process_block(&mut l, &mut r);
+        }
+        let _ = v_sr.prepare(96_000.0, 128);
+        for _ in 0..16 {
+            v_sr.process_block(&mut l, &mut r);
+        }
+    });
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+}

@@ -30,6 +30,9 @@ pub struct ObjectiveBreakdown {
     pub dynamics_corr_penalty: f64,
     /// Upper-third vs lower-two-thirds pitch-register balance penalty aligned with v2.
     pub register_balance_penalty: f64,
+    /// Presence/air spectral flatness (2.5–16 kHz) + inter-harmonic noise floor + HNR match penalty.
+    #[serde(default)]
+    pub texture_hnr_penalty: f64,
     /// Weighted sum minimized by [`super::physical_calibrator::PhysicalCalibrator`].
     pub total_loss: f64,
 }
@@ -54,6 +57,22 @@ pub(crate) struct TargetFeatures {
     we_2k: f64,
     plan_8k: Radix2Fft,
     win_8k: Vec<f64>,
+    plan_ac: Option<Radix2Fft>,
+    hnr_n_fft: usize,
+    hnr_decim: usize,
+    win_ac: Vec<f64>,
+    w_ac_norm: Vec<f64>,
+    hnr_win_n: usize,
+    hnr_step_n: usize,
+    hnr_lag_min: usize,
+    hnr_lag_max: usize,
+    pres_bins: Vec<usize>,
+    air_bins: Vec<usize>,
+    target_pres_active: bool,
+    target_air_active: bool,
+    target_pres_flat_db: f64,
+    target_air_flat_db: f64,
+    target_hnr_db: Option<f64>,
     erb_bins: Vec<Vec<usize>>,
     erb_target_db: Vec<f64>,
     erb_active_mask: Vec<bool>,
@@ -121,6 +140,60 @@ impl TargetFeatures {
         let (hi_stft_mask, lo_stft_mask, hi_env_mask, lo_env_mask, has_register_split) =
             build_register_masks(events, dur_s, sr, nf2k, env_target_db.len());
 
+        // Presence (2.5–8 kHz) and Air (8–16 kHz) spectral flatness + inter-harmonic contrast
+        // directly from the cached 2048-pt STFT power spectrum.
+        let bin_hz_2k = f64::from(sr) / 2048.0;
+        let nyq_hz = 0.5 * f64::from(sr);
+        let pres_bins: Vec<usize> = (0..nb2k)
+            .filter(|&k| {
+                let hz = k as f64 * bin_hz_2k;
+                hz >= 2_500.0 && hz <= 8_000.0_f64.min(nyq_hz)
+            })
+            .collect();
+        let air_bins: Vec<usize> = (0..nb2k)
+            .filter(|&k| {
+                let hz = k as f64 * bin_hz_2k;
+                hz >= 8_000.0 && hz <= 16_000.0_f64.min(nyq_hz)
+            })
+            .collect();
+        let (target_pres_flat_db, target_air_flat_db, target_pres_rel_db, target_air_rel_db) =
+            spectral_texture_stats(&p2k, nf2k, nb2k, &pres_bins, &air_bins);
+        // Only match spectral flatness in bands carrying genuine audible target energy
+        // (avoids chasing Hann window sidelobe floors on band-limited low-register targets).
+        let target_pres_active = !pres_bins.is_empty() && target_pres_rel_db > -45.0;
+        let target_air_active = !air_bins.is_empty() && target_air_rel_db > -50.0;
+
+        // Precompute Boersma 40 ms autocorrelation HNR plan & window autocorrelation
+        // (2x decimated when sr >= 36 kHz so 50-2000 Hz lag scan stays fast even in debug tests).
+        let hnr_decim = if sr >= 36_000 { 2_usize } else { 1_usize };
+        let sr_hnr = f64::from(sr) / hnr_decim as f64;
+        let hnr_win_n = ((0.040 * sr_hnr).round() as usize).max(64);
+        let hnr_step_n = ((0.060 * sr_hnr).round() as usize).max(32);
+        let hnr_lag_min = (sr_hnr / 2_000.0).floor().max(1.0) as usize;
+        let hnr_lag_max = (hnr_win_n / 2).min((sr_hnr / 50.0).floor() as usize);
+        let (plan_ac, hnr_n_fft, win_ac, w_ac_norm, target_hnr_db) =
+            if norm.len() / hnr_decim >= hnr_win_n && hnr_lag_max > hnr_lag_min {
+                let n_fft_ac = (2 * hnr_win_n - 1).next_power_of_two();
+                let plan = Radix2Fft::new(n_fft_ac);
+                let win = symmetric_hann(hnr_win_n);
+                let w_ac = window_autocorr_norm(&plan, n_fft_ac, &win, hnr_lag_max);
+                let t_hnr = median_active_hnr_db(
+                    &norm,
+                    hnr_decim,
+                    &plan,
+                    n_fft_ac,
+                    &win,
+                    &w_ac,
+                    hnr_win_n,
+                    hnr_step_n,
+                    hnr_lag_min,
+                    hnr_lag_max,
+                );
+                (Some(plan), n_fft_ac, win, w_ac, t_hnr)
+            } else {
+                (None, 0, Vec::new(), Vec::new(), None)
+            };
+
         Self {
             sample_rate_hz: sr,
             total_len: norm.len(),
@@ -129,6 +202,22 @@ impl TargetFeatures {
             we_2k,
             plan_8k,
             win_8k,
+            plan_ac,
+            hnr_n_fft,
+            hnr_decim,
+            win_ac,
+            w_ac_norm,
+            hnr_win_n,
+            hnr_step_n,
+            hnr_lag_min,
+            hnr_lag_max,
+            pres_bins,
+            air_bins,
+            target_pres_active,
+            target_air_active,
+            target_pres_flat_db,
+            target_air_flat_db,
+            target_hnr_db,
             erb_bins,
             erb_target_db,
             erb_active_mask,
@@ -219,7 +308,11 @@ impl TargetFeatures {
             / n_env.max(1) as f64;
         let dynamics_corr_penalty = self.dynamics_and_corr_penalty(&env_c_db, &env_c_lin);
         let register_balance_penalty = self.register_balance_loss(&frame_stft_mae, &env_c_db);
+        let texture_hnr_penalty = self.texture_and_hnr_penalty(&p2k, nf2k, nb2k, &norm);
 
+        // Scale texture/HNR matching alongside `weight_stft` so CMA-ES genuinely fits physical
+        // horsehair-rosin / breath / wire broadband texture & HNR rather than sterile pure tones.
+        let weight_texture_hnr = 1.60 * cfg.weight_stft;
         let total_loss = cfg.weight_erb * erb_mae_db
             + cfg.weight_octave10 * octave10_mae_db
             + cfg.weight_stft * stft_mae_db
@@ -227,7 +320,8 @@ impl TargetFeatures {
             + cfg.weight_worst_1s_stft * worst_1s_stft_penalty
             + cfg.weight_narrowband_comb * narrowband_comb_penalty
             + cfg.weight_dynamics_corr * dynamics_corr_penalty
-            + cfg.weight_register_balance * register_balance_penalty;
+            + cfg.weight_register_balance * register_balance_penalty
+            + weight_texture_hnr * texture_hnr_penalty;
 
         ObjectiveBreakdown {
             erb_mae_db,
@@ -238,8 +332,48 @@ impl TargetFeatures {
             narrowband_comb_penalty,
             dynamics_corr_penalty,
             register_balance_penalty,
+            texture_hnr_penalty,
             total_loss,
         }
+    }
+
+    fn texture_and_hnr_penalty(
+        &self,
+        p2k: &[f64],
+        nf2k: usize,
+        nb2k: usize,
+        cand_norm: &[f64],
+    ) -> f64 {
+        let (c_pres_flat, c_air_flat, _, _) =
+            spectral_texture_stats(p2k, nf2k, nb2k, &self.pres_bins, &self.air_bins);
+        let mut pen = 0.0_f64;
+        // Smooth L1 matching on 2.5-8 kHz presence & 8-16 kHz air Wiener entropy
+        // (active when target actually carries broadband/harmonic texture rather than a dry chime line).
+        if self.target_pres_active && self.target_pres_flat_db > -26.0 {
+            pen += 0.55 * (c_pres_flat - self.target_pres_flat_db).abs();
+        }
+        if self.target_air_active && self.target_air_flat_db > -26.0 {
+            pen += 0.55 * (c_air_flat - self.target_air_flat_db).abs();
+        }
+        if let (Some(plan), Some(t_hnr)) = (self.plan_ac.as_ref(), self.target_hnr_db) {
+            let c_hnr = median_active_hnr_db(
+                cand_norm,
+                self.hnr_decim,
+                plan,
+                self.hnr_n_fft,
+                &self.win_ac,
+                &self.w_ac_norm,
+                self.hnr_win_n,
+                self.hnr_step_n,
+                self.hnr_lag_min,
+                self.hnr_lag_max,
+            )
+            .unwrap_or(0.0);
+            let hnr_diff = c_hnr - t_hnr;
+            // Balanced L1 HNR match plus mild scratch-safety hinge if candidate gets >2.5 dB noisier than master.
+            pen += 0.45 * hnr_diff.abs() + 0.60 * (-hnr_diff - 2.5).max(0.0);
+        }
+        pen
     }
 
     fn erb_loss_from_power(&self, power: &[f64], nf: usize, nb: usize) -> f64 {
@@ -689,6 +823,204 @@ fn build_register_masks(
     let has_split = hi_stft.iter().filter(|&&b| b).count() >= 4
         && lo_stft.iter().filter(|&&b| b).count() >= 4;
     (hi_stft, lo_stft, hi_env, lo_env, has_split)
+}
+
+/// Computes active-frame presence (`2.5–8 kHz`) and air (`8–16 kHz`) spectral flatness (dB)
+/// and relative band energies (dB) directly from the cached 2048-pt STFT.
+fn spectral_texture_stats(
+    p2k: &[f64],
+    nf: usize,
+    nb: usize,
+    pres_bins: &[usize],
+    air_bins: &[usize],
+) -> (f64, f64, f64, f64) {
+    if nf == 0 || nb == 0 {
+        return (-35.0, -35.0, -120.0, -120.0);
+    }
+    let mut frame_e = vec![0.0_f64; nf];
+    let mut max_e = 0.0_f64;
+    for f in 0..nf {
+        let row = &p2k[f * nb..(f + 1) * nb];
+        let e: f64 = row.iter().sum();
+        frame_e[f] = e;
+        max_e = max_e.max(e);
+    }
+    // Gate out quiet studio room-tone silence (`-30 dB` below peak) so calibration fits
+    // genuine played-note rosin/breath/wire texture rather than silence-floor noise.
+    let thresh = (max_e * 1e-3).max(1e-9);
+    let mut pres_flats = Vec::with_capacity(nf);
+    let mut air_flats = Vec::with_capacity(nf);
+    let mut total_e_sum = 0.0_f64;
+    let mut pres_e_sum = 0.0_f64;
+    let mut air_e_sum = 0.0_f64;
+
+    let band_flatness = |row: &[f64], bins: &[usize], floor: f64| -> f64 {
+        if bins.is_empty() {
+            return 1.0;
+        }
+        let mut ln_sum = 0.0_f64;
+        let mut ar_sum = 0.0_f64;
+        for &k in bins {
+            let p = row[k].max(floor);
+            ln_sum += p.ln();
+            ar_sum += p;
+        }
+        let inv_n = 1.0 / bins.len() as f64;
+        (ln_sum * inv_n).exp() / (ar_sum * inv_n).max(floor)
+    };
+
+    for f in 0..nf {
+        if frame_e[f] <= thresh && max_e > 1e-9 {
+            continue;
+        }
+        let row = &p2k[f * nb..(f + 1) * nb];
+        let floor = (frame_e[f] * 1e-8).max(POWER_FLOOR);
+        total_e_sum += frame_e[f];
+        if !pres_bins.is_empty() {
+            let fl = band_flatness(row, pres_bins, floor);
+            pres_flats.push((10.0 * fl.max(1e-12).log10()).clamp(-35.0, 0.0));
+            for &k in pres_bins {
+                pres_e_sum += row[k];
+            }
+        }
+        if !air_bins.is_empty() {
+            let fl = band_flatness(row, air_bins, floor);
+            air_flats.push((10.0 * fl.max(1e-12).log10()).clamp(-35.0, 0.0));
+            for &k in air_bins {
+                air_e_sum += row[k];
+            }
+        }
+    }
+    if pres_flats.is_empty() && air_flats.is_empty() {
+        return (-35.0, -35.0, -120.0, -120.0);
+    }
+    // Median per-frame dB flatness rejects single-frame onset clicks and room-tone outliers.
+    let median_db = |vals: &mut [f64]| -> f64 {
+        if vals.is_empty() {
+            return -35.0;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2].clamp(-35.0, 0.0)
+    };
+    let pres_flat_db = median_db(&mut pres_flats);
+    let air_flat_db = median_db(&mut air_flats);
+    let denom_e = total_e_sum.max(1e-24);
+    let pres_rel_db = 10.0 * (pres_e_sum / denom_e).max(1e-12).log10();
+    let air_rel_db = 10.0 * (air_e_sum / denom_e).max(1e-12).log10();
+    (pres_flat_db, air_flat_db, pres_rel_db, air_rel_db)
+}
+
+fn window_autocorr_norm(plan: &Radix2Fft, n_fft: usize, win: &[f64], lag_max: usize) -> Vec<f64> {
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    for (i, &w) in win.iter().enumerate() {
+        re[i] = w;
+    }
+    plan.complex_fft_in_place(&mut re, &mut im);
+    for k in 0..n_fft {
+        re[k] = re[k] * re[k] + im[k] * im[k];
+        im[k] = 0.0;
+    }
+    plan.complex_fft_in_place(&mut re, &mut im);
+    let ac0 = re[0].max(1e-20);
+    (0..=lag_max).map(|l| (re[l] / ac0).max(1e-6)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn median_active_hnr_db(
+    mono: &[f64],
+    decim: usize,
+    plan: &Radix2Fft,
+    n_fft: usize,
+    win: &[f64],
+    w_ac: &[f64],
+    win_n: usize,
+    step_n: usize,
+    lag_min: usize,
+    lag_max: usize,
+) -> Option<f64> {
+    let dec = decim.max(1);
+    let dec_buf: Vec<f64>;
+    let sig: &[f64] = if dec == 1 {
+        mono
+    } else {
+        let m_len = mono.len() / dec;
+        let inv_d = 1.0 / dec as f64;
+        dec_buf = (0..m_len)
+            .map(|i| {
+                let mut s = 0.0;
+                for j in 0..dec {
+                    s += mono[i * dec + j];
+                }
+                s * inv_d
+            })
+            .collect();
+        &dec_buf
+    };
+    if sig.len() < win_n || lag_max <= lag_min {
+        return None;
+    }
+    let mut frame_starts = Vec::new();
+    let mut frame_rms_db = Vec::new();
+    let mut pk_db = f64::NEG_INFINITY;
+    let mut pos = 0_usize;
+    while pos + win_n <= sig.len() {
+        let seg = &sig[pos..pos + win_n];
+        let ms = seg.iter().map(|&v| v * v).sum::<f64>() / win_n as f64;
+        let r_db = 10.0 * ms.max(1e-24).log10();
+        pk_db = pk_db.max(r_db);
+        frame_starts.push(pos);
+        frame_rms_db.push(r_db);
+        pos += step_n;
+    }
+    if frame_starts.is_empty() {
+        return None;
+    }
+    let active_thresh = (-100.0_f64).max(pk_db - 30.46);
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    let mut hnrs = Vec::with_capacity(frame_starts.len());
+
+    for (&start, &r_db) in frame_starts.iter().zip(&frame_rms_db) {
+        if r_db <= active_thresh {
+            continue;
+        }
+        let seg = &sig[start..start + win_n];
+        let mean = seg.iter().sum::<f64>() / win_n as f64;
+        re.fill(0.0);
+        im.fill(0.0);
+        for i in 0..win_n {
+            re[i] = (seg[i] - mean) * win[i];
+        }
+        plan.complex_fft_in_place(&mut re, &mut im);
+        for k in 0..n_fft {
+            re[k] = re[k] * re[k] + im[k] * im[k];
+            im[k] = 0.0;
+        }
+        plan.complex_fft_in_place(&mut re, &mut im);
+        let ac0 = re[0];
+        if ac0 <= 1e-20 || !ac0.is_finite() {
+            continue;
+        }
+        let inv_ac0 = 1.0 / ac0;
+        let mut r_peak = 0.001_f64;
+        for lag in lag_min..=lag_max {
+            let rn = (re[lag] * inv_ac0) / w_ac[lag];
+            if rn > r_peak {
+                r_peak = rn;
+            }
+        }
+        let rp = r_peak.clamp(0.001, 0.999);
+        hnrs.push(10.0 * (rp / (1.0 - rp)).log10());
+    }
+    if hnrs.len() < 8 {
+        return None;
+    }
+    hnrs.sort_by(f64::total_cmp);
+    // Smooth 10%-90% trimmed mean across active frames (robust like median without discrete jumps).
+    let trim = hnrs.len() / 10;
+    let slice = &hnrs[trim..(hnrs.len() - trim).max(trim + 1)];
+    Some(slice.iter().sum::<f64>() / slice.len() as f64)
 }
 
 /// Maps passive SI values to normalized `[0.0, 1.0]^D` search coordinates (respecting `log_scale`).

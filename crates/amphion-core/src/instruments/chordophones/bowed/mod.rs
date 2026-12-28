@@ -49,7 +49,7 @@ pub struct BowedStringInstrument {
     sample_counter: u64,
     last_dissipated_j: f64,
     last_external_work_j: f64,
-    last_bridge_drive: (f64, f64),
+    last_bridge_drive: (f64, f64, f64),
 }
 
 impl BowedStringInstrument {
@@ -92,7 +92,7 @@ impl BowedStringInstrument {
             sample_counter: 0,
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
-            last_bridge_drive: (0.0, 0.0),
+            last_bridge_drive: (0.0, 0.0, 0.0),
         };
         inst.refresh_all_caches();
         Ok(inst)
@@ -138,6 +138,12 @@ impl BowedStringInstrument {
     /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
     #[inline]
     pub fn last_bridge_drive(&self) -> (f64, f64) {
+        (self.last_bridge_drive.0, self.last_bridge_drive.1)
+    }
+
+    /// Returns the most recent per-frame 3-channel bridge impulses `(v, h, longitudinal_rosin)` (`N * s`).
+    #[inline]
+    pub fn last_bridge_drive_3ch(&self) -> (f64, f64, f64) {
         self.last_bridge_drive
     }
 
@@ -161,6 +167,12 @@ impl BowedStringInstrument {
 
     /// Steps one frame and returns `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
     pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        let lr = self.step_frame_f64();
+        (lr, self.last_bridge_drive())
+    }
+
+    /// Steps one frame and returns `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h, bridge_impulse_l))`.
+    pub fn step_frame_with_bridge_drive_3ch(&mut self) -> ((f64, f64), (f64, f64, f64)) {
         let lr = self.step_frame_f64();
         (lr, self.last_bridge_drive)
     }
@@ -255,7 +267,7 @@ impl BowedStringInstrument {
         }
         self.sample_counter += 1;
 
-        let (_, _, _, _, bridge_mod, _, _) = self.macro_modifiers();
+        let (_, _, _, beta_offset, bridge_mod, _, _) = self.macro_modifiers();
         let c_bridge =
             (self.params.bridge_coupling_kappa * self.profile.bridge_lever_per_kappa * bridge_mod)
                 .clamp(0.05, 4.0);
@@ -266,6 +278,7 @@ impl BowedStringInstrument {
                 dt,
                 self.profile,
                 &self.params,
+                beta_offset,
                 s == self.active_string,
                 self.lossless_audit,
             );
@@ -280,9 +293,11 @@ impl BowedStringInstrument {
         let mut step_diss_j = 0.0_f64;
         let mut u_h_mid = 0.0_f64;
         let mut impulse_v = 0.0_f64;
+        let mut impulse_l = 0.0_f64;
 
         // 1. Exact monolithic 10-port Woodbury/Schur substeps (2x oversampled < 64 kHz):
-        //    3-pt Dupont bow + 4 vertical string bridge-slopes + corpus shell + Helmholtz A_0.
+        //    3-pt thermal elasto-plastic bow + compliant hair + 4 vertical strings +
+        //    corpus shell + Helmholtz A_0 + passive longitudinal rosin traction.
         for _ in 0..sub_n {
             let tel = self.schur.step_monolithic(
                 &mut self.strings,
@@ -297,6 +312,7 @@ impl BowedStringInstrument {
             step_diss_j += tel.dissipated_j;
             u_h_mid = tel.cavity_flow_m3_s;
             impulse_v += tel.bridge_impulse_v;
+            impulse_l += tel.bridge_impulse_l;
         }
 
         // 2. Orthogonal horizontal string polarization (Kirchhoff-Carrier SAV) + conservative
@@ -311,7 +327,7 @@ impl BowedStringInstrument {
             c_horiz,
             dt,
         );
-        self.last_bridge_drive = (impulse_v, impulse_h);
+        self.last_bridge_drive = (impulse_v, impulse_h, impulse_l);
 
         // 3. Conservative 2-way orthogonal modal-subspace exchange with close-mic studio FDN
         //    (strictly decoupled at `body_mic_distance == 0.0`).
@@ -369,8 +385,9 @@ impl Instrument for BowedStringInstrument {
         }
         self.sample_rate_hz = sample_rate_hz;
         self.dt = 1.0 / sample_rate_hz;
+        let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
         for st in self.strings.iter_mut() {
-            st.prepare(sample_rate_hz)?;
+            st.prepare(sample_rate_hz, self.profile, &self.params, beta_off)?;
         }
         self.corpus.prepare(sample_rate_hz)?;
         self.refresh_all_caches();
@@ -393,7 +410,7 @@ impl Instrument for BowedStringInstrument {
         self.sample_counter = 0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
-        self.last_bridge_drive = (0.0, 0.0);
+        self.last_bridge_drive = (0.0, 0.0, 0.0);
         self.refresh_all_caches();
     }
 
