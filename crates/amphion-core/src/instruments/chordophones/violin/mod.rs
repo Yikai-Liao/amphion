@@ -82,17 +82,24 @@ pub const VIOLIN_STRING_SPECS: [BowedStringSpec; NUM_VIOLIN_STRINGS] = [
 /// Ranges reflect measured Stradivarius / Woodhouse (2004) / Desvages (2018) SI acoustics
 /// and close-mic studio presence (`room.fdn_rt60_s <= 0.42 s`, `room.fdn_wet <= 0.11`).
 pub const VIOLIN_PARAM_BOUNDS: [PhysicalParamBound; VIOLIN_PARAM_COUNT] = [
-    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.080, max: 0.140, default_value: 0.118, log_scale: false },
-    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.42, log_scale: false },
+    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.080, max: 0.145, default_value: 0.118, log_scale: false },
+    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.22, max: 0.52, default_value: 0.42, log_scale: false },
     PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.20, max: 0.42, default_value: 0.30, log_scale: false },
     PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.025, max: 0.055, default_value: 0.036, log_scale: true },
     PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.006, max: 0.022, default_value: 0.012, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.95, max: 1.38, default_value: 1.12, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.24, max: 0.46, default_value: 0.34, log_scale: false },
-    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.28, max: 0.48, default_value: 0.36, log_scale: true },
-    PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.015, max: 0.048, default_value: 0.030, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.95, max: 1.40, default_value: 1.18, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.30, max: 0.46, default_value: 0.36, log_scale: false },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.080, max: 0.24, default_value: 0.17, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_cap_j_per_k", unit: "J/K", min: 2.0e-6, max: 6.0e-5, default_value: 6.5e-6, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_res_k_per_w", unit: "K/W", min: 150.0, max: 1_500.0, default_value: 520.0, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_softening_per_k", unit: "1/K", min: 0.005, max: 0.055, default_value: 0.022, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_stiffness_n_m", unit: "N/m", min: 6.0e3, max: 8.0e4, default_value: 2.4e4, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_damping_kg_s", unit: "kg/s", min: 0.15, max: 2.50, default_value: 0.75, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_grain_wavelength_m", unit: "m", min: 1.0e-5, max: 6.0e-5, default_value: 2.4e-5, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_asperity_depth", unit: "ratio", min: 0.02, max: 0.22, default_value: 0.08, log_scale: false },
+    PhysicalParamBound { name: "bow.rosin_long_coupling", unit: "ratio", min: 0.01, max: 0.95, default_value: 0.20, log_scale: true },
     PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.50, max: 1.35, default_value: 0.95, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.40, max: 2.20, default_value: 1.15, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.40, max: 2.80, default_value: 1.25, log_scale: true },
     PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.18, max: 0.85, default_value: 0.40, log_scale: false },
     PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.10, max: 3.50, default_value: 1.00, log_scale: true },
     PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 5.0, max: 45.0, default_value: 16.0, log_scale: true },
@@ -102,6 +109,7 @@ pub const VIOLIN_PARAM_BOUNDS: [PhysicalParamBound; VIOLIN_PARAM_COUNT] = [
     PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 2_000.0, max: 3_300.0, default_value: 2_450.0, log_scale: true },
     PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.60, max: 2.80, default_value: 0.90, log_scale: true },
     PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.12, max: 3.50, default_value: 0.35, log_scale: true },
+    PhysicalParamBound { name: "corpus.long_bridge_hp_hz", unit: "Hz", min: 1_200.0, max: 5_500.0, default_value: 2_600.0, log_scale: true },
     PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.72, max: 2.20, default_value: 0.92, log_scale: true },
     PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.12, max: 1.20, default_value: 0.35, log_scale: true },
     PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.30, default_value: 0.26, log_scale: true },
@@ -168,7 +176,9 @@ pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     slur_vel_dip: 0.84,
     attack_grab_force_boost: 0.28,
     attack_grab_tau_s: 0.014,
-    attack_rosin_bite: 0.12,
+    bow_hair_mass_kg: 4.5e-4,
+    thermal_stribeck_expand: 2.6,
+    long_bridge_scale: 0.42,
     fingertip_hf_damp: 0.15,
     rest_damp_scale: 1.03,
     rest_damp_floor_s_inv: 2.50,
@@ -245,6 +255,11 @@ impl ConcertViolin {
         self.0.corpus()
     }
 
+    /// Borrows the 4 physical violin strings (telemetry & verification).
+    pub fn strings(&self) -> &[super::bowed::BowedString] {
+        self.0.strings()
+    }
+
     /// Exports 512-mode GPU modal-body + 16-ch FWHT FDN tables for Gate G5 verification.
     pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
         self.0.gpu_body_tables()
@@ -254,6 +269,18 @@ impl ConcertViolin {
     #[inline]
     pub fn last_bridge_drive(&self) -> (f64, f64) {
         self.0.last_bridge_drive()
+    }
+
+    /// Returns the most recent per-frame 3-channel bridge impulses `(v, h, longitudinal_rosin)` (`N * s`).
+    #[inline]
+    pub fn last_bridge_drive_3ch(&self) -> (f64, f64, f64) {
+        self.0.last_bridge_drive_3ch()
+    }
+
+    /// Returns the most recent per-frame f-hole Helmholtz monopole radiation contribution.
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.0.last_cavity_rad()
     }
 
     /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
@@ -277,6 +304,11 @@ impl ConcertViolin {
     /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
     pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
         self.0.step_frame_with_bridge_drive()
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h, bridge_impulse_l))`.
+    pub fn step_frame_with_bridge_drive_3ch(&mut self) -> ((f64, f64), (f64, f64, f64)) {
+        self.0.step_frame_with_bridge_drive_3ch()
     }
 }
 

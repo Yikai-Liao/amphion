@@ -1770,3 +1770,219 @@ fn mallet_dual_layer_preindented_overlap_and_fortissimo_p4() {
         );
     }
 }
+
+#[test]
+fn thermal_elasto_plastic_compliant_hair_and_rosin_asperity_passivity_contracts() {
+    use amphion_core::phs::exciter::friction::bound_passive_impulse;
+
+    let dt = 1.0 / SR_96K;
+    let mut bank = sample_modal_bank(24, ModalDiscretization::PrewarpedCayley, SR_96K, None);
+    let accesses: Vec<ModalAccess> = (0..3)
+        .map(|j| {
+            let x = 0.11 + 0.004 * (j as f64 - 1.0);
+            let shapes: Vec<f64> = (0..24)
+                .map(|k| 3.5 * (PI * (k + 1) as f64 * x).sin())
+                .collect();
+            ModalAccess::from_shapes(&shapes, &bank)
+        })
+        .collect();
+
+    // Configure full 2025-2026 SOTA thermal elasto-plastic + compliant bow-hair + spatial rosin.
+    let mut bow = ElastoPlasticBowRibbon::new(3);
+    bow.sigma_0 = 8_500.0;
+    bow.sigma_1_base = 500.0; // Stress-test Theorem 2 clamp simultaneously!
+    bow.sigma_2 = 0.015;
+    bow.mu_s = 1.20;
+    bow.mu_d = 0.34;
+    bow.v_stribeck = 0.10;
+    bow.thermal_cap_j_per_k = 6.0e-5;
+    bow.thermal_res_k_per_w = 95.0;
+    bow.thermal_softening_per_k = 0.018;
+    bow.hair_mass_kg = 4.5e-4;
+    bow.hair_stiffness_n_m = 2.4e4;
+    bow.hair_damping_kg_s = 0.75;
+    bow.rosin_grain_wavelength_m = 2.6e-5;
+    bow.rosin_asperity_depth = 0.10;
+    bow.rosin_long_coupling = 0.12;
+    bow.bow_force_n = 0.9;
+    bow.bow_vel_m_s = 0.28;
+    bow.refinement_iters = 2;
+
+    // 1. Active bowing: exact Theorem 2 discrete power balance (< 1e-11), real contact-patch
+    //    heating (T > T_amb), thermal rosin softening (mu_s(T) < mu_s_cold, >= mu_d),
+    //    compliant hair energy > 0, and nonzero broadband longitudinal rosin traction.
+    let t_amb = bow.t_ambient_k;
+    let mut max_residual = 0.0_f64;
+    let mut max_temp = t_amb;
+    let mut max_hair_e = 0.0_f64;
+    let mut long_sq = 0.0_f64;
+    for _ in 0..4_000 {
+        let e_before = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+        let p = bow.step_with_modal(&mut bank, &accesses, dt);
+        let e_after = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+        assert!(p.bristle_dissipated_j >= -1e-18);
+        assert!(p.hair_dissipated_j >= -1e-18);
+        assert!(p.modal_dissipated_j >= -1e-18);
+        let total_diss = p.bristle_dissipated_j + p.hair_dissipated_j + p.modal_dissipated_j;
+        let residual = ((e_after - e_before) + total_diss - p.external_work_j).abs();
+        let scale = e_after.max(e_before).max(p.external_work_j.abs()).max(1e-6);
+        max_residual = max_residual.max(residual / scale);
+        max_temp = max_temp.max(p.contact_temp_k);
+        max_hair_e = max_hair_e.max(bow.hair_energy_j());
+        long_sq += p.f_rosin_long_n * p.f_rosin_long_n;
+        for j in 0..3 {
+            assert!(bow.effective_mu_s(j) >= bow.mu_d);
+        }
+    }
+    assert!(
+        max_residual <= 1e-11,
+        "Thermal+compliant bow power-balance residual {max_residual:.3e}"
+    );
+    assert!(
+        max_temp > t_amb + 0.5,
+        "Contact-zone thermal ODE did not heat under active bowing: max_temp={max_temp:.3} K"
+    );
+    assert!(
+        bow.thermal_softening_factor() < 0.99 && bow.effective_sigma_2() < bow.sigma_2,
+        "Thermal softening did not engage: s_T={:.4}, s2={:.5}",
+        bow.thermal_softening_factor(),
+        bow.effective_sigma_2()
+    );
+    assert!(max_hair_e > 1e-9, "Compliant hair oscillator stayed inert");
+    assert!(
+        (long_sq / 4_000.0).sqrt() > 1e-4,
+        "Longitudinal rosin asperity force inactive"
+    );
+
+    // 2. Passive stop (v_stick == 0): zero external work, strictly monotonic energy decay,
+    //    and smooth thermal cooling back toward ambient temperature.
+    let temp_hot = bow.contact_temp_k;
+    bow.bow_vel_m_s = 0.0;
+    let mut prev = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+    for _ in 0..3_000 {
+        let p = bow.step_with_modal(&mut bank, &accesses, dt);
+        assert_eq!(p.external_work_j, 0.0);
+        let now = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+        assert!(
+            now <= prev * (1.0 + 1e-12) + 1e-18,
+            "Passive thermal/compliant bow grew energy: {prev:.6e} -> {now:.6e}"
+        );
+        prev = now;
+    }
+    assert!(
+        bow.contact_temp_k < temp_hot,
+        "Contact zone failed to cool at rest: hot={temp_hot:.3}, after={:.3}",
+        bow.contact_temp_k
+    );
+
+    // 3. Exact lossless Theorem 1 conservation (< 1e-11) with compliant hair + elastic bristles!
+    bank.reset();
+    bank.set_lossless_audit(true);
+    excite_bank(&mut bank, 0.15);
+    bow.reset();
+    bow.lossless_audit = true;
+    bow.bow_vel_m_s = 0.0;
+    bow.bow_force_n = 0.8;
+    bow.hair_vel_m_s = 0.05;
+    let e0 = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+    assert!(e0 > 1e-6);
+    for _ in 0..AUDIT_STEPS {
+        let p = bow.step_with_modal(&mut bank, &accesses, dt);
+        assert_eq!(p.f_rosin_long_n, 0.0);
+        assert_eq!(p.external_work_j, 0.0);
+        assert_eq!(p.bristle_dissipated_j, 0.0);
+        assert_eq!(p.hair_dissipated_j, 0.0);
+    }
+    let e1 = bank.hamiltonian_energy_j() + bow.hamiltonian_energy_j();
+    let drift = (e1 - e0).abs() / e0;
+    assert!(
+        drift < 1e-11,
+        "Compliant-hair elastic bow lossless drift {drift:.3e} >= 1e-11"
+    );
+
+    // 4. Passive longitudinal impulse energy cap guarantees work <= budget for all signs/states,
+    //    and strictly rejects any non-finite input without leaking NaN/Inf.
+    for &(i_raw, v_pre, y_p, budget) in &[
+        (0.05, 0.2, 12.0, 1e-5),
+        (-0.05, -0.2, 12.0, 1e-5),
+        (0.05, -0.2, 12.0, 1e-5),
+        (0.05, 0.0, 12.0, 0.0),
+        (0.05, -10.0, 12.0, 1e-6),
+        (f64::NAN, 0.1, 12.0, 1e-5),
+        (0.05, f64::NAN, 12.0, 1e-5),
+        (0.05, 0.1, f64::NAN, 1e-5),
+        (0.05, 0.1, 12.0, f64::NAN),
+        (f64::INFINITY, 0.1, 12.0, 1e-5),
+    ] {
+        let (ib, wb) = bound_passive_impulse(i_raw, v_pre, y_p, budget);
+        assert!(ib.is_finite() && wb.is_finite(), "non-finite output ({ib}, {wb})");
+        if budget.is_finite() && budget >= 0.0 {
+            assert!(wb <= budget + 1e-15, "work {wb:.3e} exceeded budget {budget:.3e}");
+        }
+        if i_raw.is_finite() {
+            assert!(ib * i_raw >= 0.0, "impulse sign flipped");
+        } else {
+            assert_eq!((ib, wb), (0.0, 0.0));
+        }
+    }
+
+    // 5. Regression guard: unloaded bow (`bow_force_n == 0.0`) and zero-weighted quadrature
+    //    points (`weights[2] == 0.0`) must produce zero phantom dissipation, zero mid-air thermal
+    //    heating, zero phantom bristle energy, and exact `< 1e-11` Theorem-2 power balance!
+    {
+        let mut b_air = ElastoPlasticBowRibbon::new(3);
+        b_air.sigma_2 = 0.08;
+        b_air.thermal_cap_j_per_k = 6.5e-6;
+        b_air.thermal_res_k_per_w = 520.0;
+        b_air.thermal_softening_per_k = 0.02;
+        b_air.bow_force_n = 0.0;
+        b_air.bow_vel_m_s = 0.30;
+        bank.reset();
+        bank.set_lossless_audit(false);
+        let t_init = b_air.contact_temp_k;
+        for _ in 0..500 {
+            let e0 = bank.hamiltonian_energy_j() + b_air.hamiltonian_energy_j();
+            let p = b_air.step_with_modal(&mut bank, &accesses, dt);
+            let e1 = bank.hamiltonian_energy_j() + b_air.hamiltonian_energy_j();
+            assert_eq!(p.bristle_dissipated_j, 0.0);
+            assert_eq!(p.external_work_j, 0.0);
+            assert!(((e1 - e0) + p.modal_dissipated_j).abs() < 1e-15);
+        }
+        assert!(
+            (b_air.contact_temp_k - t_init).abs() < 1e-12,
+            "unloaded bow heated in mid-air: {:.4} K",
+            b_air.contact_temp_k - t_init
+        );
+
+        let mut b_zw = ElastoPlasticBowRibbon::new(3);
+        b_zw.weights = [0.5, 0.5, 0.0, 0.0, 0.0];
+        b_zw.bow_force_n = 1.0;
+        b_zw.bow_vel_m_s = 0.25;
+        bank.reset();
+        let mut max_zw_res = 0.0_f64;
+        for _ in 0..500 {
+            let e0 = bank.hamiltonian_energy_j() + b_zw.hamiltonian_energy_j();
+            let p = b_zw.step_with_modal(&mut bank, &accesses, dt);
+            let e1 = bank.hamiltonian_energy_j() + b_zw.hamiltonian_energy_j();
+            let tot_d = p.bristle_dissipated_j + p.hair_dissipated_j + p.modal_dissipated_j;
+            let res = ((e1 - e0) + tot_d - p.external_work_j).abs();
+            let sc = e1.max(e0).max(p.external_work_j.abs()).max(1e-9);
+            max_zw_res = max_zw_res.max(res / sc);
+        }
+        assert_eq!(b_zw.z[2], 0.0, "zero-weighted ribbon point accumulated phantom z[2]");
+        assert!(
+            max_zw_res < 1e-11,
+            "zero-weighted ribbon point violated Theorem 2: {max_zw_res:.3e}"
+        );
+    }
+
+    // 6. Audio-thread zero-alloc contract with all SOTA thermal/hair/asperity paths active.
+    bank.set_lossless_audit(false);
+    bow.lossless_audit = false;
+    bow.bow_vel_m_s = 0.22;
+    assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..64 {
+            let _ = bow.step_with_modal(&mut bank, &accesses, dt);
+        }
+    });
+}

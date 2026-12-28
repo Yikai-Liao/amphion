@@ -812,3 +812,184 @@ fn violin_bptt_composes_with_params_macros_and_calibrated_high_register() {
         );
     }
 }
+
+#[test]
+fn violin_longitudinal_rosin_port_identity_bptt_symmetry_and_hygiene_fixes() {
+    use amphion_core::instruments::PassiveBodyBpttBounds;
+
+    // 1. 3-channel bridge drive tap: active bowing produces finite nonzero longitudinal rosin
+    //    traction `drive_l`, while lossless audit and silent rests produce strictly `0.0`.
+    let mut v = ConcertViolin::new(SR_48K).expect("violin 3ch");
+    v.set_expression(0.85);
+    v.note_on(76, 0.82);
+    let mut dl_sq = 0.0_f64;
+    for _ in 0..2048 {
+        let ((l, r), (dv, dh, dl)) = v.step_frame_with_bridge_drive_3ch();
+        assert!(l.is_finite() && r.is_finite() && dv.is_finite() && dh.is_finite() && dl.is_finite());
+        assert_eq!(v.last_bridge_drive_3ch(), (dv, dh, dl));
+        dl_sq += dl * dl;
+    }
+    assert!(
+        (dl_sq / 2048.0).sqrt() > 1e-10,
+        "longitudinal rosin bridge impulse was inactive during active bowing"
+    );
+
+    v.reset();
+    v.set_lossless_audit(true);
+    v.note_on(76, 0.80);
+    for _ in 0..128 {
+        let (_, (_, _, dl)) = v.step_frame_with_bridge_drive_3ch();
+        assert_eq!(dl, 0.0, "lossless audit must emit strictly zero longitudinal rosin impulse");
+    }
+
+    // 2. Hygiene fix #1: identity PassiveBodyBpttPreset preserves exact FDN gains across all
+    //    16 channels (even when room.fdn_rt60_s is at its upper bound 0.30 s!).
+    let mut v_id = ConcertViolin::new(SR_48K).expect("violin id");
+    let specs = v_id.physical_param_specs().to_vec();
+    let mut theta = vec![0.0_f64; specs.len()];
+    v_id.get_physical_params(&mut theta);
+    let rt_idx = specs
+        .iter()
+        .position(|b| b.name == "room.fdn_rt60_s")
+        .expect("rt60");
+    theta[rt_idx] = specs[rt_idx].max;
+    v_id.apply_physical_params(&theta).expect("apply max rt60");
+    let gains_before = v_id.corpus().fdn().gain.clone();
+    let bl_before = v_id.corpus().bridge_l_acc.phi.clone();
+    let base = v_id.body_bptt_baseline().expect("baseline");
+    let id_preset = PassiveBodyBpttPreset::identity(
+        "violin",
+        &base,
+        24,
+        12,
+        PassiveBodyBpttBounds::default(),
+    )
+    .expect("identity preset");
+    v_id.apply_body_bptt_preset(&id_preset)
+        .expect("apply identity preset");
+    for ch in 0..16 {
+        let diff = (v_id.corpus().fdn().gain[ch] - gains_before[ch]).abs();
+        assert!(
+            diff < 1e-12,
+            "identity BPTT broke FDN RT60 clamp symmetry on ch {ch}: before={}, after={} (diff={diff:.3e})",
+            gains_before[ch],
+            v_id.corpus().fdn().gain[ch]
+        );
+    }
+    for (k, (&a, &b)) in bl_before.iter().zip(v_id.corpus().bridge_l_acc.phi.iter()).enumerate() {
+        assert!((a - b).abs() < 1e-12, "identity BPTT altered bridge_l_acc[{k}]: {a} vs {b}");
+    }
+
+    // 3. Hygiene fix #2 & #3: exciter_position macro `beta_offset` + multi-SR `prepare()`
+    //    rebuild Nyquist-safe accesses cleanly with zero audio-thread allocations.
+    let mut v_sr = ConcertViolin::new(SR_48K).expect("violin sr");
+    v_sr.set_macros(&MacroParams {
+        exciter_position: 0.15,
+        ..MacroParams::default()
+    });
+    v_sr.prepare(32_000.0, 128).expect("prepare 32k");
+    v_sr.note_on(88, 0.80);
+    let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+    assert_no_alloc(|| {
+        for _ in 0..32 {
+            v_sr.process_block(&mut l, &mut r);
+        }
+        let _ = v_sr.prepare(96_000.0, 128);
+        for _ in 0..16 {
+            v_sr.process_block(&mut l, &mut r);
+        }
+    });
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+
+    // 4. Regression guards:
+    //    (a) Lossless string crossing preserves exact Gate-G2 Hamiltonian (< 1e-10).
+    //    (b) Dissipative string crossing preserves physical thermal cooling & spatial bow_pos_m
+    //        (never flash-freezing to T_amb or resetting bow_pos_m to 0).
+    //    (c) Exact two-sided Gate-G3 energy ledger balance (< 1e-10) across 32/48/96/192 kHz
+    //        with maximum rosin_long_coupling = 0.95 and extreme dynamic/crossing edges.
+    let mut v_lc = ConcertViolin::new(SR_48K).expect("violin lossless crossing");
+    v_lc.set_expression(0.90);
+    v_lc.note_on(69, 0.85);
+    for _ in 0..16 {
+        v_lc.process_block(&mut l, &mut r);
+    }
+    v_lc.set_lossless_audit(true);
+    v_lc.note_on(76, 0.80); // crosses A4 -> E5 in lossless mode
+    let e_lc0 = v_lc.energy_ledger().total_j();
+    assert!(e_lc0 > 1e-12);
+    for _ in 0..16 {
+        v_lc.process_block(&mut l, &mut r);
+        let e_now = v_lc.energy_ledger().total_j();
+        let rel = (e_now - e_lc0).abs() / e_lc0;
+        assert!(rel < 1e-10, "lossless string crossing leaked energy: {rel:.3e}");
+    }
+
+    let mut v_th = ConcertViolin::new(SR_48K).expect("violin thermal crossing");
+    v_th.set_expression(0.90);
+    v_th.note_on(69, 0.85);
+    for _ in 0..64 {
+        v_th.process_block(&mut l, &mut r);
+    }
+    let temp_before = v_th.strings()[2].bow.contact_temp_k;
+    let pos_before = v_th.strings()[2].bow.bow_pos_m;
+    assert!(temp_before > v_th.strings()[2].bow.t_ambient_k + 0.5);
+    assert!(pos_before.abs() > 1e-4);
+    v_th.note_on(76, 0.85); // cross A4 -> E5
+    v_th.process_block(&mut l, &mut r);
+    let temp_after = v_th.strings()[2].bow.contact_temp_k;
+    let pos_after = v_th.strings()[2].bow.bow_pos_m;
+    assert!(
+        temp_after > v_th.strings()[2].bow.t_ambient_k + 0.1 && temp_after < temp_before,
+        "string crossing should cool smoothly rather than flash-freeze: before={temp_before:.3}, after={temp_after:.3}"
+    );
+    assert!(
+        (pos_after - pos_before).abs() < 1e-12,
+        "string crossing wiped spatial bow_pos_m: before={pos_before:.5}, after={pos_after:.5}"
+    );
+
+    for &sr in &[32_000.0_f64, 48_000.0, 96_000.0, 192_000.0] {
+        let mut vg = ConcertViolin::new(sr).expect("violin multi-sr G3");
+        let specs = vg.physical_param_specs().to_vec();
+        let mut theta = vec![0.0_f64; specs.len()];
+        vg.get_physical_params(&mut theta);
+        if let Some(idx) = specs.iter().position(|b| b.name == "bow.rosin_long_coupling") {
+            theta[idx] = 0.95;
+        }
+        vg.apply_physical_params(&theta).expect("apply max rosin");
+        let mut prev_e = vg.energy_ledger().total_j();
+        for blk in 0..48 {
+            match blk {
+                0 => {
+                    vg.set_expression(0.95);
+                    vg.note_on(69, 1.0);
+                }
+                16 => {
+                    vg.set_expression(0.15);
+                    vg.note_on(88, 0.15);
+                }
+                28 => vg.set_expression(0.0),
+                36 => {
+                    vg.set_expression(1.2);
+                    vg.note_on(55, 1.0);
+                }
+                _ => {}
+            }
+            vg.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            let led = vg.energy_ledger();
+            let e = led.total_j();
+            let res = ((e - prev_e) + led.dissipated_j - led.external_work_j).abs();
+            let sc = prev_e
+                .max(e)
+                .max(led.external_work_j.abs())
+                .max(led.dissipated_j.abs())
+                .max(1e-9);
+            assert!(
+                res / sc < 1e-10,
+                "two-sided Gate-G3 residual at {sr} Hz blk {blk}: {:.3e}",
+                res / sc
+            );
+            prev_e = e;
+        }
+    }
+}

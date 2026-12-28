@@ -82,8 +82,6 @@ pub struct BowedString {
     /// Exact open-string horizontal bridge-slope weights for `horiz_bank`.
     pub bridge_h_beta: Box<[f64]>,
     seed_init: u64,
-    rosin_rng: u64,
-    rosin_lp: f64,
     sample_rate_hz: f64,
     bow_oversample: usize,
     decay_mod_cached: f64,
@@ -124,6 +122,7 @@ impl BowedString {
         bow.weights = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0];
         bow.refinement_iters = 1; // 2 coupled 10-port Schur passes after 3x3 pre-predictor.
         let seed_init = 0x9E37_79B9_7F4A_7C15 ^ seed_offset.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        bow.asperity_seed = seed_init;
         let open_f = f64::from(spec.open_midi);
         let mut st = Self {
             spec,
@@ -155,8 +154,6 @@ impl BowedString {
             bridge_v_beta,
             bridge_h_beta,
             seed_init,
-            rosin_rng: seed_init,
-            rosin_lp: 0.0,
             sample_rate_hz,
             bow_oversample,
             decay_mod_cached: 1.0,
@@ -168,13 +165,22 @@ impl BowedString {
         Ok(st)
     }
 
-    /// Re-discretizes both modal banks for `sample_rate_hz` without allocating.
-    pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
+    /// Re-discretizes both modal banks and rebuilds Nyquist-masked bow/bridge accesses
+    /// for `sample_rate_hz` without allocating.
+    pub fn prepare(
+        &mut self,
+        sample_rate_hz: f64,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        beta_offset: f64,
+    ) -> Result<(), &'static str> {
         self.sample_rate_hz = sample_rate_hz;
         self.bow_oversample = if sample_rate_hz < 64_000.0 { 2 } else { 1 };
         self.bowed_bank
             .prepare(sample_rate_hz * self.bow_oversample as f64)?;
-        self.horiz_bank.prepare(sample_rate_hz)
+        self.horiz_bank.prepare(sample_rate_hz)?;
+        self.rebuild_accesses(profile, params, beta_offset, self.stopped_ratio_cached);
+        Ok(())
     }
 
     /// Active oversampling factor (`2` below 64 kHz, `1` at >= 64 kHz).
@@ -200,9 +206,7 @@ impl BowedString {
         self.dyn_beta_delta = 0.0;
         self.cur_intonation_comp_semi = self.string_intonation_comp_semi;
         (self.target_vel, self.target_force, self.cur_vel, self.cur_force) = (0.0, 0.0, 0.0, 0.0);
-        (self.note_age_s, self.turn_age_s, self.release_age_s, self.rosin_lp) =
-            (0.0, 1.0, 1.0, 0.0);
-        self.rosin_rng = self.seed_init;
+        (self.note_age_s, self.turn_age_s, self.release_age_s) = (0.0, 1.0, 1.0);
         self.active_midi = self.spec.open_midi;
         self.cur_pitch_midi = f64::from(self.spec.open_midi);
         self.target_pitch_midi = f64::from(self.spec.open_midi);
@@ -216,7 +220,8 @@ impl BowedString {
         self.tune_open_base(profile, params, inharm_mod, decay_mod, beta_offset);
     }
 
-    /// Updates bow tribology and SAV stiffness parameters without heap allocation.
+    /// Updates thermal elasto-plastic bow tribology, compliant hair, spatial rosin asperity,
+    /// and SAV stiffness parameters without heap allocation.
     pub fn apply_params(
         &mut self,
         profile: &BowedFamilyProfile,
@@ -231,6 +236,17 @@ impl BowedString {
         self.bow.sigma_0 = profile.bow_sigma_0;
         self.bow.sigma_1_base = profile.bow_sigma_1;
         self.bow.sigma_2 = profile.bow_sigma_2;
+        self.bow.thermal_cap_j_per_k = params.bow_thermal_cap_j_per_k;
+        self.bow.thermal_res_k_per_w = params.bow_thermal_res_k_per_w;
+        self.bow.thermal_softening_per_k = params.bow_thermal_softening_per_k;
+        self.bow.thermal_stribeck_expand = profile.thermal_stribeck_expand;
+        self.bow.hair_mass_kg = profile.bow_hair_mass_kg;
+        self.bow.hair_stiffness_n_m = params.bow_hair_stiffness_n_m;
+        self.bow.hair_damping_kg_s = params.bow_hair_damping_kg_s;
+        self.bow.rosin_grain_wavelength_m = params.bow_rosin_grain_wavelength_m;
+        self.bow.rosin_asperity_depth = params.bow_rosin_asperity_depth;
+        self.bow.rosin_long_coupling = params.bow_rosin_long_coupling;
+        self.bow.asperity_seed = self.seed_init;
         if let Some(ModalNonlinearity::QuarticStretching { alpha, .. }) =
             &mut self.horiz_bank.nonlinear
         {
@@ -681,12 +697,16 @@ impl BowedString {
             .clamp(f_min_clamp, profile.bow_force_clamp.1);
     }
 
-    /// Advances bow gesture envelope, pitch tracking, and passive rosin asperity over frame `dt`.
+    /// Advances bow gesture envelope and pitch tracking over frame `dt`.
+    ///
+    /// All rosin thermal softening, compliant bow-hair dynamics, and spatial horsehair micro-asperity
+    /// friction are solved directly inside [`ElastoPlasticBowRibbon`] at the oversampled substep rate.
     pub fn advance_frame_controls(
         &mut self,
         dt: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
+        beta_offset: f64,
         is_active: bool,
         lossless_audit: bool,
     ) {
@@ -747,7 +767,8 @@ impl BowedString {
         };
         let v_goal = self.target_vel * grab_boost * clamp_scale;
         self.cur_vel += (v_goal - self.cur_vel) * (-(-dt / tau_v).exp_m1());
-        let beta_eff = (params.bow_position_beta + self.dyn_beta_delta).clamp(0.065, 0.20);
+        let beta_eff =
+            (params.bow_position_beta + beta_offset + self.dyn_beta_delta).clamp(0.065, 0.20);
         let d_mu = (self.bow.mu_s - self.bow.mu_d).max(0.22);
         let len_scale = (self.active_length_m / self.spec.open_length_m)
             .clamp(0.35, 1.0)
@@ -774,30 +795,8 @@ impl BowedString {
             }
         }
 
-        let (tex_f, tex_v) = if params.bow_rosin_texture > 0.0 && self.cur_force > 1.0e-5 {
-            self.rosin_rng = self
-                .rosin_rng
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let white = ((self.rosin_rng >> 33) as f64) * (2.0 / 2_147_483_648.0) - 1.0;
-            self.rosin_lp += (1.0 - (-TAU * 2_200.0 * dt).exp()) * (white - self.rosin_lp);
-            let hp = white - self.rosin_lp;
-            let t_bite = self.note_age_s.min(self.turn_age_s);
-            let bite_mult = 1.0 + profile.attack_rosin_bite * (-t_bite / 0.018).exp();
-            let depth = (params.bow_rosin_texture * bite_mult).min(0.32);
-            (1.0 + depth * self.rosin_lp, 1.0 + 1.15 * depth * hp)
-        } else {
-            (1.0, 1.0)
-        };
-        // Thermal rosin softening scales Gaussian Stribeck crossover velocity smoothly with
-        // bow speed so single-slip Helmholtz stick-slip stays stable across both soft high
-        // notes (no sine whistle) and fortissimo low/high attacks (no raucous double-slip).
-        let v_abs = self.cur_vel.abs();
-        self.bow.v_stribeck = (params.bow_v_stribeck
-            * (0.16 + 1.15 * (v_abs / params.bow_velocity_max.max(0.1)).min(1.4)))
-        .clamp(0.06, 1.05);
-        self.bow.bow_vel_m_s = self.cur_vel * tex_v;
-        self.bow.bow_force_n = (self.cur_force * tex_f).max(0.0);
+        self.bow.bow_vel_m_s = self.cur_vel;
+        self.bow.bow_force_n = self.cur_force.max(0.0);
     }
 
     /// Advances the horizontal polarization `QuarticStretching` SAV bank by `dt`.
@@ -820,6 +819,7 @@ impl BowedString {
         self.horiz_bank.set_lossless_audit(enabled);
         self.bow.lossless_audit = enabled;
         if enabled {
+            self.bow.reset_mechanical_state();
             (
                 self.cur_vel,
                 self.cur_force,

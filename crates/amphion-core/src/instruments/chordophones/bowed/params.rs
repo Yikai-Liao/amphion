@@ -7,7 +7,7 @@ use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 pub const NUM_BOWED_STRINGS: usize = 4;
 
 /// Number of calibratable SI physical parameters for bowed violin-family instruments.
-pub const BOWED_PARAM_COUNT: usize = 24;
+pub const BOWED_PARAM_COUNT: usize = 32;
 
 /// Open bowed-string physical specification (Desvages PhD 2018 / Woodhouse & Galluzzo 2004).
 #[derive(Clone, Copy, Debug)]
@@ -146,8 +146,12 @@ pub struct BowedFamilyProfile {
     pub attack_grab_force_boost: f64,
     /// Decay time constant (`s`) of initial bow-grab rosin bite.
     pub attack_grab_tau_s: f64,
-    /// Extra transient rosin micro-asperity multiplier during initial bow grab/reversal.
-    pub attack_rosin_bite: f64,
+    /// Effective active horsehair ribbon modal mass `m_h` (`kg`, Matusiak et al. 2025).
+    pub bow_hair_mass_kg: f64,
+    /// Thermal Stribeck crossover expansion factor as rosin warms toward glass transition.
+    pub thermal_stribeck_expand: f64,
+    /// Base longitudinal bridge-top / arched-spruce driving-point admittance scale (`kg^(-1/2)`).
+    pub long_bridge_scale: f64,
     /// Left-hand stopped fingertip viscoelastic HF damping multiplier.
     pub fingertip_hf_damp: f64,
     /// Passive rest-damping multiplicative scale when bow lifts off string.
@@ -187,14 +191,28 @@ pub struct BowedPhysicalParams {
     pub bow_velocity_min: f64,
     /// Physical sounding-point shift toward the bridge from *pp* to *ff* (`m`).
     pub bow_bridge_shift_m: f64,
-    /// Rosin static friction coefficient `mu_s`.
+    /// Cold-rosin static friction coefficient `mu_s`.
     pub bow_mu_static: f64,
-    /// Rosin dynamic sliding friction coefficient `mu_d`.
+    /// Dynamic sliding friction coefficient `mu_d`.
     pub bow_mu_dynamic: f64,
-    /// Stribeck characteristic slip velocity `v_s` (`m / s`).
+    /// Cold-rosin Stribeck characteristic slip velocity `v_s` (`m / s`).
     pub bow_v_stribeck: f64,
-    /// Passive horsehair/rosin micro-asperity texture depth.
-    pub bow_rosin_texture: f64,
+    /// Contact-zone thermal capacitance `c_th` (`J / K`, Acta Acustica 2026).
+    pub bow_thermal_cap_j_per_k: f64,
+    /// Contact-zone thermal resistance `R_th` (`K / W`, Acta Acustica 2026).
+    pub bow_thermal_res_k_per_w: f64,
+    /// Rosin glass-transition thermal softening rate `beta_T` (`1 / K`).
+    pub bow_thermal_softening_per_k: f64,
+    /// Compliant horsehair ribbon longitudinal/contact stiffness `k_h` (`N / m`).
+    pub bow_hair_stiffness_n_m: f64,
+    /// Compliant horsehair viscoelastic damping `r_h` (`kg / s`).
+    pub bow_hair_damping_kg_s: f64,
+    /// Spatial horsehair keratin scale / rosin grain wavelength `lambda_g` (`m`).
+    pub bow_rosin_grain_wavelength_m: f64,
+    /// Spatial horsehair-scale micro-asperity roughness depth modulating `mu_s(T, x_bow)`.
+    pub bow_rosin_asperity_depth: f64,
+    /// Strictly passive longitudinal rosin micro-asperity bridge traction coupling.
+    pub bow_rosin_long_coupling: f64,
     /// Global string damping multiplier.
     pub string_damping_scale: f64,
     /// High-frequency viscoelastic string loss multiplier.
@@ -217,6 +235,8 @@ pub struct BowedPhysicalParams {
     pub corpus_bridge_hill_gain: f64,
     /// Upper spruce/rosin sheen radiation weight multiplier.
     pub corpus_upper_sheen_gain: f64,
+    /// Longitudinal bridge-to-spruce transmission high-pass corner frequency (`Hz`).
+    pub corpus_long_bridge_hp_hz: f64,
     /// Corpus shell damping multiplier.
     pub corpus_damping_scale: f64,
     /// Helmholtz f-hole monopole radiation mix.
@@ -259,22 +279,30 @@ impl BowedPhysicalParams {
             bow_mu_static: mu_s,
             bow_mu_dynamic: mu_d,
             bow_v_stribeck: s(7),
-            bow_rosin_texture: s(8),
-            string_damping_scale: s(9),
-            string_hf_loss_scale: s(10),
-            string_torsion_couple: s(11),
-            string_sav_alpha_scale: s(12),
-            bridge_coupling_kappa: s(13),
-            corpus_a0_freq_hz: s(14),
-            corpus_b1_minus_hz: s(15),
-            corpus_b1_plus_hz: s(16),
-            corpus_bridge_hill_hz: s(17),
-            corpus_bridge_hill_gain: s(18),
-            corpus_upper_sheen_gain: s(19),
-            corpus_damping_scale: s(20),
-            cavity_rad_mix: s(21),
-            room_fdn_rt60_s: s(22),
-            room_fdn_wet: s(23),
+            bow_thermal_cap_j_per_k: s(8),
+            bow_thermal_res_k_per_w: s(9),
+            bow_thermal_softening_per_k: s(10),
+            bow_hair_stiffness_n_m: s(11),
+            bow_hair_damping_kg_s: s(12),
+            bow_rosin_grain_wavelength_m: s(13),
+            bow_rosin_asperity_depth: s(14),
+            bow_rosin_long_coupling: s(15),
+            string_damping_scale: s(16),
+            string_hf_loss_scale: s(17),
+            string_torsion_couple: s(18),
+            string_sav_alpha_scale: s(19),
+            bridge_coupling_kappa: s(20),
+            corpus_a0_freq_hz: s(21),
+            corpus_b1_minus_hz: s(22),
+            corpus_b1_plus_hz: s(23),
+            corpus_bridge_hill_hz: s(24),
+            corpus_bridge_hill_gain: s(25),
+            corpus_upper_sheen_gain: s(26),
+            corpus_long_bridge_hp_hz: s(27),
+            corpus_damping_scale: s(28),
+            cavity_rad_mix: s(29),
+            room_fdn_rt60_s: s(30),
+            room_fdn_wet: s(31),
         })
     }
 
@@ -289,7 +317,14 @@ impl BowedPhysicalParams {
             self.bow_mu_static,
             self.bow_mu_dynamic,
             self.bow_v_stribeck,
-            self.bow_rosin_texture,
+            self.bow_thermal_cap_j_per_k,
+            self.bow_thermal_res_k_per_w,
+            self.bow_thermal_softening_per_k,
+            self.bow_hair_stiffness_n_m,
+            self.bow_hair_damping_kg_s,
+            self.bow_rosin_grain_wavelength_m,
+            self.bow_rosin_asperity_depth,
+            self.bow_rosin_long_coupling,
             self.string_damping_scale,
             self.string_hf_loss_scale,
             self.string_torsion_couple,
@@ -301,6 +336,7 @@ impl BowedPhysicalParams {
             self.corpus_bridge_hill_hz,
             self.corpus_bridge_hill_gain,
             self.corpus_upper_sheen_gain,
+            self.corpus_long_bridge_hp_hz,
             self.corpus_damping_scale,
             self.cavity_rad_mix,
             self.room_fdn_rt60_s,

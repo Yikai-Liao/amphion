@@ -33,6 +33,8 @@ pub struct BowedCorpus {
     pub bridge_v_acc: ModalAccess,
     /// Bridge horizontal-rocking modal access into `shell_bank`.
     pub bridge_h_acc: ModalAccess,
+    /// Bridge longitudinal rosin-friction traction modal access into `shell_bank`.
+    pub bridge_l_acc: ModalAccess,
     /// Effective plate piston area access for rank-1 pneumatic Helmholtz coupling.
     pub cavity_area_acc: ModalAccess,
     /// Left stereo Rayleigh acoustic radiation weights across `shell_bank`.
@@ -48,6 +50,7 @@ pub struct BowedCorpus {
     si_base_sigma: Box<[f64]>,
     si_base_bv: Box<[f64]>,
     si_base_bh: Box<[f64]>,
+    si_base_bl: Box<[f64]>,
     si_base_rad_l: Box<[f64]>,
     si_base_rad_r: Box<[f64]>,
     si_base_fdn_phi: [f64; BOWED_FDN_CH],
@@ -115,6 +118,7 @@ impl BowedCorpus {
         let zeros = vec![0.0; CORPUS_MODES];
         let bridge_v_acc = ModalAccess::from_normalized(&zeros, shell_bank.padded_len);
         let bridge_h_acc = ModalAccess::from_normalized(&zeros, shell_bank.padded_len);
+        let bridge_l_acc = ModalAccess::from_normalized(&zeros, shell_bank.padded_len);
         let cavity_area_acc = ModalAccess::from_normalized(&zeros, shell_bank.padded_len);
 
         let mut corpus = Self {
@@ -124,6 +128,7 @@ impl BowedCorpus {
             fdn_modes: profile.fdn_modes,
             bridge_v_acc,
             bridge_h_acc,
+            bridge_l_acc,
             cavity_area_acc,
             rad_l: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             rad_r: vec![0.0; CORPUS_MODES].into_boxed_slice(),
@@ -135,6 +140,7 @@ impl BowedCorpus {
             si_base_sigma: vec![10.0; CORPUS_MODES].into_boxed_slice(),
             si_base_bv: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_bh: vec![0.0; CORPUS_MODES].into_boxed_slice(),
+            si_base_bl: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_rad_l: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_rad_r: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_fdn_phi: [profile.fdn_port_angle; BOWED_FDN_CH],
@@ -157,6 +163,12 @@ impl BowedCorpus {
     #[inline]
     pub fn fdn(&self) -> &UnitaryFdnBank {
         self.room.fdn()
+    }
+
+    /// Borrows the un-attenuated SI longitudinal rosin-bridge admittance vector `[CORPUS_MODES]`.
+    #[inline]
+    pub fn bridge_long_admittance(&self) -> &[f64] {
+        &self.si_base_bl
     }
 
     /// Sets live close-mic room mix (`0.0` = strict dry decoupling with zero Givens exchange).
@@ -205,6 +217,7 @@ impl BowedCorpus {
                     (self.si_base_sigma[k] * self.bptt_sigma_ratio[k]).clamp(0.25, 18_000.0);
                 self.bridge_v_acc.phi[k] = self.si_base_bv[k] * self.bptt_adm_ratio[k];
                 self.bridge_h_acc.phi[k] = self.si_base_bh[k] * self.bptt_adm_ratio[k];
+                self.bridge_l_acc.phi[k] = self.si_base_bl[k] * self.bptt_adm_ratio[k];
                 self.rad_l[k] = self.si_base_rad_l[k] * self.bptt_rad_ratio[k];
                 self.rad_r[k] = self.si_base_rad_r[k] * self.bptt_rad_ratio[k];
             }
@@ -212,9 +225,11 @@ impl BowedCorpus {
             let mut fdn_rl = [0.0_f64; BOWED_FDN_CH];
             let mut fdn_rr = [0.0_f64; BOWED_FDN_CH];
             for ch in 0..BOWED_FDN_CH {
-                fdn_phi[ch] = (self.si_base_fdn_phi[ch] * self.bptt_fdn_phi_ratio[ch]).clamp(0.0, 0.25);
+                fdn_phi[ch] =
+                    (self.si_base_fdn_phi[ch] * self.bptt_fdn_phi_ratio[ch]).clamp(0.0, 0.25);
+                let max_ch_rt60 = (max_rt60 * 1.15).max(self.si_base_fdn_rt60_s[ch]);
                 let rt60 = (self.si_base_fdn_rt60_s[ch] * self.bptt_fdn_rt60_ratio[ch])
-                    .clamp(0.04, max_rt60);
+                    .clamp(0.04, max_ch_rt60);
                 self.room.set_channel_rt60_seconds(ch, rt60);
                 fdn_rl[ch] = self.si_base_fdn_rad_l[ch] * self.bptt_fdn_rad_ratio[ch];
                 fdn_rr[ch] = self.si_base_fdn_rad_r[ch] * self.bptt_fdn_rad_ratio[ch];
@@ -320,7 +335,8 @@ impl BowedCorpus {
                 self.bptt_fdn_phi_ratio[ch] = (ops.fdn_phi[ch] / base_phi).clamp(0.0, 20.0);
                 let g = ops.fdn_gain[ch].clamp(1e-6, 0.999_999);
                 let tau = fdn.lens[ch] as f64 / sr;
-                let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_rt60);
+                let max_ch_rt60 = (max_rt60 * 1.15).max(self.si_base_fdn_rt60_s[ch]);
+                let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_ch_rt60);
                 let base_rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
                 self.bptt_fdn_rt60_ratio[ch] = (rt60 / base_rt60).clamp(0.05, 20.0);
                 let base_rl = self.si_base_fdn_rad_l[ch];
@@ -372,9 +388,11 @@ impl BowedCorpus {
         let b1m = params.corpus_b1_minus_hz * inv_sz;
         let b1p = params.corpus_b1_plus_hz * inv_sz;
         let bh_hz = params.corpus_bridge_hill_hz * inv_sz;
+        let f_long_hp = (params.corpus_long_bridge_hp_hz * inv_sz).max(300.0);
 
         self.bridge_v_acc.phi.fill(0.0);
         self.bridge_h_acc.phi.fill(0.0);
+        self.bridge_l_acc.phi.fill(0.0);
         self.cavity_area_acc.phi.fill(0.0);
 
         // 1. Explicit signature low arched-plate structural modes (no fake A_0 structural mode).
@@ -393,6 +411,10 @@ impl BowedCorpus {
 
             self.bridge_v_acc.phi[k] = spec.bridge_v;
             self.bridge_h_acc.phi[k] = spec.bridge_h_ratio * spec.bridge_v.abs();
+            let hp_l = (hz / f_long_hp).powi(2) / (1.0 + (hz / f_long_hp).powi(2));
+            let sgn_l0 = if k % 2 == 0 { 1.0 } else { -1.0 };
+            self.bridge_l_acc.phi[k] =
+                0.22 * profile.long_bridge_scale * hp_l * spec.bridge_v.abs() * sgn_l0;
             self.cavity_area_acc.phi[k] = spec.cavity_area;
             let pan = 0.04 * if k % 2 == 0 { 1.0 } else { -1.0 };
             self.rad_l[k] = spec.rad * (1.0 + pan);
@@ -469,6 +491,18 @@ impl BowedCorpus {
             let br_v = sgn_b * profile.continuum_bridge_scale * skudrzyk * br_env * amp_var;
             self.bridge_v_acc.phi[idx] = br_v;
             self.bridge_h_acc.phi[idx] = 0.34 * br_v * phase_h;
+            // Longitudinal bridge-top / arched-spruce traction admittance: high-passed above
+            // `corpus.long_bridge_hp_hz` and rolled off by maple-bridge crown inertia above
+            // `1.45 * plate_lp_hz`, radiating balanced wooden rosin breath across 2.5-8 kHz
+            // and silky rosin air across 8-16 kHz without muddying low/mid fundamentals.
+            let hp_l = (hz / f_long_hp).powi(2) / (1.0 + (hz / f_long_hp).powi(2));
+            let long_lp_hz = (1.45 * profile.plate_lp_hz).max(1_200.0);
+            let long_lp = 1.0 / (1.0 + (hz / long_lp_hz).powi(2)).powf(0.50);
+            let sgn_l = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            let amp_l = 0.85 + 0.25 * (idx as f64 * 2.236_067_977_5).sin().abs();
+            let long_env = hp_l * long_lp * (0.55 + 0.25 * bridge_hill + 0.45 * upper_air);
+            self.bridge_l_acc.phi[idx] =
+                sgn_l * profile.long_bridge_scale * skudrzyk * long_env * amp_l;
             self.cavity_area_acc.phi[idx] = 0.0;
 
             let rad_env = (0.42
@@ -488,6 +522,7 @@ impl BowedCorpus {
             self.si_base_sigma[k] = self.shell_bank.sigma_s_inv[k];
             self.si_base_bv[k] = self.bridge_v_acc.phi[k];
             self.si_base_bh[k] = self.bridge_h_acc.phi[k];
+            self.si_base_bl[k] = self.bridge_l_acc.phi[k];
             self.si_base_rad_l[k] = self.rad_l[k];
             self.si_base_rad_r[k] = self.rad_r[k];
         }
@@ -521,12 +556,14 @@ impl BowedCorpus {
         let _ = self.shell_bank.prepare(core_sr);
         self.bridge_v_acc.eff_inv_mass = self.bridge_v_acc.phi.iter().map(|v| v * v).sum();
         self.bridge_h_acc.eff_inv_mass = self.bridge_h_acc.phi.iter().map(|v| v * v).sum();
+        self.bridge_l_acc.eff_inv_mass = self.bridge_l_acc.phi.iter().map(|v| v * v).sum();
         self.cavity_area_acc.eff_inv_mass = self.cavity_area_acc.phi[..LOW_CORPUS_MODES]
             .iter()
             .map(|v| v * v)
             .sum();
         self.bridge_v_acc.window = 0..self.shell_bank.padded_len;
         self.bridge_h_acc.window = 0..self.shell_bank.padded_len;
+        self.bridge_l_acc.window = 0..self.shell_bank.padded_len;
         self.cavity_area_acc.window = 0..LOW_CORPUS_MODES;
     }
 
@@ -547,6 +584,12 @@ impl BowedCorpus {
         self.room.step_modal_bank(&mut self.shell_bank)
     }
 
+    /// Computes f-hole Helmholtz monopole radiation contribution (`-cav_rad_scale * mix * u_h`).
+    #[inline]
+    pub fn cavity_rad_mono(&self, u_h_mid: f64, params: &BowedPhysicalParams) -> f64 {
+        -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid
+    }
+
     /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole
     /// outward volume velocity `-u_h_mid` + close-mic studio FDN (already `room_mix`-scaled).
     pub fn radiate_stereo(
@@ -562,7 +605,7 @@ impl BowedCorpus {
             l += self.rad_l[k] * pk;
             r += self.rad_r[k] * pk;
         }
-        let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid;
+        let cav_rad = self.cavity_rad_mono(u_h_mid, params);
         (l + cav_rad + fdn_lr.0, r + cav_rad + fdn_lr.1)
     }
 
@@ -663,6 +706,6 @@ fn build_studio_fdn(
         &rt60s,
         lp_cutoff_hz.max(0.0),
         sr,
-        96_000.0,
+        sr.max(192_000.0),
     )
 }

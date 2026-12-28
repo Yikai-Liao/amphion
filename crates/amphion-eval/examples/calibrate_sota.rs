@@ -22,6 +22,7 @@ use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
 use amphion_core::phs::{
     FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
+use amphion_eval::calibrator::bptt_modal::Stage2BpttWindow;
 use amphion_eval::{
     AudioBuffer, CalibrationConfig, CalibrationTarget, MidiEvent, MidiEventKind, ModalFdnBpttModel,
     PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrator,
@@ -436,6 +437,7 @@ fn build_model_from_bowed_corpus(
         Some(fdn),
         coupled_modes,
     )
+    .and_then(|m| m.with_longitudinal_admittance(corpus.bridge_long_admittance().to_vec()))
     .map_err(str::to_string)
 }
 
@@ -456,7 +458,15 @@ fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {
     }
 }
 
-type BowedBridgeCapture = (ModalFdnBpttModel, PassiveBodyBaseline, Vec<f64>, Vec<f64>);
+struct BowedBridgeCapture {
+    model: ModalFdnBpttModel,
+    baseline: PassiveBodyBaseline,
+    base_bw_l: Vec<f64>,
+    drive_v: Vec<f64>,
+    drive_h: Vec<f64>,
+    drive_l: Vec<f64>,
+    aux_rad: Vec<f64>,
+}
 
 fn capture_bowed_bridge_drive(
     name: &str,
@@ -468,6 +478,8 @@ fn capture_bowed_bridge_drive(
     let sr_f = f64::from(sr);
     let mut drive_v = vec![0.0_f64; total_frames];
     let mut drive_h = vec![0.0_f64; total_frames];
+    let mut drive_l = vec![0.0_f64; total_frames];
+    let mut aux_rad = vec![0.0_f64; total_frames];
     match name {
         "violin" => {
             let mut v = ConcertViolin::new(sr_f)?;
@@ -477,6 +489,7 @@ fn capture_bowed_bridge_drive(
             v.prepare(sr_f, 128)?;
             v.reset();
             let baseline = v.body_bptt_baseline()?;
+            let base_bw_l = v.corpus().bridge_long_admittance().to_vec();
             let model = build_model_from_bowed_corpus(v.corpus(), &baseline, sr_f)?;
             let mut ev_idx = 0_usize;
             for f in 0..total_frames {
@@ -486,11 +499,21 @@ fn capture_bowed_bridge_drive(
                     dispatch_midi_event(&mut v, events[ev_idx]);
                     ev_idx += 1;
                 }
-                let (_, (dv, dh)) = v.step_frame_with_bridge_drive();
+                let (_, (dv, dh, dl)) = v.step_frame_with_bridge_drive_3ch();
                 drive_v[f] = dv;
                 drive_h[f] = dh;
+                drive_l[f] = dl;
+                aux_rad[f] = v.last_cavity_rad();
             }
-            Ok(Some((model, baseline, drive_v, drive_h)))
+            Ok(Some(BowedBridgeCapture {
+                model,
+                baseline,
+                base_bw_l,
+                drive_v,
+                drive_h,
+                drive_l,
+                aux_rad,
+            }))
         }
         "cello" => {
             let mut c = BowedCello::new(sr_f)?;
@@ -500,6 +523,7 @@ fn capture_bowed_bridge_drive(
             c.prepare(sr_f, 128)?;
             c.reset();
             let baseline = c.body_bptt_baseline()?;
+            let base_bw_l = c.corpus().bridge_long_admittance().to_vec();
             let model = build_model_from_bowed_corpus(c.corpus(), &baseline, sr_f)?;
             let mut ev_idx = 0_usize;
             for f in 0..total_frames {
@@ -509,11 +533,21 @@ fn capture_bowed_bridge_drive(
                     dispatch_midi_event(&mut c, events[ev_idx]);
                     ev_idx += 1;
                 }
-                let (_, (dv, dh)) = c.step_frame_with_bridge_drive();
+                let (_, (dv, dh, dl)) = c.step_frame_with_bridge_drive_3ch();
                 drive_v[f] = dv;
                 drive_h[f] = dh;
+                drive_l[f] = dl;
+                aux_rad[f] = c.last_cavity_rad();
             }
-            Ok(Some((model, baseline, drive_v, drive_h)))
+            Ok(Some(BowedBridgeCapture {
+                model,
+                baseline,
+                base_bw_l,
+                drive_v,
+                drive_h,
+                drive_l,
+                aux_rad,
+            }))
         }
         _ => Ok(None),
     }
@@ -810,7 +844,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let rendered = render_instrument_events(inst.as_mut(), &events, sr, master.len(), 128)?;
     let brk = evaluate_objective_breakdown(&master, &events, &rendered.mono, &s1_cfg);
     println!(
-        "[v2 Breakdown | {}] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
+        "[v2 Breakdown | {}] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
         spec.name,
         brk.total_loss,
         brk.erb_mae_db,
@@ -821,6 +855,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         brk.narrowband_comb_penalty,
         brk.dynamics_corr_penalty,
         brk.register_balance_penalty,
+        brk.texture_hnr_penalty,
     );
 
     if cli.run_stage2 {
@@ -828,67 +863,95 @@ fn run(cli: CliArgs) -> Result<(), String> {
             .min(master.len())
             .min(rendered.len());
 
-        let (model, baseline, body_source, full_drive_v, full_drive_h, drive_label) =
-            if let Some((m, b, dv, dh)) = capture_bowed_bridge_drive(
-                spec.name,
+        let (
+            model,
+            baseline,
+            base_bw_l,
+            body_source,
+            full_drive_v,
+            full_drive_h,
+            full_drive_l,
+            full_aux_rad,
+            drive_label,
+        ) = if let Some(cap) = capture_bowed_bridge_drive(
+            spec.name,
+            sr,
+            &events,
+            master.len(),
+            active_preset.as_ref(),
+        )? {
+            (
+                cap.model,
+                cap.baseline,
+                Some(cap.base_bw_l),
+                "live_bowed_corpus_128m",
+                cap.drive_v,
+                cap.drive_h,
+                cap.drive_l,
+                cap.aux_rad,
+                "real_bridge_3ch_vh_long_rosin+a0",
+            )
+        } else if spec.name == "snare" {
+            let (tap_v, tap_h, bundle) = record_snare_excitation_and_bundle(
                 sr,
+                active_preset.as_ref(),
                 &events,
                 master.len(),
-                active_preset.as_ref(),
-            )? {
-                (m, b, "live_bowed_corpus_128m", dv, dh, "real_bridge_slope_impulse")
-            } else if spec.name == "snare" {
-                let (tap_v, tap_h, bundle) = record_snare_excitation_and_bundle(
-                    sr,
-                    active_preset.as_ref(),
-                    &events,
-                    master.len(),
-                )?;
-                let (m, b) = ModalFdnBpttModel::from_membranophone_bptt_bundle(&bundle, sr_f)?;
-                (
-                    m,
-                    b,
-                    "snare_membranophone_bptt_bundle",
-                    tap_v,
-                    tap_h,
-                    "genuine_stick_and_wire_tap",
-                )
-            } else if let Some(tbl) =
-                extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())?
-            {
-                let (m, b) =
-                    ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
-                let dh: Vec<f64> = rendered
-                    .left
-                    .iter()
-                    .zip(&rendered.right)
-                    .map(|(&l, &r)| 0.5 * (l - r))
-                    .collect();
-                (
-                    m,
-                    b,
-                    "chordophone_gpu_tables",
-                    rendered.mono.clone(),
-                    dh,
-                    "proxy_rendered_mid_side",
-                )
-            } else {
-                let (m, b) = build_generic_modal_body(spec, cli.bptt_modes, sr_f)?;
-                let dh: Vec<f64> = rendered
-                    .left
-                    .iter()
-                    .zip(&rendered.right)
-                    .map(|(&l, &r)| 0.5 * (l - r))
-                    .collect();
-                (
-                    m,
-                    b,
-                    "generic_modal_surrogate",
-                    rendered.mono.clone(),
-                    dh,
-                    "proxy_rendered_mid_side",
-                )
-            };
+            )?;
+            let (m, b) = ModalFdnBpttModel::from_membranophone_bptt_bundle(&bundle, sr_f)?;
+            (
+                m,
+                b,
+                None,
+                "snare_membranophone_bptt_bundle",
+                tap_v,
+                tap_h,
+                Vec::new(),
+                Vec::new(),
+                "genuine_stick_and_wire_tap",
+            )
+        } else if let Some(tbl) =
+            extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())?
+        {
+            let (m, b) =
+                ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
+            let dh: Vec<f64> = rendered
+                .left
+                .iter()
+                .zip(&rendered.right)
+                .map(|(&l, &r)| 0.5 * (l - r))
+                .collect();
+            (
+                m,
+                b,
+                None,
+                "chordophone_gpu_tables",
+                rendered.mono.clone(),
+                dh,
+                Vec::new(),
+                Vec::new(),
+                "proxy_rendered_mid_side",
+            )
+        } else {
+            let (m, b) = build_generic_modal_body(spec, cli.bptt_modes, sr_f)?;
+            let dh: Vec<f64> = rendered
+                .left
+                .iter()
+                .zip(&rendered.right)
+                .map(|(&l, &r)| 0.5 * (l - r))
+                .collect();
+            (
+                m,
+                b,
+                None,
+                "generic_modal_surrogate",
+                rendered.mono.clone(),
+                dh,
+                Vec::new(),
+                Vec::new(),
+                "proxy_rendered_mid_side",
+            )
+        };
 
         let n_knots = cli.bptt_knots.unwrap_or(spec.default_bptt_knots).max(1);
         let n_parity = cli
@@ -909,12 +972,13 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 .fold(0.0_f64, f64::max);
             PassiveBodyBpttBounds {
                 f_min_hz: spec.body_f_min_hz,
-                f_max_hz: 10_000.0,
+                f_max_hz: 15_000.0,
                 // Keep closed-loop bowed-string Schur bridge mobility stable (`max_admittance_log`)
-                // while allowing every mode and close-mic FDN channel unsaturated gradients.
-                sigma_min_s_inv: (0.65 * min_base_sig).clamp(6.0, 20.0),
-                max_admittance_log: 0.08,
-                max_rad_log: 0.55,
+                // while allowing every mode across 180 Hz..15 kHz (including rosin air) and
+                // close-mic FDN channel unsaturated gradients.
+                sigma_min_s_inv: (0.85 * min_base_sig).clamp(15.0, 34.0),
+                max_admittance_log: 0.06,
+                max_rad_log: 0.28,
                 fdn_phi_min_rad: 1e-4,
                 fdn_phi_max_rad: 0.056,
                 fdn_gain_min: 0.05,
@@ -936,39 +1000,101 @@ fn run(cli: CliArgs) -> Result<(), String> {
             steps: cli.bptt_steps,
             learning_rate: cli.bptt_lr,
             l2_reg: cli.bptt_l2,
+            fft_sizes: if matches!(spec.name, "violin" | "cello") {
+                vec![256, 512, 1024, 2048]
+            } else {
+                Stage2BpttConfig::default().fft_sizes
+            },
             ..Stage2BpttConfig::default()
         };
         let mut s2 = Stage2BodyBpttCalibrator::new(model, baseline, bptt_cfg)?;
+        if let Some(bw_l) = base_bw_l {
+            s2 = s2.with_longitudinal_baseline(bw_l)?;
+        }
 
-        let bptt_start = if cli.bptt_start >= 0.0 {
-            ((cli.bptt_start * sr_f).round() as usize)
-                .min(master.len().saturating_sub(bptt_frames))
+        // Select multi-register training windows automatically on long bowed phrases (`>= 12 s`)
+        // when `--bptt-start` is not pinned, spanning opening fast détaché, middle sustained
+        // legato, and late high register so BPTT never overfits one register and starves another.
+        let win_starts: Vec<usize> = if cli.bptt_start >= 0.0 {
+            vec![
+                ((cli.bptt_start * sr_f).round() as usize)
+                    .min(master.len().saturating_sub(bptt_frames)),
+            ]
+        } else if matches!(spec.name, "violin" | "cello")
+            && master.len() >= bptt_frames * 4
+            && master.duration_s() >= 12.0
+        {
+            let total = master.len();
+            let thirds = [
+                (0_usize, (total * 20) / 100),
+                ((total * 22) / 100, (total * 45) / 100),
+                ((total * 66) / 100, (total * 92) / 100),
+            ];
+            thirds
+                .iter()
+                .filter_map(|&(a, b)| {
+                    if b.saturating_sub(a) >= bptt_frames {
+                        let rel = find_active_window_start(&full_drive_v[a..b], bptt_frames);
+                        Some((a + rel).min(total.saturating_sub(bptt_frames)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         } else {
-            find_active_window_start(&full_drive_v, bptt_frames)
+            vec![find_active_window_start(&full_drive_v, bptt_frames)]
         };
-        let bptt_end = bptt_start + bptt_frames;
-        let drive_v = &full_drive_v[bptt_start..bptt_end];
-        let drive_h = &full_drive_h[bptt_start..bptt_end];
-        let target_win = &master.mono[bptt_start..bptt_end];
+
+        let windows: Vec<Stage2BpttWindow<'_>> = win_starts
+            .iter()
+            .map(|&ws| {
+                let we = ws + bptt_frames;
+                Stage2BpttWindow {
+                    drive_v: &full_drive_v[ws..we],
+                    drive_h: &full_drive_h[ws..we],
+                    drive_l: if full_drive_l.len() >= we {
+                        &full_drive_l[ws..we]
+                    } else {
+                        &[]
+                    },
+                    aux_rad: if full_aux_rad.len() >= we {
+                        &full_aux_rad[ws..we]
+                    } else {
+                        &[]
+                    },
+                    target: &master.mono[ws..we],
+                }
+            })
+            .collect();
 
         if cli.verify_fd {
             let fd_frames = bptt_frames.min(1024);
-            let fd_start = find_active_window_start(drive_v, fd_frames);
+            let w0 = windows[0];
+            let fd_start = find_active_window_start(w0.drive_v, fd_frames);
             let fd_end = fd_start + fd_frames;
-            let fd_rms = (drive_v[fd_start..fd_end]
+            let fd_rms = (w0.drive_v[fd_start..fd_end]
                 .iter()
                 .map(|v| v * v)
                 .sum::<f64>()
                 / fd_frames.max(1) as f64)
                 .sqrt();
-            let fd_rep = s2.verify_preset_central_fd(
-                &init_bptt,
-                &drive_v[fd_start..fd_end],
-                &drive_h[fd_start..fd_end],
-                &target_win[fd_start..fd_end],
-                5e-5,
-                5e-5,
-            )?;
+            let fd_win = Stage2BpttWindow {
+                drive_v: &w0.drive_v[fd_start..fd_end],
+                drive_h: &w0.drive_h[fd_start..fd_end],
+                drive_l: if w0.drive_l.len() >= fd_end {
+                    &w0.drive_l[fd_start..fd_end]
+                } else {
+                    &[]
+                },
+                aux_rad: if w0.aux_rad.len() >= fd_end {
+                    &w0.aux_rad[fd_start..fd_end]
+                } else {
+                    &[]
+                },
+                target: &w0.target[fd_start..fd_end],
+            };
+            let fd_rep =
+                s2.verify_preset_central_fd_windows(&init_bptt, &[fd_win], 5e-5, 5e-5)?;
             println!(
                 "[Stage-2 FD | {}] passed={} max_rel_err={:.3e} ({} groups, win=[{}..{}], drive_rms={:.3e})",
                 spec.name,
@@ -993,8 +1119,18 @@ fn run(cli: CliArgs) -> Result<(), String> {
             }
         }
 
+        let win_desc: Vec<String> = win_starts
+            .iter()
+            .map(|&ws| {
+                format!(
+                    "[{:.2}..{:.2}s]",
+                    ws as f64 / sr_f,
+                    (ws + bptt_frames) as f64 / sr_f
+                )
+            })
+            .collect();
         println!(
-            "[Stage-2 BPTT | {}] src={} modes={} | D={} passive ops (knots={}, parity={}, fdn={}) | win=[{:.2}..{:.2}s] steps={} lr={} l2={:.1e} (drive={})",
+            "[Stage-2 BPTT | {}] src={} modes={} | D={} passive ops (knots={}, parity={}, fdn={}) | wins={} steps={} lr={} l2={:.1e} (drive={})",
             spec.name,
             body_source,
             s2.model.n_modes,
@@ -1002,14 +1138,13 @@ fn run(cli: CliArgs) -> Result<(), String> {
             n_knots,
             n_parity,
             init_bptt.fdn_phi_logits.len(),
-            bptt_start as f64 / sr_f,
-            bptt_end as f64 / sr_f,
+            win_desc.join("+"),
             cli.bptt_steps,
             cli.bptt_lr,
             cli.bptt_l2,
             drive_label,
         );
-        let s2_res = s2.optimize(&init_bptt, drive_v, drive_h, target_win)?;
+        let s2_res = s2.optimize_windows(&init_bptt, &windows)?;
         println!(
             "[Stage-2 BPTT | {}] surrogate loss {:.5} -> {:.5} ({:.2}s)",
             spec.name, s2_res.initial_loss, s2_res.final_loss, s2_res.wall_time_s
@@ -1023,7 +1158,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             let rendered_s2 = render_instrument_events(&mut v_post, &events, sr, master.len(), 128)?;
             let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
             println!(
-                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
+                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
                 spec.name,
                 brk_s2.total_loss,
                 brk_s2.total_loss - brk.total_loss,
@@ -1035,6 +1170,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 brk_s2.narrowband_comb_penalty,
                 brk_s2.dynamics_corr_penalty,
                 brk_s2.register_balance_penalty,
+                brk_s2.texture_hnr_penalty,
             );
         } else if spec.name == "snare" {
             let mut s_full = SnareDrum::new(sr_f)?;

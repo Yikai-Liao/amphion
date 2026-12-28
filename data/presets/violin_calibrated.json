@@ -3,99 +3,131 @@
   "params": [
     [
       "bow.position_beta",
-      0.14
+      0.1097111455822444
     ],
     [
       "bow.force_schelleng",
-      0.5
+      0.52
     ],
     [
       "bow.velocity_max",
-      0.3389563242739805
+      0.2
     ],
     [
       "bow.velocity_min",
-      0.025
+      0.030682297530624344
     ],
     [
       "bow.bridge_shift_m",
-      0.009298591812227572
+      0.014001151902042402
     ],
     [
       "bow.mu_static",
-      1.2990504453857372
+      1.4
     ],
     [
       "bow.mu_dynamic",
-      0.4279422704920004
+      0.3246949410582867
     ],
     [
       "bow.v_stribeck",
-      0.315408905515259
+      0.16181500933269338
     ],
     [
-      "bow.rosin_texture",
-      0.04733026135876783
+      "bow.thermal_cap_j_per_k",
+      9.743173078450578e-6
+    ],
+    [
+      "bow.thermal_res_k_per_w",
+      485.50046312218734
+    ],
+    [
+      "bow.thermal_softening_per_k",
+      0.04996972761249457
+    ],
+    [
+      "bow.hair_stiffness_n_m",
+      35362.81341655819
+    ],
+    [
+      "bow.hair_damping_kg_s",
+      0.25331261090729335
+    ],
+    [
+      "bow.rosin_grain_wavelength_m",
+      0.000030718524575703533
+    ],
+    [
+      "bow.rosin_asperity_depth",
+      0.105861578874155
+    ],
+    [
+      "bow.rosin_long_coupling",
+      0.56
     ],
     [
       "string.damping_scale",
-      1.085892399369458
+      0.7691675715862922
     ],
     [
       "string.hf_loss_scale",
-      0.766515128927975
+      0.7402192297930852
     ],
     [
       "string.torsion_couple",
-      0.2858881229683244
+      0.32224706864680075
     ],
     [
       "string.sav_alpha_scale",
-      0.2589881770898874
+      3.264715869867236
     ],
     [
       "bridge.coupling_kappa",
-      7.260702472507701
+      11.100840553210588
     ],
     [
       "corpus.a0_freq_hz",
-      269.532428349991
+      258.0
     ],
     [
       "corpus.b1_minus_hz",
-      488.0
+      472.25996728534955
     ],
     [
       "corpus.b1_plus_hz",
-      532.7277782381944
+      526.6747244685716
     ],
     [
       "corpus.bridge_hill_hz",
-      2074.295642235422
+      2102.9990029983865
     ],
     [
       "corpus.bridge_hill_gain",
-      0.8187056156654283
+      0.6
     ],
     [
       "corpus.upper_sheen_gain",
-      0.19339994636180471
+      0.15943211688548212
+    ],
+    [
+      "corpus.long_bridge_hp_hz",
+      2800.0
     ],
     [
       "corpus.damping_scale",
-      0.7309114050175365
+      1.110706696902483
     ],
     [
       "cavity.rad_mix",
-      0.22509068988354813
+      0.15441418331283832
     ],
     [
       "room.fdn_rt60_s",
-      0.3
+      0.24321859703806212
     ],
     [
       "room.fdn_wet",
-      0.06306626614907855
+      0.10775015963575184
     ]
   ]
 }
