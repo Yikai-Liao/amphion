@@ -6,11 +6,9 @@
 //! Theorem 1 / Theorem 2 discrete energy conservation and power balance.
 
 use super::geometry::{BuiltPythonSkin, BuiltString};
-use super::params::ErhuPhysicalSpec;
+use super::params::{ErhuPhysicalSpec, STRING_TRANS_MODES};
 use super::schur_ops::{
-    BowLinearization, StepDamping, add_symmetric_pair_impedance, bridge_slope_mobility,
-    commit_bow_and_strings, gather_bridge_slope, predict_bow_3x3, scatter_raw_slice_simd,
-    slope_velocity_cross,
+    BowLinearization, StepDamping, commit_bow_and_strings, predict_bow_3x3,
 };
 pub use super::schur_ops::ERHU_SCHUR_PORTS;
 use crate::math::simd::{dot_f64, dot3_f64};
@@ -137,16 +135,18 @@ impl ErhuBridgeSolver {
                 self.str_bow_y[s][i][j] = v;
                 self.str_bow_y[s][j][i] = v;
             }
-            self.str_cross_y[s][i] = slope_velocity_cross(
-                &string.bank,
-                &string.bridge_beta,
+            self.str_cross_y[s][i] = string.bank.slope_velocity_cross(
+                &string.bridge_beta[..STRING_TRANS_MODES],
                 beta_scale,
                 &string.bow_accesses[i].phi,
                 h,
             );
         }
-        self.str_br_y[s] =
-            bridge_slope_mobility(&string.bank, &string.bridge_beta, beta_scale, dt);
+        self.str_br_y[s] = string.bank.bridge_slope_mobility(
+            &string.bridge_beta[..STRING_TRANS_MODES],
+            beta_scale,
+            dt,
+        );
     }
 
     /// Updates continuous SI bridge and felt-pad parameters without allocating.
@@ -318,12 +318,9 @@ impl ErhuBridgeSolver {
             y[i][br_act] = -cross;
         }
         for s in 0..2 {
-            w0[3 + s] = gather_bridge_slope(
-                self.simd_level,
-                &strings[s].bank,
-                &strings[s].bridge_beta,
-                beta_scales[s],
-            );
+            w0[3 + s] = strings[s]
+                .bank
+                .gather_bridge_slope(&strings[s].bridge_beta[..STRING_TRANS_MODES], beta_scales[s]);
             y[3 + s][3 + s] = self.str_br_y[s];
         }
         let (inv_mp, inv_mr) = (1.0 / self.mass_perp, 1.0 / self.mass_rock);
@@ -424,11 +421,11 @@ impl ErhuBridgeSolver {
             self.ws.add_skew_coupling(3, 6, self.c_rock[0]);
             self.ws.add_skew_coupling(4, 5, self.c_perp[1]);
             self.ws.add_skew_coupling(4, 6, self.c_rock[1]);
-            add_symmetric_pair_impedance(&mut self.ws, 5, 7, z_fp);
+            self.ws.add_symmetric_pair_impedance(5, 7, z_fp);
             self.ws.add_passive_impedance(5, damp.rp_p);
-            add_symmetric_pair_impedance(&mut self.ws, 6, 8, z_fr);
+            self.ws.add_symmetric_pair_impedance(6, 8, z_fr);
             self.ws.add_passive_impedance(6, damp.rp_r);
-            add_symmetric_pair_impedance(&mut self.ws, 9, 10, z_air);
+            self.ws.add_symmetric_pair_impedance(9, 10, z_air);
             self.ws.add_passive_impedance(10, damp.rh_eff);
             if has_sav {
                 self.ws.add_skew_coupling(11, 12, -1.0);
@@ -479,7 +476,8 @@ impl ErhuBridgeSolver {
         skin.bank
             .scatter_midpoint_simd(&skin.area_access, p_cav_mid, dt);
         if has_sav {
-            scatter_raw_slice_simd(self.simd_level, &mut skin.bank, &self.sav_grad, -w[12], dt);
+            skin.bank
+                .scatter_slice_midpoint_simd(&self.sav_grad, -w[12], dt);
             if let Some(ModalNonlinearity::QuarticStretching { r_sav, .. }) =
                 &mut skin.bank.nonlinear
             {

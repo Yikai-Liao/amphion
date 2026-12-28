@@ -36,7 +36,9 @@ pub mod modal_sav;
 /// 1D lossy viscothermal bores, toneholes, and Levine-Schwinger radiation.
 pub mod waveguide;
 
-pub use cavity_fdn::{FdnMixerKind, HelmholtzCavityPort, UnitaryFdnBank};
+pub use cavity_fdn::{
+    FdnMixerKind, HelmholtzCavityPort, MAX_SUBSPACE_BANKS, SubspaceFdnCoupler, UnitaryFdnBank,
+};
 pub use exciter::{
     AeroStepResult, BowRibbonState, BowStepPower, ElastoPlasticBowRibbon, HammerAction2Dof,
     JetVortexValve, LipValve2Dof, MalletContactSav, PluckExciter, PortExciter, ReedValve,

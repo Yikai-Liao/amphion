@@ -82,6 +82,17 @@ impl SchurPortWorkspace {
         self.k_port[i][i] -= z_diss.max(0.0);
     }
 
+    /// Adds a passive symmetric series impedance `z >= 0` between ports `i` and `j`:
+    /// `K[i][i] -= z`, `K[j][j] -= z`, `K[i][j] += z`, `K[j][i] += z` (`-z (w_i - w_j)^2 <= 0`).
+    #[inline]
+    pub fn add_symmetric_pair_impedance(&mut self, i: usize, j: usize, z: f64) {
+        let zp = z.max(0.0);
+        self.k_port[i][i] -= zp;
+        self.k_port[j][j] -= zp;
+        self.k_port[i][j] += zp;
+        self.k_port[j][i] += zp;
+    }
+
     /// Returns instantaneous net port power `w_sol^T * lambda` (`<= 0` for passive `K`, `0` if skew).
     #[inline]
     pub fn net_port_power(&self) -> f64 {
@@ -131,6 +142,104 @@ impl DiracJunction {
         (cos_phi * v + sin_phi * w, cos_phi * w - sin_phi * v)
     }
 
+    /// Culled-mode-safe 2-way Givens exchange between `bank.p[mode]` and a scalar wave `wave`.
+    ///
+    /// Returns `wave` unchanged without touching `bank` whenever `mode` is out-of-bounds or
+    /// Nyquist-culled (`omega_prewarped[mode] <= 0.0`), preventing energy leakage into culled modes.
+    #[inline]
+    pub fn givens_couple_modal_mode(
+        bank: &mut ModalBank,
+        mode: usize,
+        cos_phi: f64,
+        sin_phi: f64,
+        wave: f64,
+    ) -> f64 {
+        if !bank.is_mode_active(mode) {
+            return wave;
+        }
+        let (v_next, w_next) = Self::givens_2way(cos_phi, sin_phi, bank.p[mode], wave);
+        bank.p[mode] = v_next;
+        w_next
+    }
+
+    /// Culled-mode-safe 2-way Givens exchange between `bank_a.p[mode_a]` and `bank_b.p[mode_b]`.
+    ///
+    /// Strictly skips the rotation if either mode is Nyquist-culled (`omega_prewarped <= 0.0`).
+    #[inline]
+    pub fn givens_couple_modal_pair(
+        bank_a: &mut ModalBank,
+        mode_a: usize,
+        bank_b: &mut ModalBank,
+        mode_b: usize,
+        cos_phi: f64,
+        sin_phi: f64,
+    ) {
+        if !bank_a.is_mode_active(mode_a) || !bank_b.is_mode_active(mode_b) {
+            return;
+        }
+        let (va_next, vb_next) =
+            Self::givens_2way(cos_phi, sin_phi, bank_a.p[mode_a], bank_b.p[mode_b]);
+        bank_a.p[mode_a] = va_next;
+        bank_b.p[mode_b] = vb_next;
+    }
+
+    /// Culled-mode-safe conservative 2-way Cayley velocity-port exchange between two [`ModalBank`]s.
+    ///
+    /// Evaluates live active effective inverse inertia (`omega_prewarped[k] > 0.0`) on both banks
+    /// and masks out Nyquist-culled modes during both gather and scatter so zero energy can leak
+    /// into culled modes across sample-rate changes or large pitch bends.
+    #[inline]
+    pub fn cayley_couple_modal_banks(
+        bank_a: &mut ModalBank,
+        acc_a: &ModalAccess,
+        bank_b: &mut ModalBank,
+        acc_b: &ModalAccess,
+        kappa: f64,
+        dt: f64,
+        counters: &mut PrimitiveUsageCounters,
+    ) {
+        if kappa <= 0.0 {
+            return;
+        }
+        let sa = acc_a.window.start.min(bank_a.padded_len);
+        let na = acc_a.window.end.min(bank_a.padded_len);
+        let sb = acc_b.window.start.min(bank_b.padded_len);
+        let nb = acc_b.window.end.min(bank_b.padded_len);
+        let (mut v_a0, mut eff_a) = (0.0_f64, 0.0_f64);
+        for k in sa..na {
+            if bank_a.omega_prewarped[k] > 0.0 {
+                let phi = acc_a.phi[k];
+                v_a0 += phi * bank_a.p[k];
+                eff_a += phi * phi;
+            }
+        }
+        let (mut v_b0, mut eff_b) = (0.0_f64, 0.0_f64);
+        for k in sb..nb {
+            if bank_b.omega_prewarped[k] > 0.0 {
+                let phi = acc_b.phi[k];
+                v_b0 += phi * bank_b.p[k];
+                eff_b += phi * phi;
+            }
+        }
+        if eff_a <= 0.0 || eff_b <= 0.0 {
+            return;
+        }
+        let (v_a_mid, v_b_mid) =
+            Self::cayley_2way_counted(counters, kappa * eff_a, kappa * eff_b, v_a0, v_b0, dt);
+        let imp_a = -dt * kappa * v_b_mid;
+        let imp_b = dt * kappa * v_a_mid;
+        for k in sa..na {
+            if bank_a.omega_prewarped[k] > 0.0 {
+                bank_a.p[k] += imp_a * acc_a.phi[k];
+            }
+        }
+        for k in sb..nb {
+            if bank_b.omega_prewarped[k] > 0.0 {
+                bank_b.p[k] += imp_b * acc_b.phi[k];
+            }
+        }
+    }
+
     /// Simultaneous `P x P` singularity-free Woodbury / Schur-complement solve:
     /// `(I_P - (dt / 2) * Y_port * K) * w = w0`, `lambda = K * w`.
     ///
@@ -175,9 +284,31 @@ impl DiracJunction {
         cavity: &mut HelmholtzCavityPort,
         top_bank: &mut ModalBank,
         top_area_access: &ModalAccess,
-        mut back_bank: Option<(&mut ModalBank, &ModalAccess)>,
+        back_bank: Option<(&mut ModalBank, &ModalAccess)>,
         dt: f64,
     ) -> f64 {
+        Self::step_pneumatic_cavity_port_with_dissipation(
+            cavity,
+            top_bank,
+            top_area_access,
+            back_bank,
+            dt,
+        )
+        .0
+    }
+
+    /// Exact rank-1 pneumatic air-cavity spring step returning `(p_cav_mid, dissipated_j)`.
+    ///
+    /// `dissipated_j` sums exact physical modal damping dissipation across top/back banks plus
+    /// Helmholtz neck resistance dissipation `dt * r_h * u_h_mid^2` (`0.0` in lossless audit),
+    /// never back-solved from `E_before - E_after`.
+    pub fn step_pneumatic_cavity_port_with_dissipation(
+        cavity: &mut HelmholtzCavityPort,
+        top_bank: &mut ModalBank,
+        top_area_access: &ModalAccess,
+        mut back_bank: Option<(&mut ModalBank, &ModalAccess)>,
+        dt: f64,
+    ) -> (f64, f64) {
         let h = 0.5 * dt;
         // 1. Capture pre-step plate volume displacement before updating modal state.
         let mut v_plates_n = top_bank.current_port_displacement(top_area_access);
@@ -209,18 +340,20 @@ impl DiracJunction {
         let denom = 1.0 + h * h * cavity.k_air * (y_h + y_plates);
         let p_cav_mid = (p_cav_n + h * cavity.k_air * (u_h_0 - u_plates_0)) / denom;
 
-        // 4. Scatter +p_cav_mid into plates and -p_cav_mid into Helmholtz neck.
+        // 4. Scatter +p_cav_mid into plates and -p_cav_mid into Helmholtz neck, summing exact Theorem 1 dissipation.
         top_bank.scatter_and_reflect_simd(top_area_access, p_cav_mid, dt);
+        let mut dissipated_j = top_bank.midpoint_dissipation_j(dt);
         if let Some((back, back_acc)) = back_bank {
             back.scatter_and_reflect_simd(back_acc, p_cav_mid, dt);
+            dissipated_j += back.midpoint_dissipation_j(dt);
         }
         let u_h_mid = u_h_0 - h * y_h * p_cav_mid;
         cavity.p_h = 2.0 * cavity.mass_h * u_h_mid - cavity.p_h;
         cavity.q_h += dt * u_h_mid;
         cavity.steps_executed += 1;
+        dissipated_j += cavity.neck_dissipation_j(u_h_mid, dt);
 
-        // Monopole radiation pressure proxy proportional to cavity pressure.
-        p_cav_mid
+        (p_cav_mid, dissipated_j)
     }
 }
 

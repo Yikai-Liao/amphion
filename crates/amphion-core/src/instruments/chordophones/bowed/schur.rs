@@ -6,9 +6,9 @@
 use super::corpus::BowedCorpus;
 use super::params::NUM_BOWED_STRINGS;
 use super::string::{BOW_RIBBON_PTS, BowedString, HORIZ_MODES, TRANS_MODES};
-use crate::math::simd::{dot_f64, dot3_f64};
+use crate::math::simd::dot3_f64;
 use crate::phs::{
-    DiracJunction, ElastoPlasticBowRibbon, ModalBank, PrimitiveUsageCounters, SchurPortWorkspace,
+    DiracJunction, ElastoPlasticBowRibbon, PrimitiveUsageCounters, SchurPortWorkspace,
     exciter::MAX_RIBBON_POINTS,
 };
 use fearless_simd::Level;
@@ -115,16 +115,18 @@ impl BowedSchurSolver {
                 self.str_bow_y[s][i][j] = v;
                 self.str_bow_y[s][j][i] = v;
             }
-            self.str_cross_y[s][i] = slope_velocity_cross(
-                &st.bowed_bank,
-                &st.bridge_v_beta,
+            self.str_cross_y[s][i] = st.bowed_bank.slope_velocity_cross(
+                &st.bridge_v_beta[..TRANS_MODES],
                 beta_scale,
                 &st.bow_accesses[i].phi,
                 h,
             );
         }
-        self.str_br_y[s] =
-            bridge_slope_mobility(&st.bowed_bank, &st.bridge_v_beta, beta_scale, dt_sub);
+        self.str_br_y[s] = st.bowed_bank.bridge_slope_mobility(
+            &st.bridge_v_beta[..TRANS_MODES],
+            beta_scale,
+            dt_sub,
+        );
     }
 
     /// Advances one exact monolithic 10-port midpoint substep across bow, 4 vertical strings,
@@ -302,12 +304,9 @@ impl BowedSchurSolver {
             y[i][br_act] = -cross;
         }
         for s in 0..NUM_BOWED_STRINGS {
-            w0[3 + s] = gather_bridge_slope(
-                self.simd_level,
-                &strings[s].bowed_bank,
-                &strings[s].bridge_v_beta,
-                beta_scales[s],
-            );
+            w0[3 + s] = strings[s]
+                .bowed_bank
+                .gather_bridge_slope(&strings[s].bridge_v_beta[..TRANS_MODES], beta_scales[s]);
             y[3 + s][3 + s] = self.str_br_y[s];
         }
         y[7][7] = self.corp_y2[0][0];
@@ -381,7 +380,7 @@ impl BowedSchurSolver {
             for s in 0..NUM_BOWED_STRINGS {
                 self.ws.add_skew_coupling(7, 3 + s, c_bridge);
             }
-            add_symmetric_pair_impedance(&mut self.ws, 8, 9, z_air);
+            self.ws.add_symmetric_pair_impedance(8, 9, z_air);
             self.ws.add_passive_impedance(9, r_h_eff);
 
             DiracJunction::solve_schur_ports(&mut self.ws, dt_sub);
@@ -392,15 +391,6 @@ impl BowedSchurSolver {
         self.last_v_rel = v_rel_pred;
         lin
     }
-}
-
-#[inline]
-fn add_symmetric_pair_impedance(ws: &mut SchurPortWorkspace, i: usize, j: usize, z: f64) {
-    let zp = z.max(0.0);
-    ws.k_port[i][i] -= zp;
-    ws.k_port[j][j] -= zp;
-    ws.k_port[i][j] += zp;
-    ws.k_port[j][i] += zp;
 }
 
 /// Fast 3-iteration 3x3 bow-string pre-predictor converging Dupont `v_rel_pred`.
@@ -436,70 +426,6 @@ fn predict_bow_3x3(
         let w_pred = solve_3x3(a3, b3);
         for j in 0..3 {
             v_rel_pred[j] = bow.bow_vel_m_s - w_pred[j];
-        }
-    }
-}
-
-/// Gathers exact bridge-slope effort `scale * sum_k beta_k * q_mid_k` via SIMD.
-#[inline]
-pub(crate) fn gather_bridge_slope(level: Level, bank: &ModalBank, beta: &[f64], scale: f64) -> f64 {
-    let n = TRANS_MODES.min(bank.padded_len).min(beta.len());
-    dot_f64(level, &beta[..n], &bank.q_mid[..n]) * scale
-}
-
-/// Exact bridge-slope diagonal port mobility for string `bank`.
-#[inline]
-pub(crate) fn bridge_slope_mobility(bank: &ModalBank, beta: &[f64], scale: f64, dt: f64) -> f64 {
-    let mut sum = 0.0_f64;
-    for k in 0..TRANS_MODES.min(bank.padded_len).min(beta.len()) {
-        if bank.omega_prewarped[k] > 0.0 {
-            let b = beta[k] * scale;
-            sum += b * b * (1.0 + dt * bank.sigma_eff[k]) * bank.inv_mid_denom[k];
-        }
-    }
-    sum
-}
-
-/// Exact cross-mobility between bridge-slope effort (`q_mid`) and bow velocity access (`p_mid`).
-#[inline]
-pub(crate) fn slope_velocity_cross(
-    bank: &ModalBank,
-    beta: &[f64],
-    scale: f64,
-    bow_phi: &[f64],
-    h: f64,
-) -> f64 {
-    let mut sum = 0.0_f64;
-    for k in 0..TRANS_MODES.min(bank.padded_len).min(beta.len()) {
-        let w = bank.omega_prewarped[k];
-        if w > 0.0 {
-            sum += (beta[k] * scale) * bow_phi[k] * (h * w) * bank.inv_mid_denom[k];
-        }
-    }
-    sum
-}
-
-/// Scatters bridge velocity reaction `lam_str` through exact bridge-slope adjoint into `(q_mid, p_mid)`.
-#[inline]
-pub(crate) fn scatter_bridge_slope(
-    bank: &mut ModalBank,
-    beta: &[f64],
-    scale: f64,
-    lam_str: f64,
-    dt: f64,
-) {
-    if lam_str == 0.0 {
-        return;
-    }
-    let h = 0.5 * dt;
-    let h_v_scale = h * lam_str * scale;
-    for k in 0..TRANS_MODES.min(bank.padded_len).min(beta.len()) {
-        let w = bank.omega_prewarped[k];
-        if w > 0.0 {
-            let d_sig = 1.0 + dt * bank.sigma_eff[k];
-            let sc = h_v_scale * beta[k] * bank.inv_mid_denom[k];
-            bank.q_mid[k] += d_sig * sc;
-            bank.p_mid[k] -= (h * w) * sc;
         }
     }
 }
@@ -556,9 +482,8 @@ fn commit_bow_and_vertical_strings(
 
     for s in 0..NUM_BOWED_STRINGS {
         let st = &mut strings[s];
-        scatter_bridge_slope(
-            &mut st.bowed_bank,
-            &st.bridge_v_beta,
+        st.bowed_bank.scatter_bridge_slope(
+            &st.bridge_v_beta[..TRANS_MODES],
             beta_scales[s],
             lam[3 + s],
             dt_sub,

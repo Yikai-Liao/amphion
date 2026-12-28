@@ -291,41 +291,10 @@ impl BowedCorpus {
     }
 
     /// Advances the 2-way Givens-coupled studio unitary FDN in O(16) time with exact LP + gain
-    /// passive dissipation accounting.
+    /// passive dissipation accounting and automatic Nyquist-culled mode protection.
     pub fn step_fdn_with_diss(&mut self) -> ((f64, f64), f64) {
-        let track_lp = !self.fdn.lossless_audit && self.fdn.lp_alpha < 0.999_999;
-        let lp_w = if track_lp {
-            0.5 * (1.0 - self.fdn.lp_alpha) / self.fdn.lp_alpha
-        } else {
-            0.0
-        };
-        let mut e_head_before = 0.0_f64;
-        let mut idxs = [0_usize; BOWED_FDN_CH];
-        for ch in 0..BOWED_FDN_CH {
-            let idx = self.fdn.offsets[ch] + self.fdn.ptrs[ch];
-            idxs[ch] = idx;
-            let s = self.fdn.buf[idx];
-            let pm = self.shell_bank.p[self.fdn_modes[ch]];
-            e_head_before += 0.5 * (s * s + pm * pm);
-            if track_lp {
-                let lp = self.fdn.lp_state[ch];
-                e_head_before += lp_w * lp * lp;
-            }
-        }
-        let lr = self
-            .fdn
-            .step_coupled_modal(&mut self.shell_bank.p, &self.fdn_modes);
-        let mut e_head_after = 0.0_f64;
-        for ch in 0..BOWED_FDN_CH {
-            let s = self.fdn.buf[idxs[ch]];
-            let pm = self.shell_bank.p[self.fdn_modes[ch]];
-            e_head_after += 0.5 * (s * s + pm * pm);
-            if track_lp {
-                let lp = self.fdn.lp_state[ch];
-                e_head_after += lp_w * lp * lp;
-            }
-        }
-        (lr, (e_head_before - e_head_after).max(0.0))
+        self.fdn
+            .step_coupled_modal_bank(&mut self.shell_bank, &self.fdn_modes)
     }
 
     /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole
@@ -370,14 +339,7 @@ impl BowedCorpus {
 
     /// Stored FDN room acoustic energy including built-in 1-pole HF absorption state (J).
     pub fn fdn_energy_j(&self) -> f64 {
-        let mut e = self.fdn.hamiltonian_energy_j();
-        if !self.fdn.lossless_audit && self.fdn.lp_alpha < 0.999_999 {
-            let lp_w = 0.5 * (1.0 - self.fdn.lp_alpha) / self.fdn.lp_alpha;
-            for &lp in self.fdn.lp_state.iter() {
-                e += lp_w * lp * lp;
-            }
-        }
-        e
+        self.fdn.hamiltonian_energy_j()
     }
 
     /// Narrow-waist execution counters for Gate G9.

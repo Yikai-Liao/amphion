@@ -1,12 +1,11 @@
-//! Low-level SIMD-accelerated Schur port & bridge-slope coupling operators for [`super::Erhu`].
+//! Low-level Schur bow pre-predictor and string/bow commit helpers for [`super::Erhu`].
+//!
+//! All `bridge_slope` (`q_k`) Schur port operations and symmetric pair impedances delegate
+//! directly to [`crate::phs::ModalBank`] and [`crate::phs::SchurPortWorkspace`].
 
 use super::geometry::BuiltString;
 use super::params::STRING_TRANS_MODES;
-use crate::math::simd::{dot_f64, scatter_midpoint_f64};
-use crate::phs::{
-    ElastoPlasticBowRibbon, ModalBank, SchurPortWorkspace, exciter::MAX_RIBBON_POINTS,
-};
-use fearless_simd::Level;
+use crate::phs::{ElastoPlasticBowRibbon, SchurPortWorkspace, exciter::MAX_RIBBON_POINTS};
 
 /// Monolithic Schur port count (`0..3` bow, `3..5` strings, `5..7` bridge, `7..10,11` skin, `10` cavity, `12` SAV).
 pub const ERHU_SCHUR_PORTS: usize = 13;
@@ -75,115 +74,6 @@ pub(super) fn predict_bow_3x3(
             v_rel_pred[j] = bow.bow_vel_m_s - w_pred[j];
         }
     }
-}
-
-/// Adds a symmetric passive series impedance `z >= 0` coupling ports `i` and `j`.
-#[inline]
-pub(super) fn add_symmetric_pair_impedance(
-    ws: &mut SchurPortWorkspace,
-    i: usize,
-    j: usize,
-    z: f64,
-) {
-    let zp = z.max(0.0);
-    ws.k_port[i][i] -= zp;
-    ws.k_port[j][j] -= zp;
-    ws.k_port[i][j] += zp;
-    ws.k_port[j][i] += zp;
-}
-
-/// Gathers the exact bridge-slope effort `scale * sum_k beta_k * q_mid_k` using SIMD.
-#[inline]
-pub(super) fn gather_bridge_slope(
-    level: Level,
-    bank: &ModalBank,
-    beta: &[f64],
-    scale: f64,
-) -> f64 {
-    let n = bank.padded_len.min(beta.len());
-    dot_f64(level, &beta[..n], &bank.q_mid[..n]) * scale
-}
-
-/// Computes the exact bridge-slope diagonal port mobility for string `bank`.
-#[inline]
-pub(super) fn bridge_slope_mobility(bank: &ModalBank, beta: &[f64], scale: f64, dt: f64) -> f64 {
-    let mut sum = 0.0_f64;
-    for k in 0..STRING_TRANS_MODES.min(bank.padded_len) {
-        if bank.omega_prewarped[k] > 0.0 {
-            let b = beta[k] * scale;
-            sum += b * b * (1.0 + dt * bank.sigma_eff[k]) * bank.inv_mid_denom[k];
-        }
-    }
-    sum
-}
-
-/// Computes the exact cross-mobility between bridge-slope effort and bow velocity access `bow_phi`.
-#[inline]
-pub(super) fn slope_velocity_cross(
-    bank: &ModalBank,
-    beta: &[f64],
-    scale: f64,
-    bow_phi: &[f64],
-    h: f64,
-) -> f64 {
-    let mut sum = 0.0_f64;
-    for k in 0..STRING_TRANS_MODES.min(bank.padded_len) {
-        let w = bank.omega_prewarped[k];
-        if w > 0.0 {
-            sum += (beta[k] * scale) * bow_phi[k] * (h * w) * bank.inv_mid_denom[k];
-        }
-    }
-    sum
-}
-
-/// Scatters bridge velocity `v_br` through the exact bridge-slope adjoint into `(q_mid, p_mid)`.
-#[inline]
-pub(super) fn scatter_bridge_slope(
-    bank: &mut ModalBank,
-    beta: &[f64],
-    scale: f64,
-    v_br: f64,
-    dt: f64,
-) {
-    if v_br == 0.0 {
-        return;
-    }
-    let h = 0.5 * dt;
-    let h_v_scale = h * v_br * scale;
-    for k in 0..STRING_TRANS_MODES.min(bank.padded_len) {
-        let w = bank.omega_prewarped[k];
-        if w > 0.0 {
-            let d_sig = 1.0 + dt * bank.sigma_eff[k];
-            let sc = h_v_scale * beta[k] * bank.inv_mid_denom[k];
-            bank.q_mid[k] += d_sig * sc;
-            bank.p_mid[k] -= (h * w) * sc;
-        }
-    }
-}
-
-/// Scatters an arbitrary modal force vector `phi` into `bank`'s midpoint states using SIMD.
-#[inline]
-pub(super) fn scatter_raw_slice_simd(
-    level: Level,
-    bank: &mut ModalBank,
-    phi: &[f64],
-    force: f64,
-    dt: f64,
-) {
-    if force == 0.0 {
-        return;
-    }
-    let n = bank.padded_len.min(phi.len());
-    scatter_midpoint_f64(
-        level,
-        dt,
-        force,
-        &bank.omega_prewarped[..n],
-        &bank.inv_mid_denom[..n],
-        &phi[..n],
-        &mut bank.q_mid[..n],
-        &mut bank.p_mid[..n],
-    );
 }
 
 /// Solves a small well-conditioned 3x3 linear system `a * x = b` via Gaussian elimination.
@@ -272,9 +162,8 @@ pub(super) fn commit_bow_and_strings(
         }
     }
     for s in 0..2 {
-        scatter_bridge_slope(
-            &mut strings[s].bank,
-            &strings[s].bridge_beta,
+        strings[s].bank.scatter_bridge_slope(
+            &strings[s].bridge_beta[..STRING_TRANS_MODES],
             beta_scales[s],
             lam[3 + s],
             dt,

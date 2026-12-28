@@ -11,7 +11,18 @@ pub use crate::phs::exciter::piano_hammer::{CROWN_QUAD_PTS, HammerAction2Dof};
 /// Maximum simultaneous unilateral barrier contact points (snare wire bed / guitar frets).
 pub const MAX_BARRIER_POINTS: usize = 16;
 
-/// Closed-form MD-SAV Hunt-Crossley mallet/stick/beater with van Walstijn (2024) sign guard.
+/// Closed-form dual-layer SI MD-SAV Hunt-Crossley mallet/stick/beater with
+/// van Walstijn (2024) unilateral contact sign guard.
+///
+/// # Contact Potential & Passivity
+/// Supports a single-layer (`core_stiffness_k == 0.0`, default) or strictly passive
+/// dual-layer SI contact potential:
+/// `V(delta) = K_outer / (p_outer + 1) * [delta]_+^(p_outer + 1)
+///           + K_inner / (p_inner + 1) * [delta]_+^(p_inner + 1)`
+/// with matching Hunt-Crossley nonlinear dissipation
+/// `R_hc(delta) = eta_outer * K_outer * [delta]_+^p_outer + eta_inner * K_inner * [delta]_+^p_inner`,
+/// sharing one exact SAV state `r = sqrt(2 * (V(delta) + C_0))` across soft outer wrap
+/// (yarn/felt/nylon) and stiffer inner core (hardwood/rubber/composite).
 #[derive(Clone, Debug)]
 pub struct MalletContactSav {
     /// Mallet effective head mass (`kg`).
@@ -20,12 +31,18 @@ pub struct MalletContactSav {
     pub pos_m: f64,
     /// Mallet velocity `v_H` (`m / s`).
     pub vel_m_s: f64,
-    /// Power-law contact stiffness `K > 0`.
+    /// Outer-layer power-law contact stiffness `K_outer >= 0` (`N / m^p_outer`).
     pub stiffness_k: f64,
-    /// Contact exponent `p >= 1.0` (e.g., `1.5` Hertzian, `2.5` felt).
+    /// Outer-layer contact exponent `p_outer >= 1.0` (e.g., `1.5` Hertzian, `2.5` felt).
     pub exponent_p: f64,
-    /// Hunt-Crossley damping coefficient `eta >= 0` (`s / m`, zero in lossless audit).
+    /// Outer-layer Hunt-Crossley damping coefficient `eta_outer >= 0` (`s / m`, zero in lossless audit).
     pub damping_eta: f64,
+    /// Optional inner-core power-law contact stiffness `K_inner >= 0` (`0.0` disables inner core).
+    pub core_stiffness_k: f64,
+    /// Optional inner-core contact exponent `p_inner >= 1.0` (default `1.5`).
+    pub core_exponent_p: f64,
+    /// Optional inner-core Hunt-Crossley damping `eta_inner >= 0` (`s / m`, default `0.0`).
+    pub core_damping_eta: f64,
     /// Positivity shift `C_0 > 0`.
     pub shift_c0: f64,
     /// Scalar auxiliary variable `r = sqrt(2 * (V(delta) + C_0))`.
@@ -39,7 +56,10 @@ pub struct MalletContactSav {
 }
 
 impl MalletContactSav {
-    /// Creates an idle mallet exciter initialized on the SAV manifold `r = sqrt(2 * C_0)`.
+    /// Creates an idle single-layer mallet exciter initialized on `r = sqrt(2 * C_0)`.
+    ///
+    /// Inner-core stiffness defaults to `0.0` so existing callers behave identically;
+    /// chain [`Self::with_inner_core`] to enable dual-layer SI contact.
     pub fn new(mass_kg: f64, stiffness_k: f64, exponent_p: f64, damping_eta: f64) -> Self {
         let shift_c0 = 1e-12;
         Self {
@@ -49,6 +69,9 @@ impl MalletContactSav {
             stiffness_k: stiffness_k.max(0.0),
             exponent_p: exponent_p.max(1.0),
             damping_eta: damping_eta.max(0.0),
+            core_stiffness_k: 0.0,
+            core_exponent_p: 1.5,
+            core_damping_eta: 0.0,
             shift_c0,
             r_sav: (2.0 * shift_c0).sqrt(),
             active: false,
@@ -57,11 +80,64 @@ impl MalletContactSav {
         }
     }
 
-    /// Launches the mallet from contact surface `pos_m` at velocity `vel_m_s > 0`.
+    /// Builder configuring an optional strictly passive inner-core SI contact layer.
+    #[inline]
+    pub fn with_inner_core(
+        mut self,
+        core_stiffness_k: f64,
+        core_exponent_p: f64,
+        core_damping_eta: f64,
+    ) -> Self {
+        self.set_inner_core(core_stiffness_k, core_exponent_p, core_damping_eta);
+        self
+    }
+
+    /// Updates inner-core SI contact parameters in place without allocating.
+    #[inline]
+    pub fn set_inner_core(
+        &mut self,
+        core_stiffness_k: f64,
+        core_exponent_p: f64,
+        core_damping_eta: f64,
+    ) {
+        self.core_stiffness_k = if core_stiffness_k.is_finite() {
+            core_stiffness_k.max(0.0)
+        } else {
+            0.0
+        };
+        self.core_exponent_p = if core_exponent_p.is_finite() {
+            core_exponent_p.max(1.0)
+        } else {
+            1.5
+        };
+        self.core_damping_eta = if core_damping_eta.is_finite() {
+            core_damping_eta.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Launches the mallet on a non-contacting approach from `pos_m` at velocity `vel_m_s`.
+    ///
+    /// Always initializes `r_sav == sqrt(2 * shift_c0)` (zero phantom SAV energy) so rapid
+    /// re-strikes against an already-displaced surface (`pos_m > 0`) never inject spurious
+    /// contact potential. Use [`Self::strike_surface`] when launching with a known surface
+    /// displacement `surface_disp_m` (handles both non-contacting and pre-indented starts).
     pub fn strike(&mut self, pos_m: f64, vel_m_s: f64) {
+        self.strike_surface(pos_m, vel_m_s, pos_m);
+    }
+
+    /// Launches the mallet at `pos_m` with velocity `vel_m_s` against a resonator surface
+    /// currently displaced at `surface_disp_m`.
+    ///
+    /// Initializes `r_sav` strictly from actual non-negative contact indentation
+    /// `delta = (pos_m - surface_disp_m).max(0.0)`, guaranteeing `r_sav == sqrt(2 * shift_c0)`
+    /// whenever `pos_m <= surface_disp_m`.
+    pub fn strike_surface(&mut self, pos_m: f64, vel_m_s: f64, surface_disp_m: f64) {
         self.pos_m = pos_m;
         self.vel_m_s = vel_m_s;
-        let v = self.potential(pos_m.max(0.0));
+        let delta = (pos_m - surface_disp_m).max(0.0);
+        let v = self.potential(delta);
         self.r_sav = (2.0 * (v + self.shift_c0)).sqrt();
         self.active = true;
     }
@@ -74,14 +150,65 @@ impl MalletContactSav {
         self.active = false;
     }
 
-    /// Exact Hunt-Crossley elastic potential `V(delta) = K / (p + 1) * [delta]_+^(p + 1)`.
+    /// Exact dual-layer elastic contact potential `V(delta) >= 0` (J).
     #[inline]
     pub fn potential(&self, delta: f64) -> f64 {
         if delta <= 0.0 {
-            0.0
-        } else {
-            (self.stiffness_k / (self.exponent_p + 1.0)) * delta.powf(self.exponent_p + 1.0)
+            return 0.0;
         }
+        let v_outer = (self.stiffness_k / (self.exponent_p + 1.0))
+            * delta.powf(self.exponent_p + 1.0);
+        let v_inner = if self.core_stiffness_k > 0.0 {
+            (self.core_stiffness_k / (self.core_exponent_p + 1.0))
+                * delta.powf(self.core_exponent_p + 1.0)
+        } else {
+            0.0
+        };
+        v_outer + v_inner
+    }
+
+    /// Exact dual-layer elastic contact force `V'(delta) >= 0` (N).
+    #[inline]
+    pub fn elastic_force(&self, delta: f64) -> f64 {
+        if delta <= 0.0 {
+            return 0.0;
+        }
+        let f_outer = self.stiffness_k * delta.powf(self.exponent_p);
+        let f_inner = if self.core_stiffness_k > 0.0 {
+            self.core_stiffness_k * delta.powf(self.core_exponent_p)
+        } else {
+            0.0
+        };
+        f_outer + f_inner
+    }
+
+    /// Passive Hunt-Crossley nonlinear contact resistance `R_hc(delta) >= 0` (`N * s / m`).
+    #[inline]
+    pub fn hunt_crossley_resistance(&self, delta: f64) -> f64 {
+        if self.lossless_audit || delta <= 0.0 {
+            return 0.0;
+        }
+        let r_outer = self.damping_eta * self.stiffness_k * delta.powf(self.exponent_p);
+        let r_inner = if self.core_stiffness_k > 0.0 && self.core_damping_eta > 0.0 {
+            self.core_damping_eta * self.core_stiffness_k * delta.powf(self.core_exponent_p)
+        } else {
+            0.0
+        };
+        r_outer + r_inner
+    }
+
+    /// Evaluates dual-layer SAV gradient `g_star = V'(delta) / sqrt(2*(V(delta)+C_0))` and
+    /// passive Hunt-Crossley resistance `r_hc` for predicted indentation `delta`.
+    #[inline]
+    pub fn sav_gradient_and_damping(&self, delta: f64) -> (f64, f64) {
+        if delta <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let v_p = self.potential(delta);
+        let dv = self.elastic_force(delta);
+        let g_star = dv / (2.0 * (v_p + self.shift_c0)).sqrt();
+        let r_hc = self.hunt_crossley_resistance(delta);
+        (g_star, r_hc)
     }
 
     /// Advances one closed-form MD-SAV step coupled to `bank` at `access` (zero Newton iterations).
@@ -91,6 +218,20 @@ impl MalletContactSav {
         access: &ModalAccess,
         dt: f64,
     ) -> f64 {
+        self.step_contact_modal_with_dissipation(bank, access, dt).0
+    }
+
+    /// Advances one closed-form MD-SAV step returning `(contact_force_n, dissipated_j)`.
+    ///
+    /// `dissipated_j` sums exact physical Hunt-Crossley contact dissipation
+    /// `dt * r_hc * v_rel_mid^2` plus exact modal bank dissipation `bank.midpoint_dissipation_j(dt)`
+    /// (`0.0` in lossless audit, never back-solved from `E_before - E_after`).
+    pub fn step_contact_modal_with_dissipation(
+        &mut self,
+        bank: &mut ModalBank,
+        access: &ModalAccess,
+        dt: f64,
+    ) -> (f64, f64) {
         self.steps_executed += 1;
         let h = 0.5 * dt;
         let w_s_n = bank.current_port_displacement(access);
@@ -99,18 +240,7 @@ impl MalletContactSav {
         let y_s = bank.port_mobility(access, access);
 
         let delta_pred = (self.pos_m + h * self.vel_m_s) - (w_s_n + h * v_s0);
-        let mut g_star = if delta_pred > 0.0 {
-            let v_p = self.potential(delta_pred);
-            let dv = self.stiffness_k * delta_pred.powf(self.exponent_p);
-            dv / (2.0 * (v_p + self.shift_c0)).sqrt()
-        } else {
-            0.0
-        };
-        let mut r_hc = if !self.lossless_audit && delta_pred > 0.0 {
-            self.damping_eta * self.stiffness_k * delta_pred.powf(self.exponent_p)
-        } else {
-            0.0
-        };
+        let (mut g_star, mut r_hc) = self.sav_gradient_and_damping(delta_pred);
 
         let inv_m = 1.0 / self.mass_kg;
         let m_eff = inv_m + y_s;
@@ -138,7 +268,13 @@ impl MalletContactSav {
         self.pos_m += 0.5 * dt * (v_h_new + self.vel_m_s);
         self.vel_m_s = v_h_new;
         bank.scatter_and_reflect_simd(access, f_bar, dt);
-        f_bar
+        let hc_diss = if self.lossless_audit {
+            0.0
+        } else {
+            dt * r_hc * v_rel_final * v_rel_final
+        };
+        let total_diss = hc_diss + bank.midpoint_dissipation_j(dt);
+        (f_bar, total_diss)
     }
 
     /// Stored mallet kinetic + SAV contact potential energy (J).

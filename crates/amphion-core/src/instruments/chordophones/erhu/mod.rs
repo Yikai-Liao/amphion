@@ -145,8 +145,8 @@ impl Erhu {
             1.0 / RELEASE_SCALE
         };
         let core_sr = 2.0 * self.sample_rate_hz;
-        for s in 0..2 {
-            let bank = &mut self.strings[s].bank;
+        for st in &mut self.strings {
+            let bank = &mut st.bank;
             for k in 0..params::STRING_TOTAL_MODES {
                 bank.sigma_s_inv[k] = (bank.sigma_s_inv[k] * factor).max(0.1);
             }
@@ -221,7 +221,7 @@ impl Erhu {
         let dt_sub = 0.5 * dt;
         // Update continuous fretless pitch ratios & stopped-string bow accesses every 8 samples
         // (100% zero-alloc & block-size invariant!).
-        if self.sample_counter.is_multiple_of(8) {
+        if self.sample_counter % 8 == 0 {
             let pos_beta = (self.spec.bow_beta + (self.macros.exciter_position - 0.5) * 0.05)
                 .clamp(0.050, 0.14);
             for s in 0..2 {

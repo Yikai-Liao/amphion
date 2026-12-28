@@ -224,7 +224,8 @@ impl CopperKettle {
         let w_curr = self
             .membrane
             .current_port_displacement(&self.strike_accesses[slot]);
-        self.mallet.strike(w_curr - 2.0e-5, v_mallet);
+        self.mallet
+            .strike_surface(w_curr - 2.0e-5, v_mallet, w_curr);
     }
 
     /// Advances this kettle by one simultaneous `P <= 3` `PLIM-SAV-PH` Schur step.

@@ -353,8 +353,8 @@ impl Instrument for BronzeGong {
         let v_strike = 0.16 + 3.45 * v_curved;
         // Start mallet 1.5 mm clear of shell surface so approach + contact + rebound are physical.
         let w_now = self.bank.current_port_displacement(&self.mallet_access);
-        self.mallet.strike(w_now - 0.0015, v_strike);
-        self.mallet.r_sav = (2.0 * self.mallet.shift_c0).sqrt();
+        self.mallet
+            .strike_surface(w_now - 0.0015, v_strike, w_now);
     }
 
     fn note_off(&mut self, _note: u8) {}

@@ -308,7 +308,7 @@ impl BowedStringInstrument {
 }
 
 /// Exact zero-work bidirectional 2-way Cayley Dirac velocity-port exchange between two [`ModalBank`]s
-/// (retained for [`super::ClassicalGuitar`]).
+/// (delegates to culled-mode-safe [`DiracJunction::cayley_couple_modal_banks`]).
 #[inline]
 pub(crate) fn couple_banks_cayley_2way(
     bank_a: &mut ModalBank,
@@ -319,32 +319,7 @@ pub(crate) fn couple_banks_cayley_2way(
     dt: f64,
     counters: &mut PrimitiveUsageCounters,
 ) {
-    if kappa <= 0.0 || acc_a.eff_inv_mass <= 0.0 || acc_b.eff_inv_mass <= 0.0 {
-        return;
-    }
-    let sa = acc_a.window.start.min(bank_a.padded_len);
-    let na = acc_a.window.end.min(bank_a.padded_len);
-    let sb = acc_b.window.start.min(bank_b.padded_len);
-    let nb = acc_b.window.end.min(bank_b.padded_len);
-    let lvl = bank_a.simd_level();
-    let v_a0 = crate::math::simd::dot_f64(lvl, &acc_a.phi[sa..na], &bank_a.p[sa..na]);
-    let v_b0 = crate::math::simd::dot_f64(lvl, &acc_b.phi[sb..nb], &bank_b.p[sb..nb]);
-    let (v_a_mid, v_b_mid) = DiracJunction::cayley_2way_counted(
-        counters,
-        kappa * acc_a.eff_inv_mass,
-        kappa * acc_b.eff_inv_mass,
-        v_a0,
-        v_b0,
-        dt,
-    );
-    let imp_a = -dt * kappa * v_b_mid;
-    let imp_b = dt * kappa * v_a_mid;
-    for k in sa..na {
-        bank_a.p[k] += imp_a * acc_a.phi[k];
-    }
-    for k in sb..nb {
-        bank_b.p[k] += imp_b * acc_b.phi[k];
-    }
+    DiracJunction::cayley_couple_modal_banks(bank_a, acc_a, bank_b, acc_b, kappa, dt, counters);
 }
 
 impl Instrument for BowedStringInstrument {

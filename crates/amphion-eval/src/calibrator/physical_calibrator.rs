@@ -73,6 +73,31 @@ pub struct CalibrationConfig {
     pub weight_stft: f64,
     /// Weight on 10 ms RMS attack/decay envelope MAE (dB).
     pub weight_envelope: f64,
+    /// Weight on overlapping worst-1s window STFT spike penalty (`audit_instrument.py` v2).
+    #[serde(default = "default_weight_worst_1s_stft")]
+    pub weight_worst_1s_stft: f64,
+    /// Weight on 100–2500 Hz 1/12-octave narrowband comb smoothness penalty (`audit_instrument.py` v2).
+    #[serde(default = "default_weight_narrowband_comb")]
+    pub weight_narrowband_comb: f64,
+    /// Weight on dynamic range (P95–P10) and RMS envelope correlation penalty (`audit_instrument.py` v2).
+    #[serde(default = "default_weight_dynamics_corr")]
+    pub weight_dynamics_corr: f64,
+    /// Weight on upper-third vs lower-two-thirds pitch-register balance penalty (`audit_instrument.py` v2).
+    #[serde(default = "default_weight_register_balance")]
+    pub weight_register_balance: f64,
+}
+
+const fn default_weight_worst_1s_stft() -> f64 {
+    0.45
+}
+const fn default_weight_narrowband_comb() -> f64 {
+    0.55
+}
+const fn default_weight_dynamics_corr() -> f64 {
+    0.50
+}
+const fn default_weight_register_balance() -> f64 {
+    0.40
 }
 
 impl Default for CalibrationConfig {
@@ -90,6 +115,10 @@ impl Default for CalibrationConfig {
             weight_octave10: 0.6,
             weight_stft: 0.8,
             weight_envelope: 0.9,
+            weight_worst_1s_stft: default_weight_worst_1s_stft(),
+            weight_narrowband_comb: default_weight_narrowband_comb(),
+            weight_dynamics_corr: default_weight_dynamics_corr(),
+            weight_register_balance: default_weight_register_balance(),
         }
     }
 }
@@ -170,7 +199,7 @@ impl PhysicalCalibrator {
             *val = spec.sanitize(*val);
         }
         let init_u = si_to_unit(&init_si, &specs);
-        let features = TargetFeatures::extract(&target.audio);
+        let features = TargetFeatures::extract(&target.audio, &target.events);
         let initial_loss = self.eval_one(&mut probe, &init_si, target, &features);
 
         let (best_u, best_loss, evaluations, loss_history) = self.run_optimization(

@@ -1,0 +1,642 @@
+//! Unified Stage-1 SI (CMA-ES with v2 anti-overfitting perceptual penalties) +
+//! Stage-2 model-driven passive vibroacoustic BPTT (`PassiveBodyBpttPreset`) CLI.
+//!
+//! Respects host workstation resource safety by defaulting worker parallelism to
+//! `min(RAYON_NUM_THREADS, 2)` unless explicitly overridden via `--threads`.
+//!
+//! Examples:
+//!   cargo run --release -p amphion-eval --example calibrate_sota -- \
+//!       violin --generations 12 --bptt-steps 40 --verify-fd --threads 2
+//!   cargo run --release -p amphion-eval --example calibrate_sota -- \
+//!       snare --stage1-only --generations 20 --out /tmp/snare_s1.json
+
+#![forbid(unsafe_code)]
+
+use amphion_core::instruments::chordophones::{
+    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
+};
+use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
+use amphion_core::instruments::membranophones::{SnareDrum, Timpani};
+use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
+use amphion_core::phs::{
+    FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
+};
+use amphion_eval::{
+    AudioBuffer, CalibrationConfig, CalibrationTarget, ModalFdnBpttModel, PassiveBodyBaseline,
+    PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrator, Stage2BodyBpttCalibrator,
+    Stage2BpttConfig, evaluate_objective_breakdown, load_wav, parse_midi_events,
+    render_instrument_events,
+};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct TargetSpec {
+    name: &'static str,
+    bench_dir: &'static str,
+    preset_path: &'static str,
+    default_bptt_knots: usize,
+    default_bptt_parity_knots: usize,
+    body_f_min_hz: f64,
+    body_f_max_hz: f64,
+}
+
+const TARGETS: &[TargetSpec] = &[
+    TargetSpec {
+        name: "violin",
+        bench_dir: "benchmarks/chordophones/violin",
+        preset_path: "data/presets/violin_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 12,
+        body_f_min_hz: 180.0,
+        body_f_max_hz: 14_000.0,
+    },
+    TargetSpec {
+        name: "cello",
+        bench_dir: "benchmarks/chordophones/bowed_cello",
+        preset_path: "data/presets/cello_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 12,
+        body_f_min_hz: 60.0,
+        body_f_max_hz: 10_000.0,
+    },
+    TargetSpec {
+        name: "erhu",
+        bench_dir: "benchmarks/chordophones/erhu",
+        preset_path: "data/presets/erhu_calibrated.json",
+        default_bptt_knots: 16,
+        default_bptt_parity_knots: 8,
+        body_f_min_hz: 240.0,
+        body_f_max_hz: 12_000.0,
+    },
+    TargetSpec {
+        name: "guitar",
+        bench_dir: "benchmarks/chordophones/classical_guitar",
+        preset_path: "data/presets/guitar_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 12,
+        body_f_min_hz: 80.0,
+        body_f_max_hz: 12_000.0,
+    },
+    TargetSpec {
+        name: "snare",
+        bench_dir: "benchmarks/membranophones/snare_drum",
+        preset_path: "data/presets/snare_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 8,
+        body_f_min_hz: 120.0,
+        body_f_max_hz: 14_000.0,
+    },
+    TargetSpec {
+        name: "timpani",
+        bench_dir: "benchmarks/membranophones/timpani",
+        preset_path: "data/presets/timpani_calibrated.json",
+        default_bptt_knots: 16,
+        default_bptt_parity_knots: 6,
+        body_f_min_hz: 55.0,
+        body_f_max_hz: 6_000.0,
+    },
+    TargetSpec {
+        name: "marimba",
+        bench_dir: "benchmarks/idiophones/marimba",
+        preset_path: "data/presets/marimba_calibrated.json",
+        default_bptt_knots: 16,
+        default_bptt_parity_knots: 6,
+        body_f_min_hz: 65.0,
+        body_f_max_hz: 10_000.0,
+    },
+    TargetSpec {
+        name: "gong",
+        bench_dir: "benchmarks/idiophones/bronze_gong",
+        preset_path: "data/presets/gong_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 10,
+        body_f_min_hz: 45.0,
+        body_f_max_hz: 14_000.0,
+    },
+];
+
+struct CliArgs {
+    target_name: String,
+    run_stage1: bool,
+    run_stage2: bool,
+    generations: usize,
+    population: usize,
+    polish_rounds: usize,
+    bptt_steps: usize,
+    bptt_lr: f64,
+    bptt_knots: Option<usize>,
+    bptt_parity_knots: Option<usize>,
+    bptt_modes: usize,
+    bptt_seconds: f64,
+    verify_fd: bool,
+    max_seconds: f64,
+    threads: usize,
+    seed: u64,
+    use_defaults: bool,
+    init_preset: Option<PathBuf>,
+    out_stage1: Option<PathBuf>,
+    out_stage2: Option<PathBuf>,
+}
+
+fn default_safe_threads() -> usize {
+    env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 2))
+        .unwrap_or(2)
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(
+            "Usage: calibrate_sota <instrument> [--stage1-only|--stage2-only|--both] \
+             [--generations N] [--population N] [--polish N] [--bptt-steps N] [--bptt-lr F] \
+             [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
+             [--verify-fd] [--max-seconds F] [--threads N] [--seed N] [--defaults] \
+             [--init-preset PATH] [--out PATH] [--out-bptt PATH]"
+                .into(),
+        );
+    }
+
+    let mut target_name = None;
+    let mut run_stage1 = true;
+    let mut run_stage2 = true;
+    let mut generations = 24_usize;
+    let mut population = 0_usize;
+    let mut polish_rounds = 2_usize;
+    let mut bptt_steps = 60_usize;
+    let mut bptt_lr = 0.025_f64;
+    let mut bptt_knots = None;
+    let mut bptt_parity_knots = None;
+    let mut bptt_modes = 128_usize;
+    let mut bptt_seconds = 1.5_f64;
+    let mut verify_fd = false;
+    let mut max_seconds = 0.0_f64;
+    let mut threads = default_safe_threads();
+    let mut seed = 2026_1225_u64;
+    let mut use_defaults = false;
+    let mut init_preset = None;
+    let mut out_stage1 = None;
+    let mut out_stage2 = None;
+
+    let mut i = 0_usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match a {
+            "--stage1-only" => {
+                run_stage1 = true;
+                run_stage2 = false;
+            }
+            "--stage2-only" => {
+                run_stage1 = false;
+                run_stage2 = true;
+            }
+            "--both" => {
+                run_stage1 = true;
+                run_stage2 = true;
+            }
+            "--generations" => {
+                generations = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --generations: {e}"))?;
+            }
+            "--population" => {
+                population = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --population: {e}"))?;
+            }
+            "--polish" => {
+                polish_rounds = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --polish: {e}"))?;
+            }
+            "--bptt-steps" => {
+                bptt_steps = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --bptt-steps: {e}"))?;
+            }
+            "--bptt-lr" => {
+                bptt_lr = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --bptt-lr: {e}"))?;
+            }
+            "--bptt-knots" => {
+                bptt_knots = Some(
+                    next_val(&mut i, a)?
+                        .parse()
+                        .map_err(|e| format!("invalid --bptt-knots: {e}"))?,
+                );
+            }
+            "--bptt-parity-knots" => {
+                bptt_parity_knots = Some(
+                    next_val(&mut i, a)?
+                        .parse()
+                        .map_err(|e| format!("invalid --bptt-parity-knots: {e}"))?,
+                );
+            }
+            "--bptt-modes" => {
+                bptt_modes = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --bptt-modes: {e}"))?;
+            }
+            "--bptt-seconds" => {
+                bptt_seconds = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --bptt-seconds: {e}"))?;
+            }
+            "--verify-fd" => verify_fd = true,
+            "--max-seconds" => {
+                max_seconds = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --max-seconds: {e}"))?;
+            }
+            "--threads" => {
+                threads = next_val(&mut i, a)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --threads: {e}"))?
+                    .max(1);
+            }
+            "--seed" => {
+                seed = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            "--defaults" => use_defaults = true,
+            "--init-preset" => init_preset = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--out" => out_stage1 = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--out-bptt" => out_stage2 = Some(PathBuf::from(next_val(&mut i, a)?)),
+            other if !other.starts_with("--") && target_name.is_none() => {
+                target_name = Some(other.to_string());
+            }
+            other => return Err(format!("unrecognized argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let target_name = target_name.ok_or_else(|| "missing <instrument> target name".to_string())?;
+    Ok(CliArgs {
+        target_name,
+        run_stage1,
+        run_stage2,
+        generations,
+        population,
+        polish_rounds,
+        bptt_steps,
+        bptt_lr,
+        bptt_knots,
+        bptt_parity_knots,
+        bptt_modes,
+        bptt_seconds,
+        verify_fd,
+        max_seconds,
+        threads,
+        seed,
+        use_defaults,
+        init_preset,
+        out_stage1,
+        out_stage2,
+    })
+}
+
+fn build_instrument(
+    name: &str,
+    sr: f64,
+    warm_preset: Option<&PhysicalCalibrationPreset>,
+) -> Result<Box<dyn Instrument>, String> {
+    let mut inst: Box<dyn Instrument> = match name {
+        "violin" => Box::new(ConcertViolin::new(sr)?),
+        "cello" => Box::new(BowedCello::new(sr)?),
+        "erhu" => Box::new(Erhu::new(sr)?),
+        "guitar" => Box::new(ClassicalGuitar::new(sr)?),
+        "snare" => Box::new(SnareDrum::new(sr)?),
+        "timpani" => Box::new(Timpani::new(sr)?),
+        "marimba" => Box::new(Marimba::new(sr)?),
+        "gong" => Box::new(BronzeGong::new(sr)?),
+        other => return Err(format!("unknown instrument '{other}'")),
+    };
+    if let Some(p) = warm_preset {
+        apply_calibration_preset(inst.as_mut(), p)?;
+    }
+    Ok(inst)
+}
+
+fn extract_chordophone_gpu_tables(
+    name: &str,
+    sr: f64,
+    preset: Option<&PhysicalCalibrationPreset>,
+) -> Result<Option<ChordophoneGpuBodyTables>, String> {
+    let apply = |inst: &mut dyn Instrument| -> Result<(), String> {
+        if let Some(p) = preset {
+            apply_calibration_preset(inst, p)?;
+        }
+        Ok(())
+    };
+    match name {
+        "violin" => {
+            let mut v = ConcertViolin::new(sr)?;
+            apply(&mut v)?;
+            Ok(Some(v.gpu_body_tables()))
+        }
+        "cello" => {
+            let mut c = BowedCello::new(sr)?;
+            apply(&mut c)?;
+            Ok(Some(c.gpu_body_tables()))
+        }
+        "erhu" => {
+            let mut e = Erhu::new(sr)?;
+            apply(&mut e)?;
+            Ok(Some(e.gpu_body_tables()))
+        }
+        "guitar" => {
+            let mut g = ClassicalGuitar::new(sr)?;
+            apply(&mut g)?;
+            Ok(Some(g.gpu_body_tables()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn build_generic_modal_body(
+    spec: &TargetSpec,
+    n_modes: usize,
+    sr: f64,
+) -> Result<(ModalFdnBpttModel, PassiveBodyBaseline), String> {
+    let nm = n_modes.max(32);
+    let mut freqs = Vec::with_capacity(nm);
+    let mut sigmas = Vec::with_capacity(nm);
+    let mut bw_v = Vec::with_capacity(nm);
+    let mut bw_h = Vec::with_capacity(nm);
+    let mut rad_l = Vec::with_capacity(nm);
+    let mut rad_r = Vec::with_capacity(nm);
+    for m in 0..nm {
+        let u = m as f64 / (nm - 1) as f64;
+        let f = spec.body_f_min_hz * (spec.body_f_max_hz / spec.body_f_min_hz).powf(u);
+        freqs.push(f);
+        sigmas.push((6.0 + 0.015 * f).clamp(4.0, 2_500.0));
+        let sgn = if m % 2 == 0 { 1.0 } else { -1.0 };
+        bw_v.push(0.20 * sgn / (nm as f64).sqrt());
+        bw_h.push(0.08 * (-sgn) / (nm as f64).sqrt());
+        rad_l.push(0.35 * sgn / (nm as f64).sqrt());
+        rad_r.push(0.35 * sgn / (nm as f64).sqrt());
+    }
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: freqs,
+            sigma_s_inv: sigmas,
+            inv_mass: vec![1.0; nm],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )?;
+    let delays: Vec<f64> = (0..16).map(|c| (211 + 29 * c) as f64 / 48_000.0).collect();
+    let mut fdn =
+        UnitaryFdnBank::new(FdnMixerKind::Fwht16, &delays, &[0.45; 16], 0.0, sr, sr.max(96_000.0))?;
+    for ch in 0..16 {
+        fdn.set_port_angle(ch, 0.045);
+    }
+    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+        &bank,
+        nm,
+        &bw_v,
+        &bw_h,
+        &rad_l,
+        &rad_r,
+        Some(&fdn),
+    )?;
+    let modal_rad = baseline.modal_rad_mono();
+    let coupled: Vec<usize> = (0..16).map(|c| (c * nm) / 16).collect();
+    let model = ModalFdnBpttModel::new(bank, nm, sr, bw_v, bw_h, modal_rad, Some(fdn), coupled)?;
+    Ok((model, baseline))
+}
+
+fn slice_audio(audio: &AudioBuffer, max_frames: usize) -> AudioBuffer {
+    let n = audio.len().min(max_frames.max(1));
+    AudioBuffer {
+        sample_rate_hz: audio.sample_rate_hz,
+        channels_original: audio.channels_original,
+        left: audio.left[..n].to_vec(),
+        right: audio.right[..n].to_vec(),
+        mono: audio.mono[..n].to_vec(),
+    }
+}
+
+fn run(cli: CliArgs) -> Result<(), String> {
+    let spec = TARGETS
+        .iter()
+        .find(|t| t.name == cli.target_name)
+        .ok_or_else(|| format!("unknown instrument target '{}'", cli.target_name))?;
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| "cannot locate workspace root".to_string())?
+        .to_path_buf();
+
+    let bench_dir = repo_root.join(spec.bench_dir);
+    let master_full = load_wav(&bench_dir.join("master.wav"))?;
+    let events_full = parse_midi_events(&bench_dir.join("score.mid"))?;
+    let sr = master_full.sample_rate_hz;
+    let sr_f = f64::from(sr);
+
+    let max_frames = if cli.max_seconds > 0.0 {
+        ((cli.max_seconds * sr_f).round() as usize).min(master_full.len())
+    } else {
+        master_full.len()
+    };
+    let master = slice_audio(&master_full, max_frames);
+    let max_t = master.duration_s();
+    let events: Vec<_> = events_full
+        .into_iter()
+        .filter(|e| e.seconds <= max_t)
+        .collect();
+
+    let mut active_preset: Option<PhysicalCalibrationPreset> = if cli.use_defaults {
+        None
+    } else {
+        let path = cli
+            .init_preset
+            .clone()
+            .unwrap_or_else(|| repo_root.join(spec.preset_path));
+        if path.exists() {
+            let txt = fs::read_to_string(&path)
+                .map_err(|e| format!("failed reading preset {}: {e}", path.display()))?;
+            Some(
+                serde_json::from_str(&txt)
+                    .map_err(|e| format!("failed parsing preset {}: {e}", path.display()))?,
+            )
+        } else {
+            None
+        }
+    };
+
+    let s1_cfg = CalibrationConfig {
+        generations: cli.generations,
+        population_size: cli.population,
+        polish_rounds: cli.polish_rounds,
+        max_threads: cli.threads,
+        seed: cli.seed,
+        ..CalibrationConfig::default()
+    };
+
+    if cli.run_stage1 {
+        let target = CalibrationTarget::from_audio_and_events(master.clone(), events.clone());
+        let cal = PhysicalCalibrator::new(s1_cfg.clone());
+        let name = spec.name;
+        let warm = active_preset.clone();
+        println!(
+            "[Stage-1 SI | {}] dur={:.2}s @ {}Hz | gen={} pop={} polish={} threads={}",
+            spec.name,
+            master.duration_s(),
+            sr,
+            s1_cfg.generations,
+            s1_cfg.population_size,
+            s1_cfg.polish_rounds,
+            s1_cfg.max_threads
+        );
+        let res = cal.calibrate_boxed(
+            spec.name,
+            move || build_instrument(name, sr_f, warm.as_ref()).expect("build instrument"),
+            &target,
+        )?;
+        println!(
+            "[Stage-1 SI | {}] D={} params | loss {:.4} -> {:.4} ({} evals, {:.2}s)",
+            spec.name,
+            res.preset.params.len(),
+            res.initial_loss,
+            res.final_loss,
+            res.evaluations,
+            res.wall_time_s
+        );
+        if let Some(ref out_path) = cli.out_stage1 {
+            res.save_preset_json(out_path)?;
+            println!("[Stage-1 SI | {}] saved {}", spec.name, out_path.display());
+        }
+        active_preset = Some(res.preset);
+    }
+
+    // Evaluate full v2 perceptual objective breakdown after Stage-1.
+    let mut inst = build_instrument(spec.name, sr_f, active_preset.as_ref())?;
+    let rendered = render_instrument_events(inst.as_mut(), &events, sr, master.len(), 128)?;
+    let brk = evaluate_objective_breakdown(&master, &events, &rendered.mono, &s1_cfg);
+    println!(
+        "[v2 Breakdown | {}] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
+        spec.name,
+        brk.total_loss,
+        brk.erb_mae_db,
+        brk.octave10_mae_db,
+        brk.stft_mae_db,
+        brk.envelope_mae_db,
+        brk.worst_1s_stft_penalty,
+        brk.narrowband_comb_penalty,
+        brk.dynamics_corr_penalty,
+        brk.register_balance_penalty,
+    );
+
+    if cli.run_stage2 {
+        let bptt_frames = ((cli.bptt_seconds.max(0.10) * sr_f).round() as usize)
+            .min(master.len())
+            .min(rendered.len());
+        let (model, baseline) =
+            if let Some(tbl) = extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())? {
+                ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?
+            } else {
+                build_generic_modal_body(spec, cli.bptt_modes, sr_f)?
+            };
+
+        let n_knots = cli.bptt_knots.unwrap_or(spec.default_bptt_knots).max(1);
+        let n_parity = cli
+            .bptt_parity_knots
+            .unwrap_or(spec.default_bptt_parity_knots);
+        let bounds = PassiveBodyBpttBounds {
+            f_min_hz: spec.body_f_min_hz,
+            f_max_hz: spec.body_f_max_hz,
+            ..PassiveBodyBpttBounds::default()
+        };
+        let init_bptt =
+            PassiveBodyBpttPreset::identity(spec.name, &baseline, n_knots, n_parity, bounds)?;
+
+        let bptt_cfg = Stage2BpttConfig {
+            steps: cli.bptt_steps,
+            learning_rate: cli.bptt_lr,
+            ..Stage2BpttConfig::default()
+        };
+        let mut s2 = Stage2BodyBpttCalibrator::new(model, baseline, bptt_cfg)?;
+
+        let drive_v = &rendered.mono[..bptt_frames];
+        let drive_h: Vec<f64> = rendered.left[..bptt_frames]
+            .iter()
+            .zip(&rendered.right[..bptt_frames])
+            .map(|(&l, &r)| 0.5 * (l - r))
+            .collect();
+        let target_win = &master.mono[..bptt_frames];
+
+        if cli.verify_fd {
+            let fd_frames = bptt_frames.min(1024);
+            let fd_rep = s2.verify_preset_central_fd(
+                &init_bptt,
+                &drive_v[..fd_frames],
+                &drive_h[..fd_frames],
+                &target_win[..fd_frames],
+                1e-5,
+                1e-5,
+            )?;
+            println!(
+                "[Stage-2 FD | {}] passed={} max_rel_err={:.3e} ({} groups)",
+                spec.name,
+                fd_rep.passed,
+                fd_rep.max_rel_err,
+                fd_rep.checks.len()
+            );
+            if !fd_rep.passed {
+                return Err(format!(
+                    "Stage-2 BPTT central-FD check failed: max_rel_err={:.3e}",
+                    fd_rep.max_rel_err
+                ));
+            }
+        }
+
+        println!(
+            "[Stage-2 BPTT | {}] D={} passive ops (knots={}, parity={}, fdn={}) | win={:.2}s steps={} lr={}",
+            spec.name,
+            init_bptt.param_count(),
+            n_knots,
+            n_parity,
+            init_bptt.fdn_phi_logits.len(),
+            bptt_frames as f64 / sr_f,
+            cli.bptt_steps,
+            cli.bptt_lr
+        );
+        let s2_res = s2.optimize(&init_bptt, drive_v, &drive_h, target_win)?;
+        println!(
+            "[Stage-2 BPTT | {}] loss {:.5} -> {:.5} ({:.2}s)",
+            spec.name, s2_res.initial_loss, s2_res.final_loss, s2_res.wall_time_s
+        );
+        if let Some(ref out_bptt) = cli.out_stage2 {
+            let json = serde_json::to_string_pretty(&s2_res.preset)
+                .map_err(|e| format!("serialize Stage-2 preset: {e}"))?;
+            fs::write(out_bptt, json)
+                .map_err(|e| format!("write {}: {e}", out_bptt.display()))?;
+            println!("[Stage-2 BPTT | {}] saved {}", spec.name, out_bptt.display());
+        }
+    }
+
+    Ok(())
+}
+
+fn main() {
+    match parse_args().and_then(run) {
+        Ok(()) => {}
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}

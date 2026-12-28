@@ -57,18 +57,17 @@ impl Radix2Fft {
         self.real_power_spectrum_with_scratch(input, &mut re, &mut im, out_sq);
     }
 
-    /// Computes one-sided squared magnitude reusing caller-provided `re`/`im` scratch buffers.
-    pub(crate) fn real_power_spectrum_with_scratch(
-        &self,
-        input: &[f64],
-        re: &mut [f64],
-        im: &mut [f64],
-        out_sq: &mut [f64],
-    ) {
+    /// Computes in-place forward complex radix-2 DFT `X[k] = sum_n x[n] * exp(-j*2*pi*k*n/N)`.
+    ///
+    /// Inputs `(re, im)` must have length `>= self.size` in natural time order; upon return
+    /// they hold the complex spectrum in natural frequency order.
+    pub(crate) fn complex_fft_in_place(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.size;
-        im[..n].fill(0.0);
         for (i, &rev) in self.bit_rev.iter().enumerate() {
-            re[rev] = input.get(i).copied().unwrap_or(0.0);
+            if i < rev {
+                re.swap(i, rev);
+                im.swap(i, rev);
+            }
         }
         let mut len = 2_usize;
         while len <= n {
@@ -93,6 +92,22 @@ impl Radix2Fft {
             }
             len <<= 1;
         }
+    }
+
+    /// Computes one-sided squared magnitude reusing caller-provided `re`/`im` scratch buffers.
+    pub(crate) fn real_power_spectrum_with_scratch(
+        &self,
+        input: &[f64],
+        re: &mut [f64],
+        im: &mut [f64],
+        out_sq: &mut [f64],
+    ) {
+        let n = self.size;
+        im[..n].fill(0.0);
+        for (i, slot) in re[..n].iter_mut().enumerate() {
+            *slot = input.get(i).copied().unwrap_or(0.0);
+        }
+        self.complex_fft_in_place(re, im);
         let bins = n / 2 + 1;
         for k in 0..bins {
             out_sq[k] = re[k] * re[k] + im[k] * im[k];

@@ -134,6 +134,7 @@ pub struct ModalBank {
     pub sav_steps_executed: u64,
     sample_rate_hz: f64,
     simd_level: Level,
+    active_mask_hash: u64,
 }
 
 impl ModalBank {
@@ -192,6 +193,7 @@ impl ModalBank {
             sav_steps_executed: 0,
             sample_rate_hz,
             simd_level: Level::new(),
+            active_mask_hash: 0,
         };
         bank.prepare(sample_rate_hz)?;
         bank.sync_sav_from_state();
@@ -201,6 +203,39 @@ impl ModalBank {
     #[inline]
     pub(crate) fn simd_level(&self) -> Level {
         self.simd_level
+    }
+
+    /// Returns `true` iff mode `k` is in-bounds and active (not Nyquist-culled).
+    #[inline]
+    pub fn is_mode_active(&self, k: usize) -> bool {
+        k < self.padded_len && self.omega_prewarped[k] > 0.0
+    }
+
+    /// Deterministic hash of the current active/culled mode mask (changes on cull transitions).
+    #[inline]
+    pub fn active_mask_hash(&self) -> u64 {
+        self.active_mask_hash
+    }
+
+    /// Computes live active effective inverse inertia `sum_{omega[k] > 0} phi_k^2 (* inv_mass_k)`
+    /// excluding any Nyquist-culled modes after `prepare()` or `set_pitch_ratio()`.
+    #[inline]
+    pub fn active_eff_inv_mass(&self, access: &ModalAccess) -> f64 {
+        let start = access.window.start.min(self.padded_len);
+        let end = access.window.end.min(self.padded_len);
+        let is_zoh = self.discretization == ModalDiscretization::ExactZoh;
+        let mut eff = 0.0_f64;
+        for k in start..end {
+            if self.omega_prewarped[k] > 0.0 {
+                let p = access.phi[k];
+                eff += if is_zoh {
+                    p * p * self.inv_mass[k]
+                } else {
+                    p * p
+                };
+            }
+        }
+        eff
     }
 
     /// Pass 1 (PLIM-SAV-PH): SIMD midpoint predictor `A_0^{-1} b^n` into `(q_mid, p_mid)`.
@@ -306,6 +341,100 @@ impl ModalBank {
         );
     }
 
+    /// Scatters an arbitrary modal force profile `phi` into `(q_mid, p_mid)` via adaptive SIMD.
+    ///
+    /// Culled modes (`omega_prewarped[k] == 0`, `inv_mid_denom[k] == 0`) are masked automatically.
+    #[inline]
+    pub fn scatter_slice_midpoint_simd(&mut self, phi: &[f64], force: f64, dt: f64) {
+        if force == 0.0 {
+            return;
+        }
+        let n = self.padded_len.min(phi.len());
+        if n == 0 {
+            return;
+        }
+        simd::scatter_midpoint_f64(
+            self.simd_level,
+            dt,
+            force,
+            &self.omega_prewarped[..n],
+            &self.inv_mid_denom[..n],
+            &phi[..n],
+            &mut self.q_mid[..n],
+            &mut self.p_mid[..n],
+        );
+    }
+
+    /// Gathers exact `q_mid` boundary-slope effort `scale * sum_k beta_k * q_mid_k` via SIMD.
+    ///
+    /// Invariant: culled modes maintain `q_mid[k] == 0.0`, so they contribute identically zero.
+    #[inline]
+    pub fn gather_bridge_slope(&self, beta: &[f64], scale: f64) -> f64 {
+        let n = self.padded_len.min(beta.len());
+        if n == 0 || scale == 0.0 {
+            return 0.0;
+        }
+        simd::dot_f64(self.simd_level, &beta[..n], &self.q_mid[..n]) * scale
+    }
+
+    /// Computes exact diagonal Schur mobility for a `q`-coordinate boundary-slope port:
+    /// `Y_slope = sum_{omega[k] > 0} (beta_k * scale)^2 * (1 + dt * sigma_k) * inv_mid_denom[k]`.
+    #[inline]
+    pub fn bridge_slope_mobility(&self, beta: &[f64], scale: f64, dt: f64) -> f64 {
+        let n = self.padded_len.min(beta.len());
+        let mut sum = 0.0_f64;
+        for k in 0..n {
+            if self.omega_prewarped[k] > 0.0 {
+                let b = beta[k] * scale;
+                sum += b * b * (1.0 + dt * self.sigma_eff[k]) * self.inv_mid_denom[k];
+            }
+        }
+        sum
+    }
+
+    /// Computes exact skew cross-mobility between a `q`-coordinate boundary-slope port and a
+    /// `p`-coordinate velocity access `vel_phi`:
+    /// `Y_cross = sum_{omega[k] > 0} (beta_k * scale) * vel_phi[k] * (half_dt * omega_k) * inv_mid_denom[k]`.
+    #[inline]
+    pub fn slope_velocity_cross(
+        &self,
+        beta: &[f64],
+        scale: f64,
+        vel_phi: &[f64],
+        half_dt: f64,
+    ) -> f64 {
+        let n = self.padded_len.min(beta.len()).min(vel_phi.len());
+        let mut sum = 0.0_f64;
+        for k in 0..n {
+            let w = self.omega_prewarped[k];
+            if w > 0.0 {
+                sum += (beta[k] * scale) * vel_phi[k] * (half_dt * w) * self.inv_mid_denom[k];
+            }
+        }
+        sum
+    }
+
+    /// Scatters a boundary-slope Schur reaction `lam` through the exact midpoint adjoint into
+    /// `(q_mid, p_mid)`, automatically skipping Nyquist-culled modes (`omega_prewarped[k] <= 0`).
+    #[inline]
+    pub fn scatter_bridge_slope(&mut self, beta: &[f64], scale: f64, lam: f64, dt: f64) {
+        if lam == 0.0 || scale == 0.0 {
+            return;
+        }
+        let n = self.padded_len.min(beta.len());
+        let h = 0.5 * dt;
+        let h_v_scale = h * lam * scale;
+        for k in 0..n {
+            let w = self.omega_prewarped[k];
+            if w > 0.0 {
+                let d_sig = 1.0 + dt * self.sigma_eff[k];
+                let sc = h_v_scale * beta[k] * self.inv_mid_denom[k];
+                self.q_mid[k] += d_sig * sc;
+                self.p_mid[k] -= (h * w) * sc;
+            }
+        }
+    }
+
     /// Pass 3b: reflects `q = 2*q_mid - q` and `p = 2*p_mid - p` via adaptive SIMD.
     #[inline]
     pub fn reflect_state_simd(&mut self) {
@@ -328,14 +457,57 @@ impl ModalBank {
 
     /// Direct step for uncoupled or externally forced exact Cayley or ZOH modal evolution.
     pub fn step_exact_simd(&mut self, ext_force_access: Option<(&ModalAccess, f64)>) {
+        let _ = self.step_exact_inner(ext_force_access, false);
+    }
+
+    /// Direct step returning exact genuine physical modal dissipation `dissipated_j >= 0` (J).
+    ///
+    /// Computes physical damping dissipation directly from `sigma_eff` (never back-solved
+    /// from `E_before - E_after`):
+    /// - Forced Cayley: exact Theorem 1 midpoint dissipation `2 * dt * sum sigma_eff * p_mid^2`.
+    /// - Unforced Cayley: exact exponential contraction `0.5 * sum (1 - exp(-2*sigma*dt)) * (q^2 + p^2)`.
+    /// - `ExactZoh`: exact analytical integral `int_0^dt 2 * m * sigma * v(t)^2 dt`.
+    pub fn step_exact_simd_with_dissipation(
+        &mut self,
+        ext_force_access: Option<(&ModalAccess, f64)>,
+    ) -> f64 {
+        self.step_exact_inner(ext_force_access, true)
+    }
+
+    fn step_exact_inner(
+        &mut self,
+        ext_force_access: Option<(&ModalAccess, f64)>,
+        compute_diss: bool,
+    ) -> f64 {
+        let dt = 1.0 / self.sample_rate_hz;
         if let Some((access, force)) = ext_force_access
             && self.discretization != ModalDiscretization::ExactZoh
         {
-            let dt = 1.0 / self.sample_rate_hz;
             self.predict_midpoint_simd(dt);
             self.scatter_and_reflect_simd(access, force, dt);
-            return;
+            return if compute_diss {
+                self.midpoint_dissipation_j(dt)
+            } else {
+                0.0
+            };
         }
+        let diss = if compute_diss && !self.lossless_audit {
+            if self.discretization == ModalDiscretization::ExactZoh {
+                self.exact_zoh_dissipation_j(ext_force_access, dt)
+            } else {
+                let mut sum = 0.0_f64;
+                for k in 0..self.padded_len {
+                    let sig = self.sigma_eff[k];
+                    if self.omega_prewarped[k] > 0.0 && sig > 0.0 {
+                        let one_m_dc2 = -(-2.0 * sig * dt).exp_m1();
+                        sum += 0.5 * one_m_dc2 * (self.q[k] * self.q[k] + self.p[k] * self.p[k]);
+                    }
+                }
+                sum
+            }
+        } else {
+            0.0
+        };
         self.steps_executed += 1;
         simd::step_matrix2x2_f64(
             self.simd_level,
@@ -355,6 +527,56 @@ impl ModalBank {
                 self.p[k] += self.zoh_v[k] * fk;
             }
         }
+        diss
+    }
+
+    fn exact_zoh_dissipation_j(
+        &self,
+        ext_force_access: Option<(&ModalAccess, f64)>,
+        dt: f64,
+    ) -> f64 {
+        let mut total = 0.0_f64;
+        for k in 0..self.padded_len {
+            let w0 = self.omega_prewarped[k];
+            let sig = self.sigma_eff[k];
+            if w0 <= 0.0 || sig <= 0.0 {
+                continue;
+            }
+            let f_ext = ext_force_access
+                .and_then(|(acc, f)| {
+                    (k >= acc.window.start && k < acc.window.end).then_some(acc.phi[k] * f)
+                })
+                .unwrap_or(0.0);
+            let m = 1.0 / self.inv_mass[k];
+            let q_tilde = self.q[k] - (f_ext * self.inv_mass[k]) / (w0 * w0);
+            let v0 = self.p[k];
+            if sig < w0 {
+                let wd = (w0 * w0 - sig * sig).sqrt();
+                let a = v0;
+                let b = (-w0 * w0 * q_tilde - sig * v0) / wd;
+                let e2 = (-2.0 * sig * dt).exp();
+                let one_m_e2 = -(-2.0 * sig * dt).exp_m1();
+                let (s_wd, c_wd) = (wd * dt).sin_cos();
+                let sin2 = 2.0 * s_wd * c_wd;
+                let one_m_e2_cos2 = one_m_e2 + e2 * (2.0 * s_wd * s_wd);
+                let inv_w02 = 1.0 / (w0 * w0);
+                let i_const = 0.5 * (a * a + b * b) * one_m_e2;
+                let i_cos = 0.5
+                    * sig
+                    * (a * a - b * b)
+                    * inv_w02
+                    * (sig * one_m_e2_cos2 + wd * e2 * sin2);
+                let i_sin = sig * a * b * inv_w02 * (wd * one_m_e2_cos2 - sig * e2 * sin2);
+                total += (m * (i_const + i_cos + i_sin)).max(0.0);
+            } else {
+                let (_, _, cvq_h, cvv_h) = exact_oscillator_zoh_2x2(w0, sig, 0.5 * dt);
+                let v_half = cvq_h * q_tilde + cvv_h * v0;
+                let v_end = self.a_pq[k] * q_tilde + self.a_pp[k] * v0;
+                total += (2.0 * m * sig * (dt / 6.0) * (v0 * v0 + 4.0 * v_half * v_half + v_end * v_end))
+                    .max(0.0);
+            }
+        }
+        total
     }
 
     /// Smoothly retunes all modal frequencies by continuous multiplier `ratio` without heap allocation.
@@ -402,13 +624,16 @@ impl ModalBank {
         let dt = 1.0 / sr;
         let nyquist_cap = 0.44 * sr;
         let mut active = 0_usize;
+        let mut hash = 0xCBF2_9CE4_8422_2325_u64 ^ (self.padded_len as u64);
         for k in 0..self.padded_len {
             let f = self.freq_hz[k] * self.pitch_ratio;
             if f <= 0.0 || f >= nyquist_cap || !f.is_finite() {
                 self.cull_mode(k);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
                 continue;
             }
             active += 1;
+            hash = (hash ^ ((k as u64).wrapping_add(1))).wrapping_mul(0x0000_0100_0000_01B3);
             let w0 = TAU * f;
             let sig = if self.lossless_audit {
                 0.0
@@ -419,6 +644,7 @@ impl ModalBank {
             self.discretize_mode(k, w0, sig, dt);
         }
         self.active_modes = active;
+        self.active_mask_hash = hash;
     }
 
     fn cull_mode(&mut self, k: usize) {
@@ -427,6 +653,7 @@ impl ModalBank {
         self.inv_mid_denom[k] = 0.0;
         (self.a_qq[k], self.a_qp[k], self.a_pq[k], self.a_pp[k]) = (0.0, 0.0, 0.0, 0.0);
         (self.zoh_q[k], self.zoh_v[k], self.q[k], self.p[k]) = (0.0, 0.0, 0.0, 0.0);
+        (self.q_mid[k], self.p_mid[k]) = (0.0, 0.0);
     }
 
     fn discretize_mode(&mut self, k: usize, w0: f64, sig: f64, dt: f64) {

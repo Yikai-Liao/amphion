@@ -8,6 +8,8 @@ use crate::MacroParams;
 use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
 use serde::{Deserialize, Serialize};
 
+/// Reusable model-driven Stage-2 passive vibroacoustic BPTT operator bundle.
+pub mod body_bptt;
 /// Bowed and plucked chordophone family (`BowedCello`, `ConcertViolin`, `ClassicalGuitar`, `Erhu`).
 pub mod chordophones;
 /// Idiophone instrument family (`BronzeGong`, `Marimba`).
@@ -16,6 +18,11 @@ pub mod idiophones;
 pub mod keyboard;
 /// Membranophone instrument family (`SnareDrum`, `Timpani`).
 pub mod membranophones;
+
+pub use body_bptt::{
+    PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients, PassiveBodyBpttPreset,
+    PassiveBodyOperators,
+};
 
 /// Strictly bounded passive physical parameter metadata for lightweight timbre calibration.
 ///

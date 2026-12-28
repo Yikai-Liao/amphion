@@ -156,8 +156,9 @@ impl MarimbaVoice {
 
         let v_curved = velocity.clamp(0.01, 1.0).powf(params.velocity_curve);
         let v_strike = 3.25 * v_curved;
-        self.mallet.strike(-0.0005, v_strike);
-        self.mallet.r_sav = (2.0 * self.mallet.shift_c0).sqrt();
+        let w_curr = self.bar.current_port_displacement(&self.mallet_access);
+        self.mallet
+            .strike_surface(w_curr - 0.0005, v_strike, w_curr);
     }
 
     /// Advances one sample (`dt = 1 / sr`) and returns `(out_l, out_r)`.

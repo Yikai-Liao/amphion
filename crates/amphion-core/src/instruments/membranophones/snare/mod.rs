@@ -162,7 +162,9 @@ impl Instrument for SnareDrum {
             .asm
             .batter_bank
             .current_port_displacement(&self.asm.strike_accesses[slot]);
-        self.asm.stick.strike(w_curr - 1.0e-5, v_stick);
+        self.asm
+            .stick
+            .strike_surface(w_curr - 1.0e-5, v_stick, w_curr);
     }
 
     fn note_off(&mut self, _note: u8) {}

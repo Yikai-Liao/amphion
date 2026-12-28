@@ -1,15 +1,51 @@
-//! Precomputed acoustic loss features and passive-bound coordinate transforms
-//! for [`super::physical_calibrator::PhysicalCalibrator`].
+//! Precomputed acoustic loss features, `audit_instrument.py` v2 anti-overfitting
+//! perceptual penalties, and passive-bound coordinate transforms for
+//! [`super::physical_calibrator::PhysicalCalibrator`].
 
 use super::physical_calibrator::CalibrationConfig;
-use crate::io::AudioBuffer;
+use crate::io::{AudioBuffer, MidiEvent, extract_score_notes};
 use crate::metrics::fft::{
     Radix2Fft, centered_stft_power_with_plan, erb_band_bins, periodic_hann, symmetric_hann,
 };
 use crate::metrics::spectral::{ACTIVE_FRAME_FLOOR, OCTAVE_10_BANDS, POWER_FLOOR};
 use amphion_core::instruments::PhysicalParamBound;
+use serde::{Deserialize, Serialize};
 
-/// Precomputed target spectral + temporal envelope summary reused across all CMA-ES candidates.
+/// Per-component breakdown of the v2 perceptual calibration objective.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveBreakdown {
+    /// 24-band ERB active-frame MAE (dB).
+    pub erb_mae_db: f64,
+    /// 10-band octave Welch spectral MAE (dB).
+    pub octave10_mae_db: f64,
+    /// Fine 2048-pt STFT log-magnitude MAE (dB).
+    pub stft_mae_db: f64,
+    /// 10 ms RMS attack/decay envelope MAE (dB).
+    pub envelope_mae_db: f64,
+    /// Worst 1.0 s window STFT spike penalty aligned with `audit_instrument.py` v2 (dB).
+    pub worst_1s_stft_penalty: f64,
+    /// 100–2500 Hz 1/12-octave narrowband comb spike/p2v penalty aligned with v2 (dB).
+    pub narrowband_comb_penalty: f64,
+    /// Dynamic range (P95–P10) + RMS envelope correlation penalty aligned with v2.
+    pub dynamics_corr_penalty: f64,
+    /// Upper-third vs lower-two-thirds pitch-register balance penalty aligned with v2.
+    pub register_balance_penalty: f64,
+    /// Weighted sum minimized by [`super::physical_calibrator::PhysicalCalibrator`].
+    pub total_loss: f64,
+}
+
+/// Evaluates the full v2 perceptual objective breakdown for `cand_mono` against `(target_audio, events)`.
+pub fn evaluate_objective_breakdown(
+    target_audio: &AudioBuffer,
+    events: &[MidiEvent],
+    cand_mono: &[f64],
+    cfg: &CalibrationConfig,
+) -> ObjectiveBreakdown {
+    let feats = TargetFeatures::extract(target_audio, events);
+    feats.breakdown_against(cand_mono, cfg)
+}
+
+/// Precomputed target spectral, narrowband, envelope, and pitch-register features reused across CMA-ES candidates.
 pub(crate) struct TargetFeatures {
     sample_rate_hz: u32,
     total_len: usize,
@@ -22,13 +58,24 @@ pub(crate) struct TargetFeatures {
     erb_target_db: Vec<f64>,
     erb_active_mask: Vec<bool>,
     oct10_target_db: [f64; 10],
+    nb12_bins: Vec<Vec<usize>>,
+    nb12_target_db: Vec<f64>,
+    nb12_active_mask: Vec<bool>,
     stft_target_db: Vec<f64>,
     env_target_db: Vec<f64>,
+    env_target_lin: Vec<f64>,
+    target_dynamic_range_db: f64,
+    hi_stft_mask: Vec<bool>,
+    lo_stft_mask: Vec<bool>,
+    hi_env_mask: Vec<bool>,
+    lo_env_mask: Vec<bool>,
+    has_register_split: bool,
 }
 
 impl TargetFeatures {
-    /// Extracts reusable FFT plans and target ERB, 10-band Welch, STFT, and RMS envelope features.
-    pub(crate) fn extract(audio: &AudioBuffer) -> Self {
+    /// Extracts reusable FFT plans and target ERB, 10-band Welch, 1/12-octave narrowband,
+    /// STFT, RMS envelope, dynamic range, and pitch-register masks.
+    pub(crate) fn extract(audio: &AudioBuffer, events: &[MidiEvent]) -> Self {
         let sr = audio.sample_rate_hz;
         let norm = normalize_rms(&audio.mono);
         let plan_2k = Radix2Fft::new(2048);
@@ -49,12 +96,31 @@ impl TargetFeatures {
                 erb_target_db[f * 24 + b] = 10.0 * s.max(POWER_FLOOR).log10();
             }
         }
-        let oct10_target_db = welch_10band_with_plan(&plan_8k, &win_8k, &norm, sr);
+
+        let psd_8k = welch_psd_8k_with_plan(&plan_8k, &win_8k, &norm);
+        let oct10_target_db = oct10_from_psd_8k(&psd_8k, sr);
+        let nb12_bins = narrowband_12th_octave_bins(8192, sr);
+        let nb12_target_db = narrowband_db_from_psd(&psd_8k, &nb12_bins);
+        let nb12_peak = nb12_target_db
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let nb12_active_mask: Vec<bool> = nb12_target_db
+            .iter()
+            .map(|&v| v > nb12_peak - 35.0)
+            .collect();
+
         let stft_target_db: Vec<f64> = p2k
             .iter()
             .map(|&p| 10.0 * p.max(POWER_FLOOR).log10())
             .collect();
-        let env_target_db = rms_envelope_10ms_db(&norm, sr);
+        let (env_target_db, env_target_lin) = rms_envelope_10ms(&norm, sr);
+        let target_dynamic_range_db = dynamic_range_p95_p10(&env_target_db);
+
+        let dur_s = norm.len() as f64 / f64::from(sr.max(1));
+        let (hi_stft_mask, lo_stft_mask, hi_env_mask, lo_env_mask, has_register_split) =
+            build_register_masks(events, dur_s, sr, nf2k, env_target_db.len());
+
         Self {
             sample_rate_hz: sr,
             total_len: norm.len(),
@@ -67,21 +133,43 @@ impl TargetFeatures {
             erb_target_db,
             erb_active_mask,
             oct10_target_db,
+            nb12_bins,
+            nb12_target_db,
+            nb12_active_mask,
             stft_target_db,
             env_target_db,
+            env_target_lin,
+            target_dynamic_range_db,
+            hi_stft_mask,
+            lo_stft_mask,
+            hi_env_mask,
+            lo_env_mask,
+            has_register_split,
         }
     }
 
-    /// Computes weighted ERB + 10-band Welch + fine STFT + attack/decay envelope loss (dB).
+    /// Computes total weighted v2 perceptual calibration loss (dB-comparable).
     pub(crate) fn loss_against(&self, cand_mono: &[f64], cfg: &CalibrationConfig) -> f64 {
+        self.breakdown_against(cand_mono, cfg).total_loss
+    }
+
+    /// Computes full per-component breakdown of the v2 perceptual objective.
+    pub(crate) fn breakdown_against(
+        &self,
+        cand_mono: &[f64],
+        cfg: &CalibrationConfig,
+    ) -> ObjectiveBreakdown {
         let rms =
             (cand_mono.iter().map(|&v| v * v).sum::<f64>() / cand_mono.len().max(1) as f64).sqrt();
         if !rms.is_finite() || rms < 1e-10 {
-            return 1e5;
+            return ObjectiveBreakdown {
+                total_loss: 1e5,
+                ..ObjectiveBreakdown::default()
+            };
         }
         let norm: Vec<f64> = cand_mono.iter().map(|&v| v / rms).collect();
 
-        // Single cached 2048-pt STFT feeds both 24-band ERB and fine log-magnitude STFT loss!
+        // Single cached 2048-pt STFT feeds ERB-24, global STFT MAE, worst-1s STFT, and register STFT.
         let (p2k, nf2k, nb2k) = centered_stft_power_with_plan(
             &self.plan_2k,
             &self.win_2k,
@@ -91,34 +179,67 @@ impl TargetFeatures {
             1024,
             self.total_len,
         );
-        let erb_mae = self.erb_loss_from_power(&p2k, nf2k, nb2k);
-        let stft_mae: f64 = p2k
-            .iter()
-            .zip(&self.stft_target_db)
-            .map(|(&p, &t_db)| (10.0 * p.max(POWER_FLOOR).log10() - t_db).abs())
-            .sum::<f64>()
-            / self.stft_target_db.len().max(1) as f64;
+        let erb_mae_db = self.erb_loss_from_power(&p2k, nf2k, nb2k);
 
-        let oct_c = welch_10band_with_plan(&self.plan_8k, &self.win_8k, &norm, self.sample_rate_hz);
-        let oct_mae: f64 = oct_c
+        let mut frame_stft_mae = vec![0.0_f64; nf2k];
+        let mut stft_sum = 0.0_f64;
+        for (f, mae_slot) in frame_stft_mae.iter_mut().enumerate().take(nf2k) {
+            let row_off = f * nb2k;
+            let mut row_abs = 0.0_f64;
+            for k in 0..nb2k {
+                let c_db = 10.0 * p2k[row_off + k].max(POWER_FLOOR).log10();
+                row_abs += (c_db - self.stft_target_db[row_off + k]).abs();
+            }
+            let f_mae = row_abs / nb2k.max(1) as f64;
+            *mae_slot = f_mae;
+            stft_sum += f_mae;
+        }
+        let stft_mae_db = stft_sum / nf2k.max(1) as f64;
+        let worst_1s_stft_penalty = worst_1s_window_penalty(&frame_stft_mae, self.sample_rate_hz);
+
+        // Single cached 8192-pt Welch PSD feeds both 10-band octave MAE and 100–2500 Hz 1/12-oct comb penalty.
+        let psd_8k = welch_psd_8k_with_plan(&self.plan_8k, &self.win_8k, &norm);
+        let oct_c = oct10_from_psd_8k(&psd_8k, self.sample_rate_hz);
+        let octave10_mae_db: f64 = oct_c
             .iter()
             .zip(&self.oct10_target_db)
             .map(|(&a, &b)| (a - b).abs())
             .sum::<f64>()
             / 10.0;
+        let narrowband_comb_penalty = self.narrowband_comb_loss_from_psd(&psd_8k);
 
-        let env_c = rms_envelope_10ms_db(&norm, self.sample_rate_hz);
-        let env_mae: f64 = env_c
+        // Single 10 ms RMS envelope feeds envelope MAE, dynamic range, correlation, and register RMS balance.
+        let (env_c_db, env_c_lin) = rms_envelope_10ms(&norm, self.sample_rate_hz);
+        let n_env = env_c_db.len().min(self.env_target_db.len());
+        let envelope_mae_db: f64 = env_c_db[..n_env]
             .iter()
-            .zip(&self.env_target_db)
+            .zip(&self.env_target_db[..n_env])
             .map(|(&a, &b)| (a - b).abs())
             .sum::<f64>()
-            / self.env_target_db.len().max(1) as f64;
+            / n_env.max(1) as f64;
+        let dynamics_corr_penalty = self.dynamics_and_corr_penalty(&env_c_db, &env_c_lin);
+        let register_balance_penalty = self.register_balance_loss(&frame_stft_mae, &env_c_db);
 
-        cfg.weight_erb * erb_mae
-            + cfg.weight_octave10 * oct_mae
-            + cfg.weight_stft * stft_mae
-            + cfg.weight_envelope * env_mae
+        let total_loss = cfg.weight_erb * erb_mae_db
+            + cfg.weight_octave10 * octave10_mae_db
+            + cfg.weight_stft * stft_mae_db
+            + cfg.weight_envelope * envelope_mae_db
+            + cfg.weight_worst_1s_stft * worst_1s_stft_penalty
+            + cfg.weight_narrowband_comb * narrowband_comb_penalty
+            + cfg.weight_dynamics_corr * dynamics_corr_penalty
+            + cfg.weight_register_balance * register_balance_penalty;
+
+        ObjectiveBreakdown {
+            erb_mae_db,
+            octave10_mae_db,
+            stft_mae_db,
+            envelope_mae_db,
+            worst_1s_stft_penalty,
+            narrowband_comb_penalty,
+            dynamics_corr_penalty,
+            register_balance_penalty,
+            total_loss,
+        }
     }
 
     fn erb_loss_from_power(&self, power: &[f64], nf: usize, nb: usize) -> f64 {
@@ -142,9 +263,163 @@ impl TargetFeatures {
             100.0
         }
     }
+
+    fn narrowband_comb_loss_from_psd(&self, cand_psd_8k: &[f64]) -> f64 {
+        let nb = self.nb12_bins.len();
+        if nb < 7 {
+            return 0.0;
+        }
+        let c12 = narrowband_db_from_psd(cand_psd_8k, &self.nb12_bins);
+        let c12_peak = c12.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let r12_peak = self
+            .nb12_target_db
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let c_floor = c12_peak - 45.0;
+        let r_floor = r12_peak - 45.0;
+        let mut d12 = vec![0.0_f64; nb];
+        for b in 0..nb {
+            d12[b] = c12[b].max(c_floor) - self.nb12_target_db[b].max(r_floor);
+        }
+        let med7 = running_median_7(&d12);
+        let mut max_det = f64::NEG_INFINITY;
+        let mut min_det = f64::INFINITY;
+        let mut active_cnt = 0_usize;
+        for b in 0..nb {
+            if self.nb12_active_mask[b] || c12[b] > c12_peak - 35.0 {
+                let det = d12[b] - med7[b];
+                max_det = max_det.max(det);
+                min_det = min_det.min(det);
+                active_cnt += 1;
+            }
+        }
+        if active_cnt < 4 {
+            return 0.0;
+        }
+        let nb_spike_max = max_det.max(0.0);
+        let nb_p2v = (max_det - min_det).max(0.0);
+        // Smooth L1 + hinge ramp approaching audit_instrument.py v2 hard-fail gates (+8 dB spike / 14 dB p2v).
+        0.25 * nb_spike_max
+            + 0.12 * nb_p2v
+            + (nb_spike_max - 6.0).max(0.0)
+            + 0.5 * (nb_p2v - 11.0).max(0.0)
+    }
+
+    fn dynamics_and_corr_penalty(&self, env_c_db: &[f64], env_c_lin: &[f64]) -> f64 {
+        let n = env_c_db.len().min(self.env_target_db.len());
+        if n < 4 {
+            return 0.0;
+        }
+        let cand_dr = dynamic_range_p95_p10(&env_c_db[..n]);
+        let dr_err = (cand_dr - self.target_dynamic_range_db).abs();
+
+        let r_lin = pearson_corr(&env_c_lin[..n], &self.env_target_lin[..n]);
+        let c_pk = env_c_db[..n]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let t_pk = self.env_target_db[..n]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let c_rel: Vec<f64> = env_c_db[..n]
+            .iter()
+            .map(|&v| (v - c_pk).clamp(-60.0, 0.0))
+            .collect();
+        let t_rel: Vec<f64> = self.env_target_db[..n]
+            .iter()
+            .map(|&v| (v - t_pk).clamp(-60.0, 0.0))
+            .collect();
+        let r_db = pearson_corr(&c_rel, &t_rel);
+        let corr_term = match (r_lin, r_db) {
+            (Some(rl), Some(rd)) => 8.0 * (1.0 - (0.5 * (rl + rd)).clamp(-1.0, 1.0)),
+            (Some(rl), None) => 8.0 * (1.0 - rl.clamp(-1.0, 1.0)),
+            (None, Some(rd)) => 8.0 * (1.0 - rd.clamp(-1.0, 1.0)),
+            (None, None) => 0.0,
+        };
+        dr_err + corr_term
+    }
+
+    fn register_balance_loss(&self, frame_stft_mae: &[f64], env_c_db: &[f64]) -> f64 {
+        if !self.has_register_split {
+            return 0.0;
+        }
+        let nf = frame_stft_mae.len().min(self.hi_stft_mask.len());
+        let (mut hi_s, mut hi_n, mut lo_s, mut lo_n) = (0.0_f64, 0_usize, 0.0_f64, 0_usize);
+        for f in 0..nf {
+            if self.hi_stft_mask[f] {
+                hi_s += frame_stft_mae[f];
+                hi_n += 1;
+            } else if self.lo_stft_mask[f] {
+                lo_s += frame_stft_mae[f];
+                lo_n += 1;
+            }
+        }
+        let mr_diff = if hi_n >= 4 && lo_n >= 4 {
+            (hi_s / hi_n as f64 - lo_s / lo_n as f64).abs()
+        } else {
+            0.0
+        };
+
+        let ne = env_c_db
+            .len()
+            .min(self.env_target_db.len())
+            .min(self.hi_env_mask.len());
+        let (mut hi_r, mut hi_rn, mut lo_r, mut lo_rn) = (0.0_f64, 0_usize, 0.0_f64, 0_usize);
+        for i in 0..ne {
+            let diff = env_c_db[i] - self.env_target_db[i];
+            if self.hi_env_mask[i] {
+                hi_r += diff;
+                hi_rn += 1;
+            } else if self.lo_env_mask[i] {
+                lo_r += diff;
+                lo_rn += 1;
+            }
+        }
+        let rms_collapse = if hi_rn >= 4 && lo_rn >= 4 {
+            (hi_r / hi_rn as f64 - lo_r / lo_rn as f64).abs()
+        } else {
+            0.0
+        };
+        0.5 * mr_diff + 0.6 * rms_collapse
+    }
 }
 
-fn welch_10band_with_plan(plan: &Radix2Fft, win: &[f64], samples: &[f64], sr: u32) -> [f64; 10] {
+fn worst_1s_window_penalty(frame_mae: &[f64], sr: u32) -> f64 {
+    let nf = frame_mae.len();
+    if nf == 0 {
+        return 0.0;
+    }
+    let hop_s = 1024.0 / f64::from(sr.max(1));
+    let w_frames = (1.0 / hop_s).round().max(1.0) as usize;
+    let h_frames = (0.5 / hop_s).round().max(1.0) as usize;
+    if nf <= w_frames {
+        return frame_mae.iter().sum::<f64>() / nf as f64;
+    }
+    let mut worst = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut count_w = 0_usize;
+    let mut start = 0_usize;
+    while start + w_frames <= nf {
+        let mean_w = frame_mae[start..start + w_frames].iter().sum::<f64>() / w_frames as f64;
+        worst = worst.max(mean_w);
+        sum_w += mean_w;
+        count_w += 1;
+        start += h_frames;
+    }
+    let tail_start = nf - w_frames;
+    if tail_start > start.saturating_sub(h_frames) {
+        let mean_w = frame_mae[tail_start..nf].iter().sum::<f64>() / w_frames as f64;
+        worst = worst.max(mean_w);
+        sum_w += mean_w;
+        count_w += 1;
+    }
+    let mean_all = sum_w / count_w.max(1) as f64;
+    worst + 0.5 * (worst - mean_all).max(0.0)
+}
+
+fn welch_psd_8k_with_plan(plan: &Radix2Fft, win: &[f64], samples: &[f64]) -> Vec<f64> {
     let win_len = 8192_usize;
     let hop = 4096_usize;
     let padded: Vec<f64> = if samples.len() < win_len {
@@ -178,18 +453,87 @@ fn welch_10band_with_plan(plan: &Radix2Fft, win: &[f64], samples: &[f64], sr: u3
         start += hop;
     }
     let inv_n = 1.0 / active_cnt.max(1) as f64;
-    let bin_hz = f64::from(sr) / win_len as f64;
+    for v in &mut psd {
+        *v *= inv_n;
+    }
+    psd
+}
+
+fn oct10_from_psd_8k(psd: &[f64], sr: u32) -> [f64; 10] {
+    let bin_hz = f64::from(sr) / 8192.0;
     let mut out = [0.0_f64; 10];
     for (b, &(lo, hi)) in OCTAVE_10_BANDS.iter().enumerate() {
         let (mut sum, mut cnt) = (0.0_f64, 0_usize);
         for (k, &p) in psd.iter().enumerate() {
             let hz = k as f64 * bin_hz;
             if hz >= lo && hz < hi {
-                sum += p * inv_n;
+                sum += p;
                 cnt += 1;
             }
         }
         out[b] = 10.0 * (if cnt > 0 { sum / cnt as f64 } else { 0.0 } + 1e-25).log10();
+    }
+    out
+}
+
+fn narrowband_12th_octave_bins(n_fft: usize, sr: u32) -> Vec<Vec<usize>> {
+    let nyq = 0.45 * f64::from(sr);
+    let hi_cap = 2_600.0_f64.min(nyq);
+    let bin_hz = f64::from(sr) / n_fft as f64;
+    let n_bins = n_fft / 2 + 1;
+    let mut edges = Vec::new();
+    let mut step = 0_usize;
+    loop {
+        let f = 100.0 * 2.0_f64.powf(step as f64 / 12.0);
+        if f > hi_cap {
+            break;
+        }
+        edges.push(f);
+        step += 1;
+    }
+    if edges.len() < 8 {
+        return Vec::new();
+    }
+    let mut bands = Vec::with_capacity(edges.len() - 1);
+    for w in edges.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        let mut idxs: Vec<usize> = (0..n_bins)
+            .filter(|&k| {
+                let hz = k as f64 * bin_hz;
+                hz >= lo && hz < hi
+            })
+            .collect();
+        if idxs.is_empty() {
+            let ctr = (lo * hi).sqrt();
+            let nearest = ((ctr / bin_hz).round() as usize).min(n_bins.saturating_sub(1));
+            idxs.push(nearest);
+        }
+        bands.push(idxs);
+    }
+    bands
+}
+
+fn narrowband_db_from_psd(psd: &[f64], bands: &[Vec<usize>]) -> Vec<f64> {
+    bands
+        .iter()
+        .map(|idxs| {
+            let mean = idxs.iter().map(|&k| psd[k]).sum::<f64>() / idxs.len().max(1) as f64;
+            10.0 * mean.max(1e-14).log10()
+        })
+        .collect()
+}
+
+fn running_median_7(x: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    let mut out = vec![0.0_f64; n];
+    let mut buf = [0.0_f64; 7];
+    for (i, slot_out) in out.iter_mut().enumerate() {
+        for (j, slot) in buf.iter_mut().enumerate() {
+            let idx = (i as isize + j as isize - 3).clamp(0, n as isize - 1) as usize;
+            *slot = x[idx];
+        }
+        buf.sort_by(f64::total_cmp);
+        *slot_out = buf[3];
     }
     out
 }
@@ -201,20 +545,143 @@ fn normalize_rms(x: &[f64]) -> Vec<f64> {
     x.iter().map(|&v| v / rms).collect()
 }
 
-fn rms_envelope_10ms_db(mono: &[f64], sr: u32) -> Vec<f64> {
+fn rms_envelope_10ms(mono: &[f64], sr: u32) -> (Vec<f64>, Vec<f64>) {
     let win = ((0.010 * f64::from(sr)).round() as usize).max(32);
     let hop = (win / 2).max(16);
-    let mut out = Vec::new();
+    let mut db_out = Vec::new();
+    let mut lin_out = Vec::new();
     let mut start = 0_usize;
     while start + win <= mono.len() {
         let ms = mono[start..start + win].iter().map(|&v| v * v).sum::<f64>() / win as f64;
-        out.push(10.0 * ms.max(POWER_FLOOR).log10());
+        db_out.push(10.0 * ms.max(POWER_FLOOR).log10());
+        lin_out.push(ms.max(0.0).sqrt());
         start += hop;
     }
-    if out.is_empty() {
-        out.push(-120.0);
+    if db_out.is_empty() {
+        db_out.push(-120.0);
+        lin_out.push(0.0);
     }
-    out
+    (db_out, lin_out)
+}
+
+fn dynamic_range_p95_p10(env_db: &[f64]) -> f64 {
+    if env_db.is_empty() {
+        return 0.0;
+    }
+    let pk = env_db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let thresh = (-65.0_f64).max(pk - 50.0);
+    let mut act: Vec<f64> = env_db.iter().copied().filter(|&v| v > thresh).collect();
+    if act.len() < 4 {
+        act = env_db.to_vec();
+    }
+    act.sort_by(f64::total_cmp);
+    (percentile_sorted(&act, 0.95) - percentile_sorted(&act, 0.10)).max(0.0)
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn pearson_corr(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return None;
+    }
+    let mean_a = a[..n].iter().sum::<f64>() / n as f64;
+    let mean_b = b[..n].iter().sum::<f64>() / n as f64;
+    let (mut cov, mut va, mut vb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..n {
+        let da = a[i] - mean_a;
+        let db = b[i] - mean_b;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+    }
+    if va <= 1e-18 || vb <= 1e-18 {
+        return None;
+    }
+    Some((cov / (va * vb).sqrt()).clamp(-1.0, 1.0))
+}
+
+type RegisterMasks = (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>, bool);
+
+fn build_register_masks(
+    events: &[MidiEvent],
+    dur_s: f64,
+    sr: u32,
+    nf2k: usize,
+    n_env: usize,
+) -> RegisterMasks {
+    let notes = extract_score_notes(events, dur_s);
+    if notes.is_empty() {
+        return (
+            vec![false; nf2k],
+            vec![false; nf2k],
+            vec![false; n_env],
+            vec![false; n_env],
+            false,
+        );
+    }
+    let p_min = notes.iter().map(|n| n.note).min().unwrap_or(60);
+    let p_max = notes.iter().map(|n| n.note).max().unwrap_or(60);
+    if p_max.saturating_sub(p_min) < 5 {
+        return (
+            vec![false; nf2k],
+            vec![false; nf2k],
+            vec![false; n_env],
+            vec![false; n_env],
+            false,
+        );
+    }
+    let p_cut = f64::from(p_min) + (2.0 / 3.0) * f64::from(p_max - p_min);
+    let hop_stft_s = 1024.0 / f64::from(sr.max(1));
+    let win_env = ((0.010 * f64::from(sr)).round() as usize).max(32);
+    let hop_env_s = ((win_env / 2).max(16)) as f64 / f64::from(sr.max(1));
+
+    let mut hi_stft = vec![false; nf2k];
+    let mut lo_stft = vec![false; nf2k];
+    for f in 0..nf2k {
+        let t = f as f64 * hop_stft_s;
+        if let Some(max_p) = notes
+            .iter()
+            .filter(|n| n.start_s <= t && t <= n.end_s)
+            .map(|n| n.note)
+            .max()
+        {
+            if f64::from(max_p) >= p_cut {
+                hi_stft[f] = true;
+            } else {
+                lo_stft[f] = true;
+            }
+        }
+    }
+    let mut hi_env = vec![false; n_env];
+    let mut lo_env = vec![false; n_env];
+    for i in 0..n_env {
+        let t = (i as f64 + 0.5) * hop_env_s;
+        if let Some(max_p) = notes
+            .iter()
+            .filter(|n| n.start_s <= t && t <= n.end_s)
+            .map(|n| n.note)
+            .max()
+        {
+            if f64::from(max_p) >= p_cut {
+                hi_env[i] = true;
+            } else {
+                lo_env[i] = true;
+            }
+        }
+    }
+    let has_split = hi_stft.iter().filter(|&&b| b).count() >= 4
+        && lo_stft.iter().filter(|&&b| b).count() >= 4;
+    (hi_stft, lo_stft, hi_env, lo_env, has_split)
 }
 
 /// Maps passive SI values to normalized `[0.0, 1.0]^D` search coordinates (respecting `log_scale`).

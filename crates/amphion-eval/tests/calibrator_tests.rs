@@ -1,6 +1,7 @@
 //! Deterministic tests for `PhysicalCalibrator`, arbitrary-D `CmaEs`, and `ModalFdnBpttModel`.
 
 use amphion_core::MacroParams;
+use amphion_core::instruments::chordophones::ConcertViolin;
 use amphion_core::instruments::{
     BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
 };
@@ -9,9 +10,12 @@ use amphion_core::phs::{
     PrimitiveUsageCounters, UnitaryFdnBank,
 };
 use amphion_eval::{
-    CalibrationConfig, CalibrationTarget, CmaEs, CmaEsConfig, MidiEvent, MidiEventKind,
-    ModalFdnBpttModel, PhysicalCalibrator, load_wav, render_instrument_events, write_wav_f32,
+    AudioBuffer, CalibrationConfig, CalibrationTarget, CmaEs, CmaEsConfig, MidiEvent,
+    MidiEventKind, ModalFdnBpttModel, PassiveBodyBaseline, PassiveBodyBpttBounds,
+    PassiveBodyBpttPreset, PhysicalCalibrator, Stage2BodyBpttCalibrator, Stage2BpttConfig,
+    evaluate_objective_breakdown, load_wav, render_instrument_events, write_wav_f32,
 };
+use std::f64::consts::{FRAC_PI_4, TAU};
 use std::path::PathBuf;
 
 const RESONATOR_BOUNDS: [PhysicalParamBound; 4] = [
@@ -400,4 +404,343 @@ fn bptt_modal_fdn_gradients_match_central_fd_across_all_groups() {
         );
         assert_eq!(report.checks.len(), 7);
     }
+}
+
+#[test]
+fn objective_v2_penalties_detect_glitches_comb_spikes_flat_dynamics_and_register_collapse() {
+    let sr = 48_000_u32;
+    let sr_f = f64::from(sr);
+    let dur_s = 3.0_f64;
+    let n = (dur_s * sr_f) as usize;
+
+    // 3-second musical phrase: 0..1.5s low register (MIDI 55, 196 Hz), 1.5..3.0s upper register (MIDI 84, 1046.5 Hz)
+    // with distinct dynamic phrasing (decrescendo + crescendo).
+    let events = vec![
+        MidiEvent {
+            seconds: 0.05,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note: 55,
+                velocity: 100,
+            },
+        },
+        MidiEvent {
+            seconds: 1.45,
+            channel: 0,
+            kind: MidiEventKind::NoteOff { note: 55 },
+        },
+        MidiEvent {
+            seconds: 1.55,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note: 84,
+                velocity: 100,
+            },
+        },
+        MidiEvent {
+            seconds: 2.95,
+            channel: 0,
+            kind: MidiEventKind::NoteOff { note: 84 },
+        },
+    ];
+
+    let mut ref_mono = vec![0.0_f64; n];
+    for (i, slot) in ref_mono.iter_mut().enumerate() {
+        let t = i as f64 / sr_f;
+        let (f0, env) = if t < 1.5 {
+            (196.0, 0.25 + 0.75 * (-2.0 * (t - 0.05).max(0.0)).exp())
+        } else {
+            (1_046.5, 0.25 + 0.75 * (-2.0 * (t - 1.55).max(0.0)).exp())
+        };
+        let mut s = 0.0;
+        for h in 1..=6 {
+            s += (TAU * f0 * h as f64 * t).sin() / (h as f64).powf(1.1);
+        }
+        *slot = env * s;
+    }
+    let ref_audio = AudioBuffer::from_mono(ref_mono.clone(), sr);
+    let cfg = CalibrationConfig::default();
+
+    // 1. Self-comparison must produce exact zero on every v2 perceptual penalty.
+    let self_b = evaluate_objective_breakdown(&ref_audio, &events, &ref_mono, &cfg);
+    assert!(self_b.total_loss < 1e-8, "self loss non-zero: {self_b:?}");
+    assert!(self_b.worst_1s_stft_penalty < 1e-8);
+    assert!(self_b.narrowband_comb_penalty < 1e-8);
+    assert!(self_b.dynamics_corr_penalty < 1e-8);
+    assert!(self_b.register_balance_penalty < 1e-8);
+
+    // 2. Local 1s buzzer glitch (t = 0.2..1.0 s) triggers worst_1s_stft_penalty.
+    let mut glitch = ref_mono.clone();
+    for (i, v) in glitch.iter_mut().enumerate() {
+        let t = i as f64 / sr_f;
+        if (0.2..1.0).contains(&t) {
+            *v += 0.9 * (TAU * 3_750.0 * t).sin() + 0.6 * (TAU * 5_120.0 * t).sin();
+        }
+    }
+    let glitch_b = evaluate_objective_breakdown(&ref_audio, &events, &glitch, &cfg);
+    assert!(
+        glitch_b.worst_1s_stft_penalty > 2.0,
+        "worst_1s_stft_penalty missed local glitch: {glitch_b:?}"
+    );
+
+    // 3. Narrowband comb spike at 700 Hz triggers narrowband_comb_penalty.
+    let mut comb = ref_mono.clone();
+    for (i, v) in comb.iter_mut().enumerate() {
+        let t = i as f64 / sr_f;
+        *v += 1.4 * (TAU * 700.0 * t).sin();
+    }
+    let comb_b = evaluate_objective_breakdown(&ref_audio, &events, &comb, &cfg);
+    assert!(
+        comb_b.narrowband_comb_penalty > 2.5,
+        "narrowband_comb_penalty missed 700 Hz spike: {comb_b:?}"
+    );
+
+    // 4. Flattened constant dynamics triggers dynamics_corr_penalty.
+    let mut flat = vec![0.0_f64; n];
+    for (i, slot) in flat.iter_mut().enumerate() {
+        let t = i as f64 / sr_f;
+        let f0 = if t < 1.5 { 196.0 } else { 1_046.5 };
+        *slot = (TAU * f0 * t).sin();
+    }
+    let flat_b = evaluate_objective_breakdown(&ref_audio, &events, &flat, &cfg);
+    assert!(
+        flat_b.dynamics_corr_penalty > 4.0,
+        "dynamics_corr_penalty missed flat dynamics: {flat_b:?}"
+    );
+
+    // 5. Upper-third register -12 dB volume collapse triggers register_balance_penalty.
+    let mut collapse = ref_mono.clone();
+    for (i, v) in collapse.iter_mut().enumerate() {
+        let t = i as f64 / sr_f;
+        if t >= 1.5 {
+            *v *= 0.25;
+        }
+    }
+    let reg_b = evaluate_objective_breakdown(&ref_audio, &events, &collapse, &cfg);
+    assert!(
+        reg_b.register_balance_penalty > 3.0,
+        "register_balance_penalty missed upper-register collapse: {reg_b:?}"
+    );
+}
+
+#[test]
+fn stage2_passive_body_bptt_central_fd_and_loss_reduction_smoke_test() {
+    let sr = 48_000.0_f64;
+    let n_modes = 24_usize;
+    let frames = 512_usize;
+
+    let freqs: Vec<f64> = (0..n_modes)
+        .map(|k| 150.0 * (8_000.0_f64 / 150.0).powf(k as f64 / (n_modes - 1) as f64))
+        .collect();
+    let sigmas: Vec<f64> = (0..n_modes).map(|k| 6.0 + 1.4 * k as f64).collect();
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: freqs,
+            sigma_s_inv: sigmas,
+            inv_mass: vec![1.0; n_modes],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let bw_v: Vec<f64> = (0..n_modes)
+        .map(|k| 0.35 / (1.0 + 0.08 * k as f64))
+        .collect();
+    let bw_h: Vec<f64> = (0..n_modes)
+        .map(|k| 0.18 / (1.0 + 0.12 * k as f64))
+        .collect();
+    let rad_l: Vec<f64> = (0..n_modes)
+        .map(|k| if k % 2 == 0 { 0.42 } else { -0.34 })
+        .collect();
+    let rad_r: Vec<f64> = (0..n_modes)
+        .map(|k| if k % 2 == 0 { 0.38 } else { -0.30 })
+        .collect();
+    let modal_rad: Vec<f64> = rad_l.iter().zip(&rad_r).map(|(l, r)| 0.5 * (l + r)).collect();
+
+    let delays: Vec<f64> = (0..8).map(|c| (13 + 5 * c) as f64 / sr).collect();
+    let mut fdn = UnitaryFdnBank::new(
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 0.8,
+            couple_sin: 0.6,
+        },
+        &delays,
+        &[0.40; 8],
+        0.0,
+        sr,
+        96_000.0,
+    )
+    .unwrap();
+    for ch in 0..8 {
+        fdn.set_port_angle(ch, 0.12 + 0.01 * ch as f64);
+    }
+
+    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+        &bank,
+        n_modes,
+        &bw_v,
+        &bw_h,
+        &rad_l,
+        &rad_r,
+        Some(&fdn),
+    )
+    .unwrap();
+    let model = ModalFdnBpttModel::new(
+        bank,
+        n_modes,
+        sr,
+        bw_v,
+        bw_h,
+        modal_rad,
+        Some(fdn),
+        (0..8).collect(),
+    )
+    .unwrap();
+
+    let drive_v: Vec<f64> = (0..frames)
+        .map(|t| {
+            if t < 64 {
+                (-0.07 * t as f64).exp() * (0.35 * t as f64).sin()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let drive_h: Vec<f64> = (0..frames)
+        .map(|t| {
+            if t < 48 {
+                0.5 * (-0.09 * t as f64).exp() * (0.21 * t as f64).cos()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    // Synthesize ground-truth target from a distinct perturbed Stage-2 passive preset.
+    let mut truth_preset = PassiveBodyBpttPreset::identity(
+        "test_body",
+        &baseline,
+        12,
+        6,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    assert_eq!(truth_preset.param_count(), 12 * 3 + 6 + 8 * 3);
+    for (i, v) in truth_preset.damp_knots.iter_mut().enumerate() {
+        *v = 0.65 * ((i as f64 * 0.6).sin());
+    }
+    for (i, v) in truth_preset.rad_gain_knots.iter_mut().enumerate() {
+        *v = -0.55 + 0.10 * i as f64;
+    }
+    for (i, v) in truth_preset.fdn_phi_logits.iter_mut().enumerate() {
+        *v += 0.35 * if i % 2 == 0 { 1.0 } else { -1.0 };
+    }
+    let mut truth_model = model.clone();
+    truth_model
+        .apply_bptt_preset(&truth_preset, &baseline)
+        .unwrap();
+    let target = truth_model.forward(&drive_v, &drive_h);
+
+    let init_preset = PassiveBodyBpttPreset::identity(
+        "test_body",
+        &baseline,
+        12,
+        6,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    let cfg = Stage2BpttConfig {
+        steps: 60,
+        learning_rate: 0.08,
+        fft_sizes: vec![128, 256],
+        weight_envelope: 0.4,
+        ..Stage2BpttConfig::default()
+    };
+    let mut calibrator = Stage2BodyBpttCalibrator::new(model, baseline.clone(), cfg).unwrap();
+
+    // 1. End-to-end central-FD gradient verification across ALL 7 parameter groups (< 1e-5)!
+    let fd_rep = calibrator
+        .verify_preset_central_fd(&init_preset, &drive_v, &drive_h, &target, 1e-5, 1e-5)
+        .unwrap();
+    assert!(
+        fd_rep.passed,
+        "Stage-2 preset central-FD failed (max_rel_err={:.3e}): {:?}",
+        fd_rep.max_rel_err, fd_rep.checks
+    );
+    assert_eq!(fd_rep.checks.len(), 7);
+
+    // 2. Adam BPTT optimization reduces loss substantially while guaranteeing strict passivity.
+    let res = calibrator
+        .optimize(&init_preset, &drive_v, &drive_h, &target)
+        .unwrap();
+    assert!(
+        res.final_loss < res.initial_loss * 0.40,
+        "Stage-2 BPTT loss did not decrease enough: {:.5} -> {:.5}",
+        res.initial_loss,
+        res.final_loss
+    );
+    let ops = res.preset.project(&baseline);
+    for &sig in &ops.sigma_s_inv {
+        assert!(sig > 0.0 && sig.is_finite());
+    }
+    for &phi in &ops.fdn_phi {
+        assert!((0.0..FRAC_PI_4).contains(&phi));
+    }
+    for &g in &ops.fdn_gain {
+        assert!(g > 0.0 && g < 1.0);
+    }
+
+    // 3. JSON round-trip preserves preset within IEEE-754 decimal formatting tolerance.
+    let json = serde_json::to_string(&res.preset).unwrap();
+    let parsed: PassiveBodyBpttPreset = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.instrument, res.preset.instrument);
+    assert_eq!(parsed.bounds, res.preset.bounds);
+    for (a, b) in parsed.to_flat_vec().iter().zip(res.preset.to_flat_vec().iter()) {
+        assert!((a - b).abs() < 1e-14, "JSON round-trip mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn stage2_from_chordophone_gpu_tables_integration_smoke() {
+    let sr = 48_000.0_f64;
+    let violin = ConcertViolin::new(sr).unwrap();
+    let tbl = violin.gpu_body_tables();
+    let (model, baseline) =
+        ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr, 64).unwrap();
+    let preset = PassiveBodyBpttPreset::identity(
+        "violin",
+        &baseline,
+        24,
+        12,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    assert_eq!(preset.param_count(), 24 * 3 + 12 + 16 * 3); // 132 dynamic params
+
+    let frames = 256_usize;
+    let drive_v: Vec<f64> = (0..frames)
+        .map(|t| (-0.08 * t as f64).exp() * (0.28 * t as f64).sin())
+        .collect();
+    let drive_h = vec![0.0_f64; frames];
+    let target: Vec<f64> = (0..frames)
+        .map(|t| 0.1 * (-0.05 * t as f64).exp() * (0.22 * t as f64).sin())
+        .collect();
+
+    let cal = Stage2BodyBpttCalibrator::new(
+        model,
+        baseline,
+        Stage2BpttConfig {
+            fft_sizes: vec![128],
+            ..Stage2BpttConfig::default()
+        },
+    )
+    .unwrap();
+    let fd = cal
+        .verify_preset_central_fd(&preset, &drive_v, &drive_h, &target, 1e-5, 1e-5)
+        .unwrap();
+    assert!(
+        fd.passed,
+        "Violin Stage-2 central-FD failed (max_rel_err={:.3e}): {:?}",
+        fd.max_rel_err, fd.checks
+    );
 }

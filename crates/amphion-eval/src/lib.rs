@@ -32,7 +32,11 @@ pub mod oracle;
 
 pub use calibrator::{
     AdamOptimizer, BpttFdCheck, BpttFdReport, BpttGradients, CalibrationConfig, CalibrationResult,
-    CalibrationTarget, CmaEs, CmaEsConfig, ModalFdnBpttModel, PhysicalCalibrator, SplitMix64,
+    CalibrationTarget, CmaEs, CmaEsConfig, ModalFdnBpttModel, ObjectiveBreakdown,
+    PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients, PassiveBodyBpttPreset,
+    PassiveBodyOperators, PhysicalCalibrator, SplitMix64, Stage2BodyBpttCalibrator,
+    Stage2BpttConfig, Stage2BpttResult, evaluate_objective_breakdown,
+    mr_stft_envelope_loss_and_grad,
 };
 pub use io::{
     AudioBuffer, MidiEvent, MidiEventKind, ScoreNote, extract_score_notes, load_wav, midi_to_hz,

@@ -20,7 +20,7 @@ use amphion_core::phs::{
     JetVortexValve, LipValve2Dof, LossyBore1D, MalletContactSav, ModalAccess, ModalBank,
     ModalBankSpec, ModalDiscretization, ModalNonlinearity, NonlinearEulerHorn1D, PassiveSubsystem,
     PistonValveJunction, PluckExciter, PortExciter, PrimitiveUsageCounters, ReedValve,
-    SchurPortWorkspace, ToneholeNode, UnilateralBarrierBedSav, UnitaryFdnBank,
+    SchurPortWorkspace, SubspaceFdnCoupler, ToneholeNode, UnilateralBarrierBedSav, UnitaryFdnBank,
 };
 use fearless_simd::Level;
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
@@ -906,4 +906,578 @@ fn all_phs_primitive_step_functions_pass_assert_no_alloc() {
     assert!(counters.fdn_steps > 0);
     assert!(counters.helmholtz_steps > 0);
     assert!(counters.dirac_junction_solves > 0);
+}
+
+#[test]
+fn subspace_fdn_coupler_dry_zero_leak_and_32khz_culled_mode_g2_g3() {
+    let sr_48k = 48_000.0_f64;
+    let sr_32k = 32_000.0_f64;
+    let n_modes = 64_usize;
+    let freqs: Vec<f64> = (0..n_modes).map(|k| 160.0 + 300.0 * k as f64).collect(); // up to 19.06 kHz
+    let sigmas: Vec<f64> = (0..n_modes).map(|k| 6.0 + 0.4 * k as f64).collect();
+    let mut bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: freqs.clone(),
+            sigma_s_inv: sigmas.clone(),
+            inv_mass: vec![1.0; n_modes],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_48k,
+    )
+    .unwrap();
+
+    let delays: Vec<f64> = (0..16).map(|c| (173 + 23 * c) as f64 / sr_48k).collect();
+    let fdn = UnitaryFdnBank::new(
+        FdnMixerKind::Fwht16,
+        &delays,
+        &[0.45; 16],
+        3_200.0,
+        sr_48k,
+        96_000.0,
+    )
+    .unwrap();
+    let mut coupler = SubspaceFdnCoupler::partitioned_zero_mean(
+        fdn,
+        0..n_modes,
+        bank.padded_len,
+        0.08,
+        1.5,
+        sr_48k,
+    )
+    .unwrap();
+
+    // 1. Trigger mask sync and verify unit norm, zero mean, and pairwise orthogonality.
+    bank.p[0] = 0.2;
+    let _ = coupler.step_modal_bank(&mut bank);
+    assert_eq!(coupler.active_channel_count(), 16);
+    for c in 0..16 {
+        let u = coupler.channel_basis(c);
+        let norm2: f64 = u.iter().map(|v| v * v).sum();
+        let mean: f64 = u.iter().sum();
+        assert!((norm2 - 1.0).abs() < 1e-12, "channel {c} norm2={norm2}");
+        assert!(mean.abs() < 1e-12, "channel {c} mean={mean}");
+        for d in (c + 1)..16 {
+            let v = coupler.channel_basis(d);
+            let dot: f64 = u.iter().zip(v).map(|(a, b)| a * b).sum();
+            assert!(dot.abs() < 1e-12, "channels {c},{d} dot={dot}");
+        }
+    }
+
+    // 2. True dry room_mix == 0.0 decoupling: zero wet output AND zero echo leakage into ModalBank,
+    //    even when FDN holds pre-existing wave energy!
+    bank.reset();
+    coupler.reset();
+    coupler.set_room_mix(1.0);
+    for k in 0..n_modes {
+        if bank.is_mode_active(k) {
+            bank.p[k] = 0.15 / (1.0 + 0.1 * k as f64);
+        }
+    }
+    for _ in 0..120 {
+        let _ = bank.step_exact_simd_with_dissipation(None);
+        let _ = coupler.step_modal_bank(&mut bank);
+    }
+    assert!(
+        coupler.hamiltonian_energy_j() > 1e-9,
+        "FDN should hold pre-existing wave energy"
+    );
+
+    coupler.set_room_mix(0.0);
+    let mut bank_uncoupled = bank.clone();
+    let mut prev_e = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+    for _ in 0..256 {
+        let d_m = bank.step_exact_simd_with_dissipation(None);
+        let ((wl, wr), d_f) = coupler.step_modal_bank(&mut bank);
+        bank_uncoupled.step_exact_simd(None);
+        assert_eq!(wl, 0.0);
+        assert_eq!(wr, 0.0);
+        // Modal bank must be bit-identical to an uncoupled bank (zero FDN echoes leak back!).
+        assert_eq!(bank.p, bank_uncoupled.p);
+        assert_eq!(bank.q, bank_uncoupled.q);
+        let cur_e = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+        let res = (cur_e - prev_e + d_m + d_f).abs();
+        assert!(
+            res < 1e-12 * prev_e.max(1e-12),
+            "dry G3 power residual {res:.3e}"
+        );
+        prev_e = cur_e;
+    }
+
+    // 3. 32 kHz + +12st pitch bend culled-mode Gate-G2 (< 1e-11) & Gate-G3 (< 1e-10) + zero-alloc!
+    coupler.set_room_mix(1.0);
+    coupler.set_rt60_seconds(0.65);
+    coupler.set_lp_cutoff_hz(2_800.0);
+    bank.prepare(sr_32k).unwrap();
+    coupler.prepare(sr_32k).unwrap();
+    bank.set_pitch_ratio(2.0); // +12st pitch bend culls over half the modes!
+    assert!(bank.active_modes < n_modes / 2);
+
+    // Gate-G2 lossless conservation under heavy Nyquist culling (zero-alloc check included).
+    bank.reset();
+    coupler.reset();
+    bank.set_lossless_audit(true);
+    coupler.set_lossless_audit(true);
+    for k in 0..n_modes {
+        if bank.is_mode_active(k) {
+            bank.p[k] = 0.25 * ((k as f64 + 1.0).sin());
+        }
+    }
+    let e0 = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+    assert!(e0 > 1e-6);
+    let mut max_g2_drift = 0.0_f64;
+    assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..512 {
+            let _ = bank.step_exact_simd_with_dissipation(None);
+            let _ = coupler.step_modal_bank(&mut bank);
+            for k in 0..n_modes {
+                if !bank.is_mode_active(k) {
+                    assert_eq!(bank.p[k], 0.0, "culled mode {k} leaked nonzero p");
+                    assert_eq!(bank.q[k], 0.0, "culled mode {k} leaked nonzero q");
+                }
+            }
+            let e = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+            max_g2_drift = max_g2_drift.max((e - e0).abs() / e0);
+        }
+    });
+    assert!(
+        max_g2_drift < 1e-11,
+        "SubspaceFdnCoupler 32kHz +12st lossless drift {max_g2_drift:.3e} >= 1e-11"
+    );
+
+    // Gate-G3 dissipative exact balance with LP absorption under 32 kHz + +12st culling.
+    bank.set_lossless_audit(false);
+    coupler.set_lossless_audit(false);
+    let mut prev_e = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+    let mut max_g3_rel = 0.0_f64;
+    for _ in 0..512 {
+        let d_m = bank.step_exact_simd_with_dissipation(None);
+        let (_, d_f) = coupler.step_modal_bank(&mut bank);
+        assert!(d_m >= 0.0 && d_f >= 0.0);
+        let cur_e = bank.hamiltonian_energy_j() + coupler.hamiltonian_energy_j();
+        let rel = (cur_e - prev_e + d_m + d_f).abs() / prev_e.max(1e-15);
+        max_g3_rel = max_g3_rel.max(rel);
+        prev_e = cur_e;
+    }
+    assert!(
+        max_g3_rel < 1e-10,
+        "SubspaceFdnCoupler 32kHz +12st dissipative G3 residual {max_g3_rel:.3e} >= 1e-10"
+    );
+
+    // 4. Multi-bank heterogeneous angles & per-channel radiation scaling preserves G2/G3.
+    let mut heavy_bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 180.0 + 110.0 * k as f64).collect(),
+            sigma_s_inv: vec![8.0; 16],
+            inv_mass: vec![1.0; 16],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_48k,
+    )
+    .unwrap();
+    let mut light_bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 1_800.0 + 420.0 * k as f64).collect(),
+            sigma_s_inv: vec![18.0; 16],
+            inv_mass: vec![1.0; 16],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_48k,
+    )
+    .unwrap();
+    let mut raw_multi = vec![vec![0.0; 16]; 8];
+    let ch_banks = [0, 0, 0, 0, 1, 1, 1, 1];
+    let ch_angles = [0.03, 0.03, 0.03, 0.03, 0.18, 0.18, 0.18, 0.18];
+    for c in 0..4 {
+        for j in 0..4 {
+            let sgn = if j % 2 == 0 { 1.0 } else { -1.0 };
+            raw_multi[c][c + j * 4] = sgn;
+            raw_multi[4 + c][c + j * 4] = sgn;
+        }
+    }
+    let fdn8 = UnitaryFdnBank::new(
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 0.8,
+            couple_sin: 0.6,
+        },
+        &(0..8)
+            .map(|c| (131 + 19 * c) as f64 / sr_48k)
+            .collect::<Vec<_>>(),
+        &[0.40; 8],
+        4_500.0,
+        sr_48k,
+        96_000.0,
+    )
+    .unwrap();
+    let mut multi = SubspaceFdnCoupler::from_multi_bank_basis(
+        fdn8, &ch_banks, &raw_multi, &ch_angles, 1.0, sr_48k,
+    )
+    .unwrap();
+    // Boost lightweight-bank channels' acoustic radiation output relative to heavy-bank channels.
+    for ch in 0..4 {
+        multi.set_channel_radiation(ch, 0.25, -0.25);
+        multi.set_channel_radiation(4 + ch, 4.0, 4.0);
+    }
+    heavy_bank.set_lossless_audit(true);
+    light_bank.set_lossless_audit(true);
+    multi.set_lossless_audit(true);
+    heavy_bank.p[0] = 0.5;
+    light_bank.p[1] = 0.05;
+    let e_m0 = heavy_bank.hamiltonian_energy_j()
+        + light_bank.hamiltonian_energy_j()
+        + multi.hamiltonian_energy_j();
+    let mut max_multi_drift = 0.0_f64;
+    for _ in 0..256 {
+        heavy_bank.step_exact_simd(None);
+        light_bank.step_exact_simd(None);
+        let _ = multi.step_modal_banks(&mut [&mut heavy_bank, &mut light_bank]);
+        let e = heavy_bank.hamiltonian_energy_j()
+            + light_bank.hamiltonian_energy_j()
+            + multi.hamiltonian_energy_j();
+        max_multi_drift = max_multi_drift.max((e - e_m0).abs() / e_m0);
+    }
+    assert!(
+        max_multi_drift < 1e-12,
+        "multi-bank SubspaceFdnCoupler drift {max_multi_drift:.3e}"
+    );
+}
+
+#[test]
+fn mallet_dual_layer_sav_conservation_and_rapid_restrike_surface_guard() {
+    let sr = 48_000.0_f64;
+    let dt = 1.0 / sr;
+    let make_bank = || {
+        ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: (0..16).map(|k| 180.0 * (k + 1) as f64).collect(),
+                sigma_s_inv: (0..16).map(|k| 5.0 + 0.8 * k as f64).collect(),
+                inv_mass: vec![12.0; 16],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sr,
+        )
+        .unwrap()
+    };
+
+    // 1. Dual-layer SI MalletContactSav: exact lossless conservation & dissipative G3 balance.
+    let mut bank_lossless = make_bank();
+    let acc = ModalAccess::from_shapes(&[0.8; 16], &bank_lossless);
+    let mut dual =
+        MalletContactSav::new(0.025, 1.5e6, 2.0, 0.25).with_inner_core(8.0e10, 3.8, 0.12);
+    bank_lossless.set_lossless_audit(true);
+    dual.lossless_audit = true;
+    dual.strike_surface(0.0, 3.5, 0.0);
+    let e0 = bank_lossless.hamiltonian_energy_j() + dual.hamiltonian_energy_j();
+    let mut max_drift = 0.0_f64;
+    let mut peak_dual_force = 0.0_f64;
+    for _ in 0..400 {
+        let (f_c, d_c) = dual.step_contact_modal_with_dissipation(&mut bank_lossless, &acc, dt);
+        assert_eq!(d_c, 0.0);
+        peak_dual_force = peak_dual_force.max(f_c);
+        let e = bank_lossless.hamiltonian_energy_j() + dual.hamiltonian_energy_j();
+        max_drift = max_drift.max((e - e0).abs() / e0);
+    }
+    assert!(
+        max_drift < 1e-11,
+        "dual-layer MalletContactSav lossless drift {max_drift:.3e}"
+    );
+
+    // Hard strike engages inner core -> strictly higher peak contact force than outer-only mallet.
+    let mut bank_outer = make_bank();
+    let mut outer_only = MalletContactSav::new(0.025, 1.5e6, 2.0, 0.25);
+    bank_outer.set_lossless_audit(true);
+    outer_only.lossless_audit = true;
+    outer_only.strike_surface(0.0, 3.5, 0.0);
+    let mut peak_outer_force = 0.0_f64;
+    for _ in 0..400 {
+        let f_c = outer_only.step_contact_modal(&mut bank_outer, &acc, dt);
+        peak_outer_force = peak_outer_force.max(f_c);
+    }
+    assert!(
+        peak_dual_force > peak_outer_force * 1.15,
+        "inner core failed to stiffen hard strike: dual={peak_dual_force:.1} N vs outer={peak_outer_force:.1} N"
+    );
+
+    // 2. Rapid 5-25 ms consecutive re-strikes against a positively displaced surface (w_curr > 5e-5 m):
+    //    must initialize r_sav == sqrt(2*shift_c0) (zero phantom SAV energy) and obey exact G3 balance!
+    let mut bank = make_bank();
+    let mut mallet =
+        MalletContactSav::new(0.020, 4.0e7, 2.2, 0.18).with_inner_core(2.0e11, 3.5, 0.08);
+    let r_floor = (2.0 * mallet.shift_c0).sqrt();
+
+    let mut hit1_peak_force = 0.0_f64;
+    mallet.strike_surface(0.0, 4.0, 0.0);
+    for _ in 0..480 {
+        // 10 ms initial strike + oscillation
+        let prev_e = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+        let (fc, diss) = mallet.step_contact_modal_with_dissipation(&mut bank, &acc, dt);
+        hit1_peak_force = hit1_peak_force.max(fc);
+        let cur_e = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+        let res = (cur_e - prev_e + diss).abs();
+        assert!(
+            res < 1e-11 * prev_e.max(1e-12),
+            "hit1 G3 residual {res:.3e}"
+        );
+    }
+
+    // Wait until surface displacement w_curr > 5e-5 m (within 5-25 ms rapid re-strike window).
+    let mut w_curr = bank.current_port_displacement(&acc);
+    let mut waited = 0_usize;
+    while w_curr <= 5.0e-5 && waited < 720 {
+        let _ = bank.step_exact_simd_with_dissipation(None);
+        w_curr = bank.current_port_displacement(&acc);
+        waited += 1;
+    }
+    assert!(
+        w_curr > 5.0e-5,
+        "expected positively displaced oscillating surface for rapid re-strike test, got {w_curr:.3e}"
+    );
+
+    for (idx, use_surface_api) in [(0_usize, true), (1_usize, false)] {
+        let w_now = bank.current_port_displacement(&acc);
+        let launch_pos = w_now - 1.0e-5;
+        if use_surface_api {
+            mallet.strike_surface(launch_pos, 4.0, w_now);
+        } else {
+            mallet.strike(launch_pos, 4.0);
+        }
+        assert!(
+            (mallet.r_sav - r_floor).abs() < 1e-15,
+            "rapid re-strike {idx} injected phantom SAV energy: r_sav={:.3e} vs floor={:.3e}",
+            mallet.r_sav,
+            r_floor
+        );
+        let mut rehit_peak = 0.0_f64;
+        for _ in 0..480 {
+            let prev_e = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+            let (fc, diss) = mallet.step_contact_modal_with_dissipation(&mut bank, &acc, dt);
+            rehit_peak = rehit_peak.max(fc);
+            let cur_e = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+            let res = (cur_e - prev_e + diss).abs();
+            assert!(
+                res < 1e-11 * prev_e.max(1e-12),
+                "rapid re-strike {idx} G3 residual {res:.3e}"
+            );
+        }
+        assert!(
+            rehit_peak < hit1_peak_force * 3.0,
+            "rapid re-strike {idx} produced phantom force spike: {rehit_peak:.1} N vs hit1={hit1_peak_force:.1} N"
+        );
+    }
+}
+
+#[test]
+fn bridge_slope_schur_ports_and_primitive_dissipation_exact_balance() {
+    let sr = 32_000.0_f64; // Includes Nyquist culling
+    let dt = 1.0 / sr;
+
+    // 1. Exact bridge-slope (`q_k`) Schur coupling between string bank and body bank (with culled modes).
+    let mut string_bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (1..=32).map(|k| 660.0 * k as f64).collect(), // > 14.08 kHz culled at 32 kHz
+            sigma_s_inv: (1..=32).map(|k| 1.5 + 0.15 * k as f64).collect(),
+            inv_mass: vec![1.0; 32],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let mut body_bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 280.0 + 1_100.0 * k as f64).collect(),
+            sigma_s_inv: vec![12.0; 16],
+            inv_mass: vec![1.0; 16],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let beta: Vec<f64> = (0..32)
+        .map(|k| if k % 2 == 0 { 1.0 } else { -1.0 } * 8.5 / (1.0 + 0.01 * (k * k) as f64).sqrt())
+        .collect();
+    let body_acc = ModalAccess::from_shapes(&[0.45; 16], &body_bank);
+    let mut ws = SchurPortWorkspace::new(2);
+
+    // Lossless G2 test
+    string_bank.set_lossless_audit(true);
+    body_bank.set_lossless_audit(true);
+    string_bank.p[0] = 0.4;
+    string_bank.p[2] = -0.25;
+    let e0 = string_bank.hamiltonian_energy_j() + body_bank.hamiltonian_energy_j();
+    let mut max_g2 = 0.0_f64;
+    for _ in 0..400 {
+        string_bank.predict_midpoint_simd(dt);
+        body_bank.predict_midpoint_simd(dt);
+        ws.clear(2);
+        ws.w0[0] = string_bank.gather_bridge_slope(&beta, 1.0);
+        ws.y_port[0][0] = string_bank.bridge_slope_mobility(&beta, 1.0, dt);
+        ws.w0[1] = body_bank.gather_port_velocity(&body_acc);
+        ws.y_port[1][1] = body_bank.port_mobility(&body_acc, &body_acc);
+        ws.add_skew_coupling(1, 0, 0.35);
+        DiracJunction::solve_schur_ports(&mut ws, dt);
+        string_bank.scatter_bridge_slope(&beta, 1.0, ws.lambda[0], dt);
+        string_bank.reflect_state_simd();
+        body_bank.scatter_and_reflect_simd(&body_acc, ws.lambda[1], dt);
+        let e = string_bank.hamiltonian_energy_j() + body_bank.hamiltonian_energy_j();
+        max_g2 = max_g2.max((e - e0).abs() / e0);
+    }
+    assert!(
+        max_g2 < 1e-12,
+        "bridge-slope Schur lossless drift {max_g2:.3e}"
+    );
+
+    // Dissipative G3 test
+    string_bank.set_lossless_audit(false);
+    body_bank.set_lossless_audit(false);
+    let mut prev_e = string_bank.hamiltonian_energy_j() + body_bank.hamiltonian_energy_j();
+    for _ in 0..400 {
+        string_bank.predict_midpoint_simd(dt);
+        body_bank.predict_midpoint_simd(dt);
+        ws.clear(2);
+        ws.w0[0] = string_bank.gather_bridge_slope(&beta, 1.0);
+        ws.y_port[0][0] = string_bank.bridge_slope_mobility(&beta, 1.0, dt);
+        ws.w0[1] = body_bank.gather_port_velocity(&body_acc);
+        ws.y_port[1][1] = body_bank.port_mobility(&body_acc, &body_acc);
+        ws.add_skew_coupling(1, 0, 0.35);
+        DiracJunction::solve_schur_ports(&mut ws, dt);
+        string_bank.scatter_bridge_slope(&beta, 1.0, ws.lambda[0], dt);
+        let d_s = string_bank.midpoint_dissipation_j(dt);
+        string_bank.reflect_state_simd();
+        body_bank.scatter_and_reflect_simd(&body_acc, ws.lambda[1], dt);
+        let d_b = body_bank.midpoint_dissipation_j(dt);
+        let cur_e = string_bank.hamiltonian_energy_j() + body_bank.hamiltonian_energy_j();
+        let rel = (cur_e - prev_e + d_s + d_b).abs() / prev_e.max(1e-15);
+        assert!(rel < 1e-11, "bridge-slope Schur G3 residual {rel:.3e}");
+        prev_e = cur_e;
+    }
+
+    // 2. Exact genuine dissipation on ModalBank::step_exact_simd_with_dissipation (Cayley & ExactZoh).
+    for disc in [
+        ModalDiscretization::PrewarpedCayley,
+        ModalDiscretization::ExactZoh,
+    ] {
+        let mut bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: vec![220.0, 580.0, 1_420.0, 3_900.0],
+                sigma_s_inv: vec![4.0, 9.5, 18.0, 42.0],
+                inv_mass: vec![1.0, 2.0, 0.5, 4.0],
+                discretization: disc,
+                nonlinear: None,
+            },
+            48_000.0,
+        )
+        .unwrap();
+        bank.p[0] = 0.5;
+        bank.q[1] = 0.002;
+        bank.p[2] = -0.35;
+        let mut pe = bank.hamiltonian_energy_j();
+        for _ in 0..200 {
+            let diss = bank.step_exact_simd_with_dissipation(None);
+            let ce = bank.hamiltonian_energy_j();
+            assert!(diss >= 0.0);
+            let rel = (ce - pe + diss).abs() / pe.max(1e-15);
+            assert!(
+                rel < 1e-12,
+                "step_exact_simd_with_dissipation ({disc:?}) rel={rel:.3e}"
+            );
+            pe = ce;
+        }
+    }
+
+    // 3. Exact dissipation on pneumatic cavity coupling (top + back plate + Helmholtz neck).
+    let mut top = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![210.0, 460.0, 920.0, 1_800.0],
+            sigma_s_inv: vec![8.0, 12.0, 16.0, 24.0],
+            inv_mass: vec![1.0; 4],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        48_000.0,
+    )
+    .unwrap();
+    let mut back = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![250.0, 520.0, 1_050.0, 2_100.0],
+            sigma_s_inv: vec![9.0, 14.0, 18.0, 26.0],
+            inv_mass: vec![1.0; 4],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        48_000.0,
+    )
+    .unwrap();
+    let top_acc = ModalAccess::from_shapes(&[0.03, 0.015, 0.005, 0.0], &top);
+    let back_acc = ModalAccess::from_shapes(&[0.02, 0.01, 0.0, 0.0], &back);
+    let mut cav = HelmholtzCavityPort::from_geometry(0.014, 0.005, 0.04, 650.0);
+    top.p[0] = 0.6;
+    back.p[0] = -0.25;
+    let dt48 = 1.0 / 48_000.0;
+    let total_cav_e = |t: &ModalBank, b: &ModalBank, c: &HelmholtzCavityPort| {
+        let v = t.current_port_displacement(&top_acc) + b.current_port_displacement(&back_acc);
+        t.hamiltonian_energy_j()
+            + b.hamiltonian_energy_j()
+            + c.kinetic_energy_j()
+            + c.coupled_potential_energy_j(v)
+    };
+    let mut pe = total_cav_e(&top, &back, &cav);
+    for _ in 0..300 {
+        let (_, diss) = DiracJunction::step_pneumatic_cavity_port_with_dissipation(
+            &mut cav,
+            &mut top,
+            &top_acc,
+            Some((&mut back, &back_acc)),
+            dt48,
+        );
+        let ce = total_cav_e(&top, &back, &cav);
+        let rel = (ce - pe + diss).abs() / pe.max(1e-15);
+        assert!(rel < 1e-12, "pneumatic cavity G3 residual {rel:.3e}");
+        pe = ce;
+    }
+
+    // 4. Culled-mode guard on DiracJunction::cayley_couple_modal_banks & givens_couple_modal_mode.
+    let mut b1 = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![500.0, 16_000.0],
+            sigma_s_inv: vec![0.0; 2],
+            inv_mass: vec![1.0; 2],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        48_000.0,
+    )
+    .unwrap();
+    let mut b2 = b1.clone();
+    let a1 = ModalAccess::from_shapes(&[0.7, 0.7], &b1);
+    let a2 = ModalAccess::from_shapes(&[0.7, 0.7], &b2);
+    // Re-prepare at 32 kHz so mode 1 (16 kHz > 14.08 kHz) is Nyquist-culled while a1/a2 carry stale phi[1]!
+    b1.prepare(32_000.0).unwrap();
+    b2.prepare(32_000.0).unwrap();
+    b1.set_lossless_audit(true);
+    b2.set_lossless_audit(true);
+    b1.p[0] = 0.8;
+    let e_c0 = b1.hamiltonian_energy_j() + b2.hamiltonian_energy_j();
+    let mut ctr = PrimitiveUsageCounters::default();
+    for _ in 0..100 {
+        DiracJunction::cayley_couple_modal_banks(
+            &mut b1,
+            &a1,
+            &mut b2,
+            &a2,
+            25.0,
+            1.0 / 32_000.0,
+            &mut ctr,
+        );
+        let w_out = DiracJunction::givens_couple_modal_mode(&mut b1, 1, 0.8, 0.6, 1.25);
+        assert_eq!(w_out, 1.25, "culled mode must not alter incoming wave");
+        assert_eq!(b1.p[1], 0.0);
+        assert_eq!(b2.p[1], 0.0);
+    }
+    let e_c1 = b1.hamiltonian_energy_j() + b2.hamiltonian_energy_j();
+    assert!((e_c1 - e_c0).abs() / e_c0 < 1e-13);
 }
