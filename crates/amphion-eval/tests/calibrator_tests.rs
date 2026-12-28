@@ -1075,4 +1075,39 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
         fd3.max_rel_err,
         fd3.checks
     );
+
+    // Multi-window + live auxiliary Helmholtz A_0 radiation central-FD verification (< 1e-5)!
+    use amphion_eval::calibrator::bptt_modal::Stage2BpttWindow;
+    let aux_rad: Vec<f64> = (0..frames).map(|t| 0.03 * (0.04 * t as f64).sin()).collect();
+    let drive_v2: Vec<f64> = (0..frames)
+        .map(|t| (-0.03 * t as f64).exp() * (0.41 * t as f64).cos())
+        .collect();
+    let target2: Vec<f64> = (0..frames)
+        .map(|t| 0.06 * (0.37 * t as f64).cos() + 0.015 * (0.95 * t as f64).sin())
+        .collect();
+    let wins = [
+        Stage2BpttWindow {
+            drive_v: &drive_v,
+            drive_h: &drive_h,
+            drive_l: &drive_l,
+            aux_rad: &aux_rad,
+            target: &target,
+        },
+        Stage2BpttWindow {
+            drive_v: &drive_v2,
+            drive_h: &drive_h,
+            drive_l: &drive_l,
+            aux_rad: &aux_rad,
+            target: &target2,
+        },
+    ];
+    let fd_mw = cal
+        .verify_preset_central_fd_windows(&preset, &wins, 1e-5, 1e-5)
+        .unwrap();
+    assert!(
+        fd_mw.passed,
+        "multi-window + aux_rad Stage-2 preset central-FD failed (max_rel_err={:.3e}): {:?}",
+        fd_mw.max_rel_err,
+        fd_mw.checks
+    );
 }

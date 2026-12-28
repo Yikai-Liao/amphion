@@ -584,6 +584,12 @@ impl BowedCorpus {
         self.room.step_modal_bank(&mut self.shell_bank)
     }
 
+    /// Computes f-hole Helmholtz monopole radiation contribution (`-cav_rad_scale * mix * u_h`).
+    #[inline]
+    pub fn cavity_rad_mono(&self, u_h_mid: f64, params: &BowedPhysicalParams) -> f64 {
+        -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid
+    }
+
     /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole
     /// outward volume velocity `-u_h_mid` + close-mic studio FDN (already `room_mix`-scaled).
     pub fn radiate_stereo(
@@ -599,7 +605,7 @@ impl BowedCorpus {
             l += self.rad_l[k] * pk;
             r += self.rad_r[k] * pk;
         }
-        let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid;
+        let cav_rad = self.cavity_rad_mono(u_h_mid, params);
         (l + cav_rad + fdn_lr.0, r + cav_rad + fdn_lr.1)
     }
 
@@ -700,6 +706,6 @@ fn build_studio_fdn(
         &rt60s,
         lp_cutoff_hz.max(0.0),
         sr,
-        96_000.0,
+        sr.max(192_000.0),
     )
 }

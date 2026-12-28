@@ -1900,19 +1900,83 @@ fn thermal_elasto_plastic_compliant_hair_and_rosin_asperity_passivity_contracts(
         "Compliant-hair elastic bow lossless drift {drift:.3e} >= 1e-11"
     );
 
-    // 4. Passive longitudinal impulse energy cap guarantees work <= budget for all signs/states.
+    // 4. Passive longitudinal impulse energy cap guarantees work <= budget for all signs/states,
+    //    and strictly rejects any non-finite input without leaking NaN/Inf.
     for &(i_raw, v_pre, y_p, budget) in &[
         (0.05, 0.2, 12.0, 1e-5),
         (-0.05, -0.2, 12.0, 1e-5),
         (0.05, -0.2, 12.0, 1e-5),
         (0.05, 0.0, 12.0, 0.0),
+        (0.05, -10.0, 12.0, 1e-6),
+        (f64::NAN, 0.1, 12.0, 1e-5),
+        (0.05, f64::NAN, 12.0, 1e-5),
+        (0.05, 0.1, f64::NAN, 1e-5),
+        (0.05, 0.1, 12.0, f64::NAN),
+        (f64::INFINITY, 0.1, 12.0, 1e-5),
     ] {
         let (ib, wb) = bound_passive_impulse(i_raw, v_pre, y_p, budget);
-        assert!(wb <= budget + 1e-15, "work {wb:.3e} exceeded budget {budget:.3e}");
-        assert!(ib * i_raw >= 0.0, "impulse sign flipped");
+        assert!(ib.is_finite() && wb.is_finite(), "non-finite output ({ib}, {wb})");
+        if budget.is_finite() && budget >= 0.0 {
+            assert!(wb <= budget + 1e-15, "work {wb:.3e} exceeded budget {budget:.3e}");
+        }
+        if i_raw.is_finite() {
+            assert!(ib * i_raw >= 0.0, "impulse sign flipped");
+        } else {
+            assert_eq!((ib, wb), (0.0, 0.0));
+        }
     }
 
-    // 5. Audio-thread zero-alloc contract with all SOTA thermal/hair/asperity paths active.
+    // 5. Regression guard: unloaded bow (`bow_force_n == 0.0`) and zero-weighted quadrature
+    //    points (`weights[2] == 0.0`) must produce zero phantom dissipation, zero mid-air thermal
+    //    heating, zero phantom bristle energy, and exact `< 1e-11` Theorem-2 power balance!
+    {
+        let mut b_air = ElastoPlasticBowRibbon::new(3);
+        b_air.sigma_2 = 0.08;
+        b_air.thermal_cap_j_per_k = 6.5e-6;
+        b_air.thermal_res_k_per_w = 520.0;
+        b_air.thermal_softening_per_k = 0.02;
+        b_air.bow_force_n = 0.0;
+        b_air.bow_vel_m_s = 0.30;
+        bank.reset();
+        bank.set_lossless_audit(false);
+        let t_init = b_air.contact_temp_k;
+        for _ in 0..500 {
+            let e0 = bank.hamiltonian_energy_j() + b_air.hamiltonian_energy_j();
+            let p = b_air.step_with_modal(&mut bank, &accesses, dt);
+            let e1 = bank.hamiltonian_energy_j() + b_air.hamiltonian_energy_j();
+            assert_eq!(p.bristle_dissipated_j, 0.0);
+            assert_eq!(p.external_work_j, 0.0);
+            assert!(((e1 - e0) + p.modal_dissipated_j).abs() < 1e-15);
+        }
+        assert!(
+            (b_air.contact_temp_k - t_init).abs() < 1e-12,
+            "unloaded bow heated in mid-air: {:.4} K",
+            b_air.contact_temp_k - t_init
+        );
+
+        let mut b_zw = ElastoPlasticBowRibbon::new(3);
+        b_zw.weights = [0.5, 0.5, 0.0, 0.0, 0.0];
+        b_zw.bow_force_n = 1.0;
+        b_zw.bow_vel_m_s = 0.25;
+        bank.reset();
+        let mut max_zw_res = 0.0_f64;
+        for _ in 0..500 {
+            let e0 = bank.hamiltonian_energy_j() + b_zw.hamiltonian_energy_j();
+            let p = b_zw.step_with_modal(&mut bank, &accesses, dt);
+            let e1 = bank.hamiltonian_energy_j() + b_zw.hamiltonian_energy_j();
+            let tot_d = p.bristle_dissipated_j + p.hair_dissipated_j + p.modal_dissipated_j;
+            let res = ((e1 - e0) + tot_d - p.external_work_j).abs();
+            let sc = e1.max(e0).max(p.external_work_j.abs()).max(1e-9);
+            max_zw_res = max_zw_res.max(res / sc);
+        }
+        assert_eq!(b_zw.z[2], 0.0, "zero-weighted ribbon point accumulated phantom z[2]");
+        assert!(
+            max_zw_res < 1e-11,
+            "zero-weighted ribbon point violated Theorem 2: {max_zw_res:.3e}"
+        );
+    }
+
+    // 6. Audio-thread zero-alloc contract with all SOTA thermal/hair/asperity paths active.
     bank.set_lossless_audit(false);
     bow.lossless_audit = false;
     bow.bow_vel_m_s = 0.22;

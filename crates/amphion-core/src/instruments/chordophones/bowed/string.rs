@@ -819,6 +819,7 @@ impl BowedString {
         self.horiz_bank.set_lossless_audit(enabled);
         self.bow.lossless_audit = enabled;
         if enabled {
+            self.bow.reset_mechanical_state();
             (
                 self.cur_vel,
                 self.cur_force,

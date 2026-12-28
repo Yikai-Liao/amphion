@@ -70,8 +70,10 @@ pub(crate) struct TargetFeatures {
     air_bins: Vec<usize>,
     target_pres_active: bool,
     target_air_active: bool,
-    target_pres_flat_db: f64,
-    target_air_flat_db: f64,
+    target_pres_flat_med_db: f64,
+    target_pres_flat_mean_db: f64,
+    target_air_flat_med_db: f64,
+    target_air_flat_mean_db: f64,
     target_hnr_db: Option<f64>,
     erb_bins: Vec<Vec<usize>>,
     erb_target_db: Vec<f64>,
@@ -156,8 +158,14 @@ impl TargetFeatures {
                 hz >= 8_000.0 && hz <= 16_000.0_f64.min(nyq_hz)
             })
             .collect();
-        let (target_pres_flat_db, target_air_flat_db, target_pres_rel_db, target_air_rel_db) =
-            spectral_texture_stats(&p2k, nf2k, nb2k, &pres_bins, &air_bins);
+        let (
+            target_pres_flat_med_db,
+            target_pres_flat_mean_db,
+            target_air_flat_med_db,
+            target_air_flat_mean_db,
+            target_pres_rel_db,
+            target_air_rel_db,
+        ) = spectral_texture_stats(&p2k, nf2k, nb2k, &pres_bins, &air_bins);
         // Only match spectral flatness in bands carrying genuine audible target energy
         // (avoids chasing Hann window sidelobe floors on band-limited low-register targets).
         let target_pres_active = !pres_bins.is_empty() && target_pres_rel_db > -45.0;
@@ -215,8 +223,10 @@ impl TargetFeatures {
             air_bins,
             target_pres_active,
             target_air_active,
-            target_pres_flat_db,
-            target_air_flat_db,
+            target_pres_flat_med_db,
+            target_pres_flat_mean_db,
+            target_air_flat_med_db,
+            target_air_flat_mean_db,
             target_hnr_db,
             erb_bins,
             erb_target_db,
@@ -344,16 +354,19 @@ impl TargetFeatures {
         nb2k: usize,
         cand_norm: &[f64],
     ) -> f64 {
-        let (c_pres_flat, c_air_flat, _, _) =
+        let (c_pres_med, c_pres_mean, c_air_med, c_air_mean, _, _) =
             spectral_texture_stats(p2k, nf2k, nb2k, &self.pres_bins, &self.air_bins);
         let mut pen = 0.0_f64;
-        // Smooth L1 matching on 2.5-8 kHz presence & 8-16 kHz air Wiener entropy
-        // (active when target actually carries broadband/harmonic texture rather than a dry chime line).
-        if self.target_pres_active && self.target_pres_flat_db > -26.0 {
-            pen += 0.55 * (c_pres_flat - self.target_pres_flat_db).abs();
+        // Match BOTH sustained active-frame median flatness (prevents steady legato hiss) AND
+        // active-frame linear-mean flatness (captures transient bow-change / attack rosin chiff),
+        // gated on median flatness > -26 dB so dry pure-tone chimes aren't perturbed by 1-frame impulses.
+        if self.target_pres_active && self.target_pres_flat_med_db > -26.0 {
+            pen += 0.30 * (c_pres_med - self.target_pres_flat_med_db).abs()
+                + 0.35 * (c_pres_mean - self.target_pres_flat_mean_db).abs();
         }
-        if self.target_air_active && self.target_air_flat_db > -26.0 {
-            pen += 0.55 * (c_air_flat - self.target_air_flat_db).abs();
+        if self.target_air_active && self.target_air_flat_med_db > -26.0 {
+            pen += 0.30 * (c_air_med - self.target_air_flat_med_db).abs()
+                + 0.35 * (c_air_mean - self.target_air_flat_mean_db).abs();
         }
         if let (Some(plan), Some(t_hnr)) = (self.plan_ac.as_ref(), self.target_hnr_db) {
             let c_hnr = median_active_hnr_db(
@@ -371,7 +384,7 @@ impl TargetFeatures {
             .unwrap_or(0.0);
             let hnr_diff = c_hnr - t_hnr;
             // Balanced L1 HNR match plus mild scratch-safety hinge if candidate gets >2.5 dB noisier than master.
-            pen += 0.45 * hnr_diff.abs() + 0.60 * (-hnr_diff - 2.5).max(0.0);
+            pen += 0.50 * hnr_diff.abs() + 0.60 * (-hnr_diff - 2.5).max(0.0);
         }
         pen
     }
@@ -825,17 +838,17 @@ fn build_register_masks(
     (hi_stft, lo_stft, hi_env, lo_env, has_split)
 }
 
-/// Computes active-frame presence (`2.5–8 kHz`) and air (`8–16 kHz`) spectral flatness (dB)
-/// and relative band energies (dB) directly from the cached 2048-pt STFT.
+/// Computes active-frame presence (`2.5–8 kHz`) and air (`8–16 kHz`) median & linear-mean
+/// spectral flatness (dB) and relative band energies (dB) from the cached 2048-pt STFT.
 fn spectral_texture_stats(
     p2k: &[f64],
     nf: usize,
     nb: usize,
     pres_bins: &[usize],
     air_bins: &[usize],
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64, f64) {
     if nf == 0 || nb == 0 {
-        return (-35.0, -35.0, -120.0, -120.0);
+        return (-35.0, -35.0, -35.0, -35.0, -120.0, -120.0);
     }
     let mut frame_e = vec![0.0_f64; nf];
     let mut max_e = 0.0_f64;
@@ -848,8 +861,10 @@ fn spectral_texture_stats(
     // Gate out quiet studio room-tone silence (`-30 dB` below peak) so calibration fits
     // genuine played-note rosin/breath/wire texture rather than silence-floor noise.
     let thresh = (max_e * 1e-3).max(1e-9);
-    let mut pres_flats = Vec::with_capacity(nf);
-    let mut air_flats = Vec::with_capacity(nf);
+    let mut pres_flats_db = Vec::with_capacity(nf);
+    let mut air_flats_db = Vec::with_capacity(nf);
+    let mut pres_flat_lin_sum = 0.0_f64;
+    let mut air_flat_lin_sum = 0.0_f64;
     let mut total_e_sum = 0.0_f64;
     let mut pres_e_sum = 0.0_f64;
     let mut air_e_sum = 0.0_f64;
@@ -877,24 +892,25 @@ fn spectral_texture_stats(
         let floor = (frame_e[f] * 1e-8).max(POWER_FLOOR);
         total_e_sum += frame_e[f];
         if !pres_bins.is_empty() {
-            let fl = band_flatness(row, pres_bins, floor);
-            pres_flats.push((10.0 * fl.max(1e-12).log10()).clamp(-35.0, 0.0));
+            let fl = band_flatness(row, pres_bins, floor).clamp(1e-12, 1.0);
+            pres_flats_db.push((10.0 * fl.log10()).clamp(-35.0, 0.0));
+            pres_flat_lin_sum += fl;
             for &k in pres_bins {
                 pres_e_sum += row[k];
             }
         }
         if !air_bins.is_empty() {
-            let fl = band_flatness(row, air_bins, floor);
-            air_flats.push((10.0 * fl.max(1e-12).log10()).clamp(-35.0, 0.0));
+            let fl = band_flatness(row, air_bins, floor).clamp(1e-12, 1.0);
+            air_flats_db.push((10.0 * fl.log10()).clamp(-35.0, 0.0));
+            air_flat_lin_sum += fl;
             for &k in air_bins {
                 air_e_sum += row[k];
             }
         }
     }
-    if pres_flats.is_empty() && air_flats.is_empty() {
-        return (-35.0, -35.0, -120.0, -120.0);
+    if pres_flats_db.is_empty() && air_flats_db.is_empty() {
+        return (-35.0, -35.0, -35.0, -35.0, -120.0, -120.0);
     }
-    // Median per-frame dB flatness rejects single-frame onset clicks and room-tone outliers.
     let median_db = |vals: &mut [f64]| -> f64 {
         if vals.is_empty() {
             return -35.0;
@@ -902,12 +918,31 @@ fn spectral_texture_stats(
         vals.sort_by(|a, b| a.total_cmp(b));
         vals[vals.len() / 2].clamp(-35.0, 0.0)
     };
-    let pres_flat_db = median_db(&mut pres_flats);
-    let air_flat_db = median_db(&mut air_flats);
+    let pres_med_db = median_db(&mut pres_flats_db);
+    let air_med_db = median_db(&mut air_flats_db);
+    let pres_mean_db = if pres_flats_db.is_empty() {
+        -35.0
+    } else {
+        (10.0 * (pres_flat_lin_sum / pres_flats_db.len() as f64).max(1e-12).log10())
+            .clamp(-35.0, 0.0)
+    };
+    let air_mean_db = if air_flats_db.is_empty() {
+        -35.0
+    } else {
+        (10.0 * (air_flat_lin_sum / air_flats_db.len() as f64).max(1e-12).log10())
+            .clamp(-35.0, 0.0)
+    };
     let denom_e = total_e_sum.max(1e-24);
     let pres_rel_db = 10.0 * (pres_e_sum / denom_e).max(1e-12).log10();
     let air_rel_db = 10.0 * (air_e_sum / denom_e).max(1e-12).log10();
-    (pres_flat_db, air_flat_db, pres_rel_db, air_rel_db)
+    (
+        pres_med_db,
+        pres_mean_db,
+        air_med_db,
+        air_mean_db,
+        pres_rel_db,
+        air_rel_db,
+    )
 }
 
 fn window_autocorr_norm(plan: &Radix2Fft, n_fft: usize, win: &[f64], lag_max: usize) -> Vec<f64> {

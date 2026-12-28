@@ -50,6 +50,7 @@ pub struct BowedStringInstrument {
     last_dissipated_j: f64,
     last_external_work_j: f64,
     last_bridge_drive: (f64, f64, f64),
+    last_cavity_rad: f64,
 }
 
 impl BowedStringInstrument {
@@ -93,6 +94,7 @@ impl BowedStringInstrument {
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0, 0.0),
+            last_cavity_rad: 0.0,
         };
         inst.refresh_all_caches();
         Ok(inst)
@@ -130,6 +132,11 @@ impl BowedStringInstrument {
         &self.corpus
     }
 
+    /// Borrows the 4 physical bowed strings (telemetry & verification).
+    pub fn strings(&self) -> &[BowedString] {
+        &self.strings
+    }
+
     /// Exports CubeCL GPU-ready 512-mode corpus + 16-ch FWHT FDN tables for Gate G5.
     pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
         self.corpus.gpu_body_tables()
@@ -145,6 +152,13 @@ impl BowedStringInstrument {
     #[inline]
     pub fn last_bridge_drive_3ch(&self) -> (f64, f64, f64) {
         self.last_bridge_drive
+    }
+
+    /// Returns the most recent per-frame f-hole Helmholtz monopole radiation contribution
+    /// (in the same pre-`output_gain` acoustic radiation units as `corpus.rad_l/rad_r`).
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.last_cavity_rad
     }
 
     /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
@@ -338,6 +352,7 @@ impl BowedStringInstrument {
 
         self.last_dissipated_j += step_diss_j;
         self.last_external_work_j += step_work_j;
+        self.last_cavity_rad = self.corpus.cavity_rad_mono(u_h_mid, &self.params);
 
         let (rad_l, rad_r) = self.corpus.radiate_stereo(u_h_mid, fdn_lr, &self.params);
         let bright_tilt = 0.70 + 0.60 * self.macros.resonator_brightness;
@@ -411,6 +426,7 @@ impl Instrument for BowedStringInstrument {
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
         self.last_bridge_drive = (0.0, 0.0, 0.0);
+        self.last_cavity_rad = 0.0;
         self.refresh_all_caches();
     }
 

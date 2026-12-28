@@ -154,18 +154,16 @@ impl BowedSchurSolver {
             self.last_v_rel = [0.0; MAX_RIBBON_POINTS];
             self.last_active_str = active_str;
         }
-        // Relax any non-active string's residual lifted bow/hair energy passively (exact ledger)
-        // and let non-active contact zones cool smoothly toward ambient temperature.
+        // Relax any non-active string's residual lifted mechanical bow/hair energy passively
+        // (preserving thermal cooling & continuous spatial bow coordinates across crossings,
+        // and never deleting Hamiltonian energy during lossless audit).
         for (s, st) in strings.iter_mut().enumerate().take(NUM_BOWED_STRINGS) {
             if s != active_str {
-                if st.bow.hamiltonian_energy_j() > 0.0 {
-                    if !lossless {
-                        extra_diss += st.bow.hamiltonian_energy_j();
-                    }
-                    st.bow.reset();
-                } else {
-                    st.bow.step_thermal_ode(0.0, dt_sub);
+                if !lossless && st.bow.hamiltonian_energy_j() > 0.0 {
+                    extra_diss += st.bow.hamiltonian_energy_j();
+                    st.bow.reset_mechanical_state();
                 }
+                st.bow.step_thermal_ode(0.0, dt_sub);
             }
             st.bowed_bank.predict_midpoint_simd(dt_sub);
         }
@@ -611,6 +609,9 @@ fn commit_bow_and_vertical_strings(
             st.bow.steps_executed += 1;
             let sigma2_eff = st.bow.effective_sigma_2();
             for j in 0..BOW_RIBBON_PTS {
+                if (st.bow.weights[j] * st.bow.bow_force_n).max(0.0) <= 1e-12 {
+                    continue;
+                }
                 let z_mid = 0.5 * (st.bow.z[j] + z_old[j]);
                 let dz_dt = (st.bow.z[j] - z_old[j]) / dt_sub;
                 let d_j = lin.sigma1[j] * (dz_dt + 0.5 * lin.gamma[j] * z_mid).powi(2)

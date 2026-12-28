@@ -175,6 +175,15 @@ impl ElastoPlasticBowRibbon {
         self.slip_pos_m = [0.0; MAX_RIBBON_POINTS];
     }
 
+    /// Resets only mechanical elastic bristles and compliant bow-hair state (`z`, `hair_vel_m_s`,
+    /// `hair_stretch_m`), preserving contact temperature and continuous spatial horsehair travel.
+    #[inline]
+    pub fn reset_mechanical_state(&mut self) {
+        self.z = [0.0; MAX_RIBBON_POINTS];
+        self.hair_vel_m_s = 0.0;
+        self.hair_stretch_m = 0.0;
+    }
+
     /// Resets only elastic bristle deflections `z` (preserving live hair/thermal/spatial state
     /// when the bow lifts briefly off a string during a phrase rest).
     #[inline]
@@ -340,9 +349,9 @@ impl ElastoPlasticBowRibbon {
             w_sq_sum += w * w;
         }
         let inv_rms_w = 1.0 / w_sq_sum.sqrt().max(1e-12);
-        // Cool glassy rosin fractures slightly more crisply at attack/reversal; warm softened
-        // rosin flows silkily without artificial pre-engage clicks.
-        let temp_bite = 0.85 + 0.22 * self.thermal_softening_factor();
+        // Cool glassy rosin at bow onset/reversal fractures crisply across micro-asperities;
+        // warm thermally softened rosin during steady sustained legato flows silkily.
+        let temp_bite = 0.72 + 0.58 * self.thermal_softening_factor();
         let v_h_abs = v_hair_mid.abs();
         let mut f_long = 0.0_f64;
         // Hertzian / Greenwood-Williamson elasto-plastic contact area scales as F_N^(2/3)
@@ -356,11 +365,15 @@ impl ElastoPlasticBowRibbon {
             if f_bj <= 1e-12 {
                 continue;
             }
-            let v_eff = v_h_abs + 0.35 * v_rel_mid[j].abs();
+            // Genuine interfacial micro-asperity fracture is driven predominantly by relative
+            // hair-string slip `|v_rel_mid|` (peaking at bow onset/reversal and Helmholtz slip
+            // flyback), with a gentle finite-width micro-creep baseline `0.28 * |v_hair|` during
+            // nominal sticking so steady sustained legato stays silky rather than statically hissy.
+            let v_eff = 0.28 * v_h_abs + 0.95 * v_rel_mid[j].abs();
             if v_eff <= 1e-9 {
                 continue;
             }
-            let vel_factor = (v_eff / 0.22).min(2.5);
+            let vel_factor = (v_eff / 0.22).min(2.8);
             let g_j = self.sample_long_asperity(j);
             // Normalize variance across K_b quadrature points so broadband RMS is discretization-invariant.
             f_long += (f_hertz_n * w_j * inv_rms_w) * self.mu_d * vel_factor * g_j;
@@ -448,7 +461,7 @@ impl ElastoPlasticBowRibbon {
         self.evaluate_passive_port_full(v_rel_pred, dt, out_z_bow, out_f_mem, out_gamma, &mut s1);
     }
 
-    /// Advances bristle deflections `z_j^{n+1}` after the Schur solve returns `v_rel_mid`.
+    /// Advances loaded bristle deflections `z_j^{n+1}` after the Schur solve returns `v_rel_mid`.
     pub fn commit_bristles(
         &mut self,
         v_rel_mid: &[f64; MAX_RIBBON_POINTS],
@@ -457,6 +470,9 @@ impl ElastoPlasticBowRibbon {
     ) {
         let h = 0.5 * dt;
         for j in 0..self.n_points {
+            if (self.weights[j] * self.bow_force_n).max(0.0) <= 1e-12 {
+                continue;
+            }
             let denom = 1.0 + h * gamma[j];
             self.z[j] = ((1.0 - h * gamma[j]) * self.z[j] + dt * v_rel_mid[j]) / denom;
         }
@@ -583,6 +599,11 @@ impl ElastoPlasticBowRibbon {
         let v_s = self.effective_v_stribeck();
         let mut f_total = 0.0_f64;
         for i in 0..p {
+            let f_bi = (self.weights[i] * self.bow_force_n).max(0.0);
+            if f_bi <= 1e-12 {
+                power.forces_n[i] = 0.0;
+                continue;
+            }
             let f_i = z_bow[i] * v_rel_mid[i] + f_mem[i];
             power.forces_n[i] = f_i;
             f_total += f_i;
@@ -592,7 +613,6 @@ impl ElastoPlasticBowRibbon {
                 + gamma[i] * (self.sigma_0 - 0.25 * sigma1[i] * gamma[i]).max(0.0) * z_mid * z_mid
                 + sigma2_eff * v_rel_mid[i] * v_rel_mid[i];
             power.bristle_dissipated_j += dt * d_quad;
-            let f_bi = (self.weights[i] * self.bow_force_n).max(0.0);
             let mu_s_i = self.effective_mu_s(i);
             let ratio = v_rel_mid[i] / v_s;
             let mu = self.mu_d + (mu_s_i - self.mu_d) * (-ratio * ratio).exp();
@@ -664,7 +684,14 @@ pub fn bound_passive_impulse(
     y_port: f64,
     energy_budget_j: f64,
 ) -> (f64, f64) {
-    if !i_raw.is_finite() || i_raw == 0.0 || y_port <= 0.0 || energy_budget_j <= 0.0 {
+    if !i_raw.is_finite()
+        || !v_pre.is_finite()
+        || !y_port.is_finite()
+        || !energy_budget_j.is_finite()
+        || i_raw == 0.0
+        || y_port <= 0.0
+        || energy_budget_j <= 0.0
+    {
         return (0.0, 0.0);
     }
     let work_raw = i_raw * (v_pre + 0.5 * y_port * i_raw);

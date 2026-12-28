@@ -255,6 +255,11 @@ impl ConcertViolin {
         self.0.corpus()
     }
 
+    /// Borrows the 4 physical violin strings (telemetry & verification).
+    pub fn strings(&self) -> &[super::bowed::BowedString] {
+        self.0.strings()
+    }
+
     /// Exports 512-mode GPU modal-body + 16-ch FWHT FDN tables for Gate G5 verification.
     pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
         self.0.gpu_body_tables()
@@ -270,6 +275,12 @@ impl ConcertViolin {
     #[inline]
     pub fn last_bridge_drive_3ch(&self) -> (f64, f64, f64) {
         self.0.last_bridge_drive_3ch()
+    }
+
+    /// Returns the most recent per-frame f-hole Helmholtz monopole radiation contribution.
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.0.last_cavity_rad()
     }
 
     /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
