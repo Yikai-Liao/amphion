@@ -122,6 +122,9 @@ pub(crate) fn step_snare_frame(
         &f_wires,
         dt,
     );
+    let batter_diss = asm.batter.post_midpoint_dissipation_j(dt, lossless);
+    let resonant_diss = asm.resonant.post_midpoint_dissipation_j(dt, lossless);
+    let head_diss = batter_diss + resonant_diss;
     let (vent_lp, vent_diss) = asm.cavity.commit_port_and_vent(p_cav_mid, u_h0, y_h, dt, sr);
     let stick_diss = asm.stick.commit_and_dissipation(
         &asm.batter,
@@ -130,11 +133,16 @@ pub(crate) fn step_snare_frame(
         f_stick,
         dt,
         0.015,
+        0.25 * batter_diss,
     );
-    let wire_bed_diss = commit_wire_bed_and_dissipation(asm, &wire_p, &f_wires, dt, lossless);
-
-    let head_diss = asm.batter.post_midpoint_dissipation_j(dt, lossless)
-        + asm.resonant.post_midpoint_dissipation_j(dt, lossless);
+    let wire_bed_diss = commit_wire_bed_and_dissipation(
+        asm,
+        &wire_p,
+        &f_wires,
+        dt,
+        0.25 * resonant_diss,
+        lossless,
+    );
     let shell_diss = if lossless {
         0.0
     } else {
@@ -281,6 +289,7 @@ fn commit_wire_bed_and_dissipation(
     wire_p: &WirePred,
     f_wires: &[f64; SNARE_WIRE_POINTS],
     dt: f64,
+    extra_upward_budget_j: f64,
     lossless: bool,
 ) -> f64 {
     let h = 0.5 * dt;
@@ -347,7 +356,7 @@ fn commit_wire_bed_and_dissipation(
         &mut asm.wire_bed.r_sav,
         v_now,
         asm.wire_bed.shift_c0,
-        0.5 * diss_j,
+        0.5 * diss_j + extra_upward_budget_j.max(0.0),
         lossless,
     );
     diss_j + rsav_diss

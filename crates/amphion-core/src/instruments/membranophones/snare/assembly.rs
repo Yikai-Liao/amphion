@@ -20,13 +20,13 @@ use crate::phs::{ModalAccess, ModalBank, PassiveSubsystem, UnilateralBarrierBedS
 pub const BATTER_MODES: usize = 192;
 /// Number of circular Bessel modes on the thinner resonant bottom head (`88` dense + `56` upper).
 pub const RESONANT_MODES: usize = 144;
-/// Number of coupled cylindrical wooden shell-wall body modes (`290–740 Hz`, dense overlapping wood shell modes driven by cavity pressure + rim).
+/// Number of coupled cylindrical wooden shell-wall body modes (`340–820 Hz`, dense overlapping maple shell modes driven by cavity pressure + rim).
 pub const SHELL_WALL_MODES: usize = 40;
 /// Number of cylindrical air-cavity acoustic modes coupled across the shell (`300 Hz – 5.8 kHz`).
 pub const CAVITY_MODES: usize = 48;
 /// Number of simultaneous unilateral snare-wire contact points along the snare bed.
 pub const SNARE_WIRE_POINTS: usize = 12;
-/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`950 Hz – 16.5 kHz`).
+/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`560 Hz – 16.5 kHz`).
 pub const WIRE_COIL_MODES: usize = 1024;
 /// Number of pre-allocated alternating strike access positions (L/R organic sticking nuance).
 pub const STRIKE_SLOTS: usize = 6;
@@ -78,7 +78,8 @@ impl SnareAssembly {
             berger_drift_lambda: 18.0,
             piston_baffle_alpha: 4.2,
             piston_sign: -1.0,
-            strike_tip_radius_m: 0.004,
+            // Physical contact-patch aperture (~4.0 mm) of a hickory snare bead indenting coated Mylar.
+            strike_tip_radius_m: 0.0040,
         };
         let resonant_geom = HeadGeometry {
             radius_m: SNARE_RADIUS_M,

@@ -103,26 +103,26 @@ pub(crate) fn resonant_tuning(
     }
 }
 
-/// Lower frequency of dense helical steel wire-coil modes (`480 Hz – 16.5 kHz`).
-pub(crate) const WIRE_COIL_F_MIN_HZ: f64 = 480.0;
+/// Lower frequency of dense helical steel wire-coil modes (`560 Hz – 16.5 kHz`).
+pub(crate) const WIRE_COIL_F_MIN_HZ: f64 = 560.0;
 /// Upper frequency of dense helical steel wire-coil modes (strictly below 18 kHz ultrasonic gate).
 pub(crate) const WIRE_COIL_F_MAX_HZ: f64 = 16_500.0;
 
 /// Frequency-dependent helical wire-coil damping maintaining smooth broadband snare sizzle
-/// across `480 Hz – 16.5 kHz` strictly below the 18 kHz ultrasonic gate.
+/// across `560 Hz – 16.5 kHz` strictly below the 18 kHz ultrasonic gate.
 ///
-/// Low-end wire modes (`< 1.1 kHz`) experience mild contact-friction damping against the
-/// resonant head to keep the `630–1600 Hz` valley clean without boxy resonance, while upper
-/// helical steel modes (`2.0–16.5 kHz`) sustain crisp natural snare shimmer.
+/// Low-end wire modes (`< 1.3 kHz`) experience physical contact-friction damping against the
+/// resonant Mylar head to keep the `630–1600 Hz` valley smooth without boxy resonance, while upper
+/// helical steel modes (`1.6–16.5 kHz`) sustain crisp natural snare shimmer.
 #[inline]
 pub(crate) fn wire_coil_sigma(k: usize, coil_sigma0: f64, decay_mult: f64) -> f64 {
     let u = k as f64 / (WIRE_COIL_MODES - 1) as f64;
     let f = WIRE_COIL_F_MIN_HZ * (WIRE_COIL_F_MAX_HZ / WIRE_COIL_F_MIN_HZ).powf(u);
-    let low_contact_damp = 1.0 + 0.55 / (1.0 + (f / 1_250.0).powi(2));
+    let low_contact_damp = 1.0 + 0.75 / (1.0 + (f / 1_250.0).powi(2));
     (coil_sigma0 * decay_mult * low_contact_damp * (1.0 + 0.22 * u)).max(12.0)
 }
 
-/// Builds 1024 dense overlapping inharmonic helical steel wire modes spanning `480 Hz – 16.5 kHz`.
+/// Builds 1024 dense overlapping inharmonic helical steel wire modes spanning `560 Hz – 16.5 kHz`.
 pub(crate) fn build_wire_coil_bank(
     params: &SnarePhysicalParams,
     sr: f64,
@@ -217,15 +217,16 @@ pub(crate) fn build_wire_accesses(resonant: &MembraneHead) -> Box<[ModalAccess]>
         .into_boxed_slice()
 }
 
-/// Fills physical coiled-steel snare strand acoustic dipole radiation weights across `480 Hz – 16.5 kHz`.
+/// Fills physical coiled-steel snare strand acoustic dipole radiation weights across `560 Hz – 16.5 kHz`.
 pub(crate) fn fill_wire_rad_weights(out: &mut [f64], bank: &ModalBank, rad_tilt: f64) {
     const INV_SQRT_WIRE_MASS: f64 = 22.36;
     for k in 0..WIRE_COIL_MODES {
         let f = bank.freq_hz[k].max(420.0);
-        // Physical helical steel-strand acoustic dipole turnover (~1.20 kHz):
-        // keeps `630–1600 Hz` clean without boxy buildup while radiating crisp `2–16.5 kHz` sizzle.
-        let dipole_eff = (f / 1_200.0).powi(2) / (1.0 + (f / 1_200.0).powi(2));
-        let band_shape = dipole_eff * (f / 3_200.0).powf(rad_tilt);
+        // Physical open coiled-steel snare ribbon acoustic dipole turnover (~1.65 kHz):
+        // smoothly attenuates acoustically short-circuited `630–1600 Hz` wire roar with zero
+        // band-edge cliff while radiating contiguous crisp `1.6–16.5 kHz` helical steel sizzle.
+        let dipole_eff = (f / 1_650.0).powi(2) / (1.0 + (f / 1_650.0).powi(2));
+        let band_shape = dipole_eff * (f / 3_600.0).powf(rad_tilt);
         let hash = (k as u64)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .rotate_left(17)
@@ -241,7 +242,7 @@ pub(crate) fn fill_wire_rad_weights(out: &mut [f64], bank: &ModalBank, rad_tilt:
 /// Impedance-matched per-channel FDN wave-port angles (`rad` at 48 kHz, `room_mix = 1.0`):
 /// - `ch 0..3`: batter low (`0.015 rad`) + mid/upper subspaces (`0.028 rad`) — warm concert hall body!
 /// - `ch 3..5`: resonant head mid/upper subspaces (`0.024 rad`)
-/// - `ch 5..8`: cylindrical wooden shell wall `310–820 Hz` subspaces (`0.032 rad`) — woody hall bloom!
+/// - `ch 5..8`: cylindrical wooden shell wall `340–820 Hz` subspaces (`0.032 rad`) — woody hall bloom!
 /// - `ch 8..16`: broadband 1024-mode steel wire subspaces (`params.hall_wire_port_angle`) —
 ///   balanced cohesive snare shimmer in the hall alongside warm low-mid body!
 pub(crate) fn hall_port_angles(params: &SnarePhysicalParams) -> [f64; HALL_FDN_CHANNELS] {
@@ -249,8 +250,8 @@ pub(crate) fn hall_port_angles(params: &SnarePhysicalParams) -> [f64; HALL_FDN_C
     [
         0.0150, 0.0280, 0.0280, // Bank 0: batter head (warm low + 2 mid/upper subspaces)
         0.0240, 0.0240, // Bank 1: resonant head (2 mid/upper subspaces)
-        0.0320, 0.0320, 0.0320, // Bank 2: cylindrical wooden shell wall (310–820 Hz)
-        w, w, w, w, w, w, w, w, // Bank 3: broadband helical steel wire coils (480 Hz – 16.5 kHz)
+        0.0320, 0.0320, 0.0320, // Bank 2: cylindrical wooden shell wall (340–820 Hz)
+        w, w, w, w, w, w, w, w, // Bank 3: broadband helical steel wire coils (560 Hz – 16.5 kHz)
     ]
 }
 
@@ -300,7 +301,7 @@ pub(crate) fn build_hall_coupler(
         raw_basis.push(v);
     }
 
-    // Ch 5..7: Wooden cylindrical shell wall strided zero-mean subspaces (`0..32`, `310–820 Hz`).
+    // Ch 5..7: Wooden cylindrical shell wall strided zero-mean subspaces (`0..40`, `340–820 Hz`).
     for c in 0..3 {
         let mut v = vec![0.0_f64; shell_wall_bank.padded_len];
         for (cnt, k) in (c..SHELL_WALL_MODES).step_by(3).enumerate() {
@@ -336,7 +337,7 @@ pub(crate) fn build_hall_coupler(
     )
 }
 
-/// Exports a real physical snare radiating body snapshot (`~224` bucketed physical modes across
+/// Exports a real physical snare radiating body snapshot (`232` bucketed physical modes across
 /// batter + resonant + wooden shell + steel wire coils plus the real 16-channel `Fwht16` FDN)
 /// for Stage-2 `Stage2BodyBpttCalibrator` without any generic modal surrogate.
 pub(crate) fn build_snare_bptt_bundle(
@@ -344,12 +345,13 @@ pub(crate) fn build_snare_bptt_bundle(
     params: &SnarePhysicalParams,
     sr: f64,
 ) -> MembranophoneBpttBundle {
-    let mut freq_hz = Vec::with_capacity(224);
-    let mut sigma_s_inv = Vec::with_capacity(224);
-    let mut bw_v = Vec::with_capacity(224);
-    let mut bw_h = Vec::with_capacity(224);
-    let mut rad_l = Vec::with_capacity(224);
-    let mut rad_r = Vec::with_capacity(224);
+    let cap = BPTT_BATTER_BUCKETS + BPTT_SHELL_BUCKETS + BPTT_RESONANT_BUCKETS + BPTT_WIRE_BUCKETS;
+    let mut freq_hz = Vec::with_capacity(cap);
+    let mut sigma_s_inv = Vec::with_capacity(cap);
+    let mut bw_v = Vec::with_capacity(cap);
+    let mut bw_h = Vec::with_capacity(cap);
+    let mut rad_l = Vec::with_capacity(cap);
+    let mut rad_r = Vec::with_capacity(cap);
 
     let dry_scale = 0.0155_f64;
     let body_b = dry_scale * 0.42;
@@ -376,7 +378,7 @@ pub(crate) fn build_snare_bptt_bundle(
         rad_r.push(r);
     }
 
-    // 2. Wooden cylindrical shell wall (all 32 physical modes, 310–820 Hz).
+    // 2. Wooden cylindrical shell wall (all 40 physical modes, 340–820 Hz).
     let shell_start = freq_hz.len();
     for k in 0..BPTT_SHELL_BUCKETS {
         freq_hz.push(asm.shell_wall.bank.freq_hz[k]);
@@ -415,7 +417,7 @@ pub(crate) fn build_snare_bptt_bundle(
         rad_r.push(r);
     }
 
-    // 4. Broadband helical steel wire coils (96 energy-isometric modes spanning 480 Hz – 16.5 kHz).
+    // 4. Broadband helical steel wire coils (96 energy-isometric modes spanning 560 Hz – 16.5 kHz).
     let wire_start = freq_hz.len();
     let w_keep = BPTT_WIRE_BUCKETS;
     let wire_inj = params.snare_coil_couple_angle / (SNARE_WIRE_POINTS as f64).sqrt();

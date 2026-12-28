@@ -1469,7 +1469,13 @@ impl DualLayerStick {
 
     /// Commits stick position, velocity, `r_sav`, passive grip catch, and returns exact physical
     /// dissipation `dissipated_j >= 0` (J).
+    ///
+    /// `extra_upward_budget_j` optionally supplies a non-negative fraction of the coupled
+    /// drumhead's same-step modal dissipation so any `r_sav < sqrt(2 * C_0)` undershoot on
+    /// ultra-soft high-rate unloading still relaxes cleanly back to `sqrt(2 * C_0)` while
+    /// preserving exact Gate-G3 passivity (`head_diss + stick_diss >= 0`).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_and_dissipation(
         &mut self,
         head: &MembraneHead,
@@ -1478,6 +1484,7 @@ impl DualLayerStick {
         f_stick: f64,
         dt: f64,
         catch_pos_m: f64,
+        extra_upward_budget_j: f64,
     ) -> f64 {
         let h = 0.5 * dt;
         let lossless = self.sav.lossless_audit;
@@ -1520,7 +1527,7 @@ impl DualLayerStick {
             &mut self.sav.r_sav,
             v_now,
             self.sav.shift_c0,
-            0.5 * diss_j,
+            0.5 * diss_j + extra_upward_budget_j.max(0.0),
             lossless,
         );
         diss_j + rsav_diss
@@ -1567,12 +1574,13 @@ pub struct MembranophoneHallCoupler {
     sr: f64,
 }
 
-/// Default interleaved mutually-prime recital hall FDN delays (ms) spanning `6.1–86.3 ms`
-/// so both low/mid head+shell channels (`0..8`) and broadband wire/overtone channels (`8..16`)
-/// receive authentic early `6–35 ms` floor/wall reflections.
+/// Default interleaved log-spaced mutually-prime recital hall FDN delays (ms) spanning
+/// `6.1–64.1 ms` so both low/mid head+shell channels (`0..8`) and broadband wire/overtone
+/// channels (`8..16`) receive authentic early `6–25 ms` floor/wall reflections with zero
+/// arithmetic-progression modal beating in long hall tails.
 pub const DEFAULT_MEMBRANOPHONE_FDN_DELAYS_MS: [f64; MEMBRANOPHONE_FDN_CHANNELS] = [
-    6.1, 13.9, 23.9, 35.3, 46.7, 58.7, 70.1, 81.1,
-    9.7, 19.1, 29.3, 40.9, 52.3, 64.1, 75.7, 86.3,
+    6.1, 8.9, 12.7, 17.9, 23.9, 33.1, 44.3, 58.7,
+    7.3, 10.7, 15.1, 21.1, 28.3, 38.9, 50.9, 64.1,
 ];
 
 impl MembranophoneHallCoupler {

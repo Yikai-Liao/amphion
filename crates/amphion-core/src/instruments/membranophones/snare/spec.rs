@@ -189,7 +189,7 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
         name: "snare.wire_stagger_um",
         unit: "um",
         min: 4.0,
-        max: 55.0,
+        max: 75.0,
         default_value: 39.0,
         log_scale: true,
     },
@@ -245,8 +245,8 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
         name: "hall.fdn_rt60_s",
         unit: "s",
         min: 0.45,
-        max: 1.45,
-        default_value: 0.72,
+        max: 1.75,
+        default_value: 1.05,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -286,7 +286,7 @@ pub struct SnarePhysicalParams {
     pub resonant_freq_ratio: f64,
     /// Resonant head base amplitude decay rate `sigma_0` (`s^-1`).
     pub resonant_sigma0_s_inv: f64,
-    /// Wooden cylindrical shell wall base modal decay rate (`s^-1`, `310–820 Hz`).
+    /// Wooden cylindrical shell wall base modal decay rate (`s^-1`, `340–820 Hz`).
     pub shell_wall_sigma0_s_inv: f64,
     /// Bearing-edge rim Givens coupling angle between batter head and shell wall at 48 kHz (`rad`).
     pub shell_wall_rim_couple: f64,

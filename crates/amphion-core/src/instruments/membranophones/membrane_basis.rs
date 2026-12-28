@@ -95,36 +95,55 @@ pub fn build_circular_modes(
     modes
 }
 
-/// Refines a high-order zero of `J_m(x)` near an asymptotic McMahon seed via bisection.
-fn refine_bessel_zero(m: usize, seed: f64) -> f64 {
-    let mut lo = (seed - 1.2).max(m as f64 + 0.2);
-    let mut hi = seed + 1.2;
-    let f_lo = bessel_j(m, lo);
-    let f_hi = bessel_j(m, hi);
-    if f_lo * f_hi > 0.0 {
-        // Scan outward in small steps to bracket the nearest sign change cleanly.
-        let mut x = lo;
-        let mut fx = f_lo;
-        let step = 0.25;
-        let mut found = false;
-        for _ in 0..32 {
-            let nx = x + step;
-            let fnx = bessel_j(m, nx);
-            if fx * fnx <= 0.0 {
-                lo = x;
-                hi = nx;
+/// Refines the zero of `J_m(x)` closest to `target` (for `target` above the first turning point
+/// of `J_m`) via symmetric outward bracketing followed by bisection.
+fn refine_bessel_zero_near(m: usize, target: f64, min_alpha: f64) -> f64 {
+    let x0 = target.max(min_alpha).max(m as f64 + 0.5);
+    let f0 = bessel_j(m, x0);
+    if f0 == 0.0 {
+        return x0;
+    }
+    // Scan symmetrically outward in small steps (`0.20` rad << pi/2) to bracket the nearest zero
+    // without crossing multiple roots or dipping below `min_alpha`.
+    let step = 0.20;
+    let mut lo = x0;
+    let mut hi = x0;
+    let mut found = false;
+    let mut prev_hi = x0;
+    let mut prev_fhi = f0;
+    let mut prev_lo = x0;
+    let mut prev_flo = f0;
+    for k in 1..=24 {
+        let off = k as f64 * step;
+        let x_hi = x0 + off;
+        let f_hi = bessel_j(m, x_hi);
+        if prev_fhi * f_hi <= 0.0 {
+            lo = prev_hi;
+            hi = x_hi;
+            found = true;
+            break;
+        }
+        prev_hi = x_hi;
+        prev_fhi = f_hi;
+
+        let x_lo = x0 - off;
+        if x_lo >= min_alpha.max(m as f64 + 0.2) {
+            let f_lo = bessel_j(m, x_lo);
+            if prev_flo * f_lo <= 0.0 {
+                lo = x_lo;
+                hi = prev_lo;
                 found = true;
                 break;
             }
-            x = nx;
-            fx = fnx;
-        }
-        if !found {
-            return seed;
+            prev_lo = x_lo;
+            prev_flo = f_lo;
         }
     }
+    if !found {
+        return x0;
+    }
     let mut fl = bessel_j(m, lo);
-    for _ in 0..36 {
+    for _ in 0..42 {
         let mid = 0.5 * (lo + hi);
         let fm = bessel_j(m, mid);
         if fl * fm > 0.0 {
@@ -139,7 +158,7 @@ fn refine_bessel_zero(m: usize, seed: f64) -> f64 {
 
 /// Builds `total_count` circular membrane Bessel modes combining `dense_count` exact lowest
 /// modes with `total_count - dense_count` log-spaced high-order circular Bessel modes reaching
-/// dimensionless root `alpha_max` (spanning up to ~10-12 kHz for crisp stick/mallet transients).
+/// dimensionless root `alpha_max` (spanning up to ~10-16 kHz for crisp stick/mallet transients).
 #[allow(clippy::too_many_arguments)]
 pub fn build_broadband_circular_modes(
     dense_count: usize,
@@ -163,29 +182,24 @@ pub fn build_broadband_circular_modes(
     if upper_need == 0 {
         return modes;
     }
+    let dense_len = modes.len();
     let total_mass = PI * radius_m * radius_m * areal_density_kg_m2.max(1e-4);
-    let alpha_start = modes.last().map_or(15.0, |m| m.alpha * 1.04);
+    let dense_last_alpha = modes.last().map_or(14.5, |m| m.alpha);
+    let alpha_start = dense_last_alpha * 1.04;
     let alpha_end = alpha_max.max(alpha_start * 1.2);
 
     for i in 0..upper_need {
-        let u_lo = i as f64 / upper_need as f64;
-        let u_hi = (i as f64 + 1.0) / upper_need as f64;
-        let u = 0.5 * (u_lo + u_hi);
-        let a_lo = alpha_start * (alpha_end / alpha_start).powf(u_lo);
-        let a_hi = alpha_start * (alpha_end / alpha_start).powf(u_hi);
+        let u = (i as f64 + 0.5) / upper_need as f64;
         let target_alpha = alpha_start * (alpha_end / alpha_start).powf(u);
-        // Exact 2D circular-disk Dirichlet Weyl cumulative mode count: N(a) = a^2 / 4 - a / 2.
-        let n_lo = 0.25 * a_lo * a_lo - 0.5 * a_lo;
-        let n_hi = 0.25 * a_hi * a_hi - 0.5 * a_hi;
-        let weyl_mult = (n_hi - n_lo).max(1.0);
-        // Distribute azimuthal orders across 0..24 so spatial strike/pickup shapes never align on nodes.
-        let m = ((i * 7 + 3) % 23) + 1;
-        // Asymptotic root of J_m(alpha) ~ cos(alpha - m*pi/2 - pi/4) = 0 => alpha ~ (n + m/2 - 1/4)*pi
-        let n_est = ((target_alpha / PI) - 0.5 * (m as f64) + 0.25)
+        // Keep azimuthal order strictly below the Bessel turning point of `target_alpha`
+        // (`j_{m,1} ~ m + 1.86*m^(1/3) < target_alpha`) so the refined zero lands within
+        // `<= pi/2` of `target_alpha` with zero spectral holes or frequency pile-ups.
+        let m_cap = ((0.50 * target_alpha - 1.5).floor() as usize).clamp(1, 23);
+        let m = ((i * 7 + 3) % m_cap) + 1;
+        let alpha = refine_bessel_zero_near(m, target_alpha, dense_last_alpha + 0.15);
+        let n_est = ((alpha / PI) - 0.5 * (m as f64) + 0.25)
             .round()
-            .max(2.0) as usize;
-        let seed = (n_est as f64 + 0.5 * (m as f64) - 0.25) * PI;
-        let alpha = refine_bessel_zero(m, seed);
+            .max(1.0) as usize;
         let j_next = bessel_j(m + 1, alpha);
         // Fallback to asymptotic J_{m+1}(alpha)^2 ~ 2 / (pi * alpha) if numerical underflow occurs
         let j_sq = (j_next * j_next).max(2.0 / (PI * alpha.max(1.0)) * 0.25);
@@ -204,10 +218,29 @@ pub fn build_broadband_circular_modes(
             },
             modal_mass_kg: m_k,
             volume_area_m2: 0.0,
-            weyl_mult,
+            weyl_mult: 1.0,
         });
     }
-    modes.sort_unstable_by(|a, b| a.alpha.total_cmp(&b.alpha));
+    modes[dense_len..].sort_unstable_by(|a, b| a.alpha.total_cmp(&b.alpha));
+    // Assign exact 2D circular-disk Dirichlet Weyl cumulative multiplicity
+    // `N(a) = a^2 / 4 - a / 2` over sorted Voronoi sub-intervals so total modal density
+    // across `[dense_last_alpha, alpha_end]` stays smooth and isometric after sorting.
+    let weyl_n = |a: f64| 0.25 * a * a - 0.5 * a;
+    for i in 0..upper_need {
+        let idx = dense_len + i;
+        let a_cur = modes[idx].alpha;
+        let a_lo = if i == 0 {
+            dense_last_alpha.min(a_cur)
+        } else {
+            0.5 * (modes[idx - 1].alpha + a_cur)
+        };
+        let a_hi = if i + 1 == upper_need {
+            alpha_end.max(a_cur + 0.5 * (a_cur - a_lo))
+        } else {
+            0.5 * (a_cur + modes[idx + 1].alpha)
+        };
+        modes[idx].weyl_mult = (weyl_n(a_hi) - weyl_n(a_lo)).max(1.0);
+    }
     modes
 }
 
