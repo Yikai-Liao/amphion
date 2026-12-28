@@ -1,101 +1,35 @@
 {
-  "instrument": "classical_guitar",
+  "instrument": "guitar",
   "params": [
-    [
-      "pluck.position_beta",
-      0.22366388899708503
-    ],
-    [
-      "pluck.stiffness_k",
-      2665.2436002284894
-    ],
-    [
-      "pluck.damping_c",
-      0.05247134424969422
-    ],
-    [
-      "pluck.slip_max_n",
-      6.5
-    ],
-    [
-      "pluck.vel_gamma",
-      2.45
-    ],
-    [
-      "pluck.nail_click",
-      0.0
-    ],
-    [
-      "pluck.angle_apoyando",
-      0.2642685767787231
-    ],
-    [
-      "pluck.angle_tirando",
-      0.5839929320496466
-    ],
-    [
-      "string.damping_scale",
-      1.72
-    ],
-    [
-      "string.hf_loss_scale",
-      0.44226883814783274
-    ],
-    [
-      "string.pol_detune",
-      0.0024
-    ],
-    [
-      "string.sav_alpha_scale",
-      0.35213634055768095
-    ],
-    [
-      "fret.clearance_mm",
-      4.5
-    ],
-    [
-      "fret.stiffness_k",
-      1441369.288524567
-    ],
-    [
-      "bridge.coupling_kappa",
-      22.27651492885624
-    ],
-    [
-      "body.a0_freq_hz",
-      107.12760009379025
-    ],
-    [
-      "body.t1_freq_hz",
-      198.05165459197596
-    ],
-    [
-      "body.back_freq_hz",
-      265.6821666493362
-    ],
-    [
-      "body.damping_scale",
-      2.6
-    ],
-    [
-      "body.mid_sculpt",
-      1.55
-    ],
-    [
-      "body.spruce_sheen",
-      0.74
-    ],
-    [
-      "cavity.rad_mix",
-      0.10
-    ],
-    [
-      "room.fdn_rt60_s",
-      0.18
-    ],
-    [
-      "room.fdn_wet",
-      0.025
-    ]
+    ["pluck.distance_m", 0.233],
+    ["pluck.vel_shift_m", 0.015],
+    ["pluck.flesh_width_m", 0.0080],
+    ["pluck.nail_width_m", 0.0020],
+    ["pluck.force_min_n", 0.32],
+    ["pluck.force_max_n", 4.90],
+    ["pluck.stiffness_k", 3800.0],
+    ["pluck.damping_c", 0.022],
+    ["pluck.release_time_s", 0.00048],
+    ["pluck.angle_apoyando", 1.07],
+    ["pluck.angle_tirando", 0.20],
+    ["string.damping_scale", 6.50],
+    ["string.hf_loss_scale", 0.36],
+    ["string.release_mute_s_inv", 88.0],
+    ["string.pol_detune", 0.00028],
+    ["string.sav_alpha_scale", 0.16],
+    ["fret.clearance_mm", 3.80],
+    ["fret.stiffness_k", 1200000.0],
+    ["bridge.lever_ratio", 0.70],
+    ["body.a0_freq_hz", 100.5],
+    ["body.t1_freq_hz", 206.0],
+    ["body.back_freq_hz", 252.0],
+    ["body.top_mass_kg", 0.115],
+    ["body.damping_scale", 1.24],
+    ["body.plate_radius_m", 0.175],
+    ["body.mic_distance_m", 0.48],
+    ["body.hf_rolloff_hz", 6200.0],
+    ["cavity.rad_mix", 1.35],
+    ["room.fdn_rt60_s", 0.32],
+    ["room.fdn_wet", 0.075]
   ]
 }

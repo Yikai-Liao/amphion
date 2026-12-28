@@ -1,15 +1,19 @@
 //! Multiphysics **Classical Guitar** (`ClassicalGuitar`) built strictly on the 4-primitive
 //! Port-Hamiltonian narrow waist: 6 coupled 2-polarization nylon/wound strings with
-//! Risse-Hélie-Bilbao (DAFx25) drift-regulated `QuarticStretching` SAV, viscoelastic
-//! fingertip+nail `PluckExciter`, unilateral `UnilateralBarrierBedSav` fret-buzz barriers,
-//! bidirectional `DiracJunction` saddle coupling, orthotropic spruce top-plate + rosewood
-//! back-plate + rank-1 pneumatic `HelmholtzCavityPort` (`A_0 ~ 97 Hz, T_1 ~ 196 Hz`),
-//! and stereo recital-room `UnitaryFdnBank`.
+//! Risse-Hélie-Bilbao (DAFx25) drift-regulated `QuarticStretching` SAV, quasi-static
+//! distributed flesh+nail viscoelastic `PluckExciter`, passive unilateral
+//! `UnilateralBarrierBedSav` fret-buzz barriers, simultaneous 7-port conservative
+//! `DiracJunction::solve_schur_ports` bridge-slope saddle coupling (`F = -T dy/dx`),
+//! orthotropic fan-braced spruce top plate + rosewood back plate + rank-1 pneumatic
+//! `HelmholtzCavityPort` (`A_0 ~ 91 Hz`, `T(1,1) ~ 206 Hz`, `B(1,1) ~ 252 Hz`),
+//! finite-distance 3D Rayleigh radiation, close-mic studio `SubspaceFdnCoupler` with true
+//! dry `room_mix == 0.0`, and zero-alloc Stage-2 `PassiveBodyBpttPreset` support.
 
 /// Coupled spruce top plate, rosewood back plate, Helmholtz soundhole cavity, and studio FDN.
 pub mod body;
 /// Physical SI parameters, passive bounds, and 6-string nylon/wound specs.
 pub mod params;
+mod schur;
 /// 2-polarization classical guitar string with SAV stretching, pluck, and fret buzz.
 pub mod string;
 
@@ -24,12 +28,14 @@ use super::bowed::couple_banks_cayley_2way;
 use super::gpu_tables::ChordophoneGpuBodyTables;
 use crate::MacroParams;
 use crate::instruments::{
-    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+    BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
+    PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
+use schur::GuitarSchurBridge;
 
-/// Nominal concert output level scaling (headroom-preserving VST3 direct output ~ -18 LUFS).
-const OUTPUT_GAIN: f64 = 34.0;
+/// Nominal concert output level scaling (headroom-preserving close-mic VST3 output ~ -18 LUFS).
+const OUTPUT_GAIN: f64 = 28.0;
 
 /// Multiphysics 6-string Classical Nylon Guitar implementing [`Instrument`].
 #[derive(Clone, Debug)]
@@ -39,6 +45,7 @@ pub struct ClassicalGuitar {
     params: GuitarPhysicalParams,
     strings: Box<[GuitarString]>,
     body: GuitarBody,
+    bridge: GuitarSchurBridge,
     pluck_seq: u64,
     pedal: f64,
     pitch_bend_semi: f64,
@@ -47,6 +54,7 @@ pub struct ClassicalGuitar {
     lossless_audit: bool,
     dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
+    last_bridge_drive: (f64, f64),
     rad_dc_alpha: f64,
     rad_dc_l: f64,
     rad_dc_r: f64,
@@ -67,6 +75,20 @@ impl ClassicalGuitar {
         Self::with_params(sample_rate_hz, params)
     }
 
+    /// Constructs a [`ClassicalGuitar`] from a Stage-1 SI preset and optional Stage-2 passive
+    /// [`PassiveBodyBpttPreset`].
+    pub fn from_presets(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<Self, &'static str> {
+        let mut g = Self::from_preset(sample_rate_hz, preset)?;
+        if let Some(bp) = bptt_preset {
+            g.apply_body_bptt_preset(bp)?;
+        }
+        Ok(g)
+    }
+
     /// Constructs a [`ClassicalGuitar`] from explicit [`GuitarPhysicalParams`].
     pub fn with_params(
         sample_rate_hz: f64,
@@ -77,7 +99,10 @@ impl ClassicalGuitar {
         }
         let mut strings_vec = Vec::with_capacity(NUM_GUITAR_STRINGS);
         for &spec in &GUITAR_STRING_SPECS {
-            strings_vec.push(GuitarString::new(spec, &params, sample_rate_hz)?);
+            let mut st = GuitarString::new(spec, &params, sample_rate_hz)?;
+            // Idle unplucked strings rest gently under guitarist thumb/palm damping until plucked.
+            st.apply_release_damping(params.string_release_mute_s_inv);
+            strings_vec.push(st);
         }
         let body = GuitarBody::new(&params, sample_rate_hz)?;
         Ok(Self {
@@ -86,6 +111,7 @@ impl ClassicalGuitar {
             params,
             strings: strings_vec.into_boxed_slice(),
             body,
+            bridge: GuitarSchurBridge::new(),
             pluck_seq: 0,
             pedal: 0.0,
             pitch_bend_semi: 0.0,
@@ -94,7 +120,8 @@ impl ClassicalGuitar {
             lossless_audit: false,
             dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
-            rad_dc_alpha: 1.0 - (-std::f64::consts::TAU * 28.0 / sample_rate_hz).exp(),
+            last_bridge_drive: (0.0, 0.0),
+            rad_dc_alpha: 1.0 - (-std::f64::consts::TAU * 24.0 / sample_rate_hz).exp(),
             rad_dc_l: 0.0,
             rad_dc_r: 0.0,
         })
@@ -105,30 +132,55 @@ impl ClassicalGuitar {
         &self.params
     }
 
-    /// Exports 512-mode GPU spruce top + 16-ch FWHT FDN tables for Gate G5 verification.
-    pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
-        ChordophoneGpuBodyTables::from_modal_and_fdn(
-            &self.body.top_bank,
-            &self.body.bridge_v_acc.phi,
-            &self.body.bridge_h_acc.phi,
-            &self.body.rad_l,
-            &self.body.rad_r,
-            &self.body.fdn,
-            &self.body.fdn_modes,
-            512,
-            self.sample_rate_hz,
-        )
+    /// Borrows the coupled classical guitar body.
+    pub fn body(&self) -> &GuitarBody {
+        &self.body
     }
 
-    /// Guitarist-aware 6-string fingering allocator (prefers open strings, avoids note stealing).
+    /// Exports 512-mode GPU spruce top + 16-ch FWHT FDN tables for Gate G5 verification.
+    pub fn gpu_body_tables(&self) -> ChordophoneGpuBodyTables {
+        self.body.gpu_body_tables()
+    }
+
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.last_bridge_drive
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.body.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled body.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        let (_, _, _, _, _, size_sc, mic_wet) = self.macro_modifiers();
+        self.body
+            .apply_bptt_preset(&self.params, size_sc, mic_wet, preset)
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        let lr = self.step_frame_f64();
+        (lr, self.last_bridge_drive)
+    }
+
+    /// Classical-guitarist ergonomic 6-string fingering allocator:
+    /// - Re-plucks an exact matching open or already-stopped pitch on the same string.
+    /// - Strongly preserves open campanella pedal / bass strings while allowing natural
+    ///   1st..5th-position fretted voice-leading along the same string.
     fn allocate_string_for_note(&self, midi: u8) -> usize {
-        // 1. Re-pluck exact same open string immediately (e.g. repeated B3 pedal in Asturias).
+        // 1. Re-pluck exact matching open string immediately.
         for (idx, st) in self.strings.iter().enumerate() {
             if st.spec.open_midi == midi {
                 return idx;
             }
         }
-        // 2. Score all strings that can fret `midi` within `0..=19` frets.
+        // 2. Score all strings capable of stopping `midi` within `0..=19` frets.
         let mut best_idx = 0_usize;
         let mut best_cost = f64::INFINITY;
         for (idx, st) in self.strings.iter().enumerate() {
@@ -136,19 +188,56 @@ impl ClassicalGuitar {
                 continue;
             }
             let fret = midi - st.spec.open_midi;
-            if fret > 20 {
+            if fret > 19 {
                 continue;
             }
-            let same_note_bonus = if st.active_midi == midi { -4.0 } else { 0.0 };
-            // Strongly avoid stealing another currently held pitch (e.g. keep B3 ringing when C4 arrives).
-            let busy_penalty = if st.key_down && st.active_midi != midi {
-                25.0
+            let same_note_bonus = if st.active_midi == midi && st.last_pluck_seq > 0 {
+                -4.0
             } else {
                 0.0
             };
-            let fret_cost = f64::from(fret) * 1.15;
+            // Protect immediately preceding open arpeggio/campanella pedal strings from fretted
+            // stealing (e.g. open B3 before C4), while allowing natural 1st..5th-position fretted
+            // voice-leading along the same string (e.g. G3 -> A3 or C4 -> A3 on the G string)
+            // rather than forcing unplayable fret-7..12 jumps onto lower strings.
+            let busy_penalty = if st.key_down && st.active_midi != midi {
+                if st.active_fret == 0 {
+                    4.2
+                } else {
+                    3.0
+                }
+            } else {
+                0.0
+            };
+            let e = st.total_energy_j();
+            let ring_penalty = if st.active_midi != midi {
+                let weight = if st.active_fret == 0 { 2.0 } else { 1.4 };
+                weight * (e / (e + 1.0e-5))
+            } else {
+                0.0
+            };
+            let recent_open_penalty = if st.active_fret == 0
+                && st.last_pluck_seq > 0
+                && self.pluck_seq.saturating_sub(st.last_pluck_seq) <= 1
+                && fret > 0
+            {
+                5.5
+            } else {
+                0.0
+            };
+            let fret_f = f64::from(fret);
+            let fret_cost = if fret <= 7 {
+                fret_f * 0.90
+            } else {
+                7.0 * 0.90 + (fret_f - 7.0) * 1.85
+            };
             let recency_tie = (st.last_pluck_seq as f64) * 1.0e-6;
-            let cost = fret_cost + busy_penalty + same_note_bonus + recency_tie;
+            let cost = fret_cost
+                + busy_penalty
+                + ring_penalty
+                + recent_open_penalty
+                + same_note_bonus
+                + recency_tie;
             if cost < best_cost {
                 best_cost = cost;
                 best_idx = idx;
@@ -166,72 +255,63 @@ impl ClassicalGuitar {
     fn macro_modifiers(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
         let m = &self.macros;
         let hardness = 0.65 + 0.70 * m.exciter_hardness;
-        let beta_off = (m.exciter_position - 0.5) * 0.14;
+        let dist_off_m = (m.exciter_position - 0.5) * 0.08;
         let inharm = 0.50 + 1.00 * m.resonator_inharmonicity;
         let decay = 1.0 / (0.60 + 0.80 * m.resonator_decay_time);
         let bridge = 0.50 + 1.00 * m.body_coupling;
         let size = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 0.40 + 1.20 * m.body_mic_distance;
-        (hardness, beta_off, inharm, decay, bridge, size, mic_wet)
+        // True dry decoupling at `body_mic_distance == 0.0` (default 0.5 -> 1.0).
+        let mic_wet = 2.0 * m.body_mic_distance;
+        (hardness, dist_off_m, inharm, decay, bridge, size, mic_wet)
     }
 
-    /// Steps one frame in `f64` precision across all 6 strings, spruce/back plates, Helmholtz, and FDN.
+    /// Steps one frame in `f64` precision across all 6 strings, bridge Schur junctions,
+    /// spruce/back plates, Helmholtz soundhole cavity, and studio `SubspaceFdnCoupler`.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         let dt = self.dt;
-        let (_, _, _, _, bridge_mod, _, mic_wet) = self.macro_modifiers();
-        let kappa_v = self.params.bridge_coupling_kappa * bridge_mod;
-        let kappa_h = 0.34 * kappa_v;
-        let kappa_vh = 0.14 * kappa_v;
+        let (_, _, _, _, bridge_mod, _, _) = self.macro_modifiers();
+        let c_bridge_v = (self.params.bridge_lever_ratio * bridge_mod).clamp(0.02, 3.0);
+        let c_bridge_h = 0.24 * c_bridge_v;
+        let kappa_vh = 1.8 * c_bridge_v;
 
         let mut step_diss_j = 0.0_f64;
 
-        // 1. Local 2-polarization string evolution (unilateral fret buzz + DAFx25 SAV).
+        // 1. Local 2-polarization string evolution (unilateral fret buzz + DAFx25 SAV) with
+        //    exact analytical per-step dissipation.
         for s in 0..NUM_GUITAR_STRINGS {
             step_diss_j += self.strings[s].step_local(dt, self.lossless_audit);
         }
 
-        // 2. Exact conservative bidirectional saddle Dirac junctions across all 6 strings
-        //    (gives spruce body coupling + sympathetic open-string resonance!).
+        // 2. Conservative saddle polarization exchange (vertical <-> horizontal) + simultaneous
+        //    7-port conservative bridge-slope Schur coupling (`F_bridge = -T dy/dx` -> top plate).
         for s in 0..NUM_GUITAR_STRINGS {
             let st = &mut self.strings[s];
             couple_banks_cayley_2way(
                 &mut st.vert_bank,
-                &st.bridge_v_acc,
+                &st.pol_v_acc,
                 &mut st.horiz_bank,
-                &st.bridge_h_acc,
+                &st.pol_h_acc,
                 kappa_vh,
                 dt,
                 &mut self.dirac_counters,
             );
-            couple_banks_cayley_2way(
-                &mut st.vert_bank,
-                &st.bridge_v_acc,
-                &mut self.body.top_bank,
-                &self.body.bridge_v_acc,
-                kappa_v,
-                dt,
-                &mut self.dirac_counters,
-            );
-            couple_banks_cayley_2way(
-                &mut st.horiz_bank,
-                &st.bridge_h_acc,
-                &mut self.body.top_bank,
-                &self.body.bridge_h_acc,
-                kappa_h,
-                dt,
-                &mut self.dirac_counters,
-            );
         }
+        let imp_v = self
+            .bridge
+            .couple_vertical_bridge(&mut self.strings, &mut self.body, c_bridge_v, dt);
+        let imp_h = self
+            .bridge
+            .couple_horizontal_bridge(&mut self.strings, &mut self.body, c_bridge_h, dt);
+        self.last_bridge_drive = (imp_v, imp_h);
 
-        // 3. Coupled spruce top + rosewood back + rank-1 pneumatic Helmholtz soundhole cavity.
-        let e_bc_before = self.body.plates_and_cavity_energy_j();
-        let p_cav_mid = self.body.step_plates_and_cavity(dt);
-        let e_bc_after = self.body.plates_and_cavity_energy_j();
+        // 3. Coupled spruce top + rosewood back + rank-1 pneumatic Helmholtz soundhole cavity
+        //    with exact analytical dissipation (zero back-solving).
+        let (u_h_mid, bc_diss) = self.body.step_plates_and_cavity_with_diss(dt);
         if !self.lossless_audit {
-            step_diss_j += (e_bc_before - e_bc_after).max(0.0);
+            step_diss_j += bc_diss;
         }
 
-        // 4. Coupled top plate <-> recital-room unitary FDN (exact O(16) Givens dissipation).
+        // 4. Orthogonal modal-subspace studio FDN (exact analytical dissipation & true dry 0.0).
         let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
         if !self.lossless_audit {
             step_diss_j += fdn_diss;
@@ -239,10 +319,8 @@ impl ClassicalGuitar {
 
         self.last_dissipated_j += step_diss_j;
 
-        let (rad_l, rad_r) = self
-            .body
-            .radiate_stereo(p_cav_mid, fdn_lr, &self.params, mic_wet);
-        // Physical finite-baffle radiation zero (`f_0 = 28 Hz`): far-field pressure vanishes at DC.
+        let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr, &self.params);
+        // Physical finite-baffle radiation zero (`f_0 = 24 Hz`): far-field pressure vanishes at DC.
         self.rad_dc_l += self.rad_dc_alpha * (rad_l - self.rad_dc_l);
         self.rad_dc_r += self.rad_dc_alpha * (rad_r - self.rad_dc_r);
         let p_l = rad_l - self.rad_dc_l;
@@ -253,11 +331,14 @@ impl ClassicalGuitar {
     }
 
     fn apply_all_params_internal(&mut self) {
-        let (_, beta_off, inharm, decay, _, size, _) = self.macro_modifiers();
+        let (_, dist_off_m, inharm, decay, _, size, mic_wet) = self.macro_modifiers();
         for st in self.strings.iter_mut() {
-            st.apply_params(&self.params, inharm, decay, beta_off);
+            st.apply_params(&self.params, inharm, decay, dist_off_m);
+            if !st.key_down && !self.lossless_audit {
+                st.apply_release_damping(self.params.string_release_mute_s_inv);
+            }
         }
-        self.body.apply_params(&self.params, size);
+        self.body.apply_params(&self.params, size, mic_wet);
     }
 }
 
@@ -272,7 +353,7 @@ impl Instrument for ClassicalGuitar {
         }
         self.sample_rate_hz = sample_rate_hz;
         self.dt = 1.0 / sample_rate_hz;
-        self.rad_dc_alpha = 1.0 - (-std::f64::consts::TAU * 28.0 * self.dt).exp();
+        self.rad_dc_alpha = 1.0 - (-std::f64::consts::TAU * 24.0 * self.dt).exp();
         for st in self.strings.iter_mut() {
             st.prepare(sample_rate_hz)?;
         }
@@ -283,6 +364,9 @@ impl Instrument for ClassicalGuitar {
     fn reset(&mut self) {
         for st in self.strings.iter_mut() {
             st.reset(&self.params);
+            if !self.lossless_audit {
+                st.apply_release_damping(self.params.string_release_mute_s_inv);
+            }
         }
         self.body.reset();
         self.pluck_seq = 0;
@@ -290,6 +374,7 @@ impl Instrument for ClassicalGuitar {
         self.pitch_bend_semi = 0.0;
         self.expression = 1.0;
         self.last_dissipated_j = 0.0;
+        self.last_bridge_drive = (0.0, 0.0);
         self.rad_dc_l = 0.0;
         self.rad_dc_r = 0.0;
     }
@@ -300,11 +385,12 @@ impl Instrument for ClassicalGuitar {
             return;
         }
         let s_idx = self.allocate_string_for_note(note);
-        let (hardness, beta_off, inharm, decay, _, _, _) = self.macro_modifiers();
+        let (hardness, dist_off_m, inharm, decay, bridge_mod, _, _) = self.macro_modifiers();
         self.pluck_seq += 1;
+        let (fv_before, fh_before) = self.strings[s_idx].current_bridge_forces();
         let st = &mut self.strings[s_idx];
         st.last_pluck_seq = self.pluck_seq;
-        st.tune_to_midi(note, &self.params, inharm, decay, beta_off);
+        st.tune_to_midi(note, &self.params, inharm, decay, dist_off_m);
         let ratio = 2.0_f64.powf(self.pitch_bend_semi / 12.0);
         st.vert_bank.set_pitch_ratio(ratio);
         st.horiz_bank.set_pitch_ratio(ratio);
@@ -313,12 +399,21 @@ impl Instrument for ClassicalGuitar {
             vel_eff,
             &self.params,
             hardness,
-            beta_off,
+            dist_off_m,
+            inharm,
             self.lossless_audit,
         );
-        let is_wound = st.spec.is_wound_bass;
-        self.body
-            .inject_nail_release_impulse(vel_eff, is_wound, &self.params, self.lossless_audit);
+        let (fv_after, fh_after) = self.strings[s_idx].current_bridge_forces();
+        let c_bridge_v = (self.params.bridge_lever_ratio * bridge_mod).clamp(0.02, 3.0);
+        let c_bridge_h = 0.24 * c_bridge_v;
+        // Pre-equilibrate top plate & cavity under the quasi-static finger-draw bridge load so
+        // release produces a genuine traveling pluck wave without a 1-sample Heaviside click.
+        self.body.apply_static_bridge_preload(
+            fv_after - fv_before,
+            fh_after - fh_before,
+            c_bridge_v,
+            c_bridge_h,
+        );
     }
 
     fn note_off(&mut self, note: u8) {
@@ -326,8 +421,7 @@ impl Instrument for ClassicalGuitar {
             if st.key_down && st.active_midi == note {
                 st.key_down = false;
                 if self.pedal < 0.5 && !self.lossless_audit {
-                    // Natural left-hand lift muting on fretted strings + gentle articulation on open strings.
-                    st.apply_release_damping(2.4);
+                    st.apply_release_damping(self.params.string_release_mute_s_inv);
                 }
             }
         }
@@ -405,6 +499,7 @@ impl Instrument for ClassicalGuitar {
 
     fn primitive_usage(&self) -> PrimitiveUsageCounters {
         let mut total = self.dirac_counters;
+        total.merge(self.bridge.usage_counters());
         total.merge(self.body.usage_counters());
         for st in self.strings.iter() {
             total.merge(st.usage_counters());

@@ -16,6 +16,7 @@ use amphion_core::instruments::chordophones::{
     BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
 };
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
+use amphion_core::instruments::chordophones::guitar::GuitarBody;
 use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
 use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
 use amphion_core::phs::{
@@ -396,6 +397,56 @@ fn build_model_from_bowed_corpus(
     .map_err(str::to_string)
 }
 
+fn build_model_from_guitar_body(
+    body: &GuitarBody,
+    baseline: &PassiveBodyBaseline,
+    sr_f: f64,
+) -> Result<ModalFdnBpttModel, String> {
+    let nm = baseline.n_modes();
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: baseline.freq_hz.clone(),
+            sigma_s_inv: baseline.sigma_s_inv.clone(),
+            inv_mass: vec![1.0; nm],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_f,
+    )?;
+    let src_fdn = body.fdn();
+    let fc = src_fdn.channels;
+    let mut delays = Vec::with_capacity(fc);
+    let mut rt60s = Vec::with_capacity(fc);
+    for ch in 0..fc {
+        let d_s = (src_fdn.lens[ch].max(2) as f64) / sr_f;
+        let g = baseline.fdn_gain[ch].clamp(1e-4, 0.999_95);
+        let rt60 = (-6.907_755_278_982_137 * d_s / g.ln()).clamp(0.02, 20.0);
+        delays.push(d_s);
+        rt60s.push(rt60);
+    }
+    let mut fdn =
+        UnitaryFdnBank::new(src_fdn.mixer, &delays, &rt60s, 0.0, sr_f, sr_f.max(96_000.0))?;
+    for ch in 0..fc {
+        fdn.set_port_angle(ch, baseline.fdn_phi[ch]);
+        fdn.gain[ch] = baseline.fdn_gain[ch];
+        fdn.rad_l[ch] = baseline.fdn_rad_l[ch];
+        fdn.rad_r[ch] = baseline.fdn_rad_r[ch];
+    }
+    let modal_rad = baseline.modal_rad_mono();
+    let coupled_modes = body.fdn_modes.to_vec();
+    ModalFdnBpttModel::new(
+        bank,
+        nm,
+        sr_f,
+        baseline.bw_v.clone(),
+        baseline.bw_h.clone(),
+        modal_rad,
+        Some(fdn),
+        coupled_modes,
+    )
+    .map_err(str::to_string)
+}
+
 fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {
     match ev.kind {
         MidiEventKind::NoteOn { note, velocity } => {
@@ -467,6 +518,29 @@ fn capture_bowed_bridge_drive(
                     ev_idx += 1;
                 }
                 let (_, (dv, dh)) = c.step_frame_with_bridge_drive();
+                drive_v[f] = dv;
+                drive_h[f] = dh;
+            }
+            Ok(Some((model, baseline, drive_v, drive_h)))
+        }
+        "guitar" => {
+            let mut g = ClassicalGuitar::new(sr_f)?;
+            if let Some(p) = preset {
+                apply_calibration_preset(&mut g, p)?;
+            }
+            g.prepare(sr_f, 128)?;
+            g.reset();
+            let baseline = g.body_bptt_baseline()?;
+            let model = build_model_from_guitar_body(g.body(), &baseline, sr_f)?;
+            let mut ev_idx = 0_usize;
+            for f in 0..total_frames {
+                while ev_idx < events.len()
+                    && ((events[ev_idx].seconds * sr_f).round() as usize) <= f
+                {
+                    dispatch_midi_event(&mut g, events[ev_idx]);
+                    ev_idx += 1;
+                }
+                let (_, (dv, dh)) = g.step_frame_with_bridge_drive();
                 drive_v[f] = dv;
                 drive_h[f] = dh;
             }
@@ -776,7 +850,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let n_parity = cli
             .bptt_parity_knots
             .unwrap_or(spec.default_bptt_parity_knots);
-        let bounds = if spec.name == "violin" {
+        let bounds = if spec.name == "violin" || spec.name == "guitar" {
             // Anchor lower sigma and upper FDN gain bounds strictly outside the SI baseline
             // so identity initialization has zero saturated/dead-gradient modes or FDN channels.
             let min_base_sig = baseline
@@ -792,16 +866,14 @@ fn run(cli: CliArgs) -> Result<(), String> {
             PassiveBodyBpttBounds {
                 f_min_hz: spec.body_f_min_hz,
                 f_max_hz: 10_000.0,
-                // Keep closed-loop bowed-string Schur bridge mobility stable (`max_admittance_log`)
-                // while allowing every mode and close-mic FDN channel unsaturated gradients.
-                sigma_min_s_inv: (0.65 * min_base_sig).clamp(6.0, 20.0),
+                sigma_min_s_inv: (0.65 * min_base_sig).clamp(4.0, 20.0),
                 max_admittance_log: 0.08,
-                max_rad_log: 0.55,
+                max_rad_log: if spec.name == "guitar" { 0.25 } else { 0.55 },
                 fdn_phi_min_rad: 1e-4,
                 fdn_phi_max_rad: 0.056,
                 fdn_gain_min: 0.05,
-                fdn_gain_max: (max_base_gain + 0.05).clamp(0.88, 0.96),
-                max_fdn_rad_log: 0.20,
+                fdn_gain_max: (max_base_gain + 0.05).clamp(0.88, 0.97),
+                max_fdn_rad_log: 0.25,
                 ..PassiveBodyBpttBounds::default()
             }
         } else {
@@ -903,6 +975,28 @@ fn run(cli: CliArgs) -> Result<(), String> {
             }
             v_post.apply_body_bptt_preset(&s2_res.preset)?;
             let rendered_s2 = render_instrument_events(&mut v_post, &events, sr, master.len(), 128)?;
+            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
+            println!(
+                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
+                spec.name,
+                brk_s2.total_loss,
+                brk_s2.total_loss - brk.total_loss,
+                brk_s2.erb_mae_db,
+                brk_s2.octave10_mae_db,
+                brk_s2.stft_mae_db,
+                brk_s2.envelope_mae_db,
+                brk_s2.worst_1s_stft_penalty,
+                brk_s2.narrowband_comb_penalty,
+                brk_s2.dynamics_corr_penalty,
+                brk_s2.register_balance_penalty,
+            );
+        } else if spec.name == "guitar" {
+            let mut g_post = ClassicalGuitar::new(sr_f)?;
+            if let Some(ref p) = active_preset {
+                apply_calibration_preset(&mut g_post, p)?;
+            }
+            g_post.apply_body_bptt_preset(&s2_res.preset)?;
+            let rendered_s2 = render_instrument_events(&mut g_post, &events, sr, master.len(), 128)?;
             let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
             println!(
                 "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
