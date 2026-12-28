@@ -43,9 +43,13 @@ pub struct BowedString {
     pub target_pitch_midi: f64,
     /// Latched bow-bristle intonation compensation (semitones) — held steady across release.
     pub cur_intonation_comp_semi: f64,
-    /// Base bow speed from `note_on` velocity before continuous `CC11` expression scaling.
-    pub note_vel_base: f64,
-    /// Dynamic bow-bridge position offset (`beta_dyn`) from velocity/expression.
+    /// Constant-power string-impedance bow-speed factor `sqrt(Z_ref / Z_0)` (`1.0` at geometric mean).
+    pub z_power_comp: f64,
+    /// Tension-scaled bristle-stiffening intonation compensation for this string (semitones).
+    pub string_intonation_comp_semi: f64,
+    /// Normalized note-on velocity in `[0.05, 1.0]` before continuous `CC11` expression scaling.
+    pub note_vel_norm: f64,
+    /// Dynamic bow-bridge position offset (`beta_dyn`) from SI sounding-point shift.
     pub dyn_beta_delta: f64,
     /// Whether the player's finger is actively holding a note on this string.
     pub held: bool,
@@ -84,7 +88,8 @@ pub struct BowedString {
     bow_oversample: usize,
     decay_mod_cached: f64,
     stopped_ratio_cached: f64,
-    rest_damped: bool,
+    /// Passive rest-damping multiplier when a string is damped after release.
+    rest_damp_mode: u8,
 }
 
 impl BowedString {
@@ -98,6 +103,15 @@ impl BowedString {
     ) -> Result<Self, &'static str> {
         let mu_kg_m = spec.density_kg_m3 * PI * spec.radius_m * spec.radius_m;
         let z0_n_s_m = (spec.tension_n * mu_kg_m).sqrt();
+        let z0_ref = profile_ref_z0(profile);
+        // Equal-bridge-force string-impedance compensation (`F_bridge = 2 Z_0 v_b / beta`):
+        // real bowed-string players draw slightly faster bow speeds on lighter upper strings
+        // (`E5`) than heavier lower strings (`G3/D4`) so Helmholtz bridge force stays balanced.
+        let z_power_comp = (z0_ref / z0_n_s_m.max(1e-6)).clamp(0.72, 1.42);
+        let t_ref = profile.strings.iter().map(|s| s.tension_n).sum::<f64>()
+            / profile.strings.len().max(1) as f64;
+        let string_intonation_comp_semi =
+            profile.intonation_comp_semi * (t_ref / spec.tension_n.max(1.0)).clamp(0.70, 1.35);
         let bow_oversample = if sample_rate_hz < 64_000.0 { 2 } else { 1 };
         let (bowed_bank, horiz_bank) =
             build_bowed_string_banks(spec, params, sample_rate_hz, bow_oversample)?;
@@ -120,8 +134,10 @@ impl BowedString {
             active_midi: spec.open_midi,
             cur_pitch_midi: open_f,
             target_pitch_midi: open_f,
-            cur_intonation_comp_semi: profile.intonation_comp_semi,
-            note_vel_base: params.bow_velocity_min,
+            cur_intonation_comp_semi: string_intonation_comp_semi,
+            z_power_comp,
+            string_intonation_comp_semi,
+            note_vel_norm: 0.75,
             dyn_beta_delta: 0.0,
             held: false,
             bow_dir: 1.0,
@@ -145,7 +161,7 @@ impl BowedString {
             bow_oversample,
             decay_mod_cached: 1.0,
             stopped_ratio_cached: 1.0,
-            rest_damped: false,
+            rest_damp_mode: 0,
         };
         st.apply_params(profile, params, 1.0, 1.0);
         st.tune_open_base(profile, params, 1.0, 1.0, 0.0);
@@ -170,11 +186,11 @@ impl BowedString {
     /// Resets string modal, SAV, RNG, and bow bristle state without allocating.
     pub fn reset(&mut self, profile: &BowedFamilyProfile, params: &BowedPhysicalParams) {
         self.held = false;
-        self.rest_damped = false;
+        self.rest_damp_mode = 0;
         self.bow_dir = 1.0;
-        self.note_vel_base = params.bow_velocity_min;
+        self.note_vel_norm = 0.75;
         self.dyn_beta_delta = 0.0;
-        self.cur_intonation_comp_semi = profile.intonation_comp_semi;
+        self.cur_intonation_comp_semi = self.string_intonation_comp_semi;
         (self.target_vel, self.target_force, self.cur_vel, self.cur_force) = (0.0, 0.0, 0.0, 0.0);
         (self.note_age_s, self.turn_age_s, self.release_age_s, self.rosin_lp) =
             (0.0, 1.0, 1.0, 0.0);
@@ -252,7 +268,11 @@ impl BowedString {
             let f_tors = ((m + 1) as f64) * self.spec.torsion_speed_ratio * f0;
             self.bowed_bank.freq_hz[idx] = f_tors;
         }
-        self.rest_damped = !self.held && !self.bowed_bank.lossless_audit;
+        self.rest_damp_mode = if !self.held && !self.bowed_bank.lossless_audit {
+            1
+        } else {
+            0
+        };
         self.stopped_ratio_cached = 1.0;
         self.update_string_sigmas(profile, params, 1.0);
         self.rebuild_accesses(profile, params, beta_offset, 1.0);
@@ -302,9 +322,10 @@ impl BowedString {
                     * (0.35 + 1.8e-4 * f_stopped + 4.5e-8 * f_stopped * f_stopped);
                 sig += finger * decay_mod;
             }
-            if self.rest_damped {
-                let floor = profile.rest_damp_floor_s_inv * (1.0 + 4.0e-4 * f_stopped);
-                sig = (sig * profile.rest_damp_scale).max(floor);
+            if self.rest_damp_mode > 0 {
+                let mode_mult = if self.rest_damp_mode >= 2 { 6.0 } else { 1.0 };
+                let floor = profile.rest_damp_floor_s_inv * mode_mult * (1.0 + 4.0e-4 * f_stopped);
+                sig = (sig * profile.rest_damp_scale * mode_mult).max(floor);
             }
             sig = sig.clamp(0.22, 1_800.0);
             self.bowed_bank.sigma_s_inv[k] = sig;
@@ -316,8 +337,10 @@ impl BowedString {
             let idx = TRANS_MODES + m;
             let f_tors = self.bowed_bank.freq_hz[idx] * ratio;
             let mut sig = (28.0 + 0.015 * TAU * f_tors) * decay_mod;
-            if self.rest_damped {
-                sig = (sig * profile.rest_damp_scale).max(profile.rest_damp_floor_s_inv * 1.5);
+            if self.rest_damp_mode > 0 {
+                let mode_mult = if self.rest_damp_mode >= 2 { 6.0 } else { 1.0 };
+                sig = (sig * profile.rest_damp_scale * mode_mult)
+                    .max(profile.rest_damp_floor_s_inv * mode_mult * 1.5);
             }
             self.bowed_bank.sigma_s_inv[idx] = sig.clamp(1.0, 2_500.0);
         }
@@ -421,10 +444,12 @@ impl BowedString {
     }
 
     /// Engages a lyrical or détaché bow stroke strictly inside the Schelleng Helmholtz corridor.
+    #[allow(clippy::too_many_arguments)]
     pub fn engage_bow(
         &mut self,
         velocity: f64,
         expression: f64,
+        carry_vel_abs: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
         beta_offset: f64,
@@ -436,15 +461,15 @@ impl BowedString {
         if reversing {
             self.bow_dir = -self.bow_dir;
         }
-        self.set_rest_damping(false, profile, params);
+        self.set_rest_damping(0, profile, params);
         self.held = true;
-        self.cur_intonation_comp_semi = profile.intonation_comp_semi;
+        self.cur_intonation_comp_semi = self.string_intonation_comp_semi;
         self.note_age_s = 0.0;
         if reversing {
             self.turn_age_s = 0.0;
         }
         if lossless_audit {
-            self.release_bow(true, profile, params);
+            self.release_bow(true, false, profile, params);
             let amp = 0.04 * velocity.clamp(0.1, 1.0);
             for k in 0..12 {
                 if self.bowed_bank.omega_prewarped[k] > 0.0 {
@@ -457,31 +482,42 @@ impl BowedString {
             self.horiz_bank.sync_sav_from_state();
             return;
         }
-        let dyn_lvl = velocity.clamp(0.05, 1.0).powf(params.bow_vel_gamma);
-        self.note_vel_base =
-            params.bow_velocity_min + (params.bow_velocity_max - params.bow_velocity_min) * dyn_lvl;
-        let expr_scale = expression.clamp(0.02, 1.5).powf(profile.expression_gamma);
-        let v_mag = (self.note_vel_base * expr_scale).min(params.bow_velocity_max * 1.25);
-        self.update_dynamic_beta(v_mag, profile, params, beta_offset);
-        self.set_schelleng_targets(v_mag, profile, params, beta_offset);
+        self.note_vel_norm = velocity.clamp(0.05, 1.0);
+        let (v_mag, effort, lift) = self.compute_si_bow_kinematics(expression, params);
+        self.update_dynamic_beta(effort, profile, params, beta_offset);
+        self.set_schelleng_targets(v_mag, lift, profile, params, beta_offset);
 
         let f_pre = profile.bow_preengage_force;
         let v_pre = profile.bow_preengage_vel;
-        if !is_legato_same && self.cur_force < f_pre * self.target_force {
-            self.cur_force = f_pre * self.target_force;
-        }
-        if !is_legato_same && self.cur_vel.abs() < v_pre * self.target_vel.abs() {
-            self.cur_vel = v_pre * self.target_vel;
-        } else if is_legato_same && !reversing && profile.slur_vel_dip < 1.0 {
+        let target_v_abs = self.target_vel.abs();
+        if !is_legato_same {
+            // Coordinate pre-engaged bow velocity and force so F(0)/v(0) <= F_target/v_target
+            // while preserving realistic ~7-10 ms violin bow-arm acceleration rise time.
+            let v_start_mag = (v_pre * target_v_abs)
+                .max(0.15 * carry_vel_abs)
+                .min(0.35 * target_v_abs);
+            if self.cur_vel.abs() < v_start_mag {
+                self.cur_vel = self.bow_dir * v_start_mag;
+            }
+            let v_frac = (self.cur_vel.abs() / target_v_abs.max(1e-6)).clamp(0.0, 1.0);
+            let f_start = (f_pre * self.target_force).min(self.target_force * (1.25 * v_frac).min(1.0));
+            if self.cur_force < f_start {
+                self.cur_force = f_start;
+            }
+        } else if !reversing && profile.slur_vel_dip < 1.0 {
             self.cur_vel *= profile.slur_vel_dip;
         }
     }
 
-    /// Gently lifts the bow off this string and engages passive finger/bow-lift rest damping
-    /// (zero-alloc, exact PHS ModalBank damping so silent rests settle naturally without hum).
+    /// Gently lifts the bow off this string and engages passive finger/bow-lift rest damping.
+    ///
+    /// `string_crossing = false` lets the unbowed wooden string ring out naturally into a phrase
+    /// rest; `string_crossing = true` applies left-hand finger-lift damping on the vacated string
+    /// so it does not bleed dissonant semitone beating into the newly bowed adjacent string.
     pub fn release_bow(
         &mut self,
         lossless_audit: bool,
+        string_crossing: bool,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
     ) {
@@ -489,7 +525,7 @@ impl BowedString {
         self.release_age_s = 0.0;
         (self.target_vel, self.target_force) = (0.0, 0.0);
         if lossless_audit {
-            self.set_rest_damping(false, profile, params);
+            self.set_rest_damping(0, profile, params);
             (
                 self.cur_vel,
                 self.cur_force,
@@ -497,21 +533,45 @@ impl BowedString {
                 self.bow.bow_force_n,
             ) = (0.0, 0.0, 0.0, 0.0);
         } else {
-            self.set_rest_damping(true, profile, params);
+            self.set_rest_damping(if string_crossing { 2 } else { 1 }, profile, params);
         }
     }
 
     fn set_rest_damping(
         &mut self,
-        damped: bool,
+        mode: u8,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
     ) {
-        if damped == self.rest_damped {
+        if mode == self.rest_damp_mode {
             return;
         }
-        self.rest_damped = damped;
+        self.rest_damp_mode = mode;
         self.update_string_sigmas(profile, params, self.stopped_ratio_cached);
+    }
+
+    /// Maps `(note_vel_norm, expression)` through the standard physical acoustic decibel
+    /// expression transducer (GM2 `40 dB` MIDI CC11 span) onto SI bow velocity `v_req` (`m / s`)
+    /// with equal-bridge-force string-impedance scaling `Z_ref / Z_0` and smooth
+    /// *al niente* bow-lift feathering below `params.bow_velocity_min`.
+    #[inline]
+    fn compute_si_bow_kinematics(
+        &self,
+        expression: f64,
+        params: &BowedPhysicalParams,
+    ) -> (f64, f64, f64) {
+        let expr = expression.clamp(0.0, 1.5);
+        let expr_amp = if expr <= 1e-4 {
+            0.0
+        } else {
+            10.0_f64.powf(-40.0 * (1.0 - expr) / 20.0)
+        };
+        let effort = ((0.35 + 0.65 * self.note_vel_norm) * expr_amp).clamp(0.0, 1.35);
+        let v_req = (params.bow_velocity_max * effort * self.z_power_comp)
+            .clamp(0.0, params.bow_velocity_max * 1.45);
+        let v_min = params.bow_velocity_min.max(1e-3);
+        let lift = (v_req / v_min).clamp(0.0, 1.0);
+        (v_req, effort, lift)
     }
 
     /// Idempotently applies continuous `CC11` expression scaling on an actively bowed string.
@@ -525,7 +585,7 @@ impl BowedString {
     ) {
         if lossless_audit {
             if expression <= 1e-6 {
-                self.release_bow(true, profile, params);
+                self.release_bow(true, false, profile, params);
             }
             return;
         }
@@ -536,23 +596,23 @@ impl BowedString {
             (self.target_vel, self.target_force) = (0.0, 0.0);
             return;
         }
-        let expr_scale = expression.clamp(0.02, 1.5).powf(profile.expression_gamma);
-        let v_mag = (self.note_vel_base * expr_scale).min(params.bow_velocity_max * 1.30);
-        self.update_dynamic_beta(v_mag, profile, params, beta_offset);
-        self.set_schelleng_targets(v_mag, profile, params, beta_offset);
+        let (v_mag, effort, lift) = self.compute_si_bow_kinematics(expression, params);
+        self.update_dynamic_beta(effort, profile, params, beta_offset);
+        self.set_schelleng_targets(v_mag, lift, profile, params, beta_offset);
     }
 
-    /// Computes idempotent dynamic bow-bridge position shift (`sul tasto` in *p*, focused in *ff*).
+    /// Computes idempotent physical SI bow-bridge sounding-point shift (`sul tasto` in *pp*,
+    /// closer to bridge in *ff*) directly from `params.bow_bridge_shift_m`.
     fn update_dynamic_beta(
         &mut self,
-        v_mag: f64,
+        effort: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
         beta_offset: f64,
     ) {
-        let span = (params.bow_velocity_max - params.bow_velocity_min).max(0.05);
-        let v_norm = ((v_mag - params.bow_velocity_min) / span).clamp(0.0, 1.2);
-        let new_delta = -profile.dyn_beta_shift * (v_norm - 0.5);
+        let e_norm = effort.clamp(0.0, 1.2);
+        let shift_beta = params.bow_bridge_shift_m / self.spec.open_length_m.max(0.10);
+        let new_delta = -shift_beta * (e_norm - 0.5);
         if (new_delta - self.dyn_beta_delta).abs() > 5e-4 {
             self.dyn_beta_delta = new_delta;
             self.rebuild_accesses(profile, params, beta_offset, self.stopped_ratio_cached);
@@ -562,19 +622,31 @@ impl BowedString {
     fn set_schelleng_targets(
         &mut self,
         v_mag: f64,
+        bow_contact_lift: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
         beta_off: f64,
     ) {
-        let beta = (params.bow_position_beta + beta_off + self.dyn_beta_delta).clamp(0.06, 0.22);
+        let beta_nom = (params.bow_position_beta + beta_off).clamp(0.065, 0.20);
+        let beta = (beta_nom + self.dyn_beta_delta).clamp(0.065, 0.20);
         let d_mu = (self.bow.mu_s - self.bow.mu_d).max(0.22);
         let len_scale = (self.active_length_m / self.spec.open_length_m)
             .clamp(0.35, 1.0)
             .powf(profile.stop_force_len_exp);
         let f_max = 2.0 * self.z0_n_s_m * v_mag * len_scale / (beta * d_mu);
+        // Schelleng (1973) wedge geometry: F_min ~ 1/beta^2 rises faster than F_max ~ 1/beta
+        // when bowing closer to the bridge, so the geometric corridor center shifts as sqrt(beta_nom / beta).
+        let corridor_frac = (params.bow_force_schelleng * (beta_nom / beta).sqrt()).clamp(0.10, 0.68);
         self.target_vel = self.bow_dir * v_mag;
-        self.target_force = (params.bow_force_schelleng * f_max)
-            .clamp(profile.bow_force_clamp.0, profile.bow_force_clamp.1);
+        // Below `bow.velocity_min`, bow normal force feathers smoothly toward zero (*al niente* lift-off).
+        let lift_sq = bow_contact_lift * bow_contact_lift;
+        let f_min_clamp = if bow_contact_lift < 0.999 {
+            0.0
+        } else {
+            profile.bow_force_clamp.0
+        };
+        self.target_force = (corridor_frac * f_max * lift_sq)
+            .clamp(f_min_clamp, profile.bow_force_clamp.1);
     }
 
     /// Advances bow gesture envelope, pitch tracking, and passive rosin asperity over frame `dt`.
@@ -605,24 +677,23 @@ impl BowedString {
 
         let is_reversing = self.cur_vel * self.target_vel < 0.0;
         let tau_v = if is_reversing {
-            profile.bow_tau_v.1 * 0.65
+            (profile.bow_tau_v.0 * 0.55).max(0.0035)
         } else if self.held && self.target_vel.abs() >= self.cur_vel.abs() {
             profile.bow_tau_v.0
         } else {
             profile.bow_tau_v.1
         };
         let tau_f = if is_reversing {
-            (profile.bow_tau_f.0 * 0.65).max(0.0045)
+            (profile.bow_tau_f.0 * 0.75).max(0.0050)
         } else if self.held && self.target_force >= self.cur_force {
             profile.bow_tau_f.0
         } else {
             profile.bow_tau_f.1
         };
 
-        // Clean Guettler (2002) pinch-and-draw + coordinated détaché stroke arch:
-        // when `attack_grab_force_boost > 0`, bow velocity and Schelleng normal force share the
-        // same transient articulation impulse (keeping F / F_max invariant inside the Helmholtz
-        // corridor while producing realistic ~6-10 ms violin bow speak and natural onset crest).
+        // Clean Guettler (2002) coordinated attack impulse: symmetric 1:1 (1 + grab_env) on
+        // bow velocity and normal force preserves F / F_max identically inside Schelleng's
+        // corridor while producing realistic bow speak without transient scratch or overshoot.
         let t_grab = self.note_age_s.min(self.turn_age_s);
         let grab_env = if self.held && !is_reversing && profile.attack_grab_force_boost > 0.0 {
             profile.attack_grab_force_boost
@@ -630,36 +701,45 @@ impl BowedString {
         } else {
             0.0
         };
-        let grab_boost = 1.0 + 1.15 * grab_env;
+        let grab_boost = 1.0 + grab_env;
         let turn_shape = if self.held && self.turn_age_s < profile.bow_turn_dip_s {
-            0.78 + 0.22 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
+            0.80 + 0.20 * (self.turn_age_s / profile.bow_turn_dip_s.max(1e-4))
         } else {
             1.0
         };
-        // Protect the Schelleng Helmholtz ratio F / F_max if peak martelé force hits bow_force_clamp.1.
         let f_peak_raw = self.target_force * grab_boost * turn_shape;
         let clamp_scale = if f_peak_raw > profile.bow_force_clamp.1 && f_peak_raw > 1e-6 {
             profile.bow_force_clamp.1 / f_peak_raw
         } else {
             1.0
         };
-        let v_goal = self.target_vel * (1.0 + grab_env) * clamp_scale;
+        let v_goal = self.target_vel * grab_boost * clamp_scale;
         self.cur_vel += (v_goal - self.cur_vel) * (-(-dt / tau_v).exp_m1());
-        let v_track = if self.held && self.target_vel.abs() > 1e-4 {
-            if is_reversing {
-                0.66
-            } else {
-                let r = (self.cur_vel.abs() / self.target_vel.abs()).clamp(0.0, 1.45);
-                0.78 + 0.22 * r
-            }
+        let beta_eff = (params.bow_position_beta + self.dyn_beta_delta).clamp(0.065, 0.20);
+        let d_mu = (self.bow.mu_s - self.bow.mu_d).max(0.22);
+        let len_scale = (self.active_length_m / self.spec.open_length_m)
+            .clamp(0.35, 1.0)
+            .powf(profile.stop_force_len_exp);
+        // Guettler (2002) / Schelleng instantaneous corridor ceiling: normal force stays
+        // strictly below 0.78 * F_max(|cur_vel|) throughout attacks, string crossings, and
+        // bow reversals (prevents raucous scratch without starving Cello startup below F_min).
+        let v_for_ceil = if is_reversing {
+            self.cur_vel.abs().max(0.18 * self.target_vel.abs())
         } else {
-            1.0
+            self.cur_vel.abs().max(0.025)
         };
-        let f_goal = (self.target_force * v_track * grab_boost * turn_shape)
+        let f_max_inst = 2.0 * self.z0_n_s_m * v_for_ceil * len_scale / (beta_eff * d_mu);
+        let f_goal = (self.target_force * grab_boost * turn_shape)
+            .min(0.78 * f_max_inst)
             .clamp(0.0, profile.bow_force_clamp.1);
         self.cur_force += (f_goal - self.cur_force) * (-(-dt / tau_f).exp_m1());
-        if !self.held && self.cur_force < 1.0e-5 {
-            (self.cur_force, self.cur_vel) = (0.0, 0.0);
+        if !self.held && self.cur_force < 2.0e-3 {
+            // Clean bow hair lift-off: disengage completely before bow speed reaches zero so
+            // stationary horsehair never brakes natural unbowed string ringdown.
+            self.cur_force = 0.0;
+            if self.cur_vel.abs() < 1.0e-3 {
+                self.cur_vel = 0.0;
+            }
         }
 
         let (tex_f, tex_v) = if params.bow_rosin_texture > 0.0 && self.cur_force > 1.0e-5 {
@@ -677,12 +757,13 @@ impl BowedString {
         } else {
             (1.0, 1.0)
         };
-        // Adaptive Gaussian Stribeck thermal softening: keeps v_s ~ 1.3..1.9 * v_b across both
-        // soft and forte dynamics (preventing soft-note and onset double-slip).
+        // Thermal rosin softening scales Stribeck crossover velocity linearly with bow speed
+        // so v_s / v_b stays in the ~1.35..2.0 single-slip Helmholtz sweet spot across both
+        // pianissimo high-register notes (no sine whistle) and fortissimo E6 strokes (no double-slip).
         let v_abs = self.cur_vel.abs();
         self.bow.v_stribeck = (params.bow_v_stribeck
-            * (0.38 + 1.12 * (v_abs / params.bow_velocity_max.max(0.1))))
-        .clamp(0.10, 0.85);
+            * (0.12 + 1.35 * (v_abs / params.bow_velocity_max.max(0.1))))
+        .clamp(0.05, 1.10);
         self.bow.bow_vel_m_s = self.cur_vel * tex_v;
         self.bow.bow_force_n = (self.cur_force * tex_f).max(0.0);
     }
@@ -701,7 +782,7 @@ impl BowedString {
         params: &BowedPhysicalParams,
     ) {
         if enabled {
-            self.set_rest_damping(false, profile, params);
+            self.set_rest_damping(0, profile, params);
         }
         self.bowed_bank.set_lossless_audit(enabled);
         self.horiz_bank.set_lossless_audit(enabled);
@@ -733,6 +814,15 @@ impl BowedString {
         c.exciter_steps += self.bow.steps_executed;
         c
     }
+}
+
+fn profile_ref_z0(profile: &BowedFamilyProfile) -> f64 {
+    let mut prod = 1.0_f64;
+    for s in &profile.strings {
+        let mu = s.density_kg_m3 * PI * s.radius_m * s.radius_m;
+        prod *= (s.tension_n * mu).sqrt().max(1e-6);
+    }
+    prod.powf(1.0 / profile.strings.len().max(1) as f64)
 }
 
 fn build_bowed_string_banks(

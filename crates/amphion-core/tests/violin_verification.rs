@@ -5,7 +5,7 @@
 
 use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::{ChordophoneGpuBodyTables, ConcertViolin};
-use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
+use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_core::phs::FdnMixerKind;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::path::PathBuf;
@@ -357,4 +357,306 @@ fn violin_extreme_edges_and_multi_sr_determinism() {
             assert_eq!(ar, br, "right determinism mismatch at {sr} Hz");
         }
     }
+}
+
+fn harmonic_peak_mag(samples: &[f32], sr: f64, center_hz: f64) -> f64 {
+    let n = samples.len();
+    if n < 64 {
+        return 0.0;
+    }
+    let mut best = 0.0_f64;
+    // Scan +-35 cents around nominal harmonic frequency to account for physical pitch tuning.
+    for step in -7..=7 {
+        let f = center_hz * 2.0_f64.powf((step as f64 * 5.0) / 1200.0);
+        if f >= 0.48 * sr {
+            continue;
+        }
+        let w = std::f64::consts::TAU * f / sr;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, &s) in samples.iter().enumerate() {
+            let win = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (n - 1) as f64).cos();
+            let v = f64::from(s) * win;
+            let ph = w * i as f64;
+            re += v * ph.cos();
+            im -= v * ph.sin();
+        }
+        best = best.max((re * re + im * im).sqrt());
+    }
+    best
+}
+
+#[test]
+fn violin_true_dry_decoupling_zero_echo_leak_and_fdn_invariance() {
+    let dry_macros = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+
+    // 1. Two violins with opposite FDN bounds (short/quiet vs long/wet) must produce bit-exact
+    //    identical stereo output and strictly zero FDN energy when `body_mic_distance == 0.0`.
+    let mut v_a = ConcertViolin::new(SR_48K).expect("violin a");
+    let mut v_b = ConcertViolin::new(SR_48K).expect("violin b");
+    let specs = v_a.physical_param_specs().to_vec();
+    let mut theta_a = vec![0.0_f64; specs.len()];
+    let mut theta_b = vec![0.0_f64; specs.len()];
+    v_a.get_physical_params(&mut theta_a);
+    v_b.get_physical_params(&mut theta_b);
+    for (i, s) in specs.iter().enumerate() {
+        if s.name == "room.fdn_rt60_s" {
+            theta_a[i] = 0.14;
+            theta_b[i] = 0.44;
+        } else if s.name == "room.fdn_wet" {
+            theta_a[i] = 0.015;
+            theta_b[i] = 0.115;
+        }
+    }
+    v_a.apply_physical_params(&theta_a).expect("apply a");
+    v_b.apply_physical_params(&theta_b).expect("apply b");
+    v_a.set_macros(&dry_macros);
+    v_b.set_macros(&dry_macros);
+
+    for ch in 0..v_a.corpus().fdn().channels {
+        assert_eq!(
+            v_a.corpus().fdn().sin_port[ch], 0.0,
+            "dry sin_port[{ch}] must be strictly zero"
+        );
+        assert!(
+            (v_a.corpus().fdn().cos_port[ch] - 1.0).abs() < 1e-15,
+            "dry cos_port[{ch}] must be 1.0"
+        );
+    }
+
+    v_a.set_expression(0.85);
+    v_b.set_expression(0.85);
+    v_a.note_on(62, 0.82);
+    v_b.note_on(62, 0.82);
+    let (mut la, mut ra) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let (mut lb, mut rb) = ([0.0_f32; 128], [0.0_f32; 128]);
+    for blk in 0..140 {
+        if blk == 80 {
+            v_a.note_off(62);
+            v_b.note_off(62);
+        }
+        v_a.process_block(&mut la, &mut ra);
+        v_b.process_block(&mut lb, &mut rb);
+        assert_eq!(la, lb, "dry left output leaked FDN parameter difference at blk {blk}");
+        assert_eq!(ra, rb, "dry right output leaked FDN parameter difference at blk {blk}");
+        assert_eq!(
+            v_a.corpus().fdn_energy_j(),
+            0.0,
+            "dry FDN accumulated energy at blk {blk}"
+        );
+        assert_eq!(
+            v_b.corpus().fdn_energy_j(),
+            0.0,
+            "dry FDN accumulated energy at blk {blk}"
+        );
+    }
+
+    // 2. Wet -> dry toggle mid-decay: once switched dry, sin_port == 0 and stored FDN energy
+    //    decays strictly monotonically with zero re-injection from or into shell_bank.p.
+    let mut v_tog = ConcertViolin::new(SR_48K).expect("violin toggle");
+    v_tog.set_expression(0.90);
+    v_tog.note_on(62, 0.85);
+    for _ in 0..48 {
+        v_tog.process_block(&mut la, &mut ra);
+    }
+    let wet_fdn_e = v_tog.corpus().fdn_energy_j();
+    assert!(wet_fdn_e > 1e-12, "wet violin should excite studio FDN: {wet_fdn_e:.3e}");
+
+    v_tog.set_macros(&dry_macros);
+    for ch in 0..v_tog.corpus().fdn().channels {
+        assert_eq!(v_tog.corpus().fdn().sin_port[ch], 0.0);
+    }
+    let mut prev_fdn_e = v_tog.corpus().fdn_energy_j();
+    for blk in 0..40 {
+        v_tog.process_block(&mut la, &mut ra);
+        let cur_fdn_e = v_tog.corpus().fdn_energy_j();
+        assert!(
+            cur_fdn_e <= prev_fdn_e + 1e-15,
+            "dry FDN gained energy from bowed shell at blk {blk}: {cur_fdn_e:.4e} > {prev_fdn_e:.4e}"
+        );
+        prev_fdn_e = cur_fdn_e;
+    }
+}
+
+#[test]
+fn violin_high_register_soft_helmholtz_and_string_crossing_smoothness() {
+    // 1. Soft post-10s E-string notes (G5 MIDI 79, D6 MIDI 86 at vel=44/127, cc11=78/127)
+    //    must sustain in genuine multi-harmonic Helmholtz stick-slip, NOT breathless sine whistles.
+    for &(midi, hz) in &[(79_u8, 783.991_f64), (86_u8, 1_174.659_f64)] {
+        let mut v = ConcertViolin::new(SR_48K).expect("violin high soft");
+        v.set_expression(78.0 / 127.0);
+        v.note_on(midi, 44.0 / 127.0);
+        let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+        let mut sus_mono = Vec::new();
+        for blk in 0..220 {
+            v.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            if blk >= 100 {
+                for i in 0..128 {
+                    sus_mono.push(0.5 * (l[i] + r[i]));
+                }
+            }
+        }
+        let rms = rms_stereo(&sus_mono, &sus_mono);
+        assert!(
+            rms > 1.5e-3,
+            "soft high note MIDI {midi} collapsed in amplitude: rms={rms:.4e}"
+        );
+        let h1 = harmonic_peak_mag(&sus_mono, SR_48K, hz);
+        let h2 = harmonic_peak_mag(&sus_mono, SR_48K, 2.0 * hz);
+        let h3 = harmonic_peak_mag(&sus_mono, SR_48K, 3.0 * hz);
+        assert!(h1 > 1e-6, "MIDI {midi} missing fundamental");
+        let h2_db = 20.0 * (h2 / h1).max(1e-12).log10();
+        let h3_db = 20.0 * (h3 / h1).max(1e-12).log10();
+        assert!(
+            h2_db > -16.0 && h3_db > -24.0,
+            "MIDI {midi} (vel=44, cc11=78) collapsed into breathless sine whistle: H2={h2_db:.1} dB, H3={h3_db:.1} dB"
+        );
+    }
+
+    // 2. Live string crossings (D->A: G#4->A4 and A->E: D5->E5) must stay inside Schelleng
+    //    corridor without 2x scratch spikes or instability.
+    for &(n1, n2) in &[(68_u8, 69_u8), (74_u8, 76_u8)] {
+        let mut v = ConcertViolin::new(SR_48K).expect("violin crossing");
+        v.set_expression(0.80);
+        v.note_on(n1, 0.65);
+        let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+        for _ in 0..120 {
+            v.process_block(&mut l, &mut r);
+        }
+        v.note_off(n1);
+        v.note_on(n2, 0.65);
+        let mut cross_peak = 0.0_f64;
+        let mut sus_l = Vec::new();
+        let mut sus_r = Vec::new();
+        for blk in 0..140 {
+            v.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            if blk < 20 {
+                for i in 0..128 {
+                    cross_peak = cross_peak.max(f64::from(l[i]).abs()).max(f64::from(r[i]).abs());
+                }
+            } else if blk >= 60 {
+                sus_l.extend_from_slice(&l);
+                sus_r.extend_from_slice(&r);
+            }
+        }
+        let sus_rms = rms_stereo(&sus_l, &sus_r);
+        assert!(sus_rms > 1e-3, "post-crossing MIDI {n2} failed to speak");
+        let crest = cross_peak / sus_rms;
+        assert!(
+            crest < 6.0,
+            "string crossing {n1}->{n2} produced scratch overshoot: peak={cross_peak:.4}, sus_rms={sus_rms:.4}, crest={crest:.2}"
+        );
+    }
+}
+
+#[test]
+fn violin_bridge_drive_tap_and_bptt_preset_zero_alloc_contract() {
+    // 1. Real coupled bridge-slope excitation tap `(drive_v, drive_h)` is finite and active.
+    let mut v = ConcertViolin::new(SR_48K).expect("violin tap");
+    v.set_expression(0.85);
+    v.note_on(69, 0.80);
+    let mut dv_sq = 0.0_f64;
+    let mut dh_sq = 0.0_f64;
+    for _ in 0..2048 {
+        let ((l, r), (dv, dh)) = v.step_frame_with_bridge_drive();
+        assert!(l.is_finite() && r.is_finite() && dv.is_finite() && dh.is_finite());
+        assert_eq!(v.last_bridge_drive(), (dv, dh));
+        dv_sq += dv * dv;
+        dh_sq += dh * dh;
+    }
+    assert!(
+        (dv_sq / 2048.0).sqrt() > 1e-9 && (dh_sq / 2048.0).sqrt() > 1e-10,
+        "bridge drive tap inactive: dv_rms={:.3e}, dh_rms={:.3e}",
+        (dv_sq / 2048.0).sqrt(),
+        (dh_sq / 2048.0).sqrt()
+    );
+
+    // 2. Stage-1 SI + Stage-2 PassiveBodyBpttPreset integration, zero-alloc RT, passivity,
+    //    and strict dry decoupling preservation.
+    let si_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/violin_calibrated.json");
+    let bptt_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/violin_bptt.json");
+    let si_preset: PhysicalCalibrationPreset = serde_json::from_str(
+        &std::fs::read_to_string(&si_path).expect("read violin_calibrated.json"),
+    )
+    .expect("parse violin_calibrated.json");
+    let bptt_preset: PassiveBodyBpttPreset = serde_json::from_str(
+        &std::fs::read_to_string(&bptt_path).expect("read violin_bptt.json"),
+    )
+    .expect("parse violin_bptt.json");
+    bptt_preset.validate().expect("validate violin_bptt.json");
+
+    let base_ref = ConcertViolin::from_preset(SR_48K, &si_preset)
+        .expect("violin si preset")
+        .body_bptt_baseline()
+        .expect("si baseline");
+    let mut v_bptt = ConcertViolin::from_presets(SR_48K, &si_preset, Some(&bptt_preset))
+        .expect("violin from_presets");
+    // Baseline capture must remain idempotent even with BPTT active.
+    let base_after = v_bptt.body_bptt_baseline().expect("bptt baseline");
+    for (a, b) in base_ref.sigma_s_inv.iter().zip(&base_after.sigma_s_inv) {
+        assert!((a - b).abs() <= 1e-6 * a.max(1.0), "baseline sigma drift: {a} vs {b}");
+    }
+
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    let dry_macros = MacroParams {
+        body_mic_distance: 0.0,
+        ..MacroParams::default()
+    };
+    let wet_macros = MacroParams::default();
+    assert_no_alloc(|| {
+        v_bptt.set_macros(&dry_macros);
+        v_bptt.note_on(76, 0.80);
+        v_bptt.set_expression(0.85);
+        v_bptt.process_block(&mut l, &mut r);
+        v_bptt.set_macros(&wet_macros);
+        v_bptt.process_block(&mut l, &mut r);
+        v_bptt.note_off(76);
+        v_bptt.process_block(&mut l, &mut r);
+        v_bptt.reset();
+        let _ = v_bptt.prepare(44_100.0, 128);
+    });
+
+    // Strict dry decoupling must still hold with Stage-2 BPTT loaded.
+    v_bptt.prepare(SR_48K, 128).expect("prepare 48k");
+    v_bptt.reset();
+    v_bptt.set_macros(&dry_macros);
+    for ch in 0..v_bptt.corpus().fdn().channels {
+        assert_eq!(v_bptt.corpus().fdn().sin_port[ch], 0.0);
+    }
+    v_bptt.set_expression(0.85);
+    v_bptt.note_on(69, 0.80);
+    for _ in 0..32 {
+        v_bptt.process_block(&mut l, &mut r);
+        assert_eq!(v_bptt.corpus().fdn_energy_j(), 0.0);
+    }
+
+    // Gate G2 lossless Hamiltonian conservation (< 1e-10) with Stage-2 BPTT loaded.
+    v_bptt.reset();
+    v_bptt.set_macros(&wet_macros);
+    v_bptt.set_lossless_audit(true);
+    v_bptt.set_pedal(1.0);
+    v_bptt.set_expression(0.85);
+    v_bptt.note_on(69, 0.80);
+    v_bptt.process_block(&mut l, &mut r);
+    v_bptt.set_expression(0.0);
+    v_bptt.note_off(69);
+    let e0 = v_bptt.energy_ledger().total_j();
+    assert!(e0.is_finite() && e0 > 1e-18);
+    let mut max_drift = 0.0_f64;
+    for _ in 0..32 {
+        v_bptt.process_block(&mut l, &mut r);
+        let e = v_bptt.energy_ledger().total_j();
+        max_drift = max_drift.max((e - e0).abs() / e0);
+    }
+    assert!(
+        max_drift < 1e-10,
+        "BPTT violin lossless drift {max_drift:.3e} exceeded 1e-10"
+    );
 }

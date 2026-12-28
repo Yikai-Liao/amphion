@@ -10,6 +10,8 @@
 //! - **Failure**: Validation returns `Err(&'static str)` before any GPU allocation.
 
 use crate::GpuPrecision;
+use amphion_core::instruments::chordophones::ChordophoneGpuBodyTables;
+use amphion_core::phs::FdnMixerKind as CoreFdnMixerKind;
 
 /// Fixed GPU workgroup thread count (8 NVIDIA warps / 4 AMD wavefronts).
 pub const MODAL_WORKGROUP_THREADS: u32 = 256;
@@ -263,6 +265,37 @@ impl ModalBodyTables {
             fdn_lens: fdn_lens.to_vec(),
             fdn_params_soa,
         })
+    }
+
+    /// Repacks a chordophone's [`ChordophoneGpuBodyTables`] into coalesced cancellation-free
+    /// GPU SoA planes and matching [`ModalBodyConfig`].
+    pub fn from_chordophone_tables(
+        tbl: &ChordophoneGpuBodyTables,
+        frames: u32,
+        lossless: bool,
+    ) -> Result<(ModalBodyConfig, Self), &'static str> {
+        let (mixer, couple_cos, couple_sin) = match tbl.mixer_kind {
+            CoreFdnMixerKind::Fwht64 => (FdnMixerKind::Fwht64, 1.0, 0.0),
+            CoreFdnMixerKind::Fwht16 => (FdnMixerKind::Fwht16, 1.0, 0.0),
+            CoreFdnMixerKind::GivensDiffGfdn8 {
+                couple_cos,
+                couple_sin,
+            } => (FdnMixerKind::GivensDiffGfdn8, couple_cos, couple_sin),
+        };
+        let cfg = ModalBodyConfig::general_body(tbl.upper_modes as u32, mixer, frames, lossless);
+        let tables = Self::from_interleaved_piano(
+            tbl.upper_modes,
+            0,
+            tbl.fdn_channels,
+            &tbl.upper_params_f32,
+            &[],
+            &tbl.fdn_lens,
+            &tbl.fdn_params_f32,
+            couple_cos,
+            couple_sin,
+        )?;
+        tables.validate(&cfg)?;
+        Ok((cfg, tables))
     }
 
     /// Validates table dimensions, finiteness, and passivity bounds against `cfg`.

@@ -18,7 +18,7 @@ pub const BOWED_SCHUR_PORTS: usize = 10;
 /// Conservative horizontal polarization bridge-slope Schur port count (`4 strings + corpus`).
 pub const HORIZ_SCHUR_PORTS: usize = 5;
 
-/// Per-substep physical work, dissipation, and acoustic cavity pressure telemetry.
+/// Per-substep physical work, dissipation, cavity flow, and bridge impulse telemetry.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BowedSchurTelemetry {
     /// Mechanical work injected by the moving horsehair bow over `dt` (`J`).
@@ -27,6 +27,8 @@ pub struct BowedSchurTelemetry {
     pub dissipated_j: f64,
     /// Midpoint f-hole neck inward volume velocity `u_h_mid = w_sol[9]` (`m^3 / s`).
     pub cavity_flow_m3_s: f64,
+    /// Exact vertical bridge-slope impulse delivered to `corpus.shell_bank` over `dt_sub` (`N * s`).
+    pub bridge_impulse_v: f64,
 }
 
 /// Converged 3-point Dupont elasto-plastic bow linearization evaluated at the midpoint.
@@ -205,11 +207,13 @@ impl BowedSchurSolver {
             external_work_j: ext_work,
             dissipated_j: extra_diss + bow_str_diss + body_cav_diss,
             cavity_flow_m3_s: u_h_mid,
+            bridge_impulse_v: dt_sub * self.ws.lambda[7],
         }
     }
 
     /// Exact zero-work 5-port conservative midpoint bridge-slope coupling between all 4
     /// horizontal string polarizations (`horiz_bank.q`) and `corpus.shell_bank.p` (`bridge_h_acc`).
+    /// Returns the exact horizontal bridge impulse `dt * lam_b` (`N * s`) delivered to the corpus.
     pub fn couple_horiz_bridge_slope_kick(
         &mut self,
         strings: &mut [BowedString],
@@ -217,9 +221,9 @@ impl BowedSchurSolver {
         corpus: &mut BowedCorpus,
         c_horiz: f64,
         dt: f64,
-    ) {
+    ) -> f64 {
         if c_horiz <= 0.0 {
-            return;
+            return 0.0;
         }
         self.ws.clear(HORIZ_SCHUR_PORTS);
         for s in 0..NUM_BOWED_STRINGS {
@@ -252,7 +256,7 @@ impl BowedSchurSolver {
         self.ws.w0[4] = v_b0;
         self.ws.y_port[4][4] = y_b;
         if y_b <= 0.0 {
-            return;
+            return 0.0;
         }
 
         DiracJunction::solve_schur_ports(&mut self.ws, dt);
@@ -278,6 +282,9 @@ impl BowedSchurSolver {
                     corpus.shell_bank.p[m] += dt_lam * corpus.bridge_h_acc.phi[m];
                 }
             }
+            dt_lam
+        } else {
+            0.0
         }
     }
 

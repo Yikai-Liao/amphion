@@ -4,10 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin, Erhu};
 use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
 use amphion_core::instruments::membranophones::{SnareDrum, Timpani};
-use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
+use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_eval::{
     load_wav, measure_levels, parse_midi_events, render_instrument_events, write_wav_f32,
 };
@@ -20,6 +21,7 @@ struct TargetSpec {
     bench_dir: &'static str,
     out_wav: &'static str,
     preset_path: &'static str,
+    bptt_preset_path: Option<&'static str>,
 }
 
 const TARGETS: &[TargetSpec] = &[
@@ -28,79 +30,158 @@ const TARGETS: &[TargetSpec] = &[
         bench_dir: "benchmarks/chordophones/violin",
         out_wav: "renders/amphion_violin_sota.wav",
         preset_path: "data/presets/violin_calibrated.json",
+        bptt_preset_path: Some("data/presets/violin_bptt.json"),
     },
     TargetSpec {
         name: "cello",
         bench_dir: "benchmarks/chordophones/bowed_cello",
         out_wav: "renders/amphion_cello_sota.wav",
         preset_path: "data/presets/cello_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "erhu",
         bench_dir: "benchmarks/chordophones/erhu",
         out_wav: "renders/amphion_erhu_sota.wav",
         preset_path: "data/presets/erhu_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "guitar",
         bench_dir: "benchmarks/chordophones/classical_guitar",
         out_wav: "renders/amphion_guitar_sota.wav",
         preset_path: "data/presets/guitar_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "snare",
         bench_dir: "benchmarks/membranophones/snare_drum",
         out_wav: "renders/amphion_snare_sota.wav",
         preset_path: "data/presets/snare_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "timpani",
         bench_dir: "benchmarks/membranophones/timpani",
         out_wav: "renders/amphion_timpani_sota.wav",
         preset_path: "data/presets/timpani_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "marimba",
         bench_dir: "benchmarks/idiophones/marimba",
         out_wav: "renders/amphion_marimba_sota.wav",
         preset_path: "data/presets/marimba_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "gong",
         bench_dir: "benchmarks/idiophones/bronze_gong",
         out_wav: "renders/amphion_gong_sota.wav",
         preset_path: "data/presets/gong_calibrated.json",
+        bptt_preset_path: None,
     },
 ];
 
-fn build_instrument(name: &str, sr: f64) -> Result<Box<dyn Instrument>, String> {
-    match name {
-        "violin" => Ok(Box::new(ConcertViolin::new(sr)?)),
-        "cello" => Ok(Box::new(BowedCello::new(sr)?)),
-        "erhu" => Ok(Box::new(Erhu::new(sr)?)),
-        "guitar" => Ok(Box::new(ClassicalGuitar::new(sr)?)),
-        "snare" => Ok(Box::new(SnareDrum::new(sr)?)),
-        "timpani" => Ok(Box::new(Timpani::new(sr)?)),
-        "marimba" => Ok(Box::new(Marimba::new(sr)?)),
-        "gong" => Ok(Box::new(BronzeGong::new(sr)?)),
-        other => Err(format!("unknown instrument '{other}'")),
+fn build_instrument(
+    name: &str,
+    sr: f64,
+    preset: Option<&PhysicalCalibrationPreset>,
+    bptt: Option<&PassiveBodyBpttPreset>,
+) -> Result<Box<dyn Instrument>, String> {
+    let mut inst: Box<dyn Instrument> = match name {
+        "violin" => {
+            let mut v = if let Some(p) = preset {
+                ConcertViolin::from_presets(sr, p, bptt)?
+            } else {
+                let mut v = ConcertViolin::new(sr)?;
+                if let Some(bp) = bptt {
+                    v.apply_body_bptt_preset(bp)?;
+                }
+                v
+            };
+            let _ = &mut v;
+            return Ok(Box::new(v));
+        }
+        "cello" => {
+            let mut c = BowedCello::new(sr)?;
+            if let Some(p) = preset {
+                apply_calibration_preset(&mut c, p)?;
+            }
+            if let Some(bp) = bptt {
+                c.apply_body_bptt_preset(bp)?;
+            }
+            return Ok(Box::new(c));
+        }
+        "erhu" => Box::new(Erhu::new(sr)?),
+        "guitar" => Box::new(ClassicalGuitar::new(sr)?),
+        "snare" => Box::new(SnareDrum::new(sr)?),
+        "timpani" => Box::new(Timpani::new(sr)?),
+        "marimba" => Box::new(Marimba::new(sr)?),
+        "gong" => Box::new(BronzeGong::new(sr)?),
+        other => return Err(format!("unknown instrument '{other}'")),
+    };
+    if let Some(p) = preset {
+        apply_calibration_preset(inst.as_mut(), p)?;
     }
+    Ok(inst)
 }
 
-fn render_one(spec: &TargetSpec, repo_root: &Path, skip_preset: bool) -> Result<(), String> {
+fn render_one(
+    spec: &TargetSpec,
+    repo_root: &Path,
+    skip_preset: bool,
+    skip_bptt: bool,
+    dry_only: bool,
+    out_override: Option<&Path>,
+) -> Result<(), String> {
     let bench = repo_root.join(spec.bench_dir);
     let master = load_wav(&bench.join("master.wav"))?;
     let events = parse_midi_events(&bench.join("score.mid"))?;
     let sr = master.sample_rate_hz;
     let frames = master.len();
 
-    let mut inst = build_instrument(spec.name, f64::from(sr))?;
-    if !skip_preset {
+    let si_preset = if !skip_preset {
         let preset_txt = fs::read_to_string(repo_root.join(spec.preset_path))
             .map_err(|e| format!("read preset {}: {e}", spec.preset_path))?;
-        let preset: PhysicalCalibrationPreset = serde_json::from_str(&preset_txt)
-            .map_err(|e| format!("parse preset {}: {e}", spec.preset_path))?;
-        apply_calibration_preset(inst.as_mut(), &preset)?;
+        Some(
+            serde_json::from_str::<PhysicalCalibrationPreset>(&preset_txt)
+                .map_err(|e| format!("parse preset {}: {e}", spec.preset_path))?,
+        )
+    } else {
+        None
+    };
+    let bptt_preset = if !skip_preset && !skip_bptt {
+        if let Some(rel) = spec.bptt_preset_path {
+            let path = repo_root.join(rel);
+            if path.exists() {
+                let txt = fs::read_to_string(&path)
+                    .map_err(|e| format!("read bptt preset {}: {e}", path.display()))?;
+                Some(
+                    serde_json::from_str::<PassiveBodyBpttPreset>(&txt)
+                        .map_err(|e| format!("parse bptt preset {}: {e}", path.display()))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut inst = build_instrument(
+        spec.name,
+        f64::from(sr),
+        si_preset.as_ref(),
+        bptt_preset.as_ref(),
+    )?;
+    if dry_only {
+        inst.set_macros(&MacroParams {
+            body_mic_distance: 0.0,
+            ..MacroParams::default()
+        });
     }
 
     let raw = render_instrument_events(inst.as_mut(), &events, sr, frames, 128)?;
@@ -123,7 +204,9 @@ fn render_one(spec: &TargetSpec, repo_root: &Path, skip_preset: bool) -> Result<
     let scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
     let out_lvl = measure_levels(&scaled);
 
-    let out_path = bench.join(spec.out_wav);
+    let out_path = out_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bench.join(spec.out_wav));
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -132,11 +215,13 @@ fn render_one(spec: &TargetSpec, repo_root: &Path, skip_preset: bool) -> Result<
     write_wav_f32(&out_path, &left, &right, sr)?;
 
     println!(
-        "[{}] wrote {} ({:.2}s @ {}Hz) | raw={:.2} LUFS (tp={:.2}) -> out={:.2} LUFS (ref={:.2}, tp={:.2} dBTP, gain={:+.2} dB)",
+        "[{}] wrote {} ({:.2}s @ {}Hz, bptt={}, dry={}) | raw={:.2} LUFS (tp={:.2}) -> out={:.2} LUFS (ref={:.2}, tp={:.2} dBTP, gain={:+.2} dB)",
         spec.name,
         out_path.display(),
         scaled.duration_s(),
         sr,
+        bptt_preset.is_some(),
+        dry_only,
         raw_lvl.integrated_lufs.unwrap_or(raw_lvl.rms_dbfs),
         raw_lvl.true_peak_dbtp,
         out_lvl.integrated_lufs.unwrap_or(out_lvl.rms_dbfs),
@@ -149,12 +234,31 @@ fn render_one(spec: &TargetSpec, repo_root: &Path, skip_preset: bool) -> Result<
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let skip_preset = args.iter().any(|a| a == "--defaults");
-    let names: Vec<&str> = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .map(String::as_str)
-        .collect();
+    let mut skip_preset = false;
+    let mut skip_bptt = false;
+    let mut dry_only = false;
+    let mut out_override: Option<PathBuf> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--defaults" => skip_preset = true,
+            "--no-bptt" => skip_bptt = true,
+            "--dry" => dry_only = true,
+            "--out" => {
+                i += 1;
+                out_override = Some(PathBuf::from(
+                    args.get(i).expect("--out requires a file path"),
+                ));
+            }
+            other if !other.starts_with("--") => names.push(other.to_string()),
+            other => {
+                eprintln!("unknown flag '{other}'");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -169,14 +273,21 @@ fn main() {
             .map(|n| {
                 TARGETS
                     .iter()
-                    .find(|t| t.name == *n)
+                    .find(|t| t.name == n.as_str())
                     .unwrap_or_else(|| panic!("unknown target '{n}'"))
             })
             .collect()
     };
 
     for spec in selected {
-        if let Err(err) = render_one(spec, &repo_root, skip_preset) {
+        if let Err(err) = render_one(
+            spec,
+            &repo_root,
+            skip_preset,
+            skip_bptt,
+            dry_only,
+            out_override.as_deref(),
+        ) {
             eprintln!("error rendering {}: {err}", spec.name);
             std::process::exit(1);
         }

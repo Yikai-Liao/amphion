@@ -1,30 +1,33 @@
 //! Shared coupled arched spruce/maple corpus, maple bridge hill, f-hole
-//! [`HelmholtzCavityPort`], intimate studio [`UnitaryFdnBank`], and GPU table export.
+//! [`HelmholtzCavityPort`], orthogonal modal-subspace close-mic studio
+//! [`SubspaceFdnCoupler`], zero-alloc Stage-2 [`PassiveBodyBpttPreset`] support,
+//! and GPU table export.
 
 use super::params::{BowedFamilyProfile, BowedPhysicalParams, LOW_CORPUS_MODES, LowModeAnchor};
-use crate::instruments::BodyGpuSpec;
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
+use crate::instruments::{BodyGpuSpec, PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::phs::{
     DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
-    ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, UnitaryFdnBank,
+    ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, SubspaceFdnCoupler,
+    UnitaryFdnBank,
 };
 use std::f64::consts::{E, PI, TAU};
 
 /// Number of arched-spruce/maple corpus shell modes (multiple of `SIMD_PAD = 8`).
 pub const CORPUS_MODES: usize = 128;
-/// Number of unitary recital-studio FDN channels (`Fwht16`).
+/// Number of unitary close-mic studio FDN channels (`Fwht16`).
 pub const BOWED_FDN_CH: usize = 16;
 
-/// Coupled arched spruce/maple corpus + f-hole Helmholtz cavity + studio room FDN.
+/// Coupled arched spruce/maple corpus + f-hole Helmholtz cavity + orthogonal studio FDN.
 #[derive(Clone, Debug)]
 pub struct BowedCorpus {
     /// Arched spruce top + maple back + bridge-hill modal shell (`PrewarpedCayley`).
     pub shell_bank: ModalBank,
     /// F-hole compressible air cavity oscillator (`A_0`).
     pub cavity: HelmholtzCavityPort,
-    /// Intimate close-mic studio unitary 16-channel FWHT FDN with built-in HF air absorption.
-    pub fdn: UnitaryFdnBank,
-    /// Corpus mode indices coupled 2-way via Givens ports to the FDN.
+    /// Orthogonal modal-subspace close-mic studio 16-channel FWHT FDN with true dry decoupling.
+    pub room: SubspaceFdnCoupler,
+    /// Representative corpus mode indices used for Gate-G5 GPU table & BPTT surrogate export.
     pub fdn_modes: [usize; BOWED_FDN_CH],
     /// Bridge vertical-force modal access into `shell_bank`.
     pub bridge_v_acc: ModalAccess,
@@ -41,6 +44,20 @@ pub struct BowedCorpus {
     fdn_port_angle: f64,
     cav_rad_scale: f64,
     fdn_rad_scale: f64,
+    // Un-attenuated SI baseline FDN parameters (independent of live `room_mix`).
+    si_base_fdn_phi: [f64; BOWED_FDN_CH],
+    si_base_fdn_rt60_s: [f64; BOWED_FDN_CH],
+    si_base_fdn_rad_l: [f64; BOWED_FDN_CH],
+    si_base_fdn_rad_r: [f64; BOWED_FDN_CH],
+    // Pre-allocated zero-RT-alloc Stage-2 passive BPTT operator overrides.
+    bptt_active: bool,
+    bptt_sigma_ratio: Box<[f64]>,
+    bptt_adm_ratio: Box<[f64]>,
+    bptt_rad_ratio: Box<[f64]>,
+    bptt_fdn_phi: [f64; BOWED_FDN_CH],
+    bptt_fdn_rt60_s: [f64; BOWED_FDN_CH],
+    bptt_fdn_rad_l: [f64; BOWED_FDN_CH],
+    bptt_fdn_rad_r: [f64; BOWED_FDN_CH],
 }
 
 impl BowedCorpus {
@@ -67,13 +84,21 @@ impl BowedCorpus {
             profile.cavity_q,
             params.corpus_damping_scale,
         );
-        let fdn = build_recital_fdn(
+        let fdn = build_studio_fdn(
             &profile.fdn_primes_48k,
             params.room_fdn_rt60_s,
             profile.fdn_lp_cutoff_hz,
-            profile.fdn_port_angle,
             sample_rate_hz,
         )?;
+        let mut room = SubspaceFdnCoupler::partitioned_zero_mean(
+            fdn,
+            0..CORPUS_MODES,
+            shell_bank.padded_len,
+            profile.fdn_port_angle,
+            1.0,
+            sample_rate_hz,
+        )?;
+        room.set_room_mix(1.0);
 
         let zeros = vec![0.0; CORPUS_MODES];
         let bridge_v_acc = ModalAccess::from_normalized(&zeros, shell_bank.padded_len);
@@ -83,7 +108,7 @@ impl BowedCorpus {
         let mut corpus = Self {
             shell_bank,
             cavity,
-            fdn,
+            room,
             fdn_modes: profile.fdn_modes,
             bridge_v_acc,
             bridge_h_acc,
@@ -95,23 +120,43 @@ impl BowedCorpus {
             fdn_port_angle: profile.fdn_port_angle,
             cav_rad_scale: profile.cavity_rad_scale,
             fdn_rad_scale: 1.0,
+            si_base_fdn_phi: [profile.fdn_port_angle; BOWED_FDN_CH],
+            si_base_fdn_rt60_s: [params.room_fdn_rt60_s; BOWED_FDN_CH],
+            si_base_fdn_rad_l: [0.0; BOWED_FDN_CH],
+            si_base_fdn_rad_r: [0.0; BOWED_FDN_CH],
+            bptt_active: false,
+            bptt_sigma_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
+            bptt_adm_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
+            bptt_rad_ratio: vec![1.0; CORPUS_MODES].into_boxed_slice(),
+            bptt_fdn_phi: [profile.fdn_port_angle; BOWED_FDN_CH],
+            bptt_fdn_rt60_s: [params.room_fdn_rt60_s; BOWED_FDN_CH],
+            bptt_fdn_rad_l: [0.0; BOWED_FDN_CH],
+            bptt_fdn_rad_r: [0.0; BOWED_FDN_CH],
         };
-        corpus.apply_params(profile, params, 1.0);
+        corpus.apply_params(profile, params, 1.0, 1.0);
         Ok(corpus)
     }
 
-    /// Re-discretizes shell modes, cavity, and FDN for `sample_rate_hz` without allocating.
+    /// Borrows the underlying [`UnitaryFdnBank`] owned by [`Self::room`].
+    #[inline]
+    pub fn fdn(&self) -> &UnitaryFdnBank {
+        self.room.fdn()
+    }
+
+    /// Sets live close-mic room mix (`0.0` = strict dry decoupling with zero Givens exchange).
+    #[inline]
+    pub fn set_room_mix(&mut self, room_mix: f64) {
+        self.room.set_room_mix(room_mix);
+    }
+
+    /// Re-discretizes shell modes, cavity, and studio FDN for `sample_rate_hz` without allocating.
     pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
         self.sample_rate_hz = sample_rate_hz;
         self.core_oversample = if sample_rate_hz < 64_000.0 { 2 } else { 1 };
         let core_sr = sample_rate_hz * self.core_oversample as f64;
         self.shell_bank.prepare(core_sr)?;
         self.cavity.prepare(core_sr)?;
-        self.fdn.prepare(sample_rate_hz)?;
-        let scaled = self.fdn_port_angle * (48_000.0 / sample_rate_hz).sqrt();
-        for ch in 0..BOWED_FDN_CH {
-            self.fdn.set_port_angle(ch, scaled);
-        }
+        self.room.prepare(sample_rate_hz)?;
         Ok(())
     }
 
@@ -119,11 +164,192 @@ impl BowedCorpus {
     pub fn reset(&mut self) {
         self.shell_bank.reset();
         self.cavity.reset();
-        self.fdn.reset();
+        self.room.reset();
     }
 
-    /// Rebuilds corpus eigenfrequencies, bridge-hill mobilities, radiation weights, and cavity.
+    /// Rebuilds corpus eigenfrequencies, bridge-hill mobilities, radiation weights, cavity,
+    /// and orthogonal FDN parameters cleanly in-place without allocating.
     pub fn apply_params(
+        &mut self,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        size_scale: f64,
+        room_mix: f64,
+    ) {
+        self.build_si_baseline_in_place(profile, params, size_scale);
+        if self.bptt_active {
+            for k in 0..CORPUS_MODES {
+                self.shell_bank.sigma_s_inv[k] =
+                    (self.shell_bank.sigma_s_inv[k] * self.bptt_sigma_ratio[k]).clamp(0.25, 18_000.0);
+                self.bridge_v_acc.phi[k] *= self.bptt_adm_ratio[k];
+                self.bridge_h_acc.phi[k] *= self.bptt_adm_ratio[k];
+                self.rad_l[k] *= self.bptt_rad_ratio[k];
+                self.rad_r[k] *= self.bptt_rad_ratio[k];
+            }
+            self.room.set_port_angles(&self.bptt_fdn_phi);
+            for ch in 0..BOWED_FDN_CH {
+                self.room
+                    .set_channel_rt60_seconds(ch, self.bptt_fdn_rt60_s[ch]);
+            }
+            self.room
+                .set_radiation_weights(&self.bptt_fdn_rad_l, &self.bptt_fdn_rad_r);
+        } else {
+            self.room.set_port_angles(&self.si_base_fdn_phi);
+            for ch in 0..BOWED_FDN_CH {
+                self.room
+                    .set_channel_rt60_seconds(ch, self.si_base_fdn_rt60_s[ch]);
+            }
+            self.room
+                .set_radiation_weights(&self.si_base_fdn_rad_l, &self.si_base_fdn_rad_r);
+        }
+
+        let effective_mix = if params.room_fdn_wet <= 1e-12 {
+            0.0
+        } else {
+            room_mix
+        };
+        self.room.set_room_mix(effective_mix);
+        self.finalize_modal_caches();
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] (at `room_mix = 1.0`, free of any
+    /// active BPTT overlay) for Stage-2 BPTT training or preset application.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        let mut fdn_gain = Vec::with_capacity(BOWED_FDN_CH);
+        let sr = self.sample_rate_hz.max(1.0);
+        let fdn = self.room.fdn();
+        for ch in 0..BOWED_FDN_CH {
+            let tau = fdn.lens[ch] as f64 / sr;
+            let rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
+            let g = (-6.907_755_278_982_137 * tau / rt60)
+                .exp()
+                .clamp(1e-6, 0.999_999_999);
+            fdn_gain.push(g);
+        }
+        let mut sigma_s_inv = Vec::with_capacity(CORPUS_MODES);
+        let mut bw_v = Vec::with_capacity(CORPUS_MODES);
+        let mut bw_h = Vec::with_capacity(CORPUS_MODES);
+        let mut rad_l = Vec::with_capacity(CORPUS_MODES);
+        let mut rad_r = Vec::with_capacity(CORPUS_MODES);
+        for k in 0..CORPUS_MODES {
+            let sr_k = if self.bptt_active {
+                self.bptt_sigma_ratio[k].max(1e-9)
+            } else {
+                1.0
+            };
+            let ar_k = if self.bptt_active {
+                self.bptt_adm_ratio[k].max(1e-9)
+            } else {
+                1.0
+            };
+            let rr_k = if self.bptt_active {
+                self.bptt_rad_ratio[k].max(1e-9)
+            } else {
+                1.0
+            };
+            sigma_s_inv.push(self.shell_bank.sigma_s_inv[k] / sr_k);
+            bw_v.push(self.bridge_v_acc.phi[k] / ar_k);
+            bw_h.push(self.bridge_h_acc.phi[k] / ar_k);
+            rad_l.push(self.rad_l[k] / rr_k);
+            rad_r.push(self.rad_r[k] / rr_k);
+        }
+        Ok(PassiveBodyBaseline {
+            freq_hz: self.shell_bank.freq_hz[..CORPUS_MODES].to_vec(),
+            sigma_s_inv,
+            bw_v,
+            bw_h,
+            rad_l,
+            rad_r,
+            fdn_phi: self.si_base_fdn_phi.to_vec(),
+            fdn_gain,
+            fdn_rad_l: self.si_base_fdn_rad_l.to_vec(),
+            fdn_rad_r: self.si_base_fdn_rad_r.to_vec(),
+        })
+    }
+
+    /// Projects and caches a strictly passive Stage-2 [`PassiveBodyBpttPreset`] off the audio
+    /// thread so subsequent RT `set_macros`/`prepare` calls remain strictly allocation-free.
+    pub fn apply_bptt_preset(
+        &mut self,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        size_scale: f64,
+        room_mix: f64,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        preset.validate()?;
+        self.bptt_active = false;
+        self.build_si_baseline_in_place(profile, params, size_scale);
+        let baseline = self.body_bptt_baseline()?;
+        let ops = preset.project(&baseline);
+        let nm = CORPUS_MODES.min(ops.sigma_s_inv.len());
+        for k in 0..nm {
+            let base_sig = baseline.sigma_s_inv[k].max(1e-9);
+            self.bptt_sigma_ratio[k] = (ops.sigma_s_inv[k] / base_sig).clamp(0.05, 20.0);
+            let base_bv = baseline.bw_v[k];
+            let base_bh = baseline.bw_h[k];
+            self.bptt_adm_ratio[k] = if base_bv.abs() > 1e-12 {
+                (ops.bw_v[k] / base_bv).clamp(0.05, 20.0)
+            } else if base_bh.abs() > 1e-12 {
+                (ops.bw_h[k] / base_bh).clamp(0.05, 20.0)
+            } else {
+                1.0
+            };
+            let base_rl = baseline.rad_l[k];
+            let base_rr = baseline.rad_r[k];
+            self.bptt_rad_ratio[k] = if base_rl.abs() > 1e-12 {
+                (ops.rad_l[k] / base_rl).clamp(0.05, 20.0)
+            } else if base_rr.abs() > 1e-12 {
+                (ops.rad_r[k] / base_rr).clamp(0.05, 20.0)
+            } else {
+                1.0
+            };
+        }
+        let max_rt60 = profile
+            .param_bounds
+            .iter()
+            .find(|b| b.name == "room.fdn_rt60_s")
+            .map(|b| b.max)
+            .unwrap_or(0.95);
+        let sr = self.sample_rate_hz.max(1.0);
+        let fdn = self.room.fdn();
+        for ch in 0..BOWED_FDN_CH {
+            if ch < ops.fdn_gain.len() {
+                self.bptt_fdn_phi[ch] = ops.fdn_phi[ch].clamp(0.0, 0.25);
+                let g = ops.fdn_gain[ch].clamp(1e-6, 0.999_999);
+                let tau = fdn.lens[ch] as f64 / sr;
+                let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_rt60);
+                self.bptt_fdn_rt60_s[ch] = rt60;
+                self.bptt_fdn_rad_l[ch] = ops.fdn_rad_l[ch];
+                self.bptt_fdn_rad_r[ch] = ops.fdn_rad_r[ch];
+            } else {
+                self.bptt_fdn_phi[ch] = self.si_base_fdn_phi[ch];
+                self.bptt_fdn_rt60_s[ch] = self.si_base_fdn_rt60_s[ch];
+                self.bptt_fdn_rad_l[ch] = self.si_base_fdn_rad_l[ch];
+                self.bptt_fdn_rad_r[ch] = self.si_base_fdn_rad_r[ch];
+            }
+        }
+        self.bptt_active = true;
+        self.apply_params(profile, params, size_scale, room_mix);
+        Ok(())
+    }
+
+    /// Clears any cached Stage-2 BPTT override and restores pure Stage-1 SI operators.
+    pub fn clear_bptt_preset(
+        &mut self,
+        profile: &BowedFamilyProfile,
+        params: &BowedPhysicalParams,
+        size_scale: f64,
+        room_mix: f64,
+    ) {
+        self.bptt_active = false;
+        self.bptt_sigma_ratio.fill(1.0);
+        self.bptt_adm_ratio.fill(1.0);
+        self.bptt_rad_ratio.fill(1.0);
+        self.apply_params(profile, params, size_scale, room_mix);
+    }
+
+    fn build_si_baseline_in_place(
         &mut self,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
@@ -134,12 +360,6 @@ impl BowedCorpus {
         let b1m = params.corpus_b1_minus_hz * inv_sz;
         let b1p = params.corpus_b1_plus_hz * inv_sz;
         let bh_hz = params.corpus_bridge_hill_hz * inv_sz;
-
-        let sr = self.sample_rate_hz;
-        for ch in 0..BOWED_FDN_CH {
-            let rt_ch = params.room_fdn_rt60_s * (0.88 + 0.015 * ch as f64);
-            self.fdn.set_rt60_seconds(ch, rt_ch, sr);
-        }
 
         self.bridge_v_acc.phi.fill(0.0);
         self.bridge_h_acc.phi.fill(0.0);
@@ -193,14 +413,12 @@ impl BowedCorpus {
         // 2. Arched spruce/maple upper shell continuum (`Q ~ 18..30` wood damping + mixed
         //    driving-point x radiation polarities restoring pole-zero wood formants and
         //    2–5 dB Mathews-Kohut vibrato harmonic AM shimmer).
-        let f_start = (b1p * 1.78).max(b1p + 120.0);
+        let f_start = (b1p * profile.continuum_start_ratio).max(b1p + 120.0);
         let f_end = profile.corpus_f_max_hz;
         let rem = (CORPUS_MODES - LOW_CORPUS_MODES) as f64;
         let bh_width = profile.continuum_bh_width.max(0.18);
         for idx in LOW_CORPUS_MODES..CORPUS_MODES {
             let u = (idx - LOW_CORPUS_MODES) as f64 / (rem - 1.0).max(1.0);
-            // Smooth non-singular 2D plate modal spacing: denser in 860..3500 Hz without
-            // zero-derivative pile-up at `u = 0`.
             let u_warp = 0.74 * u + 0.26 * u * u;
             let jitter = 1.0 + 0.012 * ((idx as f64 * 1.618_033_988_7) * PI).sin();
             let hz = (f_start * (f_end / f_start).powf(u_warp) * jitter).min(f_end * 1.03);
@@ -222,10 +440,6 @@ impl BowedCorpus {
                 / (1.0 + (hz / profile.continuum_bridge_lp_hz.max(500.0)).powi(2)).powf(0.40);
             let rad_lp = 1.0 / (1.0 + (hz / profile.plate_lp_hz.max(500.0)).powi(2)).powf(0.42);
 
-            // Authentic 3D arched-shell monopole + dipole far-field radiation polarity:
-            // ~2/3 monopole-aligned and ~1/3 opposite-polarity dipole modes yield genuine
-            // pole-zero wood formant valleys and 2–6 dB Mathews-Kohut vibrato AM shimmer
-            // without pathological local antiresonance canyons on E6 or the Bridge Hill.
             let sgn_b = if (idx as f64 * 2.399_963_229_7).sin() >= 0.0 {
                 1.0
             } else {
@@ -263,9 +477,25 @@ impl BowedCorpus {
             let k = m.min(CORPUS_MODES - 1);
             fdn_rad_sq += 0.5 * (self.rad_l[k] * self.rad_l[k] + self.rad_r[k] * self.rad_r[k]);
         }
-        // Physical radiation-impedance scaling for clean close-mic studio presence (~-20..-24 dB tail).
+        // Physical radiation-impedance scaling for clean close-mic studio presence.
         self.fdn_rad_scale = 41.0 * fdn_rad_sq.sqrt().max(0.5);
+        let norm = 1.0 / (BOWED_FDN_CH as f64).sqrt();
+        let rad_gain = params.room_fdn_wet * self.fdn_rad_scale;
+        for ch in 0..BOWED_FDN_CH {
+            self.si_base_fdn_phi[ch] = self.fdn_port_angle;
+            self.si_base_fdn_rt60_s[ch] = params.room_fdn_rt60_s * (0.88 + 0.015 * ch as f64);
+            let sign = if ch % 4 < 2 { 1.0 } else { -1.0 };
+            if ch % 2 == 0 {
+                self.si_base_fdn_rad_l[ch] = norm * sign * rad_gain;
+                self.si_base_fdn_rad_r[ch] = 0.0;
+            } else {
+                self.si_base_fdn_rad_l[ch] = 0.0;
+                self.si_base_fdn_rad_r[ch] = norm * sign * rad_gain;
+            }
+        }
+    }
 
+    fn finalize_modal_caches(&mut self) {
         let core_sr = self.sample_rate_hz * self.core_oversample as f64;
         let _ = self.shell_bank.prepare(core_sr);
         self.bridge_v_acc.eff_inv_mass = self.bridge_v_acc.phi.iter().map(|v| v * v).sum();
@@ -290,21 +520,19 @@ impl BowedCorpus {
         )
     }
 
-    /// Advances the 2-way Givens-coupled studio unitary FDN in O(16) time with exact LP + gain
-    /// passive dissipation accounting and automatic Nyquist-culled mode protection.
+    /// Advances the orthogonal modal-subspace studio FDN with exact passive dissipation
+    /// accounting, automatic Nyquist-cull protection, and true dry `room_mix == 0.0` decoupling.
     pub fn step_fdn_with_diss(&mut self) -> ((f64, f64), f64) {
-        self.fdn
-            .step_coupled_modal_bank(&mut self.shell_bank, &self.fdn_modes)
+        self.room.step_modal_bank(&mut self.shell_bank)
     }
 
     /// Evaluates radiated stereo acoustic pressure from shell modal velocities + f-hole
-    /// outward volume velocity `-u_h_mid` + studio FDN.
+    /// outward volume velocity `-u_h_mid` + close-mic studio FDN (already `room_mix`-scaled).
     pub fn radiate_stereo(
         &self,
         u_h_mid: f64,
         fdn_lr: (f64, f64),
         params: &BowedPhysicalParams,
-        mic_wet_scale: f64,
     ) -> (f64, f64) {
         let mut l = 0.0_f64;
         let mut r = 0.0_f64;
@@ -313,18 +541,15 @@ impl BowedCorpus {
             l += self.rad_l[k] * pk;
             r += self.rad_r[k] * pk;
         }
-        // Outward f-hole monopole volume velocity `-u_h` matches velocity-domain `rad_k * p_k`:
-        // gives exact sub-A0 acoustic short-circuit, active A0 peak, and -12 dB/oct rolloff above A0.
         let cav_rad = -self.cav_rad_scale * params.cavity_rad_mix * u_h_mid;
-        let wet = params.room_fdn_wet * mic_wet_scale * self.fdn_rad_scale;
-        (l + cav_rad + wet * fdn_lr.0, r + cav_rad + wet * fdn_lr.1)
+        (l + cav_rad + fdn_lr.0, r + cav_rad + fdn_lr.1)
     }
 
     /// Sets lossless Hamiltonian audit mode across shell, Helmholtz cavity, and FDN.
     pub fn set_lossless_audit(&mut self, enabled: bool) {
         self.shell_bank.set_lossless_audit(enabled);
         self.cavity.set_lossless_audit(enabled);
-        self.fdn.set_lossless_audit(enabled);
+        self.room.set_lossless_audit(enabled);
     }
 
     /// Exact coupled energy of the corpus shell + pneumatic Helmholtz cavity (J).
@@ -339,14 +564,14 @@ impl BowedCorpus {
 
     /// Stored FDN room acoustic energy including built-in 1-pole HF absorption state (J).
     pub fn fdn_energy_j(&self) -> f64 {
-        self.fdn.hamiltonian_energy_j()
+        self.room.hamiltonian_energy_j()
     }
 
     /// Narrow-waist execution counters for Gate G9.
     pub fn usage_counters(&self) -> PrimitiveUsageCounters {
         let mut c = self.shell_bank.usage_counters();
         c.merge(self.cavity.usage_counters());
-        c.merge(self.fdn.usage_counters());
+        c.merge(self.room.usage_counters());
         c
     }
 
@@ -358,7 +583,7 @@ impl BowedCorpus {
             &self.bridge_h_acc.phi,
             &self.rad_l,
             &self.rad_r,
-            &self.fdn,
+            self.room.fdn(),
             &self.fdn_modes,
             512,
             self.sample_rate_hz,
@@ -393,28 +618,22 @@ fn build_fhole_cavity(
     HelmholtzCavityPort::from_geometry(vol_m3, area_m2, l_eff, r_h)
 }
 
-fn build_recital_fdn(
+fn build_studio_fdn(
     primes_48k: &[f64; BOWED_FDN_CH],
     rt60_s: f64,
     lp_cutoff_hz: f64,
-    port_angle: f64,
     sr: f64,
 ) -> Result<UnitaryFdnBank, &'static str> {
     let delays: Vec<f64> = primes_48k.iter().map(|&p| p / 48_000.0).collect();
     let rt60s: Vec<f64> = (0..BOWED_FDN_CH)
         .map(|c| rt60_s * (0.88 + 0.015 * c as f64))
         .collect();
-    let mut fdn = UnitaryFdnBank::new(
+    UnitaryFdnBank::new(
         FdnMixerKind::Fwht16,
         &delays,
         &rt60s,
         lp_cutoff_hz.max(0.0),
         sr,
         96_000.0,
-    )?;
-    let angle = port_angle * (48_000.0 / sr).sqrt();
-    for ch in 0..BOWED_FDN_CH {
-        fdn.set_port_angle(ch, angle);
-    }
-    Ok(fdn)
+    )
 }

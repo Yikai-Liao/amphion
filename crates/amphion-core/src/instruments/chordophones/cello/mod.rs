@@ -9,7 +9,8 @@ use super::bowed::{
 use super::gpu_tables::ChordophoneGpuBodyTables;
 use crate::MacroParams;
 use crate::instruments::{
-    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+    BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
+    PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
@@ -75,7 +76,7 @@ pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
     PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.14, max: 0.31, default_value: 0.265, log_scale: false },
     PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.18, max: 0.46, default_value: 0.41, log_scale: false },
     PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.008, max: 0.12, default_value: 0.014, log_scale: true },
-    PhysicalParamBound { name: "bow.vel_gamma", unit: "ratio", min: 0.80, max: 3.20, default_value: 2.05, log_scale: false },
+    PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.0, max: 0.045, default_value: 0.024, log_scale: false },
     PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.07, log_scale: false },
     PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.37, log_scale: false },
     PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.20, max: 0.72, default_value: 0.44, log_scale: true },
@@ -116,6 +117,7 @@ pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     fhole_area_m2: 0.0022,
     cavity_q: 14.0,
     cavity_rad_scale: 2.0,
+    continuum_start_ratio: 1.78,
     continuum_ref_hz: 220.0,
     continuum_q_base: 22.0,
     continuum_q_hf_drop: 0.25,
@@ -146,7 +148,6 @@ pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     attack_grab_force_boost: 0.0,
     attack_grab_tau_s: 0.015,
     attack_rosin_bite: 0.4,
-    dyn_beta_shift: 0.012,
     fingertip_hf_damp: 0.35,
     rest_damp_scale: 2.2,
     rest_damp_floor_s_inv: 12.0,
@@ -154,7 +155,6 @@ pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     pitch_glide_tau_s: 0.008,
     auto_vibrato_semi: 0.125,
     intonation_comp_semi: -0.04,
-    expression_gamma: 1.0,
     fdn_primes_48k: [
         293.0, 349.0, 409.0, 463.0, 521.0, 577.0, 641.0, 701.0, 761.0, 823.0, 887.0, 953.0,
         1019.0, 1087.0, 1153.0, 1223.0,
@@ -214,9 +214,33 @@ impl BowedCello {
         self.0.gpu_body_tables()
     }
 
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.0.last_bridge_drive()
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.0.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled corpus.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        self.0.apply_body_bptt_preset(preset)
+    }
+
     /// Steps one frame in `f64` precision.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         self.0.step_frame_f64()
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        self.0.step_frame_with_bridge_drive()
     }
 }
 

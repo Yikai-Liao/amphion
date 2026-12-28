@@ -3,99 +3,99 @@
   "params": [
     [
       "bow.position_beta",
-      0.106
+      0.13055953958785382
     ],
     [
       "bow.force_schelleng",
-      0.425
+      0.54
     ],
     [
       "bow.velocity_max",
-      0.415
+      0.3032517987816262
     ],
     [
       "bow.velocity_min",
-      0.015
+      0.022
     ],
     [
-      "bow.vel_gamma",
-      0.88
+      "bow.bridge_shift_m",
+      0.008660616839263523
     ],
     [
       "bow.mu_static",
-      1.04
+      1.0105331465960516
     ],
     [
       "bow.mu_dynamic",
-      0.36
+      0.26937263046963483
     ],
     [
       "bow.v_stribeck",
-      0.43
+      0.42178478695912336
     ],
     [
       "bow.rosin_texture",
-      0.034
+      0.03469965083841979
     ],
     [
       "string.damping_scale",
-      0.92
+      1.5111022086174886
     ],
     [
       "string.hf_loss_scale",
-      0.55
+      2.6754606460700816
     ],
     [
       "string.torsion_couple",
-      0.40
+      0.3704878974789559
     ],
     [
       "string.sav_alpha_scale",
-      1.20
+      0.2679652087310155
     ],
     [
       "bridge.coupling_kappa",
-      20.0
+      8.51282380349096
     ],
     [
       "corpus.a0_freq_hz",
-      276.0
+      267.21741928703506
     ],
     [
       "corpus.b1_minus_hz",
-      446.0
+      468.3186732195872
     ],
     [
       "corpus.b1_plus_hz",
-      518.0
+      559.1857023517291
     ],
     [
       "corpus.bridge_hill_hz",
-      2260.0
+      2150.022858464839
     ],
     [
       "corpus.bridge_hill_gain",
-      1.06
+      0.6888947266760485
     ],
     [
       "corpus.upper_sheen_gain",
-      0.86
+      0.34761462474518384
     ],
     [
       "corpus.damping_scale",
-      1.00
+      0.9457711223297417
     ],
     [
       "cavity.rad_mix",
-      0.42
+      0.7376001281066212
     ],
     [
       "room.fdn_rt60_s",
-      1.48
+      0.2788183111236405
     ],
     [
       "room.fdn_wet",
-      0.215
+      0.0654986883664629
     ]
   ]
 }

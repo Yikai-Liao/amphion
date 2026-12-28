@@ -9,7 +9,8 @@ use super::bowed::{
 use super::gpu_tables::ChordophoneGpuBodyTables;
 use crate::MacroParams;
 use crate::instruments::{
-    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+    BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
+    PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
@@ -73,60 +74,64 @@ pub const VIOLIN_STRING_SPECS: [BowedStringSpec; NUM_VIOLIN_STRINGS] = [
 ];
 
 /// Strictly passive SI parameter bounds for lightweight calibration of [`ConcertViolin`].
+///
+/// Ranges reflect measured Stradivarius / Woodhouse (2004) / Desvages (2018) SI acoustics
+/// and close-mic studio presence (`room.fdn_rt60_s <= 0.42 s`, `room.fdn_wet <= 0.11`).
 pub const VIOLIN_PARAM_BOUNDS: [PhysicalParamBound; VIOLIN_PARAM_COUNT] = [
-    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.075, max: 0.16, default_value: 0.110, log_scale: false },
-    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.14, max: 0.52, default_value: 0.41, log_scale: false },
-    PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.16, max: 0.52, default_value: 0.43, log_scale: false },
-    PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.012, max: 0.12, default_value: 0.018, log_scale: true },
-    PhysicalParamBound { name: "bow.vel_gamma", unit: "ratio", min: 0.70, max: 2.60, default_value: 1.32, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.04, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.36, log_scale: false },
-    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.18, max: 0.65, default_value: 0.40, log_scale: true },
-    PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.0, max: 0.18, default_value: 0.055, log_scale: false },
-    PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.35, max: 2.80, default_value: 0.95, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.10, max: 4.00, default_value: 1.15, log_scale: true },
-    PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.15, max: 0.90, default_value: 0.42, log_scale: false },
-    PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.05, max: 4.00, default_value: 1.20, log_scale: true },
-    PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 3.0, max: 55.0, default_value: 20.0, log_scale: true },
-    PhysicalParamBound { name: "corpus.a0_freq_hz", unit: "Hz", min: 255.0, max: 295.0, default_value: 275.0, log_scale: false },
-    PhysicalParamBound { name: "corpus.b1_minus_hz", unit: "Hz", min: 430.0, max: 490.0, default_value: 452.0, log_scale: false },
-    PhysicalParamBound { name: "corpus.b1_plus_hz", unit: "Hz", min: 500.0, max: 565.0, default_value: 532.0, log_scale: false },
-    PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 2_000.0, max: 3_400.0, default_value: 2_380.0, log_scale: true },
-    PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.15, max: 3.50, default_value: 1.05, log_scale: true },
-    PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.05, max: 8.00, default_value: 0.85, log_scale: true },
-    PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.40, max: 2.50, default_value: 1.00, log_scale: true },
-    PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.005, max: 1.50, default_value: 0.55, log_scale: true },
-    PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 1.50, default_value: 0.38, log_scale: true },
-    PhysicalParamBound { name: "room.fdn_wet", unit: "ratio", min: 0.01, max: 0.22, default_value: 0.11, log_scale: false },
+    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.075, max: 0.16, default_value: 0.115, log_scale: false },
+    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.18, max: 0.54, default_value: 0.44, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.18, max: 0.34, default_value: 0.28, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.022, max: 0.09, default_value: 0.032, log_scale: true },
+    PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.002, max: 0.015, default_value: 0.010, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.95, max: 1.38, default_value: 1.06, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.24, max: 0.46, default_value: 0.35, log_scale: false },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.28, max: 0.46, default_value: 0.36, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_texture", unit: "ratio", min: 0.015, max: 0.075, default_value: 0.042, log_scale: false },
+    PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.45, max: 2.20, default_value: 0.85, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.45, max: 3.00, default_value: 0.90, log_scale: true },
+    PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.18, max: 0.85, default_value: 0.42, log_scale: false },
+    PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.10, max: 3.50, default_value: 1.00, log_scale: true },
+    PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 5.0, max: 45.0, default_value: 16.0, log_scale: true },
+    PhysicalParamBound { name: "corpus.a0_freq_hz", unit: "Hz", min: 258.0, max: 292.0, default_value: 276.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_minus_hz", unit: "Hz", min: 432.0, max: 488.0, default_value: 460.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_plus_hz", unit: "Hz", min: 505.0, max: 562.0, default_value: 536.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 2_000.0, max: 3_300.0, default_value: 2_380.0, log_scale: true },
+    PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.50, max: 2.80, default_value: 1.05, log_scale: true },
+    PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.15, max: 3.50, default_value: 0.65, log_scale: true },
+    PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.72, max: 2.20, default_value: 1.00, log_scale: true },
+    PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.12, max: 1.20, default_value: 0.40, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.42, default_value: 0.26, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_wet", unit: "ratio", min: 0.01, max: 0.11, default_value: 0.050, log_scale: false },
 ];
 
-/// Verified Stradivarius Concert Violin geometric & acoustic profile (`A0=275, B1-=452, B1+=532, BH=2380 Hz`).
+/// Verified Stradivarius Concert Violin geometric & acoustic profile (`A0=276, B1-=460, B1+=536, BH=2380 Hz`).
 pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     strings: VIOLIN_STRING_SPECS,
     param_bounds: &VIOLIN_PARAM_BOUNDS,
     default_active_string: 2,
     low_modes: [
-        // 0: B_0 fingerboard-neck-scroll structural mode (~188 Hz)
-        BowedLowModeSpec { anchor: LowModeAnchor::A0, freq_ratio: 0.68, q_factor: 18.0, bridge_v: 0.30, bridge_h_ratio: 0.35, cavity_area: 0.010, rad: 0.35 },
-        // 1: CBR C-bout rhomboidal lower body mode (~352 Hz; radiation-damped to prevent F4 forte wolf-grit)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.790, q_factor: 10.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.056, rad: 1.38 },
-        // 2: CBR/B1- upper shoulder (~399 Hz; radiation-damped to prevent G4 forte wolf-grit)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.895, q_factor: 10.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.058, rad: 1.38 },
-        // 3: B1- main breathing monopole mode (~448 Hz; balanced arched spruce radiation)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.005, q_factor: 13.5, bridge_v: 0.68, bridge_h_ratio: 0.38, cavity_area: 0.072, rad: 0.90 },
-        // 4: B1+ primary spruce-plate monopole radiator (~518 Hz; shell dominates f-hole cleanly)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.000, q_factor: 10.5, bridge_v: 0.70, bridge_h_ratio: 0.38, cavity_area: 0.094, rad: 0.86 },
-        // 5: B1+ upper breathing companion (~593 Hz; supports D5 without 550 Hz bump)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.145, q_factor: 14.0, bridge_v: 0.54, bridge_h_ratio: 0.38, cavity_area: 0.036, rad: 0.68 },
-        // 6: Mid-body arched plate mode (~692 Hz; smooth wood valley across 700-830 Hz supporting E5/G5)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.335, q_factor: 11.5, bridge_v: -0.78, bridge_h_ratio: 0.38, cavity_area: 0.008, rad: 1.52 },
-        // 7: First upper arched-plate resonance (~868 Hz; places wood valley on ~820 Hz and supports G5/A5/Bb5)
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.675, q_factor: 14.5, bridge_v: -0.70, bridge_h_ratio: 0.38, cavity_area: 0.004, rad: 1.40 },
+        // 0: B_0 fingerboard-neck-scroll structural mode (~187 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::A0, freq_ratio: 0.680, q_factor: 18.0, bridge_v: 0.30, bridge_h_ratio: 0.35, cavity_area: 0.010, rad: 0.35 },
+        // 1: CBR C-bout rhomboidal shear mode (~372 Hz; quadrupole -> modest far-field radiation)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.808, q_factor: 12.0, bridge_v: 0.48, bridge_h_ratio: 0.38, cavity_area: 0.048, rad: 0.72 },
+        // 2: CBR/B1- upper shoulder (~415 Hz; modest radiation prevents F4/G4 low-mid boom)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.903, q_factor: 12.0, bridge_v: 0.50, bridge_h_ratio: 0.38, cavity_area: 0.052, rad: 0.78 },
+        // 3: B1- main breathing monopole mode (~460 Hz; damped wooden Q prevents comb spike)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.000, q_factor: 10.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.074, rad: 0.88 },
+        // 4: B1+ primary spruce-plate monopole radiator (~536 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.000, q_factor: 10.5, bridge_v: 0.66, bridge_h_ratio: 0.38, cavity_area: 0.094, rad: 0.96 },
+        // 5: Transition arched-plate mode (~605 Hz; coherent polarity bridging B1+ into D5)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.128, q_factor: 11.5, bridge_v: 0.62, bridge_h_ratio: 0.38, cavity_area: 0.036, rad: 1.08 },
+        // 6: Mid-body arched plate mode (~685 Hz; eliminates E5/F5 antiresonance canyon)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.278, q_factor: 9.5, bridge_v: 0.58, bridge_h_ratio: 0.38, cavity_area: 0.010, rad: 0.96 },
+        // 7: Upper-transition arched plate mode (~766 Hz; smooth transition into continuum)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.429, q_factor: 9.5, bridge_v: 0.52, bridge_h_ratio: 0.38, cavity_area: 0.005, rad: 0.86 },
     ],
     cavity_vol_m3: 0.0020,
     fhole_area_m2: 0.0012,
     cavity_q: 15.0,
     cavity_rad_scale: 34.0,
+    continuum_start_ratio: 1.62,
     continuum_ref_hz: 520.0,
     continuum_q_base: 22.0,
     continuum_q_hf_drop: 0.22,
@@ -148,32 +153,35 @@ pub const VIOLIN_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     bow_force_clamp: (0.008, 1.85),
     ribbon_half_width_m: 0.0033,
     stop_force_len_exp: 0.0,
-    bow_tau_v: (0.0072, 0.0046),
-    bow_tau_f: (0.0035, 0.0044),
-    bow_preengage_force: 0.48,
-    bow_preengage_vel: 0.03,
+    // Crisp Guettler (2002) bow speak (pk ~ 16-22 ms, rise ~ 6-9 ms, matched v_pre >= f_pre
+    // inside Schelleng corridor for zero scratch) + clean 1.5 ms bow lift-off into natural
+    // unbowed wooden string ringdown (~1.0 s RT60) during phrase rests, while string crossings
+    // damp the vacated string cleanly to prevent semitone beating.
+    bow_tau_v: (0.0048, 0.025),
+    bow_tau_f: (0.0050, 0.0015),
+    bow_preengage_force: 0.20,
+    bow_preengage_vel: 0.22,
     slur_gap_max_s: 0.0,
     slur_vel_dip: 0.84,
-    attack_grab_force_boost: 0.30,
-    attack_grab_tau_s: 0.027,
-    attack_rosin_bite: 0.16,
-    dyn_beta_shift: 0.018,
+    attack_grab_force_boost: 0.26,
+    attack_grab_tau_s: 0.014,
+    attack_rosin_bite: 0.14,
     fingertip_hf_damp: 0.15,
-    rest_damp_scale: 5.8,
-    rest_damp_floor_s_inv: 46.0,
+    rest_damp_scale: 1.35,
+    rest_damp_floor_s_inv: 4.8,
     bow_turn_dip_s: 0.0085,
     pitch_glide_tau_s: 0.0012,
     auto_vibrato_semi: 0.065,
     intonation_comp_semi: -0.115,
-    expression_gamma: 2.50,
+    // Close-mic studio prime delay lengths (~5.90..24.73 ms at 48 kHz, all < Fwht16 2048 stride).
     fdn_primes_48k: [
-        787.0, 883.0, 991.0, 1093.0, 1201.0, 1319.0, 1433.0, 1553.0, 1667.0, 1789.0, 1907.0,
-        2039.0, 2161.0, 2293.0, 2437.0, 2591.0,
+        283.0, 337.0, 389.0, 443.0, 499.0, 557.0, 613.0, 673.0, 733.0, 797.0, 859.0, 929.0,
+        997.0, 1063.0, 1129.0, 1187.0,
     ],
     fdn_modes: [3, 5, 7, 9, 11, 13, 15, 17, 20, 23, 27, 32, 38, 45, 53, 62],
     fdn_lp_cutoff_hz: 4_200.0,
-    fdn_port_angle: 0.060,
-    output_gain: 95.0,
+    fdn_port_angle: 0.040,
+    output_gain: 135.0,
 };
 
 /// Multiphysics 4-string Stradivarius Concert Violin implementing [`Instrument`].
@@ -196,6 +204,20 @@ impl ConcertViolin {
             sample_rate_hz,
             preset,
         )?))
+    }
+
+    /// Constructs a [`ConcertViolin`] from a Stage-1 SI preset and optional Stage-2 passive
+    /// [`PassiveBodyBpttPreset`].
+    pub fn from_presets(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<Self, &'static str> {
+        let mut v = Self::from_preset(sample_rate_hz, preset)?;
+        if let Some(bp) = bptt_preset {
+            v.apply_body_bptt_preset(bp)?;
+        }
+        Ok(v)
     }
 
     /// Constructs a [`ConcertViolin`] from explicit [`ViolinPhysicalParams`].
@@ -225,9 +247,33 @@ impl ConcertViolin {
         self.0.gpu_body_tables()
     }
 
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.0.last_bridge_drive()
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.0.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled corpus.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        self.0.apply_body_bptt_preset(preset)
+    }
+
     /// Steps one frame in `f64` precision.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         self.0.step_frame_f64()
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        self.0.step_frame_with_bridge_drive()
     }
 }
 

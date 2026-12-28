@@ -83,6 +83,8 @@ pub struct BowedFamilyProfile {
     pub cavity_q: f64,
     /// Helmholtz f-hole monopole radiation scalar multiplier.
     pub cavity_rad_scale: f64,
+    /// Frequency ratio relative to `B1+` where the arched-plate modal continuum begins.
+    pub continuum_start_ratio: f64,
     /// Reference frequency (`Hz`) anchoring Skudrzyk modal continuum scaling.
     pub continuum_ref_hz: f64,
     /// Nominal upper-plate wooden shell quality factor `Q` around `1 kHz`.
@@ -143,8 +145,6 @@ pub struct BowedFamilyProfile {
     pub attack_grab_tau_s: f64,
     /// Extra transient rosin micro-asperity multiplier during initial bow grab/reversal.
     pub attack_rosin_bite: f64,
-    /// Mild dynamic bow-bridge `beta` shift toward bridge on forte (`0.0..0.04`).
-    pub dyn_beta_shift: f64,
     /// Left-hand stopped fingertip viscoelastic HF damping multiplier.
     pub fingertip_hf_damp: f64,
     /// Passive rest-damping multiplicative scale when bow lifts off string.
@@ -157,10 +157,8 @@ pub struct BowedFamilyProfile {
     pub pitch_glide_tau_s: f64,
     /// Default automatic vibrato amplitude in semitones (muted when live pitchwheel is active).
     pub auto_vibrato_semi: f64,
-    /// Subtle bow-bristle stiffening intonation compensation (semitones).
+    /// Subtle bow-bristle stiffening intonation compensation at nominal reference tension (semitones).
     pub intonation_comp_semi: f64,
-    /// Continuous expression curve exponent (`1.0`..`1.6`).
-    pub expression_gamma: f64,
     /// Prime FDN delay-line lengths at `48 kHz`.
     pub fdn_primes_48k: [f64; 16],
     /// Corpus mode indices coupled 2-way via Givens wave ports to the 16-ch studio FDN.
@@ -184,8 +182,8 @@ pub struct BowedPhysicalParams {
     pub bow_velocity_max: f64,
     /// Pianissimo bow velocity (`m / s`).
     pub bow_velocity_min: f64,
-    /// Velocity-to-bow-speed response exponent.
-    pub bow_vel_gamma: f64,
+    /// Physical sounding-point shift toward the bridge from *pp* to *ff* (`m`).
+    pub bow_bridge_shift_m: f64,
     /// Rosin static friction coefficient `mu_s`.
     pub bow_mu_static: f64,
     /// Rosin dynamic sliding friction coefficient `mu_d`.
@@ -254,7 +252,7 @@ impl BowedPhysicalParams {
             bow_force_schelleng: s(1),
             bow_velocity_max: v_max,
             bow_velocity_min: v_min,
-            bow_vel_gamma: s(4),
+            bow_bridge_shift_m: s(4),
             bow_mu_static: mu_s,
             bow_mu_dynamic: mu_d,
             bow_v_stribeck: s(7),
@@ -284,7 +282,7 @@ impl BowedPhysicalParams {
             self.bow_force_schelleng,
             self.bow_velocity_max,
             self.bow_velocity_min,
-            self.bow_vel_gamma,
+            self.bow_bridge_shift_m,
             self.bow_mu_static,
             self.bow_mu_dynamic,
             self.bow_v_stribeck,

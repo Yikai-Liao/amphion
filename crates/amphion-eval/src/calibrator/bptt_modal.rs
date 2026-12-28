@@ -745,7 +745,30 @@ pub fn mr_stft_envelope_loss_and_grad(
         let (win, _) = periodic_hann(sz);
         let n_bins = sz / 2 + 1;
         let n_frames = (n - sz) / hop + 1;
-        let coeff = 1.0 / (n_scales * (n_frames * n_bins) as f64);
+        let sr_eff = sample_rate_hz.max(1.0);
+        let f_max_perceptual = (0.38 * sr_eff).min(16_000.0);
+        // Glasberg & Moore (1990) ERB perceptual density weighting (`dERB/df ~ 1/(f + 228.8 Hz)`)
+        // across the audible band `[40 Hz, min(0.38*sr, 16 kHz)]` so multi-resolution STFT
+        // gradients weight musical octaves equally rather than devoting 67% to >8 kHz air/noise.
+        let mut bin_weights = vec![0.0_f64; n_bins];
+        let mut w_sum = 0.0_f64;
+        for (k, w) in bin_weights.iter_mut().enumerate() {
+            let f_hz = (k as f64) * sr_eff / (sz as f64);
+            if f_hz >= 40.0 && f_hz <= f_max_perceptual {
+                let wk = 1.0 / (f_hz + 228.8);
+                *w = wk;
+                w_sum += wk;
+            }
+        }
+        if w_sum > 0.0 {
+            let norm = 1.0 / (n_scales * (n_frames as f64) * w_sum);
+            for w in &mut bin_weights {
+                *w *= norm;
+            }
+        } else {
+            let uniform = 1.0 / (n_scales * (n_frames * n_bins) as f64);
+            bin_weights.fill(uniform);
+        }
 
         let mut p_re = vec![0.0_f64; sz];
         let mut p_im = vec![0.0_f64; sz];
@@ -769,6 +792,10 @@ pub fn mr_stft_envelope_loss_and_grad(
             g_re.fill(0.0);
             g_im.fill(0.0);
             for k in 0..n_bins {
+                let coeff = bin_weights[k];
+                if coeff <= 0.0 {
+                    continue;
+                }
                 let pp = p_re[k] * p_re[k] + p_im[k] * p_im[k];
                 let pt = t_re[k] * t_re[k] + t_im[k] * t_im[k];
                 let diff = (pp + eps_pow).ln() - (pt + eps_pow).ln();
