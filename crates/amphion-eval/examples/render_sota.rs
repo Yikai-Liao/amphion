@@ -58,7 +58,7 @@ const TARGETS: &[TargetSpec] = &[
         bench_dir: "benchmarks/membranophones/snare_drum",
         out_wav: "renders/amphion_snare_sota.wav",
         preset_path: "data/presets/snare_calibrated.json",
-        bptt_preset_path: None,
+        bptt_preset_path: Some("data/presets/snare_bptt.json"),
     },
     TargetSpec {
         name: "timpani",
@@ -115,7 +115,17 @@ fn build_instrument(
         }
         "erhu" => Box::new(Erhu::new(sr)?),
         "guitar" => Box::new(ClassicalGuitar::new(sr)?),
-        "snare" => Box::new(SnareDrum::new(sr)?),
+        "snare" => {
+            let mut s = SnareDrum::new(sr)?;
+            if let Some(p) = preset {
+                apply_calibration_preset(&mut s, p)?;
+            }
+            if let Some(bp) = bptt {
+                s.apply_bptt_preset(Some(bp.clone()))
+                    .map_err(str::to_string)?;
+            }
+            return Ok(Box::new(s));
+        }
         "timpani" => Box::new(Timpani::new(sr)?),
         "marimba" => Box::new(Marimba::new(sr)?),
         "gong" => Box::new(BronzeGong::new(sr)?),
@@ -223,9 +233,14 @@ fn render_one(
     let scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
     let out_lvl = measure_levels(&scaled);
 
-    let out_path = out_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| bench.join(spec.out_wav));
+    let out_path = out_override.map(PathBuf::from).unwrap_or_else(|| {
+        let out_rel = if dry_only {
+            spec.out_wav.replace(".wav", "_dry.wav")
+        } else {
+            spec.out_wav.to_string()
+        };
+        bench.join(out_rel)
+    });
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }

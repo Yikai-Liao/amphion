@@ -1,35 +1,37 @@
-//! Physical assembly and allocation-free parameter updates for [`super::SnareDrum`].
+//! Physical assembly and allocation-free parameter updates for [`super::SnareDrum`]
+//! built strictly on the shared [`crate::instruments::membranophones::chassis`].
 
 use super::builders::{
-    build_batter_bank, build_cavity_bank, build_cavity_port, build_hall_fdn, build_resonant_bank,
-    build_strike_accesses, build_wire_accesses, build_wire_bed, build_wire_coil_bank,
-    match_cavity_pairs, update_hall_fdn_in_place, update_head_bank,
+    BPTT_BATTER_BUCKETS, BPTT_RESONANT_BUCKETS, BPTT_SHELL_BUCKETS, BPTT_WIRE_BUCKETS,
+    HALL_WET_SCALE_MULT, SNARE_STRIKE_OFFSETS, batter_tuning, build_hall_coupler, build_wire_bed,
+    build_wire_coil_bank, build_wire_accesses, fill_wire_rad_weights, hall_port_angles,
+    resonant_tuning, update_wire_bed_in_place, wire_coil_sigma,
 };
 use super::spec::SnarePhysicalParams;
-use crate::instruments::membranophones::membrane_basis::{
-    CircularMembraneMode, RadiationPickupSpec, build_broadband_circular_modes,
-    build_piston_area_access, fill_radiation_weights, update_point_access,
+use crate::instruments::PassiveBodyBpttPreset;
+use crate::instruments::membranophones::chassis::{
+    CylindricalShellWall, DualLayerStick, HeadGeometry, MEMBRANOPHONE_FDN_CHANNELS,
+    MembranophoneHallCoupler, MembraneHead, ShellCavity, ShellCavitySpec, ShellWallSpec,
+    StickKinematics, apply_bptt_to_bank_in_place, apply_bptt_to_hall_in_place,
 };
-use crate::phs::{
-    HelmholtzCavityPort, MalletContactSav, ModalAccess, ModalBank, ModalNonlinearity,
-    PassiveSubsystem, UnilateralBarrierBedSav, UnitaryFdnBank,
-};
-use std::f64::consts::PI;
+use crate::phs::{ModalAccess, ModalBank, PassiveSubsystem, UnilateralBarrierBedSav};
 
-/// Number of circular Bessel modes on the batter head (`80` dense + `64` upper stick-crack).
-pub const BATTER_MODES: usize = 144;
-/// Number of circular Bessel modes on the thinner resonant bottom head (`64` dense + `48` upper).
-pub const RESONANT_MODES: usize = 112;
-/// Number of higher cylindrical air-cavity acoustic modes coupled across the shell.
-pub const CAVITY_MODES: usize = 16;
+/// Number of circular Bessel modes on the batter head (`112` dense + `80` upper stick-crack).
+pub const BATTER_MODES: usize = 192;
+/// Number of circular Bessel modes on the thinner resonant bottom head (`88` dense + `56` upper).
+pub const RESONANT_MODES: usize = 144;
+/// Number of coupled cylindrical wooden shell-wall body modes (`340–820 Hz`, dense overlapping maple shell modes driven by cavity pressure + rim).
+pub const SHELL_WALL_MODES: usize = 40;
+/// Number of cylindrical air-cavity acoustic modes coupled across the shell (`300 Hz – 5.8 kHz`).
+pub const CAVITY_MODES: usize = 48;
 /// Number of simultaneous unilateral snare-wire contact points along the snare bed.
 pub const SNARE_WIRE_POINTS: usize = 12;
-/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`12 x 42 + 8 = 512`).
-pub const WIRE_COIL_MODES: usize = 512;
+/// Number of helical steel wire-coil modes excited by unilateral wire collisions (`560 Hz – 16.5 kHz`).
+pub const WIRE_COIL_MODES: usize = 1024;
 /// Number of pre-allocated alternating strike access positions (L/R organic sticking nuance).
 pub const STRIKE_SLOTS: usize = 6;
 /// Number of `Fwht16` concert hall FDN delay channels.
-pub const HALL_FDN_CHANNELS: usize = 16;
+pub const HALL_FDN_CHANNELS: usize = MEMBRANOPHONE_FDN_CHANNELS;
 
 /// Nominal 14-inch concert snare drum head radius (m).
 pub const SNARE_RADIUS_M: f64 = 0.1778;
@@ -41,268 +43,293 @@ pub const BATTER_RHO_S: f64 = 0.35;
 pub const RESONANT_RHO_S: f64 = 0.115;
 /// Nominal Mylar Berger stretching modulus `E*h / (2*(1-nu^2)*pi*R^2)` (`N / m^3`).
 pub const NOMINAL_BERGER_ALPHA: f64 = 5.1e6;
-/// Maximum supported sample rate for allocation-free FDN re-discretization.
-pub const MAX_SR_HZ: f64 = 96_000.0;
 
-/// Precomputed snare physical state bundle assembled once at construction.
+/// Precomputed snare physical state bundle composed from shared membranophone chassis blocks.
 #[derive(Clone, Debug)]
 pub(crate) struct SnareAssembly {
-    pub batter_modes: Box<[CircularMembraneMode]>,
-    pub resonant_modes: Box<[CircularMembraneMode]>,
-    pub batter_bank: ModalBank,
-    pub resonant_bank: ModalBank,
-    pub cavity_bank: ModalBank,
-    pub wire_coil_bank: ModalBank,
-    pub cavity_port: HelmholtzCavityPort,
-    pub stick: MalletContactSav,
+    pub batter: MembraneHead,
+    pub resonant: MembraneHead,
+    pub shell_wall: CylindricalShellWall,
+    pub cavity: ShellCavity,
+    pub stick: DualLayerStick,
     pub wire_bed: UnilateralBarrierBedSav,
-    pub hall_fdn: UnitaryFdnBank,
-    pub strike_accesses: Box<[ModalAccess]>,
-    pub batter_area_acc: ModalAccess,
-    pub resonant_area_acc: ModalAccess,
     pub wire_accesses: Box<[ModalAccess]>,
-    pub batter_rad_w: Box<[f64]>,
-    pub resonant_rad_w: Box<[f64]>,
+    pub wire_coil_bank: ModalBank,
     pub wire_rad_w: Box<[f64]>,
-    pub cavity_pair_b: [usize; CAVITY_MODES],
-    pub cavity_pair_r: [usize; CAVITY_MODES],
-    pub fdn_batter_modes: [usize; 4],
-    pub fdn_resonant_modes: [usize; 4],
-    pub fdn_wire_modes: [usize; 8],
+    pub hall: MembranophoneHallCoupler,
 }
 
 impl SnareAssembly {
     /// Builds all narrow-waist snare drum subsystems for `params` and `sample_rate_hz`.
     pub fn build(params: &SnarePhysicalParams, sample_rate_hz: f64) -> Result<Self, &'static str> {
-        let batter_modes = build_broadband_circular_modes(
-            80,
-            BATTER_MODES,
-            12,
-            10,
-            118.0,
-            SNARE_RADIUS_M,
-            BATTER_RHO_S,
-            0.015,
-        );
-        let resonant_modes = build_broadband_circular_modes(
-            64,
-            RESONANT_MODES,
-            10,
-            9,
-            98.0,
-            SNARE_RADIUS_M,
-            RESONANT_RHO_S,
-            0.018,
-        );
+        let batter_geom = HeadGeometry {
+            radius_m: SNARE_RADIUS_M,
+            areal_density_kg_m2: BATTER_RHO_S,
+            dense_modes: 112,
+            total_modes: BATTER_MODES,
+            max_bessel_order: 13,
+            radial_count: 10,
+            f_max_hz: 16_200.0,
+            nominal_f01_hz: 204.0,
+            nominal_flex_stiffness: 1.4e-4,
+            air_mass_01: 1.08,
+            lug_split: 0.015,
+            berger_nominal_alpha: Some(NOMINAL_BERGER_ALPHA),
+            berger_drift_lambda: 18.0,
+            piston_baffle_alpha: 4.2,
+            piston_sign: -1.0,
+            // Physical contact-patch aperture (~4.0 mm) of a hickory snare bead indenting coated Mylar.
+            strike_tip_radius_m: 0.0040,
+        };
+        let resonant_geom = HeadGeometry {
+            radius_m: SNARE_RADIUS_M,
+            areal_density_kg_m2: RESONANT_RHO_S,
+            dense_modes: 88,
+            total_modes: RESONANT_MODES,
+            max_bessel_order: 12,
+            radial_count: 9,
+            f_max_hz: 14_800.0,
+            nominal_f01_hz: 204.0 * 1.31,
+            nominal_flex_stiffness: 1.4e-4 * 0.45,
+            air_mass_01: 1.06,
+            lug_split: 0.018,
+            berger_nominal_alpha: None,
+            berger_drift_lambda: 0.0,
+            piston_baffle_alpha: 4.2,
+            piston_sign: -1.0,
+            strike_tip_radius_m: 0.0,
+        };
 
-        let batter_bank = build_batter_bank(&batter_modes, params, sample_rate_hz)?;
-        let resonant_bank = build_resonant_bank(&resonant_modes, params, sample_rate_hz)?;
-        let cavity_bank = build_cavity_bank(sample_rate_hz)?;
-        let wire_coil_bank = build_wire_coil_bank(params, sample_rate_hz)?;
+        let batter = MembraneHead::new(
+            batter_geom,
+            &batter_tuning(params, 1.0, 0.0),
+            &SNARE_STRIKE_OFFSETS,
+            sample_rate_hz,
+        )?;
+        let resonant = MembraneHead::new(
+            resonant_geom,
+            &resonant_tuning(params, 1.0, 0.0),
+            &[],
+            sample_rate_hz,
+        )?;
 
-        let cavity_port = build_cavity_port(params);
-        let stick = MalletContactSav::new(
+        let cavity = ShellCavity::new(
+            ShellCavitySpec {
+                radius_m: SNARE_RADIUS_M,
+                depth_m: SNARE_DEPTH_M,
+                volume_m3_override: None,
+                vent_radius_m: 0.0035,
+                vent_length_m: 0.014,
+                vent_lp_cutoff_hz: 900.0,
+                cylindrical_mode_count: CAVITY_MODES,
+                nom_top_f01_hz: 204.0,
+                nom_bottom_ratio: 1.31,
+                nom_top_flex: 1.4e-4,
+                nom_bottom_flex: 1.4e-4 * 0.45,
+                nom_top_air_mass_01: 1.08,
+                nom_bottom_air_mass_01: 1.06,
+            },
+            params.cavity_coupling_scale,
+            params.cavity_vent_resistance,
+            params.cavity_cross_mode_couple,
+            &batter.modes,
+            Some(&resonant.modes),
+            sample_rate_hz,
+        )?;
+
+        let cav_freqs_opt = cavity
+            .mode_bank
+            .as_ref()
+            .map(|cb| &cb.freq_hz[..CAVITY_MODES]);
+        let shell_wall = CylindricalShellWall::new(
+            ShellWallSpec {
+                n_modes: SHELL_WALL_MODES,
+                radius_m: SNARE_RADIUS_M,
+                depth_m: SNARE_DEPTH_M,
+                // 6 mm 7-ply maple drum shell (~4.2 kg/m^2 areal density), ovalizing/bending modes 340-820 Hz.
+                areal_density_kg_m2: 4.2,
+                f_min_hz: 340.0,
+                f_max_hz: 820.0,
+                sigma0_s_inv: params.shell_wall_sigma0_s_inv,
+                sigma_freq_exp: 0.45,
+                rim_couple_angle_48k: params.shell_wall_rim_couple,
+                cavity_couple_angle_48k: 0.45 * params.shell_wall_rim_couple,
+                cavity_pressure_coupling: 0.08,
+                rad_gain: params.shell_wall_rad_gain,
+                mic_r_frac: 0.135 / SNARE_RADIUS_M,
+                mic_theta: 4.35,
+            },
+            &batter.modes,
+            204.0,
+            1.4e-4,
+            1.08,
+            cav_freqs_opt,
+            sample_rate_hz,
+        )?;
+
+        // Concert hickory snare drumstick tip inertia (~7.5g effective striking mass):
+        // Hertzian outer touch (p=1.60) + progressively hardening inner core (p=2.40 > p_outer)
+        // so pp strokes stay warm while ff strokes gain crisp bead crack without 0.2 ms spike.
+        let stick = DualLayerStick::new(
             0.0075,
             params.stick_stiffness_k,
-            1.65,
+            1.60,
             params.stick_damping_eta,
+            params.stick_core_stiffness_k,
+            2.40,
+            0.40 * params.stick_damping_eta,
+            StickKinematics::quadratic(params.stick_v_min_m_s, params.stick_v_max_m_s),
         );
         let wire_bed = build_wire_bed(params);
-        let hall_fdn = build_hall_fdn(params, sample_rate_hz)?;
-
-        let strike_accesses = build_strike_accesses(&batter_modes, &batter_bank, params);
-        let batter_area_acc = build_piston_area_access(
-            &batter_modes,
-            &batter_bank.inv_mass,
-            batter_bank.padded_len,
-            -1.0,
-        );
-        let resonant_area_acc = build_piston_area_access(
-            &resonant_modes,
-            &resonant_bank.inv_mass,
-            resonant_bank.padded_len,
-            -1.0,
-        );
-        let wire_accesses = build_wire_accesses(&resonant_modes, &resonant_bank);
-
-        let mut batter_rad_w = vec![0.0_f64; batter_bank.padded_len].into_boxed_slice();
-        let mut resonant_rad_w = vec![0.0_f64; resonant_bank.padded_len].into_boxed_slice();
+        let wire_accesses = build_wire_accesses(&resonant);
+        let wire_coil_bank = build_wire_coil_bank(params, sample_rate_hz)?;
         let mut wire_rad_w = vec![0.0_f64; wire_coil_bank.padded_len].into_boxed_slice();
-        super::builders::fill_wire_rad_weights(
-            &mut wire_rad_w,
-            &wire_coil_bank,
-            params.snare_coil_rad_tilt,
-        );
-        fill_radiation_weights(
-            &mut batter_rad_w,
-            &batter_modes,
-            &batter_bank.freq_hz,
-            &batter_bank.inv_mass,
-            RadiationPickupSpec {
-                radius_m: SNARE_RADIUS_M,
-                mic_r_frac: 0.55,
-                mic_theta: 4.35,
-                rad_tilt: params.snare_body_rad_tilt,
-                ref_freq_hz: params.batter_f01_hz,
-            },
-        );
-        fill_radiation_weights(
-            &mut resonant_rad_w,
-            &resonant_modes,
-            &resonant_bank.freq_hz,
-            &resonant_bank.inv_mass,
-            RadiationPickupSpec {
-                radius_m: SNARE_RADIUS_M,
-                mic_r_frac: 0.48,
-                mic_theta: 3.95,
-                rad_tilt: params.snare_body_rad_tilt + 0.15,
-                ref_freq_hz: params.batter_f01_hz * params.resonant_freq_ratio,
-            },
-        );
+        fill_wire_rad_weights(&mut wire_rad_w, &wire_coil_bank, params.snare_coil_rad_tilt);
 
-        let (cavity_pair_b, cavity_pair_r) = match_cavity_pairs(&batter_modes, &resonant_modes);
+        let hall = build_hall_coupler(
+            &batter,
+            &resonant,
+            &shell_wall.bank,
+            &wire_coil_bank,
+            params,
+            sample_rate_hz,
+        )?;
+
         Ok(Self {
-            batter_modes: batter_modes.into_boxed_slice(),
-            resonant_modes: resonant_modes.into_boxed_slice(),
-            batter_bank,
-            resonant_bank,
-            cavity_bank,
-            wire_coil_bank,
-            cavity_port,
+            batter,
+            resonant,
+            shell_wall,
+            cavity,
             stick,
             wire_bed,
-            hall_fdn,
-            strike_accesses,
-            batter_area_acc,
-            resonant_area_acc,
             wire_accesses,
-            batter_rad_w,
-            resonant_rad_w,
+            wire_coil_bank,
             wire_rad_w,
-            cavity_pair_b,
-            cavity_pair_r,
-            fdn_batter_modes: [0, 2, 5, 11],
-            fdn_resonant_modes: [0, 2, 5, 9],
-            fdn_wire_modes: [36, 96, 158, 224, 290, 356, 422, 484],
+            hall,
         })
     }
 
-    /// Re-applies passive SI parameters and re-discretizes without heap allocations.
+    /// Re-applies all passive SI parameters, optional Stage-2 BPTT overlay, and re-discretizes
+    /// without heap allocations.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_params_in_place(
         &mut self,
         params: &SnarePhysicalParams,
         sample_rate_hz: f64,
         decay_mult: f64,
         bright_shift: f64,
+        hard_scale: f64,
+        pitch_ratio: f64,
+        body_mic_distance: f64,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
     ) -> Result<(), &'static str> {
-        update_head_bank(
-            &mut self.batter_bank,
-            &self.batter_modes,
-            params.batter_f01_hz,
-            params.batter_sigma0_s_inv * decay_mult,
-            params.batter_sigma_freq_exp,
-            params.batter_flex_stiffness,
+        self.batter
+            .apply_tuning_in_place(&batter_tuning(params, decay_mult, bright_shift), sample_rate_hz)?;
+        self.resonant.apply_tuning_in_place(
+            &resonant_tuning(params, decay_mult, bright_shift),
             sample_rate_hz,
         )?;
-        if let Some(ModalNonlinearity::QuarticStretching { alpha, .. }) =
-            &mut self.batter_bank.nonlinear
-        {
-            *alpha = NOMINAL_BERGER_ALPHA * params.batter_berger_scale;
-        }
-        self.batter_bank.sync_sav_from_state();
+        self.batter.set_pitch_ratio(pitch_ratio);
+        self.resonant.set_pitch_ratio(pitch_ratio);
 
-        let f01_res = params.batter_f01_hz * params.resonant_freq_ratio;
-        update_head_bank(
-            &mut self.resonant_bank,
-            &self.resonant_modes,
-            f01_res,
-            params.resonant_sigma0_s_inv * decay_mult,
-            params.batter_sigma_freq_exp + 0.12,
-            params.batter_flex_stiffness * 0.45,
+        self.shell_wall.update_in_place(
+            params.shell_wall_sigma0_s_inv * decay_mult,
+            0.45,
+            params.shell_wall_rim_couple,
+            0.45 * params.shell_wall_rim_couple,
+            params.shell_wall_rad_gain,
             sample_rate_hz,
         )?;
-        self.cavity_bank.prepare(sample_rate_hz)?;
+        self.cavity.update_in_place(
+            params.cavity_coupling_scale,
+            params.cavity_vent_resistance,
+            params.cavity_cross_mode_couple,
+            sample_rate_hz,
+        )?;
 
+        self.stick.kinematics =
+            StickKinematics::quadratic(params.stick_v_min_m_s, params.stick_v_max_m_s);
+        self.stick.sav.stiffness_k = (params.stick_stiffness_k * hard_scale).clamp(1e5, 5e8);
+        self.stick.sav.damping_eta = params.stick_damping_eta;
+        self.stick.sav.set_inner_core(
+            (params.stick_core_stiffness_k * hard_scale).clamp(0.0, 2e10),
+            2.40,
+            0.40 * params.stick_damping_eta,
+        );
+
+        update_wire_bed_in_place(&mut self.wire_bed, params, decay_mult);
         for k in 0..WIRE_COIL_MODES {
-            let frac = k as f64 / (WIRE_COIL_MODES - 1) as f64;
-            let sig = params.snare_coil_sigma0_s_inv * decay_mult * (0.68 + 1.45 * frac.powf(0.92));
-            self.wire_coil_bank.sigma_s_inv[k] = sig.max(8.0);
+            self.wire_coil_bank.sigma_s_inv[k] =
+                wire_coil_sigma(k, params.snare_coil_sigma0_s_inv, decay_mult);
         }
         self.wire_coil_bank.prepare(sample_rate_hz)?;
-        super::builders::fill_wire_rad_weights(
+        fill_wire_rad_weights(
             &mut self.wire_rad_w,
             &self.wire_coil_bank,
             params.snare_coil_rad_tilt + bright_shift,
         );
 
-        self.update_cavity_stick_wires(params, sample_rate_hz, f01_res, bright_shift)?;
-        update_hall_fdn_in_place(&mut self.hall_fdn, params, sample_rate_hz)
-    }
+        let angles = hall_port_angles(params);
+        let wet_scale = HALL_WET_SCALE_MULT * params.hall_fdn_mix;
+        self.hall.update_in_place(
+            angles,
+            params.hall_fdn_rt60_s,
+            params.hall_fdn_lp_hz,
+            wet_scale,
+            sample_rate_hz,
+        )?;
+        self.hall.set_body_mic_distance(body_mic_distance);
 
-    fn update_cavity_stick_wires(
-        &mut self,
-        params: &SnarePhysicalParams,
-        sample_rate_hz: f64,
-        f01_res: f64,
-        bright_shift: f64,
-    ) -> Result<(), &'static str> {
-        let vol = PI * SNARE_RADIUS_M * SNARE_RADIUS_M * SNARE_DEPTH_M;
-        let k_nom = 1.204 * 343.2 * 343.2 / vol;
-        self.cavity_port.k_air = k_nom * params.cavity_coupling_scale;
-        self.cavity_port.r_h = params.cavity_vent_resistance;
-        self.cavity_port.prepare(sample_rate_hz)?;
-
-        self.stick.stiffness_k = params.stick_stiffness_k;
-        self.stick.damping_eta = params.stick_damping_eta;
-
-        let base_clr = params.snare_wire_clearance_um * 1.0e-6;
-        for i in 0..SNARE_WIRE_POINTS {
-            let spread = ((i as f64 / (SNARE_WIRE_POINTS - 1) as f64) - 0.5) * 1.0e-5;
-            self.wire_bed.clearance_m[i] = base_clr + spread;
-            self.wire_bed.stiffness_k[i] = params.snare_wire_stiffness_k;
-            self.wire_bed.damping_eta[i] = 0.035;
+        // Apply optional strictly passive Stage-2 BPTT overlay in place (zero allocations),
+        // aligning bucket offsets 1-to-1 with `build_snare_bptt_bundle` and passively scaling
+        // strike admittance so `admittance_knots` and `rad_parity_knots` match training exactly.
+        if let Some(bptt) = bptt_preset {
+            let mut off = 0_usize;
+            apply_bptt_to_bank_in_place(
+                bptt,
+                off,
+                BPTT_BATTER_BUCKETS,
+                BATTER_MODES,
+                &mut self.batter.bank,
+                &mut self.batter.rad_weights,
+                &mut self.batter.strike_accesses,
+                sample_rate_hz,
+            )?;
+            off += BPTT_BATTER_BUCKETS;
+            apply_bptt_to_bank_in_place(
+                bptt,
+                off,
+                BPTT_SHELL_BUCKETS,
+                SHELL_WALL_MODES,
+                &mut self.shell_wall.bank,
+                &mut self.shell_wall.rad_weights,
+                &mut [],
+                sample_rate_hz,
+            )?;
+            off += BPTT_SHELL_BUCKETS;
+            apply_bptt_to_bank_in_place(
+                bptt,
+                off,
+                BPTT_RESONANT_BUCKETS,
+                RESONANT_MODES,
+                &mut self.resonant.bank,
+                &mut self.resonant.rad_weights,
+                &mut [],
+                sample_rate_hz,
+            )?;
+            off += BPTT_RESONANT_BUCKETS;
+            apply_bptt_to_bank_in_place(
+                bptt,
+                off,
+                BPTT_WIRE_BUCKETS,
+                WIRE_COIL_MODES,
+                &mut self.wire_coil_bank,
+                &mut self.wire_rad_w,
+                &mut [],
+                sample_rate_hz,
+            )?;
+            apply_bptt_to_hall_in_place(bptt, &mut self.hall, sample_rate_hz);
         }
-
-        let offsets_r = [-0.055, 0.045, -0.025, 0.060, -0.040, 0.020];
-        let thetas = [0.22, 2.88, 0.74, 2.38, 1.32, 1.85];
-        for s in 0..STRIKE_SLOTS {
-            let r = (params.stick_strike_radius_frac + offsets_r[s]).clamp(0.08, 0.68);
-            update_point_access(
-                &mut self.strike_accesses[s],
-                &self.batter_modes,
-                &self.batter_bank.inv_mass,
-                r,
-                thetas[s],
-                1.0,
-            );
-        }
-
-        fill_radiation_weights(
-            &mut self.batter_rad_w,
-            &self.batter_modes,
-            &self.batter_bank.freq_hz,
-            &self.batter_bank.inv_mass,
-            RadiationPickupSpec {
-                radius_m: SNARE_RADIUS_M,
-                mic_r_frac: 0.55,
-                mic_theta: 4.35,
-                rad_tilt: params.snare_body_rad_tilt + bright_shift,
-                ref_freq_hz: params.batter_f01_hz,
-            },
-        );
-        fill_radiation_weights(
-            &mut self.resonant_rad_w,
-            &self.resonant_modes,
-            &self.resonant_bank.freq_hz,
-            &self.resonant_bank.inv_mass,
-            RadiationPickupSpec {
-                radius_m: SNARE_RADIUS_M,
-                mic_r_frac: 0.48,
-                mic_theta: 3.95,
-                rad_tilt: params.snare_body_rad_tilt + 0.15 + bright_shift,
-                ref_freq_hz: f01_res,
-            },
-        );
         Ok(())
     }
 }

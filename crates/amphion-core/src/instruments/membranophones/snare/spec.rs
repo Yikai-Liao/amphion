@@ -5,104 +5,160 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Number of calibratable passive SI parameters exposed by [`super::SnareDrum`].
-pub const SNARE_PARAM_COUNT: usize = 23;
+pub const SNARE_PARAM_COUNT: usize = 32;
 
-/// Static passive parameter bounds for [`super::SnareDrum`] calibration.
+/// Static passive SI parameter bounds for [`super::SnareDrum`] calibration.
 pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
     PhysicalParamBound {
         name: "batter.f01_hz",
         unit: "Hz",
         min: 155.0,
-        max: 235.0,
-        default_value: 178.0,
+        max: 245.0,
+        default_value: 195.4,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "batter.sigma0_s_inv",
         unit: "1/s",
-        min: 15.0,
-        max: 120.0,
-        default_value: 58.0,
+        min: 8.0,
+        max: 32.0,
+        default_value: 11.6,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "batter.sigma_freq_exp",
         unit: "ratio",
-        min: 0.35,
-        max: 1.55,
-        default_value: 1.05,
+        min: 0.40,
+        max: 1.50,
+        default_value: 1.23,
         log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "batter.mono_damp_mult",
+        unit: "ratio",
+        min: 0.70,
+        max: 4.00,
+        default_value: 1.04,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "batter.berger_scale",
         unit: "ratio",
-        min: 0.08,
-        max: 2.8,
-        default_value: 0.95,
+        min: 0.05,
+        max: 2.20,
+        default_value: 0.65,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "batter.flex_stiffness",
         unit: "ratio",
         min: 1.0e-5,
-        max: 8.0e-4,
-        default_value: 1.4e-4,
+        max: 6.0e-4,
+        default_value: 8.95e-5,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "resonant.freq_ratio",
         unit: "ratio",
-        min: 1.20,
-        max: 1.75,
-        default_value: 1.48,
+        min: 1.04,
+        max: 1.65,
+        default_value: 1.214,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "resonant.sigma0_s_inv",
         unit: "1/s",
-        min: 15.0,
-        max: 140.0,
-        default_value: 64.0,
+        min: 10.0,
+        max: 95.0,
+        default_value: 28.0,
         log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "shell.wall_sigma0_s_inv",
+        unit: "1/s",
+        min: 14.0,
+        max: 90.0,
+        default_value: 33.5,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "shell.wall_rim_couple",
+        unit: "rad",
+        min: 0.002,
+        max: 0.035,
+        default_value: 0.006,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "shell.wall_rad_gain",
+        unit: "ratio",
+        min: 0.15,
+        max: 5.50,
+        default_value: 3.60,
+        log_scale: false,
     },
     PhysicalParamBound {
         name: "cavity.coupling_scale",
         unit: "ratio",
-        min: 0.20,
-        max: 2.50,
-        default_value: 0.85,
+        min: 0.25,
+        max: 1.90,
+        default_value: 0.451,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "cavity.vent_resistance",
         unit: "Pa*s/m^3",
-        min: 80.0,
-        max: 6_000.0,
-        default_value: 750.0,
+        min: 24_000.0,
+        max: 80_000.0,
+        default_value: 49_945.0,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "cavity.cross_mode_couple",
-        unit: "ratio",
-        min: 0.002,
-        max: 0.090,
-        default_value: 0.028,
+        unit: "rad",
+        min: 0.004,
+        max: 0.048,
+        default_value: 0.0328,
         log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "stick.v_min_m_s",
+        unit: "m/s",
+        min: 0.02,
+        max: 0.25,
+        default_value: 0.045,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "stick.v_max_m_s",
+        unit: "m/s",
+        min: 4.5,
+        max: 12.0,
+        default_value: 9.2,
+        log_scale: false,
     },
     PhysicalParamBound {
         name: "stick.stiffness_k",
         unit: "N/m^p",
-        min: 8.0e6,
-        max: 4.5e8,
-        default_value: 9.5e6,
+        min: 4.0e6,
+        max: 9.0e7,
+        default_value: 1.1e7,
         log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "stick.core_stiffness_k",
+        unit: "N/m^p",
+        min: 0.0,
+        max: 4.0e9,
+        default_value: 0.0,
+        log_scale: false,
     },
     PhysicalParamBound {
         name: "stick.damping_eta",
         unit: "s/m",
-        min: 0.02,
+        min: 0.08,
         max: 0.65,
-        default_value: 0.42,
+        default_value: 0.28,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -110,87 +166,103 @@ pub const SNARE_PARAM_SPECS: [PhysicalParamBound; SNARE_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.14,
         max: 0.48,
-        default_value: 0.28,
+        default_value: 0.388,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "snare.wire_stiffness_k",
         unit: "N/m^p",
-        min: 1.5e6,
-        max: 1.5e8,
-        default_value: 2.0e7,
+        min: 2.0e6,
+        max: 2.5e8,
+        default_value: 4.6e6,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "snare.wire_clearance_um",
         unit: "um",
-        min: -20.0,
-        max: 16.0,
-        default_value: -1.5,
+        min: 0.0,
+        max: 25.0,
+        default_value: 4.1,
         log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "snare.wire_stagger_um",
+        unit: "um",
+        min: 4.0,
+        max: 75.0,
+        default_value: 39.0,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "snare.coil_couple_angle",
         unit: "rad",
-        min: 0.05,
-        max: 0.45,
-        default_value: 0.085,
+        min: 0.006,
+        max: 0.055,
+        default_value: 0.0182,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "snare.coil_sigma0_s_inv",
         unit: "1/s",
-        min: 15.0,
-        max: 160.0,
-        default_value: 17.5,
+        min: 18.0,
+        max: 115.0,
+        default_value: 18.3,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "snare.coil_rad_gain",
         unit: "ratio",
-        min: 0.60,
-        max: 9.50,
-        default_value: 2.15,
+        min: 0.15,
+        max: 6.50,
+        default_value: 1.16,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "snare.coil_rad_tilt",
         unit: "ratio",
-        min: -0.75,
-        max: 0.85,
-        default_value: 0.22,
+        min: -0.85,
+        max: 1.00,
+        default_value: -0.14,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "snare.body_rad_tilt",
         unit: "ratio",
-        min: -0.65,
-        max: 0.75,
-        default_value: -0.22,
+        min: -0.95,
+        max: 0.85,
+        default_value: 0.19,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "hall.fdn_mix",
         unit: "ratio",
-        min: 0.04,
-        max: 0.34,
-        default_value: 0.12,
+        min: 0.10,
+        max: 0.38,
+        default_value: 0.24,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "hall.fdn_rt60_s",
         unit: "s",
-        min: 0.20,
-        max: 0.95,
-        default_value: 0.42,
+        min: 0.45,
+        max: 1.75,
+        default_value: 1.05,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "hall.fdn_lp_hz",
         unit: "Hz",
-        min: 3_500.0,
-        max: 11_000.0,
-        default_value: 6_800.0,
+        min: 1_800.0,
+        max: 16_000.0,
+        default_value: 6_600.0,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "hall.wire_port_angle",
+        unit: "rad",
+        min: 0.025,
+        max: 0.30,
+        default_value: 0.13,
         log_scale: true,
     },
 ];
@@ -204,6 +276,8 @@ pub struct SnarePhysicalParams {
     pub batter_sigma0_s_inv: f64,
     /// Batter head frequency-dependent damping exponent.
     pub batter_sigma_freq_exp: f64,
+    /// Physical acoustic radiation damping multiplier on `(0,1)` cavity thump.
+    pub batter_mono_damp_mult: f64,
     /// Multiplier on nominal Mylar Berger quartic stretching stiffness.
     pub batter_berger_scale: f64,
     /// Mylar flexural bending dispersion coefficient `B_s`.
@@ -212,23 +286,37 @@ pub struct SnarePhysicalParams {
     pub resonant_freq_ratio: f64,
     /// Resonant head base amplitude decay rate `sigma_0` (`s^-1`).
     pub resonant_sigma0_s_inv: f64,
+    /// Wooden cylindrical shell wall base modal decay rate (`s^-1`, `340–820 Hz`).
+    pub shell_wall_sigma0_s_inv: f64,
+    /// Bearing-edge rim Givens coupling angle between batter head and shell wall at 48 kHz (`rad`).
+    pub shell_wall_rim_couple: f64,
+    /// Wooden cylindrical shell acoustic body radiation gain.
+    pub shell_wall_rad_gain: f64,
     /// Cylindrical shell cavity bulk stiffness multiplier.
     pub cavity_coupling_scale: f64,
     /// Shell vent acoustic resistance (`Pa * s / m^3`).
     pub cavity_vent_resistance: f64,
-    /// Non-axisymmetric cylindrical cavity cross-mode coupling angle at 48 kHz.
+    /// Non-axisymmetric cylindrical cavity cross-mode coupling angle at 48 kHz (`rad`).
     pub cavity_cross_mode_couple: f64,
-    /// Wooden drumstick Hunt-Crossley contact stiffness (`N / m^p`).
+    /// Minimum SI drumstick impact velocity at `ppp` (`m / s`).
+    pub stick_v_min_m_s: f64,
+    /// Maximum SI drumstick impact velocity at `ff` (`m / s`).
+    pub stick_v_max_m_s: f64,
+    /// Outer coated-head / stick-tip Hunt-Crossley contact stiffness (`N / m^p`).
     pub stick_stiffness_k: f64,
+    /// Inner hardwood hickory bead Hertzian core contact stiffness (`N / m^p`).
+    pub stick_core_stiffness_k: f64,
     /// Wooden drumstick Hunt-Crossley loss coefficient (`s / m`).
     pub stick_damping_eta: f64,
     /// Normalized nominal radial strike position `r_0 / R`.
     pub stick_strike_radius_frac: f64,
     /// Unilateral snare-wire contact stiffness (`N / m^p`).
     pub snare_wire_stiffness_k: f64,
-    /// Snare strainer clearance offset in micrometers (`um`).
+    /// Base snare strainer clearance offset in micrometers (`um`).
     pub snare_wire_clearance_um: f64,
-    /// Orthogonal Givens coupling angle between wire points and coiled-steel modal bank.
+    /// Concave snare-bed wire-to-wire clearance stagger span in micrometers (`um`).
+    pub snare_wire_stagger_um: f64,
+    /// Orthogonal Givens coupling angle between wire points and coiled-steel modal bank (`rad`).
     pub snare_coil_couple_angle: f64,
     /// Coiled-steel snare wire base modal damping (`s^-1`).
     pub snare_coil_sigma0_s_inv: f64,
@@ -242,8 +330,10 @@ pub struct SnarePhysicalParams {
     pub hall_fdn_mix: f64,
     /// Concert hall FDN RT60 (seconds).
     pub hall_fdn_rt60_s: f64,
-    /// Concert hall FDN HF absorption cutoff (Hz).
+    /// Concert hall FDN air-absorption LP cutoff (Hz).
     pub hall_fdn_lp_hz: f64,
+    /// Impedance-matched FDN Givens wave-port angle for broadband snare wire subspaces (`rad`).
+    pub hall_wire_port_angle: f64,
 }
 
 impl Default for SnarePhysicalParams {
@@ -267,26 +357,35 @@ impl SnarePhysicalParams {
             batter_f01_hz: s(0),
             batter_sigma0_s_inv: s(1),
             batter_sigma_freq_exp: s(2),
-            batter_berger_scale: s(3),
-            batter_flex_stiffness: s(4),
-            resonant_freq_ratio: s(5),
-            resonant_sigma0_s_inv: s(6),
-            cavity_coupling_scale: s(7),
-            cavity_vent_resistance: s(8),
-            cavity_cross_mode_couple: s(9),
-            stick_stiffness_k: s(10),
-            stick_damping_eta: s(11),
-            stick_strike_radius_frac: s(12),
-            snare_wire_stiffness_k: s(13),
-            snare_wire_clearance_um: s(14),
-            snare_coil_couple_angle: s(15),
-            snare_coil_sigma0_s_inv: s(16),
-            snare_coil_rad_gain: s(17),
-            snare_coil_rad_tilt: s(18),
-            snare_body_rad_tilt: s(19),
-            hall_fdn_mix: s(20),
-            hall_fdn_rt60_s: s(21),
-            hall_fdn_lp_hz: s(22),
+            batter_mono_damp_mult: s(3),
+            batter_berger_scale: s(4),
+            batter_flex_stiffness: s(5),
+            resonant_freq_ratio: s(6),
+            resonant_sigma0_s_inv: s(7),
+            shell_wall_sigma0_s_inv: s(8),
+            shell_wall_rim_couple: s(9),
+            shell_wall_rad_gain: s(10),
+            cavity_coupling_scale: s(11),
+            cavity_vent_resistance: s(12),
+            cavity_cross_mode_couple: s(13),
+            stick_v_min_m_s: s(14),
+            stick_v_max_m_s: s(15),
+            stick_stiffness_k: s(16),
+            stick_core_stiffness_k: s(17),
+            stick_damping_eta: s(18),
+            stick_strike_radius_frac: s(19),
+            snare_wire_stiffness_k: s(20),
+            snare_wire_clearance_um: s(21),
+            snare_wire_stagger_um: s(22),
+            snare_coil_couple_angle: s(23),
+            snare_coil_sigma0_s_inv: s(24),
+            snare_coil_rad_gain: s(25),
+            snare_coil_rad_tilt: s(26),
+            snare_body_rad_tilt: s(27),
+            hall_fdn_mix: s(28),
+            hall_fdn_rt60_s: s(29),
+            hall_fdn_lp_hz: s(30),
+            hall_wire_port_angle: s(31),
         })
     }
 
@@ -303,18 +402,26 @@ impl SnarePhysicalParams {
             self.batter_f01_hz,
             self.batter_sigma0_s_inv,
             self.batter_sigma_freq_exp,
+            self.batter_mono_damp_mult,
             self.batter_berger_scale,
             self.batter_flex_stiffness,
             self.resonant_freq_ratio,
             self.resonant_sigma0_s_inv,
+            self.shell_wall_sigma0_s_inv,
+            self.shell_wall_rim_couple,
+            self.shell_wall_rad_gain,
             self.cavity_coupling_scale,
             self.cavity_vent_resistance,
             self.cavity_cross_mode_couple,
+            self.stick_v_min_m_s,
+            self.stick_v_max_m_s,
             self.stick_stiffness_k,
+            self.stick_core_stiffness_k,
             self.stick_damping_eta,
             self.stick_strike_radius_frac,
             self.snare_wire_stiffness_k,
             self.snare_wire_clearance_um,
+            self.snare_wire_stagger_um,
             self.snare_coil_couple_angle,
             self.snare_coil_sigma0_s_inv,
             self.snare_coil_rad_gain,
@@ -323,10 +430,12 @@ impl SnarePhysicalParams {
             self.hall_fdn_mix,
             self.hall_fdn_rt60_s,
             self.hall_fdn_lp_hz,
+            self.hall_wire_port_angle,
         ]
     }
 
-    /// Builds a [`SnarePhysicalParams`] from a [`PhysicalCalibrationPreset`].
+    /// Builds a [`SnarePhysicalParams`] from a [`PhysicalCalibrationPreset`] (missing newer
+    /// parameters gracefully fall back to SI defaults).
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut vals = Self::default().to_array();
         for (name, val) in &preset.params {
@@ -354,7 +463,7 @@ impl SnarePhysicalParams {
             .map(|(s, v)| (s.name.to_string(), s.sanitize(v)))
             .collect();
         PhysicalCalibrationPreset {
-            instrument: "snare_drum".to_string(),
+            instrument: "snare".to_string(),
             params,
         }
     }

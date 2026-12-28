@@ -1,28 +1,133 @@
 {
-  "instrument": "snare_drum",
+  "instrument": "snare",
   "params": [
-    ["batter.f01_hz", 178.0],
-    ["batter.sigma0_s_inv", 58.0],
-    ["batter.sigma_freq_exp", 1.05],
-    ["batter.berger_scale", 0.95],
-    ["batter.flex_stiffness", 0.00014],
-    ["resonant.freq_ratio", 1.48],
-    ["resonant.sigma0_s_inv", 64.0],
-    ["cavity.coupling_scale", 0.85],
-    ["cavity.vent_resistance", 750.0],
-    ["cavity.cross_mode_couple", 0.028],
-    ["stick.stiffness_k", 9500000.0],
-    ["stick.damping_eta", 0.42],
-    ["stick.strike_radius_frac", 0.28],
-    ["snare.wire_stiffness_k", 20000000.0],
-    ["snare.wire_clearance_um", -1.5],
-    ["snare.coil_couple_angle", 0.085],
-    ["snare.coil_sigma0_s_inv", 17.5],
-    ["snare.coil_rad_gain", 2.15],
-    ["snare.coil_rad_tilt", 0.22],
-    ["snare.body_rad_tilt", -0.22],
-    ["hall.fdn_mix", 0.12],
-    ["hall.fdn_rt60_s", 0.42],
-    ["hall.fdn_lp_hz", 6800.0]
+    [
+      "batter.f01_hz",
+      187.0
+    ],
+    [
+      "batter.sigma0_s_inv",
+      17.0
+    ],
+    [
+      "batter.sigma_freq_exp",
+      0.95
+    ],
+    [
+      "batter.mono_damp_mult",
+      0.86
+    ],
+    [
+      "batter.berger_scale",
+      0.86
+    ],
+    [
+      "batter.flex_stiffness",
+      0.000108
+    ],
+    [
+      "resonant.freq_ratio",
+      1.27
+    ],
+    [
+      "resonant.sigma0_s_inv",
+      33.0
+    ],
+    [
+      "shell.wall_sigma0_s_inv",
+      39.5
+    ],
+    [
+      "shell.wall_rim_couple",
+      0.0062
+    ],
+    [
+      "shell.wall_rad_gain",
+      2.8
+    ],
+    [
+      "cavity.coupling_scale",
+      0.48
+    ],
+    [
+      "cavity.vent_resistance",
+      53000.0
+    ],
+    [
+      "cavity.cross_mode_couple",
+      0.036
+    ],
+    [
+      "stick.v_min_m_s",
+      0.13
+    ],
+    [
+      "stick.v_max_m_s",
+      5.5
+    ],
+    [
+      "stick.stiffness_k",
+      10800000.0
+    ],
+    [
+      "stick.core_stiffness_k",
+      0.0
+    ],
+    [
+      "stick.damping_eta",
+      0.28
+    ],
+    [
+      "stick.strike_radius_frac",
+      0.408
+    ],
+    [
+      "snare.wire_stiffness_k",
+      10200000.0
+    ],
+    [
+      "snare.wire_clearance_um",
+      3.1
+    ],
+    [
+      "snare.wire_stagger_um",
+      50.0
+    ],
+    [
+      "snare.coil_couple_angle",
+      0.0155
+    ],
+    [
+      "snare.coil_sigma0_s_inv",
+      18.6
+    ],
+    [
+      "snare.coil_rad_gain",
+      0.90
+    ],
+    [
+      "snare.coil_rad_tilt",
+      -0.20
+    ],
+    [
+      "snare.body_rad_tilt",
+      0.08
+    ],
+    [
+      "hall.fdn_mix",
+      0.22
+    ],
+    [
+      "hall.fdn_rt60_s",
+      1.42
+    ],
+    [
+      "hall.fdn_lp_hz",
+      5200.0
+    ],
+    [
+      "hall.wire_port_angle",
+      0.09
+    ]
   ]
 }

@@ -1,9 +1,17 @@
 //! Simultaneous `P <= 15` Schur-complement multiphysics port solver for [`super::SnareDrum`].
+//!
+//! Enforces monotone finite-termination active-set convergence across all `1 + SNARE_WIRE_POINTS`
+//! unilateral contacts (dual-layer stick + 12 snare wire strands), guaranteeing zero negative
+//! attractive contact forces even during cascading multi-wire lift-off.
 
 use super::assembly::{SNARE_WIRE_POINTS, SnareAssembly};
-use super::step::{SnareStepScratch, StickPred, WirePred};
+use super::step::{SnareStepScratch, WirePred};
+use crate::instruments::membranophones::chassis::StickContactPred;
 use crate::math::simd;
 use crate::phs::{DiracJunction, MAX_SCHUR_PORTS, van_walstijn_contact_guard};
+
+/// Worst-case active-set iterations: 1 stick + `SNARE_WIRE_POINTS` wires + 1 final verified solve.
+const MAX_ACTIVE_SET_PASSES: usize = SNARE_WIRE_POINTS + 2;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_simultaneous_ports(
@@ -14,13 +22,13 @@ pub(crate) fn solve_simultaneous_ports(
     r_berger_n: f64,
     u_h0: f64,
     y_h: f64,
-    stick_p: &mut StickPred,
+    stick_p: &mut StickContactPred,
     wire_p: &mut WirePred,
     dt: f64,
     lossless: bool,
 ) -> (f64, f64, f64, [f64; SNARE_WIRE_POINTS]) {
     let h = 0.5 * dt;
-    for pass in 0..2 {
+    for pass in 0..MAX_ACTIVE_SET_PASSES {
         let (n_ports, stick_idx, wire_idx) = assign_active_ports(stick_p, wire_p);
         let f0 = fill_schur_system(
             asm,
@@ -51,7 +59,7 @@ pub(crate) fn solve_simultaneous_ports(
                 g_dot_w += wire_p.g[i] * sc.ws.w_sol[pi];
             }
         }
-        if lossless || pass == 1 {
+        if lossless || pass + 1 == MAX_ACTIVE_SET_PASSES {
             return (p_cav_mid, r_berger_mid, f_stick, f_wires);
         }
         let needs_resolve = apply_unilateral_guards(
@@ -73,7 +81,7 @@ pub(crate) fn solve_simultaneous_ports(
 }
 
 fn assign_active_ports(
-    stick_p: &StickPred,
+    stick_p: &StickContactPred,
     wire_p: &WirePred,
 ) -> (usize, Option<usize>, [usize; SNARE_WIRE_POINTS]) {
     let mut wire_idx = [usize::MAX; SNARE_WIRE_POINTS];
@@ -106,44 +114,57 @@ fn fill_schur_system(
     r_berger_n: f64,
     u_h0: f64,
     y_h: f64,
-    stick_p: &StickPred,
+    stick_p: &StickContactPred,
     wire_p: &WirePred,
     h: f64,
 ) -> [f64; MAX_SCHUR_PORTS] {
-    let level = asm.batter_bank.simd_level();
+    let level = asm.batter.bank.simd_level();
     sc.ws.clear(n_ports);
     let mut f0 = [0.0_f64; MAX_SCHUR_PORTS];
     let mut w_free = [0.0_f64; MAX_SCHUR_PORTS];
 
-    let u_b0 = asm.batter_bank.gather_port_velocity(&asm.batter_area_acc);
-    let u_r0 = asm.resonant_bank.gather_port_velocity(&asm.resonant_area_acc);
-    w_free[0] = u_h0 - u_b0 - u_r0;
+    let u_b0 = asm.batter.bank.gather_port_velocity(&asm.batter.area_acc);
+    let u_r0 = asm
+        .resonant
+        .bank
+        .gather_port_velocity(&asm.resonant.area_acc);
+    let u_s0 = asm
+        .shell_wall
+        .bank
+        .gather_port_velocity(&asm.shell_wall.area_acc);
+    w_free[0] = u_h0 - u_b0 - u_r0 - u_s0;
     f0[0] = p_cav_n;
-    sc.ws.k_port[0][0] = -h * asm.cavity_port.k_air;
+    sc.ws.k_port[0][0] = -h * asm.cavity.port.k_air;
 
-    w_free[1] = simd::dot_f64(level, &sc.g_berger, &asm.batter_bank.p_mid);
+    w_free[1] = simd::dot_f64(level, &asm.batter.g_berger, &asm.batter.bank.p_mid);
     f0[1] = r_berger_n;
     sc.ws.k_port[1][1] = -h;
 
     let y_baa = asm
-        .batter_bank
-        .port_mobility(&asm.batter_area_acc, &asm.batter_area_acc);
+        .batter
+        .bank
+        .port_mobility(&asm.batter.area_acc, &asm.batter.area_acc);
     let y_raa = asm
-        .resonant_bank
-        .port_mobility(&asm.resonant_area_acc, &asm.resonant_area_acc);
+        .resonant
+        .bank
+        .port_mobility(&asm.resonant.area_acc, &asm.resonant.area_acc);
+    let y_saa = asm
+        .shell_wall
+        .bank
+        .port_mobility(&asm.shell_wall.area_acc, &asm.shell_wall.area_acc);
     let y_bag = simd::dot3_f64(
         level,
-        &asm.batter_area_acc.phi,
-        &sc.g_berger,
-        &asm.batter_bank.inv_mid_denom,
+        &asm.batter.area_acc.phi,
+        &asm.batter.g_berger,
+        &asm.batter.bank.inv_mid_denom,
     );
     let y_bgg = simd::dot3_f64(
         level,
-        &sc.g_berger,
-        &sc.g_berger,
-        &asm.batter_bank.inv_mid_denom,
+        &asm.batter.g_berger,
+        &asm.batter.g_berger,
+        &asm.batter.bank.inv_mid_denom,
     );
-    sc.ws.y_port[0][0] = y_h + y_baa + y_raa;
+    sc.ws.y_port[0][0] = y_h + y_baa + y_raa + y_saa;
     sc.ws.y_port[0][1] = -y_bag;
     sc.ws.y_port[1][0] = -y_bag;
     sc.ws.y_port[1][1] = y_bgg;
@@ -169,25 +190,25 @@ fn fill_stick_port(
     sc: &mut SnareStepScratch,
     si: usize,
     strike_slot: usize,
-    stick_p: &StickPred,
+    stick_p: &StickContactPred,
     h: f64,
     f0: &mut [f64; MAX_SCHUR_PORTS],
     w_free: &mut [f64; MAX_SCHUR_PORTS],
 ) {
-    let level = asm.batter_bank.simd_level();
-    let acc_s = &asm.strike_accesses[strike_slot];
-    let v_s0 = asm.batter_bank.gather_port_velocity(acc_s);
-    w_free[si] = asm.stick.vel_m_s - v_s0;
-    f0[si] = stick_p.g * asm.stick.r_sav;
+    let level = asm.batter.bank.simd_level();
+    let acc_s = &asm.batter.strike_accesses[strike_slot];
+    let v_s0 = asm.batter.bank.gather_port_velocity(acc_s);
+    w_free[si] = asm.stick.sav.vel_m_s - v_s0;
+    f0[si] = stick_p.g * asm.stick.sav.r_sav;
     sc.ws.k_port[si][si] = -(h * stick_p.g * stick_p.g + stick_p.r_hc);
-    let y_sa = asm.batter_bank.port_mobility(acc_s, &asm.batter_area_acc);
+    let y_sa = asm.batter.bank.port_mobility(acc_s, &asm.batter.area_acc);
     let y_sg = simd::dot3_f64(
         level,
         &acc_s.phi,
-        &sc.g_berger,
-        &asm.batter_bank.inv_mid_denom,
+        &asm.batter.g_berger,
+        &asm.batter.bank.inv_mid_denom,
     );
-    let y_ss = asm.batter_bank.port_mobility(acc_s, acc_s) + 1.0 / asm.stick.mass_kg;
+    let y_ss = asm.batter.bank.port_mobility(acc_s, acc_s) + 1.0 / asm.stick.sav.mass_kg;
     sc.ws.y_port[0][si] = y_sa;
     sc.ws.y_port[si][0] = y_sa;
     sc.ws.y_port[1][si] = -y_sg;
@@ -209,12 +230,13 @@ fn fill_wire_ports(
         if pi == usize::MAX {
             continue;
         }
-        let v_ri0 = asm.resonant_bank.gather_port_velocity(&asm.wire_accesses[i]);
+        let v_ri0 = asm.resonant.bank.gather_port_velocity(&asm.wire_accesses[i]);
         w_free[pi] = wire_p.v_w0[i] - v_ri0;
         f0[pi] = wire_p.g[i] * asm.wire_bed.r_sav;
         let y_ra = asm
-            .resonant_bank
-            .port_mobility(&asm.wire_accesses[i], &asm.resonant_area_acc);
+            .resonant
+            .bank
+            .port_mobility(&asm.wire_accesses[i], &asm.resonant.area_acc);
         sc.ws.y_port[0][pi] = y_ra;
         sc.ws.y_port[pi][0] = y_ra;
         for j in i..SNARE_WIRE_POINTS {
@@ -223,7 +245,8 @@ fn fill_wire_ports(
                 continue;
             }
             let y_ij = asm
-                .resonant_bank
+                .resonant
+                .bank
                 .port_mobility(&asm.wire_accesses[i], &asm.wire_accesses[j])
                 + if i == j { wire_p.y_w[i] } else { 0.0 };
             sc.ws.y_port[pi][pj] = y_ij;
@@ -241,7 +264,7 @@ fn apply_unilateral_guards(
     asm: &SnareAssembly,
     sc: &SnareStepScratch,
     stick_idx: Option<usize>,
-    stick_p: &mut StickPred,
+    stick_p: &mut StickContactPred,
     f_stick: f64,
     wire_p: &mut WirePred,
     f_wires: &[f64; SNARE_WIRE_POINTS],
@@ -250,13 +273,13 @@ fn apply_unilateral_guards(
 ) -> bool {
     let mut needs_resolve = false;
     if let Some(si) = stick_idx {
-        let r_mid = asm.stick.r_sav + h * stick_p.g * sc.ws.w_sol[si];
+        let r_mid = asm.stick.sav.r_sav + h * stick_p.g * sc.ws.w_sol[si];
         if f_stick < 0.0
             || !van_walstijn_contact_guard(
                 stick_p.delta,
-                asm.stick.r_sav,
+                asm.stick.sav.r_sav,
                 r_mid,
-                asm.stick.shift_c0,
+                asm.stick.sav.shift_c0,
             )
         {
             stick_p.active = false;
