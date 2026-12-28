@@ -2,7 +2,8 @@
 //! singularity-free Woodbury / Schur-complement port solver (Theorem 1).
 
 use crate::phs::{
-    HelmholtzCavityPort, MAX_SCHUR_PORTS, ModalAccess, ModalBank, PrimitiveUsageCounters,
+    HelmholtzCavityPort, MAX_SCHUR_PORTS, ModalAccess, ModalBank, ModalDiscretization,
+    PrimitiveUsageCounters,
 };
 
 /// Stack-resident workspace for simultaneous `P <= MAX_SCHUR_PORTS` multiphysics port coupling.
@@ -146,6 +147,7 @@ impl DiracJunction {
     ///
     /// Returns `wave` unchanged without touching `bank` whenever `mode` is out-of-bounds or
     /// Nyquist-culled (`omega_prewarped[mode] <= 0.0`), preventing energy leakage into culled modes.
+    /// Automatically applies exact mass normalization (`sqrt(m_k) * v_k`) for [`ModalDiscretization::ExactZoh`].
     #[inline]
     pub fn givens_couple_modal_mode(
         bank: &mut ModalBank,
@@ -157,14 +159,23 @@ impl DiracJunction {
         if !bank.is_mode_active(mode) {
             return wave;
         }
-        let (v_next, w_next) = Self::givens_2way(cos_phi, sin_phi, bank.p[mode], wave);
-        bank.p[mode] = v_next;
-        w_next
+        if bank.discretization == ModalDiscretization::ExactZoh {
+            let s_inv = bank.inv_mass[mode].sqrt();
+            let v_norm = bank.p[mode] / s_inv;
+            let (v_next, w_next) = Self::givens_2way(cos_phi, sin_phi, v_norm, wave);
+            bank.p[mode] = v_next * s_inv;
+            w_next
+        } else {
+            let (v_next, w_next) = Self::givens_2way(cos_phi, sin_phi, bank.p[mode], wave);
+            bank.p[mode] = v_next;
+            w_next
+        }
     }
 
     /// Culled-mode-safe 2-way Givens exchange between `bank_a.p[mode_a]` and `bank_b.p[mode_b]`.
     ///
-    /// Strictly skips the rotation if either mode is Nyquist-culled (`omega_prewarped <= 0.0`).
+    /// Strictly skips the rotation if either mode is Nyquist-culled (`omega_prewarped <= 0.0`),
+    /// and preserves exact Hamiltonian energy across both Cayley and [`ModalDiscretization::ExactZoh`] banks.
     #[inline]
     pub fn givens_couple_modal_pair(
         bank_a: &mut ModalBank,
@@ -177,17 +188,32 @@ impl DiracJunction {
         if !bank_a.is_mode_active(mode_a) || !bank_b.is_mode_active(mode_b) {
             return;
         }
-        let (va_next, vb_next) =
-            Self::givens_2way(cos_phi, sin_phi, bank_a.p[mode_a], bank_b.p[mode_b]);
-        bank_a.p[mode_a] = va_next;
-        bank_b.p[mode_b] = vb_next;
+        let scale_a = if bank_a.discretization == ModalDiscretization::ExactZoh {
+            bank_a.inv_mass[mode_a].sqrt()
+        } else {
+            1.0
+        };
+        let scale_b = if bank_b.discretization == ModalDiscretization::ExactZoh {
+            bank_b.inv_mass[mode_b].sqrt()
+        } else {
+            1.0
+        };
+        let (va_next, vb_next) = Self::givens_2way(
+            cos_phi,
+            sin_phi,
+            bank_a.p[mode_a] / scale_a,
+            bank_b.p[mode_b] / scale_b,
+        );
+        bank_a.p[mode_a] = va_next * scale_a;
+        bank_b.p[mode_b] = vb_next * scale_b;
     }
 
     /// Culled-mode-safe conservative 2-way Cayley velocity-port exchange between two [`ModalBank`]s.
     ///
     /// Evaluates live active effective inverse inertia (`omega_prewarped[k] > 0.0`) on both banks
-    /// and masks out Nyquist-culled modes during both gather and scatter so zero energy can leak
-    /// into culled modes across sample-rate changes or large pitch bends.
+    /// (respecting `inv_mass` for [`ModalDiscretization::ExactZoh`]), allows any finite signed
+    /// coupling `kappa`, and masks out Nyquist-culled modes during both gather and scatter so
+    /// zero energy can leak into culled modes across sample-rate changes or large pitch bends.
     #[inline]
     pub fn cayley_couple_modal_banks(
         bank_a: &mut ModalBank,
@@ -198,9 +224,11 @@ impl DiracJunction {
         dt: f64,
         counters: &mut PrimitiveUsageCounters,
     ) {
-        if kappa <= 0.0 {
+        if !kappa.is_finite() || kappa == 0.0 {
             return;
         }
+        let zoh_a = bank_a.discretization == ModalDiscretization::ExactZoh;
+        let zoh_b = bank_b.discretization == ModalDiscretization::ExactZoh;
         let sa = acc_a.window.start.min(bank_a.padded_len);
         let na = acc_a.window.end.min(bank_a.padded_len);
         let sb = acc_b.window.start.min(bank_b.padded_len);
@@ -210,7 +238,11 @@ impl DiracJunction {
             if bank_a.omega_prewarped[k] > 0.0 {
                 let phi = acc_a.phi[k];
                 v_a0 += phi * bank_a.p[k];
-                eff_a += phi * phi;
+                eff_a += if zoh_a {
+                    phi * phi * bank_a.inv_mass[k]
+                } else {
+                    phi * phi
+                };
             }
         }
         let (mut v_b0, mut eff_b) = (0.0_f64, 0.0_f64);
@@ -218,7 +250,11 @@ impl DiracJunction {
             if bank_b.omega_prewarped[k] > 0.0 {
                 let phi = acc_b.phi[k];
                 v_b0 += phi * bank_b.p[k];
-                eff_b += phi * phi;
+                eff_b += if zoh_b {
+                    phi * phi * bank_b.inv_mass[k]
+                } else {
+                    phi * phi
+                };
             }
         }
         if eff_a <= 0.0 || eff_b <= 0.0 {
@@ -230,12 +266,14 @@ impl DiracJunction {
         let imp_b = dt * kappa * v_a_mid;
         for k in sa..na {
             if bank_a.omega_prewarped[k] > 0.0 {
-                bank_a.p[k] += imp_a * acc_a.phi[k];
+                let w = if zoh_a { bank_a.inv_mass[k] } else { 1.0 };
+                bank_a.p[k] += imp_a * acc_a.phi[k] * w;
             }
         }
         for k in sb..nb {
             if bank_b.omega_prewarped[k] > 0.0 {
-                bank_b.p[k] += imp_b * acc_b.phi[k];
+                let w = if zoh_b { bank_b.inv_mass[k] } else { 1.0 };
+                bank_b.p[k] += imp_b * acc_b.phi[k] * w;
             }
         }
     }

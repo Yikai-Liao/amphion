@@ -550,7 +550,7 @@ impl ModalBank {
             let m = 1.0 / self.inv_mass[k];
             let q_tilde = self.q[k] - (f_ext * self.inv_mass[k]) / (w0 * w0);
             let v0 = self.p[k];
-            if sig < w0 {
+            if sig < w0 - 1e-12 {
                 let wd = (w0 * w0 - sig * sig).sqrt();
                 let a = v0;
                 let b = (-w0 * w0 * q_tilde - sig * v0) / wd;
@@ -568,12 +568,56 @@ impl ModalBank {
                     * (sig * one_m_e2_cos2 + wd * e2 * sin2);
                 let i_sin = sig * a * b * inv_w02 * (wd * one_m_e2_cos2 - sig * e2 * sin2);
                 total += (m * (i_const + i_cos + i_sin)).max(0.0);
+            } else if sig > w0 + 1e-12 {
+                // Exact closed-form analytical integral for overdamped oscillator:
+                // v(t) = A * exp(r1 * t) + B * exp(r2 * t), r1 = -w0^2 / (sig + g), r2 = -(sig + g).
+                let g = (sig * sig - w0 * w0).sqrt();
+                let r1 = -(w0 * w0) / (sig + g);
+                let r2 = -(sig + g);
+                let inv_2g = 0.5 / g;
+                let coeff_a = (-w0 * w0 * q_tilde + r1 * v0) * inv_2g;
+                let coeff_b = (w0 * w0 * q_tilde - r2 * v0) * inv_2g;
+                let exp_int = |lam: f64| -> f64 {
+                    let x = lam * dt;
+                    if x.abs() < 1e-12 {
+                        dt * (1.0 + 0.5 * x)
+                    } else {
+                        x.exp_m1() / lam
+                    }
+                };
+                let int_v2 = coeff_a * coeff_a * exp_int(2.0 * r1)
+                    + 2.0 * coeff_a * coeff_b * exp_int(-2.0 * sig)
+                    + coeff_b * coeff_b * exp_int(2.0 * r2);
+                total += (2.0 * m * sig * int_v2).max(0.0);
             } else {
-                let (_, _, cvq_h, cvv_h) = exact_oscillator_zoh_2x2(w0, sig, 0.5 * dt);
-                let v_half = cvq_h * q_tilde + cvv_h * v0;
-                let v_end = self.a_pq[k] * q_tilde + self.a_pp[k] * v0;
-                total += (2.0 * m * sig * (dt / 6.0) * (v0 * v0 + 4.0 * v_half * v_half + v_end * v_end))
-                    .max(0.0);
+                // Exact closed-form analytical integral for critically damped oscillator (sig == w0):
+                // v(t) = exp(-sig * t) * (a + b * t), int_0^dt 2*sig*exp(-2*sig*t)*(a + b*t)^2 dt.
+                let a = v0;
+                let b = -w0 * w0 * q_tilde - sig * v0;
+                let u = 2.0 * sig * dt;
+                let (j0, j1, j2) = if u >= 1e-3 {
+                    let e_u = (-u).exp();
+                    let j0 = -(-u).exp_m1();
+                    let inv_2s = 0.5 / sig;
+                    let j1 = (j0 - u * e_u) * inv_2s;
+                    let j2 = (2.0 * j0 - u * (u + 2.0) * e_u) * inv_2s * inv_2s;
+                    (j0, j1, j2)
+                } else {
+                    // Cancellation-free Taylor series for tiny u = 2 * sig * dt < 1e-3 (< 1e-24 err).
+                    let moment = |k: usize| -> f64 {
+                        let mut sum = 0.0_f64;
+                        let mut term = 1.0_f64;
+                        for n in 0..7_usize {
+                            if n > 0 {
+                                term *= -u / (n as f64);
+                            }
+                            sum += term / ((n + k + 1) as f64);
+                        }
+                        2.0 * sig * dt.powi((k + 1) as i32) * sum
+                    };
+                    (moment(0), moment(1), moment(2))
+                };
+                total += (m * (a * a * j0 + 2.0 * a * b * j1 + b * b * j2)).max(0.0);
             }
         }
         total

@@ -1481,3 +1481,292 @@ fn bridge_slope_schur_ports_and_primitive_dissipation_exact_balance() {
     let e_c1 = b1.hamiltonian_energy_j() + b2.hamiltonian_energy_j();
     assert!((e_c1 - e_c0).abs() / e_c0 < 1e-13);
 }
+
+#[test]
+fn subspace_fdn_coupler_degenerate_multibank_scale_room_sweep_and_exact_zoh() {
+    let sr = 48_000.0_f64;
+    let make_fdn8 = || {
+        UnitaryFdnBank::new(
+            FdnMixerKind::GivensDiffGfdn8 {
+                couple_cos: 0.8,
+                couple_sin: 0.6,
+            },
+            &(0..8)
+                .map(|c| (113 + 17 * c) as f64 / sr)
+                .collect::<Vec<_>>(),
+            &[0.35; 8],
+            3_500.0,
+            sr,
+            192_000.0,
+        )
+        .unwrap()
+    };
+
+    // 1. Multi-bank (4 simultaneous banks) immediate initialization + scale-invariant MGS rank rejection!
+    //    - Bank 0: small-scale valid orthogonal vectors (1e-11) -> both MUST stay active!
+    //    - Bank 1: large-scale near-dependent vectors (1e6 + 1e-8 noise) -> ch3 MUST be rejected as rank-deficient!
+    //    - Bank 2 & Bank 3: valid orthogonal vectors -> MUST be active IMMEDIATELY upon construction!
+    let ch_banks = [0, 0, 1, 1, 2, 2, 3, 3];
+    let raw_basis = vec![
+        vec![1e-11, -1e-11, 1e-11, -1e-11],
+        vec![1e-11, 1e-11, -1e-11, -1e-11],
+        vec![1e6, -1e6, 0.0, 0.0],
+        vec![1e6, -1e6 + 1e-8, 0.0, 0.0], // relative residual ~1e-14 -> rank-deficient!
+        vec![1.0, -1.0, 0.5, -0.5],
+        vec![0.5, 0.5, -1.0, 0.0],
+        vec![1.0, -1.0, 1.0, -1.0],
+        vec![1.0, 0.0, -1.0, 0.0],
+    ];
+    let coupler = SubspaceFdnCoupler::from_multi_bank_basis(
+        make_fdn8(),
+        &ch_banks,
+        &raw_basis,
+        &[0.08; 8],
+        1.0,
+        sr,
+    )
+    .unwrap();
+    // Immediately after construction (before any step_modal_banks), 7 of 8 channels must be active!
+    assert_eq!(coupler.active_channel_count(), 7);
+    assert!(coupler.is_channel_active(0) && coupler.is_channel_active(1));
+    assert!(coupler.is_channel_active(2) && !coupler.is_channel_active(3));
+    assert!(coupler.is_channel_active(4) && coupler.is_channel_active(5));
+    assert!(coupler.is_channel_active(6) && coupler.is_channel_active(7));
+
+    // 2. Zero active modes (all modes culled) + room_mix dynamic sweep 0.0 -> 0.5 -> 0.0 -> 0.8 -> 0.0.
+    let mut bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 1_500.0 + 400.0 * k as f64).collect(),
+            sigma_s_inv: vec![10.0; 16],
+            inv_mass: vec![1.0; 16],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let mut sweep = SubspaceFdnCoupler::partitioned_zero_mean(
+        make_fdn8(),
+        0..16,
+        bank.padded_len,
+        0.10,
+        1.2,
+        sr,
+    )
+    .unwrap();
+    bank.p[0] = 0.6;
+    bank.p[3] = -0.3;
+    let mut prev_e = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
+    for (phase, mix) in [0.0, 0.5, 0.0, 0.8, 0.0].into_iter().enumerate() {
+        sweep.set_room_mix(mix);
+        let mut dry_ref = bank.clone();
+        for _ in 0..80 {
+            let d_m = bank.step_exact_simd_with_dissipation(None);
+            let ((wl, wr), d_f) = sweep.step_modal_bank(&mut bank);
+            if mix == 0.0 {
+                dry_ref.step_exact_simd(None);
+                assert_eq!(wl, 0.0);
+                assert_eq!(wr, 0.0);
+                assert_eq!(bank.p, dry_ref.p, "phase {phase} leaked FDN into dry bank");
+            }
+            let cur_e = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
+            let rel = (cur_e - prev_e + d_m + d_f).abs() / prev_e.max(1e-15);
+            assert!(rel < 1e-11, "room_mix sweep phase {phase} G3 rel={rel:.3e}");
+            prev_e = cur_e;
+        }
+    }
+
+    // Cull ALL modes via huge pitch bend -> active_channel_count == 0, finite & passive!
+    bank.set_pitch_ratio(16.0);
+    assert_eq!(bank.active_modes, 0);
+    sweep.set_room_mix(1.0);
+    let mut pe = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
+    for _ in 0..32 {
+        let d_m = bank.step_exact_simd_with_dissipation(None);
+        let ((wl, wr), d_f) = sweep.step_modal_bank(&mut bank);
+        assert!(wl.is_finite() && wr.is_finite() && d_f >= 0.0);
+        let ce = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
+        assert!((ce - pe + d_m + d_f).abs() <= 1e-11 * pe.max(1e-12));
+        pe = ce;
+    }
+    assert_eq!(sweep.active_channel_count(), 0);
+
+    // 3. ExactZoh ModalBank with non-unit modal masses preserves Gate-G2 (< 1e-12) across
+    //    SubspaceFdnCoupler, UnitaryFdnBank::step_coupled_modal_bank, and DiracJunction Cayley/Givens!
+    let mut zoh_a = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 220.0 + 180.0 * k as f64).collect(),
+            sigma_s_inv: vec![8.0; 16],
+            inv_mass: (0..16).map(|k| 0.25 + 0.75 * (k % 4) as f64).collect(),
+            discretization: ModalDiscretization::ExactZoh,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let mut zoh_b = zoh_a.clone();
+    zoh_a.set_lossless_audit(true);
+    zoh_b.set_lossless_audit(true);
+    zoh_a.p[0] = 0.7;
+    zoh_a.p[3] = -0.45;
+    zoh_b.p[1] = 0.35;
+
+    let mut fdn_zoh = make_fdn8();
+    fdn_zoh.set_lossless_audit(true);
+    for ch in 0..8 {
+        fdn_zoh.set_port_angle(ch, 0.12);
+    }
+    let mut sub_zoh = SubspaceFdnCoupler::partitioned_zero_mean(
+        make_fdn8(),
+        0..16,
+        zoh_a.padded_len,
+        0.12,
+        1.0,
+        sr,
+    )
+    .unwrap();
+    sub_zoh.set_lossless_audit(true);
+
+    let acc_a = ModalAccess::from_shapes(&[0.6; 16], &zoh_a);
+    let acc_b = ModalAccess::from_shapes(&[0.5; 16], &zoh_b);
+    let modes8: [usize; 8] = std::array::from_fn(|c| c * 2);
+    let e0 = zoh_a.hamiltonian_energy_j()
+        + zoh_b.hamiltonian_energy_j()
+        + fdn_zoh.hamiltonian_energy_j()
+        + sub_zoh.hamiltonian_energy_j();
+    let mut ctr = PrimitiveUsageCounters::default();
+    let dt = 1.0 / sr;
+    for step in 0..200 {
+        zoh_a.step_exact_simd(None);
+        zoh_b.step_exact_simd(None);
+        let _ = sub_zoh.step_modal_bank(&mut zoh_a);
+        let _ = fdn_zoh.step_coupled_modal_bank(&mut zoh_b, &modes8);
+        // Exercise both positive and negative signed skew coupling!
+        let kappa = if step % 2 == 0 { 18.0 } else { -18.0 };
+        DiracJunction::cayley_couple_modal_banks(
+            &mut zoh_a, &acc_a, &mut zoh_b, &acc_b, kappa, dt, &mut ctr,
+        );
+        DiracJunction::givens_couple_modal_pair(&mut zoh_a, 1, &mut zoh_b, 2, 0.8, 0.6);
+        let e = zoh_a.hamiltonian_energy_j()
+            + zoh_b.hamiltonian_energy_j()
+            + fdn_zoh.hamiltonian_energy_j()
+            + sub_zoh.hamiltonian_energy_j();
+        assert!(
+            (e - e0).abs() / e0 < 1e-12,
+            "ExactZoh heterogeneous-mass lossless drift {:.3e}",
+            (e - e0).abs() / e0
+        );
+    }
+}
+
+#[test]
+fn exact_zoh_dissipation_all_damping_regimes_and_low_lp_alpha_fdn() {
+    // 1. ExactZoh analytical dissipation across underdamped, critically damped, and heavily overdamped!
+    let sr = 32_000.0_f64;
+    let f0 = 80.0_f64;
+    let w0 = TAU * f0;
+    let mut bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![f0, f0, f0, f0, 40.0],
+            sigma_s_inv: vec![0.3 * w0, w0, 1.05 * w0, 10.0 * w0, 64_000.0], // last has sig*dt = 2.0!
+            inv_mass: vec![1.0, 2.5, 0.5, 3.0, 1.5],
+            discretization: ModalDiscretization::ExactZoh,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let acc = ModalAccess::from_shapes(&[0.8, -0.5, 0.6, 0.4, 0.7], &bank);
+    for k in 0..5 {
+        bank.q[k] = 0.002 * (k as f64 + 1.0);
+        bank.p[k] = 0.4 * if k % 2 == 0 { 1.0 } else { -1.0 };
+    }
+    let mut prev_e = bank.hamiltonian_energy_j();
+    for step in 0..100 {
+        let f_ext = if step < 30 { 2.5 } else { 0.0 };
+        let q_before = bank.current_port_displacement(&acc);
+        let diss = bank.step_exact_simd_with_dissipation(if f_ext != 0.0 {
+            Some((&acc, f_ext))
+        } else {
+            None
+        });
+        let q_after = bank.current_port_displacement(&acc);
+        let w_ext = f_ext * (q_after - q_before);
+        let cur_e = bank.hamiltonian_energy_j();
+        let rel = (cur_e - prev_e + diss - w_ext).abs() / prev_e.max(w_ext.abs()).max(1e-12);
+        assert!(
+            rel < 1e-12,
+            "ExactZoh multi-regime dissipation step {step} rel={rel:.3e}"
+        );
+        prev_e = cur_e;
+    }
+
+    // 2. UnitaryFdnBank extreme low lp_cutoff_hz = 10 Hz at 192 kHz closes Gate-G3 < 1e-10!
+    let sr_192k = 192_000.0_f64;
+    let delays: Vec<f64> = (0..16).map(|c| (211 + 19 * c) as f64 / 48_000.0).collect();
+    let mut fdn = UnitaryFdnBank::new(
+        FdnMixerKind::Fwht16,
+        &delays,
+        &[0.5; 16],
+        10.0,
+        sr_192k,
+        sr_192k,
+    )
+    .unwrap();
+    for ch in 0..16 {
+        let idx = fdn.offsets[ch];
+        fdn.buf[idx] = 0.5 * if ch % 2 == 0 { 1.0 } else { -1.0 };
+    }
+    let mut pe = fdn.hamiltonian_energy_j();
+    for _ in 0..400 {
+        let (_, diss) = fdn.step_free_with_dissipation();
+        let ce = fdn.hamiltonian_energy_j();
+        let rel = (ce - pe + diss).abs() / pe.max(1e-15);
+        assert!(rel < 1e-11, "10 Hz @ 192 kHz FDN LP G3 rel={rel:.3e}");
+        pe = ce;
+    }
+    // Direct mutation to lp_alpha == 0.0 / 1e-305 must stay finite (never divide by zero / Inf).
+    fdn.lp_alpha = 0.0;
+    assert!(fdn.hamiltonian_energy_j().is_finite());
+    fdn.lp_alpha = 1e-305;
+    assert!(fdn.hamiltonian_energy_j().is_finite());
+}
+
+#[test]
+fn mallet_dual_layer_preindented_overlap_and_fortissimo_p4() {
+    let sr = 48_000.0_f64;
+    let dt = 1.0 / sr;
+    let mut bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..16).map(|k| 150.0 * (k + 1) as f64).collect(),
+            sigma_s_inv: (0..16).map(|k| 6.0 + 0.5 * k as f64).collect(),
+            inv_mass: vec![10.0; 16],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr,
+    )
+    .unwrap();
+    let acc = ModalAccess::from_shapes(&[0.7; 16], &bank);
+    let mut mallet =
+        MalletContactSav::new(0.025, 2.0e6, 2.0, 0.2).with_inner_core(5.0e11, 4.0, 0.1);
+
+    // Pre-indented overlap launch (pos_m > surface_disp_m, delta_0 = 2e-4 m) at fortissimo v = 12 m/s.
+    let w_surf = 0.0_f64;
+    let delta0 = 2.0e-4;
+    mallet.strike_surface(w_surf + delta0, 12.0, w_surf);
+    let expected_r = (2.0 * (mallet.potential(delta0) + mallet.shift_c0)).sqrt();
+    assert!((mallet.r_sav - expected_r).abs() < 1e-14);
+
+    for step in 0..300 {
+        let pe = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+        let (fc, diss) = mallet.step_contact_modal_with_dissipation(&mut bank, &acc, dt);
+        assert!(fc.is_finite() && diss >= 0.0);
+        let ce = bank.hamiltonian_energy_j() + mallet.hamiltonian_energy_j();
+        let rel = (ce - pe + diss).abs() / pe.max(1e-12);
+        assert!(
+            rel < 1e-11,
+            "pre-indented fortissimo p=4 G3 residual at step {step}: {rel:.3e}"
+        );
+    }
+}

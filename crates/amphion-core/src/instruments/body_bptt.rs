@@ -302,10 +302,12 @@ pub struct PassiveBodyBpttPreset {
 }
 
 impl PassiveBodyBpttPreset {
-    /// Constructs an identity preset reproducing `baseline` exactly upon [`Self::project`].
+    /// Constructs a zero-centered identity preset reproducing `baseline` upon [`Self::project`].
     ///
-    /// Knot counts `n_freq_knots >= 1` and `n_parity_knots >= 0` are chosen freely per
-    /// instrument physical complexity (zero fixed dimension quota).
+    /// Every coordinate initializes to `0.0` (zero deviation from the physical SI baseline),
+    /// so L2 regularization and symmetric latent bounds act uniformly around `baseline` across
+    /// all 7 operator groups. Knot counts `n_freq_knots >= 1` and `n_parity_knots >= 0` are
+    /// chosen freely per instrument physical complexity (zero fixed dimension quota).
     pub fn identity(
         instrument: impl Into<String>,
         baseline: &PassiveBodyBaseline,
@@ -318,16 +320,6 @@ impl PassiveBodyBpttPreset {
             return Err("PassiveBodyBpttPreset requires n_freq_knots >= 1");
         }
         let fc = baseline.fdn_channels();
-        let mut fdn_phi_logits = Vec::with_capacity(fc);
-        let mut fdn_gain_logits = Vec::with_capacity(fc);
-        for ch in 0..fc {
-            let p_phi = (baseline.fdn_phi[ch] - bounds.fdn_phi_min_rad)
-                / (bounds.fdn_phi_max_rad - bounds.fdn_phi_min_rad);
-            fdn_phi_logits.push(inv_sigmoid(p_phi));
-            let p_gain = (baseline.fdn_gain[ch] - bounds.fdn_gain_min)
-                / (bounds.fdn_gain_max - bounds.fdn_gain_min);
-            fdn_gain_logits.push(inv_sigmoid(p_gain));
-        }
         Ok(Self {
             instrument: instrument.into(),
             bounds,
@@ -335,8 +327,8 @@ impl PassiveBodyBpttPreset {
             admittance_knots: vec![0.0; n_freq_knots],
             rad_gain_knots: vec![0.0; n_freq_knots],
             rad_parity_knots: vec![0.0; n_parity_knots],
-            fdn_phi_logits,
-            fdn_gain_logits,
+            fdn_phi_logits: vec![0.0; fc],
+            fdn_gain_logits: vec![0.0; fc],
             fdn_rad_log: vec![0.0; fc],
         })
     }
@@ -478,11 +470,15 @@ impl PassiveBodyBpttPreset {
         let mut fdn_rad_l = Vec::with_capacity(fc);
         let mut fdn_rad_r = Vec::with_capacity(fc);
         let mut fdn_rad_mono = Vec::with_capacity(fc);
+        let phi_span = b.fdn_phi_max_rad - b.fdn_phi_min_rad;
+        let gain_span = b.fdn_gain_max - b.fdn_gain_min;
         for ch in 0..fc {
-            let phi = b.fdn_phi_min_rad
-                + (b.fdn_phi_max_rad - b.fdn_phi_min_rad) * sigmoid(self.fdn_phi_logits[ch]);
+            let p_phi0 = (baseline.fdn_phi[ch] - b.fdn_phi_min_rad) / phi_span;
+            let phi =
+                b.fdn_phi_min_rad + phi_span * sigmoid(inv_sigmoid(p_phi0) + self.fdn_phi_logits[ch]);
+            let p_gain0 = (baseline.fdn_gain[ch] - b.fdn_gain_min) / gain_span;
             let gain =
-                b.fdn_gain_min + (b.fdn_gain_max - b.fdn_gain_min) * sigmoid(self.fdn_gain_logits[ch]);
+                b.fdn_gain_min + gain_span * sigmoid(inv_sigmoid(p_gain0) + self.fdn_gain_logits[ch]);
             let r_scale = bounded_exp(self.fdn_rad_log[ch], b.max_fdn_rad_log);
             let rl = baseline.fdn_rad_l[ch] * r_scale;
             let rr = baseline.fdn_rad_r[ch] * r_scale;
@@ -572,8 +568,8 @@ impl PassiveBodyBpttPreset {
             }
 
             let p_sig0 = (baseline.sigma_s_inv[m] - b.sigma_min_s_inv) / sig_span;
-            let s_sig = sigmoid(inv_sigmoid(p_sig0) + z_damp);
-            let d_z_damp = d_sigma[m] * sig_span * s_sig * (1.0 - s_sig);
+            let (_, d_sig_dz) = sigmoid_and_deriv(inv_sigmoid(p_sig0) + z_damp);
+            let d_z_damp = d_sigma[m] * sig_span * d_sig_dz;
 
             let (_, d_adm_dz) = bounded_exp_and_deriv(z_adm, b.max_admittance_log);
             let d_z_adm =
@@ -603,11 +599,13 @@ impl PassiveBodyBpttPreset {
         let mut d_fdn_gain_logits = vec![0.0_f64; self.fdn_gain_logits.len()];
         let mut d_fdn_rad_log = vec![0.0_f64; self.fdn_rad_log.len()];
         for ch in 0..fc {
-            let s_phi = sigmoid(self.fdn_phi_logits[ch]);
-            d_fdn_phi_logits[ch] = d_fdn_phi[ch] * phi_span * s_phi * (1.0 - s_phi);
+            let p_phi0 = (baseline.fdn_phi[ch] - b.fdn_phi_min_rad) / phi_span;
+            let (_, d_phi_dz) = sigmoid_and_deriv(inv_sigmoid(p_phi0) + self.fdn_phi_logits[ch]);
+            d_fdn_phi_logits[ch] = d_fdn_phi[ch] * phi_span * d_phi_dz;
 
-            let s_gain = sigmoid(self.fdn_gain_logits[ch]);
-            d_fdn_gain_logits[ch] = d_fdn_gain[ch] * gain_span * s_gain * (1.0 - s_gain);
+            let p_gain0 = (baseline.fdn_gain[ch] - b.fdn_gain_min) / gain_span;
+            let (_, d_gain_dz) = sigmoid_and_deriv(inv_sigmoid(p_gain0) + self.fdn_gain_logits[ch]);
+            d_fdn_gain_logits[ch] = d_fdn_gain[ch] * gain_span * d_gain_dz;
 
             let (_, d_r_dz) = bounded_exp_and_deriv(self.fdn_rad_log[ch], b.max_fdn_rad_log);
             let fdn_rad_mono0 = 0.5 * (baseline.fdn_rad_l[ch] + baseline.fdn_rad_r[ch]);
@@ -657,6 +655,7 @@ impl PassiveBodyBpttPreset {
         bank.prepare(sample_rate_hz)?;
 
         if let Some(ref mut fdn) = fdn_opt {
+            fdn.prepare(sample_rate_hz)?;
             let fc = fdn.channels.min(ops.fdn_gain.len());
             for ch in 0..fc {
                 fdn.set_port_angle(ch, ops.fdn_phi[ch]);
@@ -676,6 +675,13 @@ impl PassiveBodyBpttPreset {
 #[inline]
 fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-36.0, 36.0)).exp())
+}
+
+#[inline]
+fn sigmoid_and_deriv(x: f64) -> (f64, f64) {
+    let s = sigmoid(x);
+    let d = if x.abs() >= 36.0 { 0.0 } else { s * (1.0 - s) };
+    (s, d)
 }
 
 #[inline]
@@ -795,6 +801,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preset.param_count(), 12 * 3 + 6 + 8 * 3);
+        assert!(
+            preset.to_flat_vec().iter().all(|&v| v == 0.0),
+            "identity preset must be uniformly zero-centered around baseline"
+        );
 
         let ops = preset.project(&base);
         for m in 0..nm {
@@ -807,7 +817,26 @@ mod tests {
             assert!((ops.fdn_gain[ch] - base.fdn_gain[ch]).abs() < 1e-6);
         }
 
-        // Extreme latent perturbation (+/- 100) must still project strictly inside passive bounds!
+        // High-RT60 / tiny-angle baseline (inv_sigmoid outside [-6, 6]) must reproduce exactly at 0.0.
+        let mut extreme_base = base.clone();
+        extreme_base.fdn_gain.fill(0.9995);
+        extreme_base.fdn_phi.fill(0.0005);
+        let id_ext = PassiveBodyBpttPreset::identity(
+            "high_rt60",
+            &extreme_base,
+            6,
+            0,
+            PassiveBodyBpttBounds::default(),
+        )
+        .unwrap();
+        assert!(id_ext.to_flat_vec().iter().all(|&v| v == 0.0));
+        let ops_ext = id_ext.project(&extreme_base);
+        for ch in 0..8 {
+            assert!((ops_ext.fdn_gain[ch] - 0.9995).abs() < 1e-6);
+            assert!((ops_ext.fdn_phi[ch] - 0.0005).abs() < 1e-6);
+        }
+
+        // Extreme latent perturbation (+/- 100) must project strictly inside passive bounds with finite pullback.
         let mut extreme = preset.clone();
         extreme.copy_from_flat_slice(&vec![100.0; preset.param_count()]).unwrap();
         let ops_hi = extreme.project(&base);
@@ -820,6 +849,17 @@ mod tests {
         for &g in &ops_hi.fdn_gain {
             assert!(g > 0.0 && g < 1.0);
         }
+        let g_hi = extreme.pullback_gradients(
+            &base,
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &[1.0; 8],
+            &[1.0; 8],
+            &[1.0; 8],
+        );
+        assert!(g_hi.to_flat_vec().iter().all(|v| v.is_finite()));
 
         extreme.copy_from_flat_slice(&vec![-100.0; preset.param_count()]).unwrap();
         let ops_lo = extreme.project(&base);
@@ -832,5 +872,35 @@ mod tests {
         for &g in &ops_lo.fdn_gain {
             assert!(g > 0.0 && g < 1.0);
         }
+        let g_lo = extreme.pullback_gradients(
+            &base,
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &vec![1.0; nm],
+            &[1.0; 8],
+            &[1.0; 8],
+            &[1.0; 8],
+        );
+        assert!(g_lo.to_flat_vec().iter().all(|v| v.is_finite()));
+
+        // apply_to_modal_and_fdn handles sample-rate transition cleanly without stale FDN lengths.
+        let mut bank_44 = bank.clone();
+        let mut fdn_44 = fdn.clone();
+        fdn_44.prepare(44_100.0).unwrap();
+        let (mut bv, mut bh, mut rl, mut rr) = (bw_v, bw_h, rad_l, rad_r);
+        preset
+            .apply_to_modal_and_fdn(
+                &base,
+                &mut bank_44,
+                &mut bv,
+                &mut bh,
+                &mut rl,
+                &mut rr,
+                Some(&mut fdn_44),
+                sr,
+            )
+            .unwrap();
+        assert_eq!(fdn_44.lens, fdn.lens);
     }
 }

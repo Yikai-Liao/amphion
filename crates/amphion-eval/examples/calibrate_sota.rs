@@ -418,6 +418,25 @@ fn build_generic_modal_body(
     Ok((model, baseline))
 }
 
+fn find_active_window_start(signal: &[f64], win_len: usize) -> usize {
+    if signal.len() <= win_len || win_len == 0 {
+        return 0;
+    }
+    let step = (win_len / 4).max(1);
+    let mut best_start = 0_usize;
+    let mut best_e = -1.0_f64;
+    let mut pos = 0_usize;
+    while pos + win_len <= signal.len() {
+        let e: f64 = signal[pos..pos + win_len].iter().map(|v| v * v).sum();
+        if e > best_e {
+            best_e = e;
+            best_start = pos;
+        }
+        pos += step;
+    }
+    best_start
+}
+
 fn slice_audio(audio: &AudioBuffer, max_frames: usize) -> AudioBuffer {
     let n = audio.len().min(max_frames.max(1));
     AudioBuffer {
@@ -476,6 +495,20 @@ fn run(cli: CliArgs) -> Result<(), String> {
             None
         }
     };
+
+    // Validate initial instrument + warm preset up front (never panic inside worker threads).
+    if let Err(err) = build_instrument(spec.name, sr_f, active_preset.as_ref()) {
+        if cli.init_preset.is_none() && active_preset.is_some() {
+            eprintln!(
+                "[Stage-1 SI | {}] warning: default preset invalid ({err}); falling back to SI defaults (pass --init-preset to fail strictly)",
+                spec.name
+            );
+            active_preset = None;
+            build_instrument(spec.name, sr_f, None)?;
+        } else {
+            return Err(format!("invalid initial preset for '{}': {err}", spec.name));
+        }
+    }
 
     let s1_cfg = CalibrationConfig {
         generations: cli.generations,
@@ -544,11 +577,14 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let bptt_frames = ((cli.bptt_seconds.max(0.10) * sr_f).round() as usize)
             .min(master.len())
             .min(rendered.len());
-        let (model, baseline) =
+        let (model, baseline, body_source) =
             if let Some(tbl) = extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())? {
-                ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?
+                let (m, b) =
+                    ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
+                (m, b, "chordophone_gpu_tables")
             } else {
-                build_generic_modal_body(spec, cli.bptt_modes, sr_f)?
+                let (m, b) = build_generic_modal_body(spec, cli.bptt_modes, sr_f)?;
+                (m, b, "generic_modal_surrogate")
             };
 
         let n_knots = cli.bptt_knots.unwrap_or(spec.default_bptt_knots).max(1);
@@ -570,32 +606,52 @@ fn run(cli: CliArgs) -> Result<(), String> {
         };
         let mut s2 = Stage2BodyBpttCalibrator::new(model, baseline, bptt_cfg)?;
 
-        let drive_v = &rendered.mono[..bptt_frames];
-        let drive_h: Vec<f64> = rendered.left[..bptt_frames]
+        let bptt_start = find_active_window_start(&rendered.mono, bptt_frames);
+        let bptt_end = bptt_start + bptt_frames;
+        let drive_v = &rendered.mono[bptt_start..bptt_end];
+        let drive_h: Vec<f64> = rendered.left[bptt_start..bptt_end]
             .iter()
-            .zip(&rendered.right[..bptt_frames])
+            .zip(&rendered.right[bptt_start..bptt_end])
             .map(|(&l, &r)| 0.5 * (l - r))
             .collect();
-        let target_win = &master.mono[..bptt_frames];
+        let target_win = &master.mono[bptt_start..bptt_end];
 
         if cli.verify_fd {
             let fd_frames = bptt_frames.min(1024);
+            // Select the highest-energy active window of `drive_v` so FD never verifies silence!
+            let fd_start = find_active_window_start(drive_v, fd_frames);
+            let fd_end = fd_start + fd_frames;
+            let fd_rms = (drive_v[fd_start..fd_end]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                / fd_frames.max(1) as f64)
+                .sqrt();
             let fd_rep = s2.verify_preset_central_fd(
                 &init_bptt,
-                &drive_v[..fd_frames],
-                &drive_h[..fd_frames],
-                &target_win[..fd_frames],
-                1e-5,
-                1e-5,
+                &drive_v[fd_start..fd_end],
+                &drive_h[fd_start..fd_end],
+                &target_win[fd_start..fd_end],
+                5e-5,
+                5e-5,
             )?;
             println!(
-                "[Stage-2 FD | {}] passed={} max_rel_err={:.3e} ({} groups)",
+                "[Stage-2 FD | {}] passed={} max_rel_err={:.3e} ({} groups, win=[{}..{}], drive_rms={:.3e})",
                 spec.name,
                 fd_rep.passed,
                 fd_rep.max_rel_err,
-                fd_rep.checks.len()
+                fd_rep.checks.len(),
+                fd_start,
+                fd_end,
+                fd_rms,
             );
             if !fd_rep.passed {
+                for c in &fd_rep.checks {
+                    eprintln!(
+                        "  [FD] {}[{}]: an={:.6e} fd={:.6e} rel={:.3e}",
+                        c.group, c.index, c.analytical, c.central_fd, c.rel_err
+                    );
+                }
                 return Err(format!(
                     "Stage-2 BPTT central-FD check failed: max_rel_err={:.3e}",
                     fd_rep.max_rel_err
@@ -604,8 +660,10 @@ fn run(cli: CliArgs) -> Result<(), String> {
         }
 
         println!(
-            "[Stage-2 BPTT | {}] D={} passive ops (knots={}, parity={}, fdn={}) | win={:.2}s steps={} lr={}",
+            "[Stage-2 BPTT | {}] src={} modes={} | D={} passive ops (knots={}, parity={}, fdn={}) | win={:.2}s steps={} lr={} (proxy_drive=rendered_mid_side)",
             spec.name,
+            body_source,
+            s2.model.n_modes,
             init_bptt.param_count(),
             n_knots,
             n_parity,

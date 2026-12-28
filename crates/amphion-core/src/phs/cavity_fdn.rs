@@ -3,7 +3,9 @@
 //! and lumped compressible Helmholtz soundhole/cavity ports.
 
 use crate::math::simd;
-use crate::phs::{DiracJunction, ModalBank, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::phs::{
+    DiracJunction, ModalBank, ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters,
+};
 use core::ops::Range;
 use std::f64::consts::{FRAC_PI_4, TAU};
 
@@ -14,7 +16,12 @@ pub const MAX_FDN_CHANNELS: usize = 64;
 /// [`SubspaceFdnCoupler`] (stack-resident, zero allocation).
 pub const MAX_SUBSPACE_BANKS: usize = 8;
 
-type ModalPortCoupling<'a> = (&'a mut [f64], &'a [usize], Option<&'a [f64]>);
+type ModalPortCoupling<'a> = (
+    &'a mut [f64],
+    &'a [usize],
+    Option<&'a [f64]>,
+    Option<&'a [f64]>,
+);
 
 const IDENTITY_CHANNELS: [usize; MAX_FDN_CHANNELS] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
@@ -255,7 +262,7 @@ impl UnitaryFdnBank {
         modal_p: &mut [f64],
         coupled_modes: &[usize],
     ) -> (f64, f64) {
-        self.step_inner(None, Some((modal_p, coupled_modes, None)))
+        self.step_inner(None, Some((modal_p, coupled_modes, None, None)))
             .0
     }
 
@@ -267,20 +274,28 @@ impl UnitaryFdnBank {
         modal_p: &mut [f64],
         coupled_modes: &[usize],
     ) -> ((f64, f64), f64) {
-        self.step_inner(None, Some((modal_p, coupled_modes, None)))
+        self.step_inner(None, Some((modal_p, coupled_modes, None, None)))
     }
 
     /// Advances one coupled sample directly against a [`ModalBank`], automatically skipping
-    /// Nyquist-culled modes (`omega_prewarped[m] <= 0.0`), and returns `((out_l, out_r), dissipated_j)`.
+    /// Nyquist-culled modes (`omega_prewarped[m] <= 0.0`) and applying exact mass normalization
+    /// for [`ModalDiscretization::ExactZoh`], returning `((out_l, out_r), dissipated_j)`.
     #[inline]
     pub fn step_coupled_modal_bank(
         &mut self,
         bank: &mut ModalBank,
         coupled_modes: &[usize],
     ) -> ((f64, f64), f64) {
+        let zoh_inv_mass = (bank.discretization == ModalDiscretization::ExactZoh)
+            .then_some(bank.inv_mass.as_ref());
         self.step_inner(
             None,
-            Some((&mut bank.p, coupled_modes, Some(&bank.omega_prewarped))),
+            Some((
+                &mut bank.p,
+                coupled_modes,
+                Some(&bank.omega_prewarped),
+                zoh_inv_mass,
+            )),
         )
     }
 
@@ -294,7 +309,7 @@ impl UnitaryFdnBank {
         let mut out_l = 0.0_f64;
         let mut out_r = 0.0_f64;
         let mut dissipated_j = 0.0_f64;
-        let use_lp = !self.lossless_audit && self.lp_alpha < 0.999_999;
+        let use_lp = !self.lossless_audit && self.lp_alpha >= 1e-12 && self.lp_alpha < 0.999_999;
         for ch in 0..self.channels {
             let idx = self.offsets[ch] + self.ptrs[ch];
             let mut sample = self.buf[idx];
@@ -310,20 +325,32 @@ impl UnitaryFdnBank {
             out_r += self.rad_r[ch] * sample;
         }
         apply_unitary_mixer(self.mixer, &mut y[..self.channels]);
-        if let Some((modal_p, modes, active_omega)) = modal_coupling {
+        if let Some((modal_p, modes, active_omega, zoh_inv_mass)) = modal_coupling {
             let count = modes.len().min(self.channels);
             for (ch, &m) in modes[..count].iter().enumerate() {
                 let active = m < modal_p.len()
                     && active_omega.is_none_or(|om| m < om.len() && om[m] > 0.0);
                 if active {
-                    let (v_next, w_next) = DiracJunction::givens_2way(
-                        self.cos_port[ch],
-                        self.sin_port[ch],
-                        modal_p[m],
-                        y[ch],
-                    );
-                    modal_p[m] = v_next;
-                    y[ch] = w_next;
+                    if let Some(im) = zoh_inv_mass {
+                        let s_inv = im[m].sqrt();
+                        let (v_next, w_next) = DiracJunction::givens_2way(
+                            self.cos_port[ch],
+                            self.sin_port[ch],
+                            modal_p[m] / s_inv,
+                            y[ch],
+                        );
+                        modal_p[m] = v_next * s_inv;
+                        y[ch] = w_next;
+                    } else {
+                        let (v_next, w_next) = DiracJunction::givens_2way(
+                            self.cos_port[ch],
+                            self.sin_port[ch],
+                            modal_p[m],
+                            y[ch],
+                        );
+                        modal_p[m] = v_next;
+                        y[ch] = w_next;
+                    }
                 }
             }
         }
@@ -388,7 +415,7 @@ impl PassiveSubsystem for UnitaryFdnBank {
                 energy += 0.5 * sample * sample;
             }
         }
-        if !self.lossless_audit && self.lp_alpha < 0.999_999 && self.lp_alpha > 0.0 {
+        if !self.lossless_audit && self.lp_alpha >= 1e-12 && self.lp_alpha < 0.999_999 {
             let lp_w = 0.5 * (1.0 - self.lp_alpha) / self.lp_alpha;
             for &lp in self.lp_state.iter() {
                 energy += lp_w * lp * lp;
@@ -432,6 +459,7 @@ pub struct SubspaceFdnCoupler {
     active_basis: Box<[f64]>,
     channel_active: [bool; MAX_FDN_CHANNELS],
     cached_mask_hashes: [u64; MAX_SUBSPACE_BANKS],
+    cached_num_banks: usize,
     base_port_angles_rad: Box<[f64]>,
     room_mix: f64,
     wet_rad_scale: f64,
@@ -517,15 +545,17 @@ impl SubspaceFdnCoupler {
             active_basis: vec![0.0_f64; channels * max_modes].into_boxed_slice(),
             channel_active: [false; MAX_FDN_CHANNELS],
             cached_mask_hashes: [u64::MAX; MAX_SUBSPACE_BANKS],
+            cached_num_banks: 0,
             base_port_angles_rad: angles,
             room_mix: 1.0,
             wet_rad_scale,
             sample_rate_hz,
             enforce_zero_mean: true,
         };
-        // Initialize active basis assuming all modes active until first bank mask sync.
+        // Initialize active basis assuming all modes active across every bank until first bank sync.
         let all_active = vec![1.0_f64; max_modes];
-        coupler.reorthonormalize_with_slices(&[&all_active[..]]);
+        let init_slices = [&all_active[..]; MAX_SUBSPACE_BANKS];
+        coupler.reorthonormalize_with_slices(&init_slices[..coupler.num_banks]);
         Ok(coupler)
     }
 
@@ -690,11 +720,13 @@ impl SubspaceFdnCoupler {
     /// Advances one multi-bank subspace-coupled FDN sample and returns `((wet_l, wet_r), dissipated_j)`.
     pub fn step_modal_banks(&mut self, banks: &mut [&mut ModalBank]) -> ((f64, f64), f64) {
         let nb = banks.len().min(MAX_SUBSPACE_BANKS);
-        let mut needs_sync = nb < self.num_banks;
-        for b in 0..nb {
-            if banks[b].active_mask_hash() != self.cached_mask_hashes[b] {
-                needs_sync = true;
-                break;
+        let mut needs_sync = nb != self.cached_num_banks;
+        if !needs_sync {
+            for b in 0..nb {
+                if banks[b].active_mask_hash() != self.cached_mask_hashes[b] {
+                    needs_sync = true;
+                    break;
+                }
             }
         }
         if needs_sync {
@@ -706,6 +738,7 @@ impl SubspaceFdnCoupler {
             for slot in self.cached_mask_hashes.iter_mut().skip(nb) {
                 *slot = u64::MAX;
             }
+            self.cached_num_banks = nb;
             self.reorthonormalize_with_slices(&omega_slices[..nb]);
         }
 
@@ -726,7 +759,18 @@ impl SubspaceFdnCoupler {
             }
             let n = self.max_modes.min(banks[b].padded_len);
             let u_c = &self.active_basis[ch * self.max_modes..ch * self.max_modes + n];
-            port_p[ch] = simd::dot_f64(banks[b].simd_level(), u_c, &banks[b].p[..n]);
+            if banks[b].discretization == ModalDiscretization::ExactZoh {
+                let mut acc = 0.0_f64;
+                for k in 0..n {
+                    let uk = u_c[k];
+                    if uk != 0.0 {
+                        acc += uk * (banks[b].p[k] / banks[b].inv_mass[k].sqrt());
+                    }
+                }
+                port_p[ch] = acc;
+            } else {
+                port_p[ch] = simd::dot_f64(banks[b].simd_level(), u_c, &banks[b].p[..n]);
+            }
         }
         let port_p_old = port_p;
 
@@ -749,10 +793,19 @@ impl SubspaceFdnCoupler {
             }
             let n = self.max_modes.min(banks[b].padded_len);
             let base = ch * self.max_modes;
-            for k in 0..n {
-                let uk = self.active_basis[base + k];
-                if uk != 0.0 {
-                    banks[b].p[k] += dv * uk;
+            if banks[b].discretization == ModalDiscretization::ExactZoh {
+                for k in 0..n {
+                    let uk = self.active_basis[base + k];
+                    if uk != 0.0 {
+                        banks[b].p[k] += dv * uk * banks[b].inv_mass[k].sqrt();
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    let uk = self.active_basis[base + k];
+                    if uk != 0.0 {
+                        banks[b].p[k] += dv * uk;
+                    }
                 }
             }
         }
@@ -787,10 +840,11 @@ impl SubspaceFdnCoupler {
                     }
                 }
             }
-            if support_cnt == 0 || raw_norm2 <= 1e-24 {
+            if support_cnt == 0 || raw_norm2 <= 1e-300 {
                 self.channel_active[ch] = false;
                 continue;
             }
+            let mut pre_norm2 = raw_norm2;
             if self.enforce_zero_mean && support_cnt >= 2 {
                 let mean = sum_val / support_cnt as f64;
                 let mut resid_norm2 = 0.0_f64;
@@ -806,7 +860,13 @@ impl SubspaceFdnCoupler {
                             self.active_basis[base + k] -= mean;
                         }
                     }
+                    pre_norm2 = resid_norm2;
                 }
+            }
+            // Pre-normalize to unit length so MGS rank rejection is strictly scale-invariant.
+            let inv_pre = 1.0 / pre_norm2.sqrt();
+            for k in 0..n {
+                self.active_basis[base + k] *= inv_pre;
             }
             // Two-pass Modified Gram-Schmidt against earlier active channels on the same bank.
             for _ in 0..2 {
@@ -831,7 +891,8 @@ impl SubspaceFdnCoupler {
                 let v = self.active_basis[base + k];
                 norm2 += v * v;
             }
-            if norm2 > 1e-20 {
+            // Reject linearly dependent vectors whose relative orthogonal residual is <= 1e-6.
+            if norm2 > 1e-12 {
                 let inv_n = 1.0 / norm2.sqrt();
                 for k in 0..n {
                     self.active_basis[base + k] *= inv_n;
@@ -868,6 +929,7 @@ impl PassiveSubsystem for SubspaceFdnCoupler {
         self.sample_rate_hz = sample_rate_hz;
         self.fdn.prepare(sample_rate_hz)?;
         self.cached_mask_hashes.fill(u64::MAX);
+        self.cached_num_banks = 0;
         self.apply_effective_port_angles();
         Ok(())
     }

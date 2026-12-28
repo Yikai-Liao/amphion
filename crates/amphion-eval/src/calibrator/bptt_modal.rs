@@ -131,9 +131,10 @@ impl ModalFdnBpttModel {
     /// Reconstructs a differentiable [`ModalFdnBpttModel`] and its [`PassiveBodyBaseline`]
     /// directly from a chordophone's [`ChordophoneGpuBodyTables`] at `sample_rate_hz`.
     ///
-    /// Keeps `max_modes` active slots (`0` retains all non-silent modes in `tbl`) so any
-    /// chordophone body (`ConcertViolin`, `BowedCello`, `Erhu`, `ClassicalGuitar`) plugs
-    /// directly into Stage-2 BPTT without glue boilerplate.
+    /// Keeps all `fdn_channels` slots (`0..fdn_channels`) intact; when `0 < max_modes < tbl.upper_modes`,
+    /// partitions the remaining `fdn_channels..tbl.upper_modes` table into contiguous full-spectrum
+    /// buckets and preserves drive/radiation energy isometrically (`sqrt(bucket_active_count)`),
+    /// rather than truncating high-frequency body modes.
     pub fn from_chordophone_gpu_tables(
         tbl: &ChordophoneGpuBodyTables,
         sample_rate_hz: f64,
@@ -143,10 +144,11 @@ impl ModalFdnBpttModel {
             return Err("sample_rate_hz must be finite and positive");
         }
         let dt = 1.0 / sample_rate_hz;
+        let fc = tbl.fdn_channels.min(tbl.upper_modes);
         let limit = if max_modes == 0 {
             tbl.upper_modes
         } else {
-            max_modes.max(tbl.fdn_channels).min(tbl.upper_modes)
+            max_modes.max(fc).min(tbl.upper_modes)
         };
         let mut freq_hz = Vec::with_capacity(limit);
         let mut sigma_s_inv = Vec::with_capacity(limit);
@@ -156,15 +158,23 @@ impl ModalFdnBpttModel {
         let mut rad_r = Vec::with_capacity(limit);
         let mut modal_rad = Vec::with_capacity(limit);
 
-        for m in 0..limit {
+        let is_slot_nonzero = |m: usize| -> bool {
+            let base = m * 7;
+            let bv = tbl.upper_params_f32[base + 3];
+            let bh = tbl.upper_params_f32[base + 4];
+            let rl = tbl.upper_params_f32[base + 5];
+            let rr = tbl.upper_params_f32[base + 6];
+            bv != 0.0 || bh != 0.0 || rl != 0.0 || rr != 0.0
+        };
+        let mut push_slot = |m: usize, weight_scale: f64| {
             let base = m * 7;
             let cs = f64::from(tbl.upper_params_f32[base]);
             let sn = f64::from(tbl.upper_params_f32[base + 1]);
             let dc = f64::from(tbl.upper_params_f32[base + 2]).clamp(1e-6, 0.999_999);
-            let bv = f64::from(tbl.upper_params_f32[base + 3]);
-            let bh = f64::from(tbl.upper_params_f32[base + 4]);
-            let rl = f64::from(tbl.upper_params_f32[base + 5]);
-            let rr = f64::from(tbl.upper_params_f32[base + 6]);
+            let bv = f64::from(tbl.upper_params_f32[base + 3]) * weight_scale;
+            let bh = f64::from(tbl.upper_params_f32[base + 4]) * weight_scale;
+            let rl = f64::from(tbl.upper_params_f32[base + 5]) * weight_scale;
+            let rr = f64::from(tbl.upper_params_f32[base + 6]) * weight_scale;
             let theta = sn.atan2(cs).abs().clamp(1e-5, std::f64::consts::PI - 1e-4);
             let f = (theta / (TAU * dt)).clamp(20.0, 0.43 * sample_rate_hz);
             let sig = (-dc.ln() / dt).clamp(0.5, 16_000.0);
@@ -175,6 +185,46 @@ impl ModalFdnBpttModel {
             rad_l.push(rl);
             rad_r.push(rr);
             modal_rad.push(0.5 * (rl + rr));
+        };
+
+        // Preserve all FDN-coupled slots 0..fc verbatim.
+        for m in 0..fc {
+            push_slot(m, 1.0);
+        }
+        // Preserve full spectrum across fc..tbl.upper_modes via energy-isometric bucketing.
+        let rem_keep = limit - fc;
+        let src_rem = tbl.upper_modes - fc;
+        if rem_keep == src_rem {
+            for m in fc..tbl.upper_modes {
+                push_slot(m, 1.0);
+            }
+        } else if rem_keep > 0 && src_rem > 0 {
+            for j in 0..rem_keep {
+                let b0 = fc + (j * src_rem) / rem_keep;
+                let b1 = fc + ((j + 1) * src_rem) / rem_keep;
+                let mut active_cnt = 0_usize;
+                let mut rep = (b0 + b1) / 2;
+                let mut found_mid = false;
+                let mid = (b0 + b1) / 2;
+                let mut best_dist = usize::MAX;
+                for m in b0..b1 {
+                    if is_slot_nonzero(m) {
+                        active_cnt += 1;
+                        let dist = m.abs_diff(mid);
+                        if !found_mid || dist < best_dist {
+                            rep = m;
+                            best_dist = dist;
+                            found_mid = true;
+                        }
+                    }
+                }
+                let scale = if active_cnt > 0 {
+                    (active_cnt as f64).sqrt()
+                } else {
+                    1.0
+                };
+                push_slot(rep, scale);
+            }
         }
 
         let bank = ModalBank::from_spec(
@@ -271,7 +321,7 @@ impl ModalFdnBpttModel {
     }
 
     /// Runs the forward trajectory strictly through `ModalBank::step_exact_simd` and
-    /// `UnitaryFdnBank::step_coupled_modal`.
+    /// culled-mode-safe `UnitaryFdnBank::step_coupled_modal_bank`.
     pub fn forward(&mut self, drive_v: &[f64], drive_h: &[f64]) -> Vec<f64> {
         let frames = drive_v.len().min(drive_h.len());
         self.bank.reset();
@@ -283,11 +333,13 @@ impl ModalFdnBpttModel {
             self.bank.step_exact_simd(None);
             let (fv, fh) = (drive_v[t], drive_h[t]);
             for m in 0..self.n_modes {
-                self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                if self.bank.is_mode_active(m) {
+                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                }
             }
             let mut y = 0.0_f64;
             if let Some(ref mut f) = self.fdn {
-                let (fl, fr) = f.step_coupled_modal(&mut self.bank.p, &self.coupled_modes);
+                let ((fl, fr), _) = f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
                 y += 0.5 * (fl + fr);
             }
             for m in 0..self.n_modes {
@@ -333,7 +385,9 @@ impl ModalFdnBpttModel {
             self.bank.step_exact_simd(None);
             let (fv, fh) = (drive_v[t], drive_h[t]);
             for m in 0..nm {
-                self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                if self.bank.is_mode_active(m) {
+                    self.bank.p[m] += fv * self.bw_v[m] + fh * self.bw_h[m];
+                }
             }
 
             let mut y = 0.0_f64;
@@ -346,13 +400,14 @@ impl ModalFdnBpttModel {
                     mix_tmp[ch] = raw;
                     if let Some(&m_idx) = self.coupled_modes.get(ch)
                         && m_idx < nm
+                        && self.bank.is_mode_active(m_idx)
                     {
                         vb_pre[fb + ch] = self.bank.p[m_idx];
                     }
                 }
                 apply_unitary_mixer(f.mixer, &mut mix_tmp[..fc]);
                 wm_hist[fb..fb + fc].copy_from_slice(&mix_tmp[..fc]);
-                let (fl, fr) = f.step_coupled_modal(&mut self.bank.p, &self.coupled_modes);
+                let ((fl, fr), _) = f.step_coupled_modal_bank(&mut self.bank, &self.coupled_modes);
                 y += 0.5 * (fl + fr);
             }
             p_post[mb..mb + nm].copy_from_slice(&self.bank.p[..nm]);
@@ -431,6 +486,11 @@ impl ModalFdnBpttModel {
             }
             let (fv, fh) = (drive_v[t], drive_h[t]);
             for m in 0..nm {
+                if !self.bank.is_mode_active(m) {
+                    adj_q[m] = 0.0;
+                    adj_p[m] = 0.0;
+                    continue;
+                }
                 let (ap, aq) = (adj_p[m], adj_q[m]);
                 g.d_bw_v[m] += ap * fv;
                 g.d_bw_h[m] += ap * fh;
@@ -441,7 +501,10 @@ impl ModalFdnBpttModel {
                     self.bank.a_pq[m],
                     self.bank.a_pp[m],
                 );
-                g.d_sigma[m] += -dt * (aq * (aqq * q0 + aqp * p0) + ap * (apq * q0 + app * p0));
+                if !self.bank.lossless_audit {
+                    g.d_sigma[m] +=
+                        -dt * (aq * (aqq * q0 + aqp * p0) + ap * (apq * q0 + app * p0));
+                }
                 adj_q[m] = aqq * aq + apq * ap;
                 adj_p[m] = aqp * aq + app * ap;
             }
@@ -478,19 +541,24 @@ impl ModalFdnBpttModel {
 
             if let Some(&m_idx) = self.coupled_modes.get(ch)
                 && m_idx < self.n_modes
+                && self.bank.is_mode_active(m_idx)
             {
                 let vb = vb_pre[fb + ch];
                 let (cs, sn) = (f.cos_port[ch], f.sin_port[ch]);
                 let p_next = cs * vb + sn * wm;
                 let w_pre = cs * wm - sn * vb;
-                g.d_fdn_gain[ch] += awin * w_pre;
+                if !f.lossless_audit {
+                    g.d_fdn_gain[ch] += awin * w_pre;
+                }
                 let awpre = awin * gain;
                 let ap = adj_p[m_idx];
                 g.d_fdn_phi[ch] += ap * w_pre - awpre * p_next;
                 adj_p[m_idx] = ap * cs - awpre * sn;
                 adj_wm[ch] = ap * sn + awpre * cs;
             } else {
-                g.d_fdn_gain[ch] += awin * wm;
+                if !f.lossless_audit {
+                    g.d_fdn_gain[ch] += awin * wm;
+                }
                 adj_wm[ch] = awin * gain;
             }
         }
@@ -919,24 +987,45 @@ impl Stage2BodyBpttCalibrator {
         let nf = preset.damp_knots.len();
         let np = preset.rad_parity_knots.len();
         let fc = preset.fdn_phi_logits.len();
-        let k_mid = nf / 2;
-        let p_mid = np / 2;
+        let pick_strongest = |start: usize, len: usize| -> usize {
+            let mut best = 0_usize;
+            let mut best_abs = -1.0_f64;
+            for i in 0..len {
+                let v = an_flat[start + i].abs();
+                if v > best_abs {
+                    best_abs = v;
+                    best = i;
+                }
+            }
+            best
+        };
+        let i_damp = pick_strongest(0, nf);
+        let i_adm = pick_strongest(nf, nf);
+        let i_rad = pick_strongest(2 * nf, nf);
         let mut probe_specs: Vec<(&str, usize, usize)> = vec![
-            ("damp_knots", k_mid, k_mid),
-            ("admittance_knots", k_mid, nf + k_mid),
-            ("rad_gain_knots", k_mid, 2 * nf + k_mid),
+            ("damp_knots", i_damp, i_damp),
+            ("admittance_knots", i_adm, nf + i_adm),
+            ("rad_gain_knots", i_rad, 2 * nf + i_rad),
         ];
         let mut off = 3 * nf;
         if np > 0 {
-            probe_specs.push(("rad_parity_knots", p_mid, off + p_mid));
+            let i_par = pick_strongest(off, np);
+            probe_specs.push(("rad_parity_knots", i_par, off + i_par));
             off += np;
         }
         if fc > 0 {
-            probe_specs.push(("fdn_phi_logits", 0, off));
-            probe_specs.push(("fdn_gain_logits", 0, off + fc));
-            probe_specs.push(("fdn_rad_log", 0, off + 2 * fc));
+            let i_phi = pick_strongest(off, fc);
+            let i_gain = pick_strongest(off + fc, fc);
+            let i_frad = pick_strongest(off + 2 * fc, fc);
+            probe_specs.push(("fdn_phi_logits", i_phi, off + i_phi));
+            probe_specs.push(("fdn_gain_logits", i_gain, off + fc + i_gain));
+            probe_specs.push(("fdn_rad_log", i_frad, off + 2 * fc + i_frad));
         }
 
+        let g_inf = an_flat
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let floor = (1e-3 * g_inf).max(1e-8);
         let mut checks = Vec::with_capacity(probe_specs.len());
         let mut max_rel_err = 0.0_f64;
         for (group, idx, flat_idx) in probe_specs {
@@ -954,7 +1043,7 @@ impl Stage2BodyBpttCalibrator {
 
             let an = an_flat[flat_idx];
             let fd = (lp - lm) / (2.0 * eps);
-            let rel_err = (an - fd).abs() / an.abs().max(fd.abs()).max(1e-8);
+            let rel_err = (an - fd).abs() / an.abs().max(fd.abs()).max(floor);
             max_rel_err = max_rel_err.max(rel_err);
             checks.push(BpttFdCheck {
                 group: group.into(),

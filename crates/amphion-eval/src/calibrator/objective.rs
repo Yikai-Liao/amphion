@@ -314,7 +314,7 @@ impl TargetFeatures {
         let cand_dr = dynamic_range_p95_p10(&env_c_db[..n]);
         let dr_err = (cand_dr - self.target_dynamic_range_db).abs();
 
-        let r_lin = pearson_corr(&env_c_lin[..n], &self.env_target_lin[..n]);
+        let r_lin = envelope_corr_against_target(&env_c_lin[..n], &self.env_target_lin[..n]);
         let c_pk = env_c_db[..n]
             .iter()
             .copied()
@@ -331,7 +331,7 @@ impl TargetFeatures {
             .iter()
             .map(|&v| (v - t_pk).clamp(-60.0, 0.0))
             .collect();
-        let r_db = pearson_corr(&c_rel, &t_rel);
+        let r_db = envelope_corr_against_target(&c_rel, &t_rel);
         let corr_term = match (r_lin, r_db) {
             (Some(rl), Some(rd)) => 8.0 * (1.0 - (0.5 * (rl + rd)).clamp(-1.0, 1.0)),
             (Some(rl), None) => 8.0 * (1.0 - rl.clamp(-1.0, 1.0)),
@@ -589,25 +589,31 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-fn pearson_corr(a: &[f64], b: &[f64]) -> Option<f64> {
-    let n = a.len().min(b.len());
+/// Pearson correlation between `cand` and `target` envelopes:
+/// returns `None` only when `target` itself has zero variance (uninformative),
+/// and `Some(0.0)` when `target` is dynamic but `cand` collapses to a flat constant envelope.
+fn envelope_corr_against_target(cand: &[f64], target: &[f64]) -> Option<f64> {
+    let n = cand.len().min(target.len());
     if n < 4 {
         return None;
     }
-    let mean_a = a[..n].iter().sum::<f64>() / n as f64;
-    let mean_b = b[..n].iter().sum::<f64>() / n as f64;
-    let (mut cov, mut va, mut vb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mean_c = cand[..n].iter().sum::<f64>() / n as f64;
+    let mean_t = target[..n].iter().sum::<f64>() / n as f64;
+    let (mut cov, mut vc, mut vt) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..n {
-        let da = a[i] - mean_a;
-        let db = b[i] - mean_b;
-        cov += da * db;
-        va += da * da;
-        vb += db * db;
+        let dc = cand[i] - mean_c;
+        let dt = target[i] - mean_t;
+        cov += dc * dt;
+        vc += dc * dc;
+        vt += dt * dt;
     }
-    if va <= 1e-18 || vb <= 1e-18 {
+    if vt <= 1e-18 {
         return None;
     }
-    Some((cov / (va * vb).sqrt()).clamp(-1.0, 1.0))
+    if vc <= 1e-18 {
+        return Some(0.0);
+    }
+    Some((cov / (vc * vt).sqrt()).clamp(-1.0, 1.0))
 }
 
 type RegisterMasks = (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>, bool);
@@ -643,6 +649,7 @@ fn build_register_masks(
     let p_cut = f64::from(p_min) + (2.0 / 3.0) * f64::from(p_max - p_min);
     let hop_stft_s = 1024.0 / f64::from(sr.max(1));
     let win_env = ((0.010 * f64::from(sr)).round() as usize).max(32);
+    let win_env_s = win_env as f64 / f64::from(sr.max(1));
     let hop_env_s = ((win_env / 2).max(16)) as f64 / f64::from(sr.max(1));
 
     let mut hi_stft = vec![false; nf2k];
@@ -665,7 +672,7 @@ fn build_register_masks(
     let mut hi_env = vec![false; n_env];
     let mut lo_env = vec![false; n_env];
     for i in 0..n_env {
-        let t = (i as f64 + 0.5) * hop_env_s;
+        let t = i as f64 * hop_env_s + 0.5 * win_env_s;
         if let Some(max_p) = notes
             .iter()
             .filter(|n| n.start_s <= t && t <= n.end_s)

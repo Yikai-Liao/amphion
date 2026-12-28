@@ -495,17 +495,16 @@ fn objective_v2_penalties_detect_glitches_comb_spikes_flat_dynamics_and_register
         "narrowband_comb_penalty missed 700 Hz spike: {comb_b:?}"
     );
 
-    // 4. Flattened constant dynamics triggers dynamics_corr_penalty.
+    // 4. Flattened constant dynamics (zero envelope variance!) must trigger BOTH DR and corr penalty (>= 8.0).
     let mut flat = vec![0.0_f64; n];
     for (i, slot) in flat.iter_mut().enumerate() {
         let t = i as f64 / sr_f;
-        let f0 = if t < 1.5 { 196.0 } else { 1_046.5 };
-        *slot = (TAU * f0 * t).sin();
+        *slot = (TAU * 400.0 * t).sin(); // exact constant 10 ms RMS -> zero envelope variance!
     }
     let flat_b = evaluate_objective_breakdown(&ref_audio, &events, &flat, &cfg);
     assert!(
-        flat_b.dynamics_corr_penalty > 4.0,
-        "dynamics_corr_penalty missed flat dynamics: {flat_b:?}"
+        flat_b.dynamics_corr_penalty > 10.0,
+        "dynamics_corr_penalty dropped corr penalty on constant-envelope candidate: {flat_b:?}"
     );
 
     // 5. Upper-third register -12 dB volume collapse triggers register_balance_penalty.
@@ -707,6 +706,26 @@ fn stage2_from_chordophone_gpu_tables_integration_smoke() {
     let tbl = violin.gpu_body_tables();
     let (model, baseline) =
         ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr, 64).unwrap();
+    // Must span the full corpus spectrum (not truncate to only low modes below ~1.2 kHz!).
+    let max_f = baseline
+        .freq_hz
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_f > 8_000.0,
+        "downsampled GPU body table truncated high-frequency modes: max_f={max_f:.1} Hz"
+    );
+    // Must preserve drive/radiation energy isometrically across downsampling.
+    let mut tbl_bv2 = 0.0_f64;
+    for m in 0..tbl.upper_modes {
+        tbl_bv2 += f64::from(tbl.upper_params_f32[m * 7 + 3]).powi(2);
+    }
+    let got_bv2: f64 = baseline.bw_v.iter().map(|v| v * v).sum();
+    assert!(
+        (got_bv2 - tbl_bv2).abs() / tbl_bv2 < 0.15,
+        "downsampled GPU table lost drive energy: {got_bv2:.4} vs {tbl_bv2:.4}"
+    );
     let preset = PassiveBodyBpttPreset::identity(
         "violin",
         &baseline,
@@ -716,6 +735,7 @@ fn stage2_from_chordophone_gpu_tables_integration_smoke() {
     )
     .unwrap();
     assert_eq!(preset.param_count(), 24 * 3 + 12 + 16 * 3); // 132 dynamic params
+    assert!(preset.to_flat_vec().iter().all(|&v| v == 0.0));
 
     let frames = 256_usize;
     let drive_v: Vec<f64> = (0..frames)
@@ -742,5 +762,125 @@ fn stage2_from_chordophone_gpu_tables_integration_smoke() {
         fd.passed,
         "Violin Stage-2 central-FD failed (max_rel_err={:.3e}): {:?}",
         fd.max_rel_err, fd.checks
+    );
+}
+
+#[test]
+fn bptt_modal_fdn_masks_32khz_culled_modes_and_preserves_high_rt60_baseline() {
+    let sr_32k = 32_000.0_f64;
+    let nm = 16_usize;
+    // Mode 15 at 17 kHz is Nyquist-culled at 32 kHz (0.44 * 32k = 14.08 kHz).
+    let freqs: Vec<f64> = (0..nm)
+        .map(|k| if k == 15 { 17_000.0 } else { 240.0 + 500.0 * k as f64 })
+        .collect();
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: freqs,
+            sigma_s_inv: vec![12.0; nm],
+            inv_mass: vec![1.0; nm],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_32k,
+    )
+    .unwrap();
+    assert!(!bank.is_mode_active(15));
+
+    let delays: Vec<f64> = (0..8).map(|c| (11 + 5 * c) as f64 / sr_32k).collect();
+    // Long hall RT60 -> fdn_gain ~ 0.9995 (inv_sigmoid > +6, would have been clipped before!).
+    let mut fdn = UnitaryFdnBank::new(
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 0.8,
+            couple_sin: 0.6,
+        },
+        &delays,
+        &[6.0; 8],
+        0.0,
+        sr_32k,
+        96_000.0,
+    )
+    .unwrap();
+    for ch in 0..8 {
+        // Channel 0 has normal coupling + high-RT60 (gain=0.9995, logit +7.8 > latent_bound);
+        // channels 1..8 test tiny coupling angle (phi=0.0005, logit -7.5 < -latent_bound).
+        fdn.set_port_angle(ch, if ch == 0 { 0.08 } else { 0.0005 });
+        fdn.gain[ch] = 0.9995;
+    }
+    let bw_v = vec![0.4; nm];
+    let bw_h = vec![0.1; nm];
+    let rad_l = vec![0.35; nm];
+    let rad_r = vec![0.35; nm];
+    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+        &bank,
+        nm,
+        &bw_v,
+        &bw_h,
+        &rad_l,
+        &rad_r,
+        Some(&fdn),
+    )
+    .unwrap();
+    let modal_rad = baseline.modal_rad_mono();
+    // Channel 7 points at culled mode 15!
+    let coupled = vec![0, 2, 4, 6, 8, 10, 12, 15];
+    let mut model =
+        ModalFdnBpttModel::new(bank, nm, sr_32k, bw_v, bw_h, modal_rad, Some(fdn), coupled)
+            .unwrap();
+    let frames = 128_usize;
+    let drive_v: Vec<f64> = (0..frames)
+        .map(|t| (-0.06 * t as f64).exp() * (0.3 * t as f64).sin())
+        .collect();
+    let drive_h = vec![0.0; frames];
+    let _ = model.forward(&drive_v, &drive_h);
+    // Culled mode 15 must remain identically zero (zero drive & zero FDN echo leak)!
+    assert_eq!(model.bank.p[15], 0.0);
+    assert_eq!(model.bank.q[15], 0.0);
+
+    // Central-FD must pass on active modes AND verify zero gradient on culled mode 15!
+    let (_, g) = model.forward_and_backward(&drive_v, &drive_h, |y| {
+        let loss: f64 = y.iter().map(|v| 0.5 * v * v).sum();
+        (loss, y.to_vec())
+    });
+    assert_eq!(g.d_sigma[15], 0.0);
+    assert_eq!(g.d_bw_v[15], 0.0);
+    assert_eq!(g.d_fdn_phi[7], 0.0);
+
+    // Stage-2 calibrator on high-RT60 / tiny-angle baseline preserves exact baseline & passes FD!
+    let preset = PassiveBodyBpttPreset::identity(
+        "long_hall",
+        &baseline,
+        8,
+        4,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    let ops0 = preset.project(&baseline);
+    assert!((ops0.fdn_gain[0] - 0.9995).abs() < 1e-6);
+    assert!((ops0.fdn_phi[1] - 0.0005).abs() < 1e-6);
+    let target: Vec<f64> = (0..frames).map(|t| 0.05 * (0.2 * t as f64).sin()).collect();
+    let mut cal = Stage2BodyBpttCalibrator::new(
+        model,
+        baseline,
+        Stage2BpttConfig {
+            steps: 5,
+            fft_sizes: vec![64],
+            ..Stage2BpttConfig::default()
+        },
+    )
+    .unwrap();
+    let fd = cal
+        .verify_preset_central_fd(&preset, &drive_v, &drive_h, &target, 1e-4, 1e-5)
+        .unwrap();
+    assert!(
+        fd.passed,
+        "high-RT60 + culled-mode Stage-2 FD failed (max_rel_err={:.3e}): {:?}",
+        fd.max_rel_err, fd.checks
+    );
+    let res = cal.optimize(&preset, &drive_v, &drive_h, &target).unwrap();
+    assert!(
+        res.final_loss <= res.initial_loss,
+        "high-RT60 Stage-2 optimization jumped up: {:.5} -> {:.5}",
+        res.initial_loss,
+        res.final_loss
     );
 }

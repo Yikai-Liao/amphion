@@ -68,16 +68,18 @@ impl ChordophoneGpuBodyTables {
             .min(bridge_h.len())
             .min(rad_l.len())
             .min(rad_r.len());
-        let fdn_ch = fdn.channels.min(fdn_modes.len());
+        let fdn_ch = fdn.channels;
         let upper_modes = target_upper_modes.max(src_modes).max(fdn_ch);
         let mut upper_params_f32 = Vec::with_capacity(upper_modes * 7);
 
+        let pitch_ratio = bank.pitch_ratio;
+        let eff_freq = |k: usize| -> f64 { bank.freq_hz[k] * pitch_ratio };
         let is_mode_active = |k: usize| -> bool {
-            k < src_modes
-                && bank.omega_prewarped[k] > 0.0
-                && bank.freq_hz[k].is_finite()
-                && bank.freq_hz[k] > 0.0
-                && bank.freq_hz[k] < nyquist_cap
+            if k >= src_modes || bank.omega_prewarped[k] <= 0.0 {
+                return false;
+            }
+            let f = eff_freq(k);
+            f.is_finite() && f > 0.0 && f < nyquist_cap
         };
 
         let push_mode = |dst: &mut Vec<f32>,
@@ -117,14 +119,18 @@ impl ChordophoneGpuBodyTables {
         let mut used_in_fdn = vec![false; src_modes];
         let mut fdn_slot_active = vec![false; fdn_ch];
         let mut fdn_slot_freq_hz = vec![0.0_f64; fdn_ch];
-        for (ch, &m_idx) in fdn_modes.iter().take(fdn_ch).enumerate() {
-            if is_mode_active(m_idx) && !used_in_fdn[m_idx] {
+        for ch in 0..fdn_ch {
+            if let Some(&m_idx) = fdn_modes.get(ch)
+                && is_mode_active(m_idx)
+                && !used_in_fdn[m_idx]
+            {
+                let f_m = eff_freq(m_idx);
                 used_in_fdn[m_idx] = true;
                 fdn_slot_active[ch] = true;
-                fdn_slot_freq_hz[ch] = bank.freq_hz[m_idx];
+                fdn_slot_freq_hz[ch] = f_m;
                 push_mode(
                     &mut upper_params_f32,
-                    bank.freq_hz[m_idx],
+                    f_m,
                     bank.sigma_s_inv[m_idx],
                     bridge_v[m_idx],
                     bridge_h[m_idx],
@@ -156,7 +162,7 @@ impl ChordophoneGpuBodyTables {
                     continue;
                 }
                 let inv_sqrt = 1.0 / (mult as f64).sqrt();
-                let f0 = bank.freq_hz[k].max(20.0);
+                let f0 = eff_freq(k).max(20.0);
                 for j in 0..mult {
                     let u = if mult > 1 {
                         j as f64 / (mult - 1) as f64 - 0.5
@@ -346,5 +352,62 @@ mod tests {
         assert_eq!(tbl.upper_params_f32[15 * 7 + 5], 0.0);
         assert_eq!(tbl.fdn_params_f32[15 * 5 + 1], 0.0);
         assert_eq!(tbl.fdn_params_f32[15 * 5], 1.0);
+    }
+
+    #[test]
+    fn from_modal_and_fdn_respects_pitch_ratio_and_preserves_mixer_channel_count() {
+        let sr = 48_000.0_f64;
+        let freqs = vec![400.0, 1_200.0, 3_600.0, 16_000.0];
+        let mut bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: freqs.clone(),
+                sigma_s_inv: vec![10.0; 4],
+                inv_mass: vec![1.0; 4],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sr,
+        )
+        .unwrap();
+        bank.set_pitch_ratio(1.5); // mode 0 -> 600 Hz, mode 3 -> 24 kHz (culled!)
+        assert!(!bank.is_mode_active(3));
+        let bv = vec![0.5; 4];
+        let bh = vec![0.1; 4];
+        let rl = vec![0.4; 4];
+        let rr = vec![0.4; 4];
+        let delays: Vec<f64> = (0..16).map(|c| (181 + 17 * c) as f64 / sr).collect();
+        let mut fdn =
+            UnitaryFdnBank::new(FdnMixerKind::Fwht16, &delays, &[0.4; 16], 0.0, sr, 96_000.0)
+                .unwrap();
+        for ch in 0..16 {
+            fdn.set_port_angle(ch, 0.07);
+        }
+        // Supply fewer coupled modes (2) than mixer channels (16).
+        let tbl = ChordophoneGpuBodyTables::from_modal_and_fdn(
+            &bank,
+            &bv,
+            &bh,
+            &rl,
+            &rr,
+            &fdn,
+            &[0, 3],
+            32,
+            sr,
+        );
+        // Must still emit all 16 mixer channels so amphion-gpu ModalBodyConfig validates!
+        assert_eq!(tbl.fdn_channels, 16);
+        assert_eq!(tbl.fdn_lens.len(), 16);
+        assert_eq!(tbl.fdn_params_f32.len(), 16 * 5);
+        // Slot 0 matches pitch-shifted 600 Hz (400 * 1.5).
+        let a_600 = (0.5 * TAU * 600.0 / sr).tan();
+        let cs_600 = (1.0 - a_600 * a_600) / (1.0 + a_600 * a_600);
+        let sn_600 = (2.0 * a_600) / (1.0 + a_600 * a_600);
+        assert!((f64::from(tbl.upper_params_f32[0]) - cs_600).abs() < 1e-5);
+        assert!((f64::from(tbl.upper_params_f32[1]) - sn_600).abs() < 1e-5);
+        // Slot 1 (culled mode 3) and trailing slots 2..16 must be decoupled (sin_port == 0).
+        for ch in 1..16 {
+            assert_eq!(tbl.fdn_params_f32[ch * 5], 1.0);
+            assert_eq!(tbl.fdn_params_f32[ch * 5 + 1], 0.0);
+        }
     }
 }
