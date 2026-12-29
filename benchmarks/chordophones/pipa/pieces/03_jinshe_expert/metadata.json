@@ -1,0 +1,27 @@
+{
+  "instrument": "pipa",
+  "title": "《金蛇狂舞》（快速弹挑扫拂基准）",
+  "subtitle": "聂耳 · 专家基准版 · 高密度节奏弹挑（pipa_s120403_0001）",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "pipa_s120403_0001",
+  "mode": "A徵调式",
+  "tempo_bpm": "145.6",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 0.0,
+    "end_sec": 25.0,
+    "playback_offset_sec": 0.0,
+    "midi_shift_sec": 0.0,
+    "notes": 142,
+    "pitchwheel_events": 2020,
+    "raw_head_floor_db": -141.5,
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration."
+  },
+  "audio": {
+    "duration_s": 25.15,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -18.5,
+    "true_peak_dbtp": -3.04
+  }
+}

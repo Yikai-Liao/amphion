@@ -1,0 +1,29 @@
+{
+  "instrument": "guzheng",
+  "title": "《上楼》（完整按放滑音）",
+  "subtitle": "河南筝曲 · 李汴版 · 含 59 上滑/47 下滑 (guzheng_s009_v202)",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "guzheng_s009_v202",
+  "source_category": "传统经典",
+  "review_status": "已通过",
+  "technique_pattern": "mixed",
+  "mode": "G宫调式",
+  "tempo_bpm": "78.8",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 0.0,
+    "end_sec": 25.2,
+    "midi_shift_sec": 0.0,
+    "notes": 90,
+    "pitchwheel_events": 901,
+    "fade_out_ms": 150,
+    "provenance_note": "Pre-note noise floor -240 dBFS (exact digital zero); controlled expert-MIDI virtual-instrument studio render, not live microphone take."
+  },
+  "audio": {
+    "duration_s": 25.2,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -19.2,
+    "true_peak_dbtp": -1.0
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "instrument": "pipa",
+  "title": "《大浪淘沙》（纯弹挑收弱对照）",
+  "subtitle": "华彦钧 · 收弱双弹内弦与附加摆音（pipa_s120407_0005, 24.5-50s）",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "pipa_s120407_0005",
+  "mode": "A徵调式",
+  "tempo_bpm": "38.829",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 24.5,
+    "end_sec": 50.0,
+    "playback_offset_sec": 0.0,
+    "midi_shift_sec": 0.35,
+    "notes": 45,
+    "pitchwheel_events": 4740,
+    "raw_head_floor_db": -70.9,
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration."
+  },
+  "audio": {
+    "duration_s": 26.0,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -19.34,
+    "true_peak_dbtp": -1.0
+  }
+}

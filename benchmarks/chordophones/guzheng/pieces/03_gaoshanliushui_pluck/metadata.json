@@ -1,0 +1,27 @@
+{
+  "instrument": "guzheng",
+  "title": "《高山流水》（骨干纯拨对照）",
+  "subtitle": "传统名曲 · 仅骨干纯拨无刮奏/摇指（guzheng_s010_v201, 50-75s）",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "guzheng_s010_v201",
+  "mode": "A徵调式",
+  "tempo_bpm": "54.8",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 50.0,
+    "end_sec": 75.0,
+    "playback_offset_sec": 0.0,
+    "midi_shift_sec": 0.35,
+    "notes": 36,
+    "pitchwheel_events": 0,
+    "raw_head_floor_db": -36.7,
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration."
+  },
+  "audio": {
+    "duration_s": 25.5,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -20.03,
+    "true_peak_dbtp": -1.0
+  }
+}

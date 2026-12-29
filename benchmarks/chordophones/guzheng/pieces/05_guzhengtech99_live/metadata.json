@@ -1,0 +1,26 @@
+{
+  "instrument": "guzheng",
+  "title": "《GuzhengTech99 真人实录》（麦克风物理对照）",
+  "subtitle": "ICASSP 2023 GuzhengTech99 test#1 · 真实声学麦克风独奏 + 人工逐音技法标注",
+  "dataset": "ccmusic-database/Guzheng_Tech99 (Live Mic, CC-BY-4.0)",
+  "source_url": "https://huggingface.co/datasets/ccmusic-database/Guzheng_Tech99",
+  "license": "CC-BY-4.0",
+  "excerpt": {
+    "start_sec": 0.0,
+    "end_sec": 25.5,
+    "notes": 41,
+    "ipt_histogram": {
+      "Plucks": 34,
+      "Tremolo": 6,
+      "Vibrato": 1
+    },
+    "provenance_note": "Genuine live acoustic microphone solo Guzheng recording with human frame-level note & technique annotations."
+  },
+  "audio": {
+    "duration_s": 25.5,
+    "sample_rate_hz": 48000,
+    "channels": 1,
+    "integrated_lufs": -20.49,
+    "true_peak_dbtp": -1.0
+  }
+}

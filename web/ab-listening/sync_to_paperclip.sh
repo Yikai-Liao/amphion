@@ -222,7 +222,9 @@ INST_CATALOG = {
     "chordophones/violin": ("Concert Violin", "音乐会小提琴", "Mozart K.515 Solo Violin (URMP 44)"),
     "chordophones/bowed_cello": ("Bowed Cello", "大提琴", "Holst Jupiter Solo Cello (URMP 01)"),
     "chordophones/classical_guitar": ("Classical Guitar", "古典吉他", "Albéniz Asturias (Leyenda) Bars 1-12"),
-    "chordophones/erhu": ("Erhu", "二胡", "《江河水》Jiang He Shui Opening Phrase"),
+    "chordophones/erhu": ("Erhu", "二胡", "《江河水》真录 + 《烛影摇红》直弓/滑腔 + 《光明行》"),
+    "chordophones/guzheng": ("Guzheng", "古筝", "《上楼》纯拨/按滑 + 《高山流水》摇指/刮奏 + GuzhengTech99 真录"),
+    "chordophones/pipa": ("Pipa", "琵琶", "《大浪淘沙》弹挑/轮指对照 + 《金蛇狂舞》"),
     "aerophones/clarinet": ("Bb Clarinet", "降B调单簧管", "Fauré Pavane Solo Clarinet (URMP 19)"),
     "aerophones/concert_flute": ("Concert Flute", "长笛", "Tchaikovsky Dance of the Reed Flutes (URMP 03)"),
     "aerophones/trumpet": ("Bb Trumpet", "小号", "Joplin The Entertainer Solo Trumpet (URMP 05)"),
@@ -245,6 +247,8 @@ VERIFICATION_STATUS = {
     "membranophones/timpani": ("wip", "调优中 WIP"),
     "idiophones/bronze_gong": ("wip", "调优中 WIP"),
     "chordophones/erhu": ("wip", "调优中 WIP"),
+    "chordophones/guzheng": ("wip", "调优中 WIP"),
+    "chordophones/pipa": ("wip", "调优中 WIP"),
     "aerophones/clarinet": ("pending", "待升级"),
     "aerophones/concert_flute": ("pending", "待升级"),
     "aerophones/trumpet": ("pending", "待升级"),
@@ -616,19 +620,26 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
             return True
 
         def img_sort_key(fn):
+            if fn.startswith("visual_diff_amphion_") and "_v3_micro" in fn:
+                return (1, fn)
             if fn.startswith("visual_diff_amphion_") and "sota" in fn:
                 return (0, fn)
             if fn.startswith("visual_diff_"):
-                return (1, fn)
-            if fn.startswith("gate0"):
                 return (2, fn)
-            return (3, fn)
+            if fn.startswith("gate0"):
+                return (3, fn)
+            return (4, fn)
 
         for fn in sorted((f for f in fns if img_filter_ok(f)), key=img_sort_key):
             full_p = os.path.join(stage_audit_dir, fn)
             if fn.startswith("gate0"):
                 kind = "gate0"
                 label = "Gate-0 乐谱/音轨对齐核验图"
+            elif fn.startswith("visual_diff_") and "_v3_micro" in fn:
+                kind = "v3_micro"
+                mid = os.path.splitext(fn)[0].replace("visual_diff_", "").replace("_v3_micro", "")
+                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
+                label = f"v3 微观物理诊断 (HPSS / 0-60ms起音 / f/f0 / MPS) · {disp}"
             elif fn.startswith("visual_diff_"):
                 kind = "visual_diff"
                 mid = os.path.splitext(fn)[0].replace("visual_diff_", "")

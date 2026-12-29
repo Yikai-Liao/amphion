@@ -1,0 +1,27 @@
+{
+  "instrument": "guzheng",
+  "title": "《高山流水》（连续刮奏与摇指对照）",
+  "subtitle": "传统名曲 · 同乐段加按滑/连续刮奏/摇指（guzheng_s010_v202, 50-75s）",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "guzheng_s010_v202",
+  "mode": "A徵调式",
+  "tempo_bpm": "54.8",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 50.0,
+    "end_sec": 75.0,
+    "playback_offset_sec": 0.0,
+    "midi_shift_sec": 0.35,
+    "notes": 79,
+    "pitchwheel_events": 3551,
+    "raw_head_floor_db": -35.3,
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration."
+  },
+  "audio": {
+    "duration_s": 25.5,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -18.61,
+    "true_peak_dbtp": -1.0
+  }
+}

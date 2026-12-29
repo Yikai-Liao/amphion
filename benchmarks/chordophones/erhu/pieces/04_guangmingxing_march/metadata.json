@@ -1,0 +1,27 @@
+{
+  "instrument": "erhu",
+  "title": "《光明行》（快速分弓进行曲）",
+  "subtitle": "刘天华 · 专家演奏基准版 · 内外弦高把位对比（erhu_s0002_0001）",
+  "dataset": "migu-acceptance-20261222 (expert-MIDI studio render)",
+  "source_sample_id": "erhu_s0002_0001",
+  "mode": "D宫调式",
+  "tempo_bpm": "118.8",
+  "license": "Internal Research Benchmark (migu-review-20261217)",
+  "excerpt": {
+    "start_sec": 0.0,
+    "end_sec": 25.0,
+    "playback_offset_sec": 0.2,
+    "midi_shift_sec": 0.0,
+    "notes": 80,
+    "pitchwheel_events": 3182,
+    "raw_head_floor_db": -21.6,
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration."
+  },
+  "audio": {
+    "duration_s": 25.15,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "integrated_lufs": -18.5,
+    "true_peak_dbtp": -10.13
+  }
+}
