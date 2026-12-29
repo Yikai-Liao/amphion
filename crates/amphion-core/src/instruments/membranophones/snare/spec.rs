@@ -467,6 +467,7 @@ impl SnarePhysicalParams {
         PhysicalCalibrationPreset {
             instrument: "snare".to_string(),
             params,
+            calibration_provenance: None,
         }
     }
 }

@@ -891,7 +891,11 @@ impl FreeBarRoomBus {
     /// Sets live room mix (`0.0` = strict true dry decoupling with zero Givens exchange & zero wet output).
     pub fn set_room_mix(&mut self, room_mix: f64) {
         if room_mix.is_finite() {
-            self.room_mix = room_mix.clamp(0.0, 2.0);
+            let clamped = room_mix.clamp(0.0, 2.0);
+            if clamped <= 1e-6 && self.room_mix > 1e-6 {
+                self.bus.reset();
+            }
+            self.room_mix = clamped;
             self.room.set_room_mix(self.room_mix);
             self.refresh_voice_angles();
         }
@@ -924,7 +928,7 @@ impl FreeBarRoomBus {
     }
 
     fn refresh_voice_angles(&mut self) {
-        if self.room_mix <= 1e-12 {
+        if self.room_mix <= 1e-6 {
             (self.cos_bar, self.sin_bar) = (1.0, 0.0);
             (self.cos_tube, self.sin_tube) = (1.0, 0.0);
             return;
@@ -942,7 +946,7 @@ impl FreeBarRoomBus {
     /// Strictly a zero-cost no-op when `room_mix == 0.0`.
     #[inline]
     pub fn couple_voice<const M: usize>(&mut self, voice_idx: usize, voice: &mut FreeBarVoice<M>) {
-        if self.room_mix <= 1e-12 || !voice.active {
+        if self.room_mix <= 1e-6 || !voice.active {
             return;
         }
         let ch_bar = voice_idx % FREE_BAR_FDN_CHANNELS;

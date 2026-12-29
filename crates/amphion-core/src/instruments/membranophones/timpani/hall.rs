@@ -47,6 +47,7 @@ impl TimpaniHallFdn {
         &mut self,
         params: &TimpaniPhysicalParams,
         sr: f64,
+        room_mix_scale: f64,
     ) -> Result<(), &'static str> {
         self.fdn.prepare(sr)?;
         for ch in 0..self.fdn.channels {
@@ -60,7 +61,12 @@ impl TimpaniHallFdn {
         } else {
             (1.0 - (-TAU * params.hall_fdn_lp_hz / sr).exp()).clamp(1e-4, 1.0)
         };
-        let angle = params.hall_symp_angle * (48_000.0 / sr).sqrt();
+        let angle = if room_mix_scale <= 1e-6 {
+            0.0
+        } else {
+            (params.hall_symp_angle * room_mix_scale.clamp(0.0, 2.0) * (48_000.0 / sr).sqrt())
+                .clamp(0.0, 0.25)
+        };
         for ch in 0..self.fdn.channels {
             self.fdn.set_port_angle(ch, angle);
         }

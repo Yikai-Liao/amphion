@@ -5,7 +5,7 @@
 
 use super::params::GuitarPhysicalParams;
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
-use crate::instruments::{BodyGpuSpec, PassiveBodyBaseline, PassiveBodyBpttPreset};
+use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::math::simd;
 use crate::phs::{
     DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
@@ -737,17 +737,6 @@ impl GuitarBody {
             512,
             self.sample_rate_hz,
         )
-    }
-
-    /// CubeCL GPU body coprocessor layout specification for Gate G5.
-    pub fn gpu_spec() -> BodyGpuSpec {
-        BodyGpuSpec {
-            core_modes: (GUITAR_TOP_MODES + GUITAR_BACK_MODES) as u32,
-            upper_modes: 512,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        }
     }
 }
 

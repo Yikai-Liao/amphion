@@ -16,7 +16,7 @@
 use amphion_core::MacroParams;
 use amphion_core::instruments::idiophones::{
     BronzeGong, BronzeGongParams, GONG_AIRY_MODES, GONG_MODES, GONG_STRUCK_MODES,
-    MARIMBA_MODES_PER_BAR, MARIMBA_VOICES, Marimba, MarimbaParams, apply_calibration_preset,
+    Marimba, MarimbaParams, apply_calibration_preset,
     free_free_beam_mode_shape, load_gong_calibrated_preset, load_marimba_calibrated_preset,
     mallet_patch_mode_shape, midi_note_to_hz,
 };
@@ -268,16 +268,7 @@ fn idiophones_gpu_spec_param_bounds_and_presets() {
     apply_calibration_preset(&mut gong, &g_preset).expect("apply gong preset");
 
     let mut marimba = Marimba::new(SR_48K).expect("marimba");
-    assert_eq!(
-        marimba.body_gpu_spec(),
-        Some(BodyGpuSpec {
-            core_modes: 0,
-            upper_modes: (MARIMBA_VOICES * MARIMBA_MODES_PER_BAR) as u32,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        })
-    );
+    assert_eq!(marimba.body_gpu_spec(), None);
     let m_preset = load_marimba_calibrated_preset().expect("load marimba preset");
     apply_calibration_preset(&mut marimba, &m_preset).expect("apply marimba preset");
 

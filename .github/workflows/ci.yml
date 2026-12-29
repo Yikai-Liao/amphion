@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: WASM32 portability (amphion-core & amphion-gpu webgpu)
+        run: |
+          cargo check --target wasm32-unknown-unknown -p amphion-core
+          cargo check --target wasm32-unknown-unknown -p amphion-gpu --no-default-features --features webgpu
+      - name: Workspace invariants, architecture, ABI, RT & controls tests
+        run: |
+          cargo test -p amphion-core \
+            --test workspace_invariants \
+            --test architecture_contracts \
+            --test abi \
+            --test realtime \
+            --test controls
+          cargo test -p amphion-eval --test metrics_tests --test oracle_tests
+          cargo test -p amphion-vst3 --test host

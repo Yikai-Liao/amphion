@@ -235,6 +235,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
             cello_specs[0].name.into(),
             0.5 * (cello_specs[0].min + cello_specs[0].max),
         )],
+        calibration_provenance: None,
     };
     assert_eq!(
         apply_preset(InstrumentId::BowedCello, cello.as_mut(), &violin_preset),
@@ -262,6 +263,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
     let unknown = PhysicalCalibrationPreset {
         instrument: "concert_violin".into(),
         params: vec![(key0.clone(), mid0), ("nonexistent.param".into(), 1.0)],
+        calibration_provenance: None,
     };
     assert_eq!(
         apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &unknown),
@@ -277,6 +279,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
     let dup = PhysicalCalibrationPreset {
         instrument: "concert_violin".into(),
         params: vec![(key0.clone(), mid0), (key0.clone(), specs[0].default_value)],
+        calibration_provenance: None,
     };
     assert_eq!(
         apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &dup),
@@ -290,6 +293,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
         let non_finite = PhysicalCalibrationPreset {
             instrument: "concert_violin".into(),
             params: vec![(key0.clone(), mid0), (key1.clone(), bad)],
+            calibration_provenance: None,
         };
         let err = apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &non_finite).unwrap_err();
         assert!(
@@ -305,6 +309,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
         let bad_bounds = PhysicalCalibrationPreset {
             instrument: "concert_violin".into(),
             params: vec![(key0.clone(), mid0), (key1.clone(), oob)],
+            calibration_provenance: None,
         };
         assert_eq!(
             apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &bad_bounds),
@@ -323,6 +328,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
     let valid = PhysicalCalibrationPreset {
         instrument: "concert_violin".into(),
         params: vec![(key0.clone(), mid0), (key1.clone(), mid1)],
+        calibration_provenance: None,
     };
     apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &valid).unwrap();
     inst.get_physical_params(&mut after);
@@ -336,6 +342,7 @@ fn apply_preset_strictly_rejects_mismatched_and_invalid_inputs_atomically() {
     let valid_json = serde_json::to_string(&PhysicalCalibrationPreset {
         instrument: "concert_violin".into(),
         params: vec![(key0.clone(), specs[0].default_value)],
+        calibration_provenance: None,
     })
     .unwrap();
     parse_and_apply_preset(InstrumentId::ConcertViolin, inst.as_mut(), &valid_json).unwrap();
@@ -504,7 +511,7 @@ fn concert_piano_exports_live_sr_gpu_modal_tables_and_cpu_native_returns_none() 
         }
     }
 
-    // All CpuSimdNative instruments have no GPU modal table export shadow.
+    // All CpuSimdNative instruments have no GPU modal table export shadow or body_gpu_spec.
     for &id in InstrumentId::all() {
         if id.descriptor().workload_class == WorkloadClass::CpuSimdNative {
             let inst = id.create(SR_HOST).unwrap();
@@ -513,9 +520,11 @@ fn concert_piano_exports_live_sr_gpu_modal_tables_and_cpu_native_returns_none() 
                 "{} is CpuSimdNative and must not export GPU tables",
                 id.slug()
             );
-            if id == InstrumentId::Harpsichord {
-                assert!(inst.body_gpu_spec().is_none());
-            }
+            assert!(
+                inst.body_gpu_spec().is_none(),
+                "{} is CpuSimdNative and must return body_gpu_spec() == None",
+                id.slug()
+            );
         }
     }
 }

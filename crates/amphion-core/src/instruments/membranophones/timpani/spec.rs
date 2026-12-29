@@ -2,6 +2,7 @@
 
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Number of copper kettles in the standard orchestral timpani set (`32", 29", 26", 23"`).
@@ -352,6 +353,7 @@ impl TimpaniPhysicalParams {
     }
 
     /// Loads a [`PhysicalCalibrationPreset`] JSON file from disk.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_preset_file(path: &Path) -> Result<Self, &'static str> {
         let text =
             std::fs::read_to_string(path).map_err(|_| "failed to read timpani preset file")?;
@@ -371,6 +373,7 @@ impl TimpaniPhysicalParams {
         PhysicalCalibrationPreset {
             instrument: "timpani".to_string(),
             params,
+            calibration_provenance: None,
         }
     }
 }

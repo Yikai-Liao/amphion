@@ -1562,6 +1562,10 @@ fn subspace_fdn_coupler_degenerate_multibank_scale_room_sweep_and_exact_zoh() {
     let mut prev_e = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
     for (phase, mix) in [0.0, 0.5, 0.0, 0.8, 0.0].into_iter().enumerate() {
         sweep.set_room_mix(mix);
+        if mix <= 1e-6 {
+            // Re-baseline after intentional wet -> dry FDN state flush.
+            prev_e = bank.hamiltonian_energy_j() + sweep.hamiltonian_energy_j();
+        }
         let mut dry_ref = bank.clone();
         for _ in 0..80 {
             let d_m = bank.step_exact_simd_with_dissipation(None);

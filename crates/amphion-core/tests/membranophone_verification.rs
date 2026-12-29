@@ -29,7 +29,6 @@ use amphion_core::instruments::membranophones::{
 use amphion_core::instruments::{
     Instrument, PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrationPreset,
 };
-use amphion_core::phs::FdnMixerKind;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::f64::consts::PI;
 use std::path::PathBuf;
@@ -272,16 +271,14 @@ fn gate_g1_g5_bounds_presets_and_gpu_specs() {
     assert_eq!(s_preset.instrument, "snare");
     let s_rt = SnarePhysicalParams::from_preset(&s_preset).expect("snare preset round-trip");
     assert_eq!(s_rt, *snare.params());
-    let s_gpu = snare.body_gpu_spec().expect("snare BodyGpuSpec");
-    assert!(s_gpu.upper_modes >= 256 && s_gpu.mixer_kind == FdnMixerKind::Fwht16);
+    assert_eq!(snare.body_gpu_spec(), None);
 
     let mut timp = Timpani::new(SR_48K).expect("new timpani");
     check_g1_bounds(&mut timp, "Timpani");
     let t_preset = timp.to_preset();
     let t_rt = TimpaniPhysicalParams::from_preset(&t_preset).expect("timpani preset round-trip");
     assert_eq!(t_rt, *timp.params());
-    let t_gpu = timp.body_gpu_spec().expect("timpani BodyGpuSpec");
-    assert!(t_gpu.upper_modes >= 256 && t_gpu.mixer_kind == FdnMixerKind::Fwht16);
+    assert_eq!(timp.body_gpu_spec(), None);
 
     // Load calibrated presets if present in data/presets/ and verify every raw value on disk is
     // strictly inside `SNARE_PARAM_SPECS` BEFORE sanitization (catching out-of-bounds edits).

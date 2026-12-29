@@ -220,6 +220,7 @@ impl PhysicalCalibrator {
             preset: PhysicalCalibrationPreset {
                 instrument: instrument_name.to_string(),
                 params,
+                calibration_provenance: None,
             },
             initial_loss,
             final_loss: best_loss,

@@ -26,7 +26,7 @@ pub use params::{MARIMBA_PARAM_COUNT, MARIMBA_PARAM_SPECS, MarimbaParams};
 use super::free_bar::{FreeBarRoomBus, FreeBarVoice};
 use crate::MacroParams;
 use crate::instruments::{BodyGpuSpec, Instrument, PhysicalParamBound};
-use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 use bar_modes::{
     STUDIO_FDN_RAD_PA_PER_SQRT_J, build_mallet_strike, build_marimba_studio_room, design_bar_note,
 };
@@ -342,13 +342,7 @@ impl Instrument for Marimba {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(BodyGpuSpec {
-            core_modes: 0,
-            upper_modes: (MARIMBA_VOICES * MARIMBA_MODES_PER_BAR) as u32,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        })
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {
