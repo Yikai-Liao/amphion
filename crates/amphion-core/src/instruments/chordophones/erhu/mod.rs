@@ -376,7 +376,7 @@ impl Erhu {
         let dry = p_mon
             + self.spec.rad_dipole_weight * p_dip
             + self.spec.rad_window_weight * (0.040 * p_window);
-        let wet = self.spec.room_fdn_mix * (0.4 + 1.2 * self.macros.body_mic_distance);
+        let wet = self.spec.room_fdn_mix * (0.4 + 1.2 * self.macros.room_mix);
         let left = self.output_gain * (dry + wet * 4.5 * fdn_l);
         let right = self.output_gain * (dry + wet * 4.5 * fdn_r);
         (left, right)

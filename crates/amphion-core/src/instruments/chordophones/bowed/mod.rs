@@ -229,7 +229,7 @@ impl BowedStringInstrument {
         let beta_offset = (m.exciter_position - 0.5) * 0.08;
         let bridge_mod = 0.50 + 1.00 * m.body_coupling;
         let size_scale = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 2.0 * m.body_mic_distance;
+        let mic_wet = 2.0 * m.room_mix;
         (
             friction_mod,
             inharm_mod,

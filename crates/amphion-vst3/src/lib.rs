@@ -84,7 +84,7 @@ parameters! {
         body_coupling, 7, "body.coupling",
         body_size, 8, "body.size",
         body_nonlinearity, 9, "body.nonlinearity",
-        body_mic_distance, 10, "body.mic_distance"
+        room_mix, 10, "body.room_mix"
     };
     performance, PerformanceParams, "Performance" {
         perf_damping_pedal, 11, "perf.damping_pedal"

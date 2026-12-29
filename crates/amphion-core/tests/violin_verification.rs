@@ -219,7 +219,7 @@ fn violin_helmholtz_a0_coupling_dry_room_macro_and_rest_damping() {
     let mut v_dry = ConcertViolin::new(SR_48K).expect("violin dry");
     let mut v_wet = ConcertViolin::new(SR_48K).expect("violin wet");
     let dry_macros = MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     };
     v_dry.set_macros(&dry_macros);
@@ -388,7 +388,7 @@ fn harmonic_peak_mag(samples: &[f32], sr: f64, center_hz: f64) -> f64 {
 #[test]
 fn violin_true_dry_decoupling_zero_echo_leak_and_fdn_invariance() {
     let dry_macros = MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     };
 
@@ -606,7 +606,7 @@ fn violin_bridge_drive_tap_and_bptt_preset_zero_alloc_contract() {
     let mut l = [0.0_f32; 128];
     let mut r = [0.0_f32; 128];
     let dry_macros = MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     };
     let wet_macros = MacroParams::default();
@@ -672,7 +672,7 @@ fn violin_reset_and_apply_physical_params_bit_exact_determinism() {
 
     let custom_macros = MacroParams {
         body_size: 0.62,
-        body_mic_distance: 0.35,
+        room_mix: 0.35,
         resonator_inharmonicity: 0.58,
         ..MacroParams::default()
     };
@@ -772,7 +772,7 @@ fn violin_bptt_composes_with_params_macros_and_calibrated_high_register() {
 
     // 2. Dry `body_mic_distance = 0.0` must export zero `fsin` and zero `frad_l/r` in GPU tables.
     v.set_macros(&MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     });
     let gpu_dry = v.gpu_body_tables();

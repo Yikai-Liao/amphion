@@ -12,16 +12,26 @@ use serde::{Deserialize, Serialize};
 pub mod body_bptt;
 /// Bowed and plucked chordophone family (`BowedCello`, `ConcertViolin`, `ClassicalGuitar`, `Erhu`).
 pub mod chordophones;
+/// Single authoritative live-SR GPU modal-body and unitary FDN table export.
+pub mod gpu_export;
 /// Idiophone instrument family (`BronzeGong`, `Marimba`).
 pub mod idiophones;
 /// Keyboard instrument family (`ConcertPiano`).
 pub mod keyboard;
 /// Membranophone instrument family (`SnareDrum`, `Timpani`).
 pub mod membranophones;
+/// Single-authority declarative registry and strict preset trust boundary.
+pub mod registry;
 
 pub use body_bptt::{
     PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients, PassiveBodyBpttPreset,
     PassiveBodyOperators,
+};
+pub use gpu_export::{ModalBodyCouplingSlices, ModalBodyTableExport};
+pub use registry::{
+    DefaultPresetSpec, InstrumentDescriptor, InstrumentFamily, InstrumentId,
+    ParamContractViolation, PresetError, WorkloadClass, apply_preset, parse_and_apply_preset,
+    parse_preset_json, validate_physical_param_bounds,
 };
 
 /// Strictly bounded passive physical parameter metadata for lightweight timbre calibration.
@@ -115,10 +125,22 @@ pub trait Instrument: Send {
     /// Sets continuous pitch bend in semitones (supports fretless portamento/vibrato and slides).
     fn set_pitch_bend(&mut self, semitones: f64);
 
-    /// Sets continuous MIDI expression / breath / bow-pressure modulation in `[0.0, 1.0]`.
+    /// Sets continuous MIDI expression / breath / bow-pressure modulation uniformly in `[0.0, 1.0]`.
+    ///
+    /// # Uniform Contract
+    /// - Canonical domain is `[0.0, 1.0]` (`0.0` = minimum expressive drive / softest sustain,
+    ///   `1.0` = nominal full concert expression).
+    /// - Implementations clamp finite inputs to `[0.0, 1.0]` (never inverting `0.0 -> 1.0` or
+    ///   silently accepting unbounded scaling), ignore non-finite inputs, and never allocate.
     fn set_expression(&mut self, value: f64);
 
-    /// Applies sanitized normalized [`MacroParams`] without breaking physical identity.
+    /// Applies sanitized normalized [`MacroParams`] without breaking physical identity or allocating.
+    ///
+    /// # `room_mix` Contract
+    /// - `params.room_mix` (`PARAM_METADATA[10]`, `"body.room_mix"`) controls room-FDN wet
+    ///   coupling in `[0.0, 1.0]`: `0.0` enforces strict true-dry zero-FDN decoupling
+    ///   (`sin_port == 0`, `(wet_l, wet_r) == (0.0, 0.0)`), `0.5` provides nominal calibrated
+    ///   close-mic studio presence (default), and `1.0` provides full concert-room perspective.
     fn set_macros(&mut self, params: &MacroParams);
 
     /// Renders a stereo audio block strictly without heap allocations.
@@ -135,6 +157,28 @@ pub trait Instrument: Send {
 
     /// Returns the optional GPU acceleration layout for this instrument's radiating body.
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec>;
+
+    /// Exports canonical live-SR **PostMixer** [`ModalBodyTableExport`] tables when this
+    /// instrument exposes a CubeCL-compatible modal body + unitary FDN stage.
+    fn export_gpu_modal_tables(&self) -> Option<ModalBodyTableExport> {
+        None
+    }
+
+    /// Applies or clears a strictly passive Stage-2 [`PassiveBodyBpttPreset`] on this instrument.
+    ///
+    /// Passing `None` clears any active Stage-2 BPTT overlay and restores Stage-1 SI operators.
+    /// Instruments without a Stage-2 BPTT body stage return `Err` when `Some(_)` is supplied
+    /// and `Ok(())` when `None` is supplied.
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        if preset.is_some() {
+            Err("instrument does not support Stage-2 PassiveBodyBpttPreset")
+        } else {
+            Ok(())
+        }
+    }
 
     /// Returns static metadata bounds for this instrument's calibratable passive SI parameters.
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

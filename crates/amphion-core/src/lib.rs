@@ -49,7 +49,10 @@ pub use body::{
 pub use gpu::{
     GPU_READBACK_WORDS, GPU_UPLOAD_WORDS, GpuReadbackFrame, GpuUploadFrame, MAX_BLOCK_FRAMES,
 };
-pub use params::{ARCHETYPE_PARAM_ID, MacroParams, PARAM_METADATA, ParamMetadata, param_id};
+pub use params::{
+    ARCHETYPE_PARAM_ID, DEFAULT_ROOM_MIX, MacroParams, PARAM_METADATA, ParamMetadata,
+    ROOM_MIX_PARAM_ID, param_id,
+};
 pub use synth::{AmphionSynth, MAX_VOICES};
 
 /// Two-cache-line per-block diagnostics captured without owning solver state.
@@ -156,7 +159,7 @@ pub fn patch_json_schema() -> serde_json::Value {
                     "resonator_inharmonicity", "resonator_decay_time",
                     "resonator_brightness", "resonator_detune_stereo",
                     "body_coupling", "body_size", "body_nonlinearity",
-                    "body_mic_distance", "perf_damping_pedal"
+                    "room_mix", "perf_damping_pedal"
                 ],
                 "additionalProperties": false,
                 "properties": {
@@ -170,7 +173,7 @@ pub fn patch_json_schema() -> serde_json::Value {
                     "body_coupling": {"type": "number", "minimum": 0, "maximum": 1},
                     "body_size": {"type": "number", "minimum": 0, "maximum": 1},
                     "body_nonlinearity": {"type": "number", "minimum": 0, "maximum": 1},
-                    "body_mic_distance": {"type": "number", "minimum": 0, "maximum": 1},
+                    "room_mix": {"type": "number", "minimum": 0, "maximum": 1},
                     "perf_damping_pedal": {"type": "number", "minimum": 0, "maximum": 1}
                 }
             }

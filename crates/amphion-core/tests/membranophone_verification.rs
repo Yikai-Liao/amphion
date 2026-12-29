@@ -671,7 +671,7 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
     let mut s_dry_a = SnareDrum::from_params(p_dry_a, SR_48K).expect("dry a");
     let mut s_dry_b = SnareDrum::from_params(p_dry_b, SR_48K).expect("dry b");
     let m_dry = MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     };
     s_dry_a.set_macros(&m_dry);
@@ -1146,7 +1146,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
     s_adm.reset();
     s_adm.set_lossless_audit(true);
     s_adm.set_macros(&MacroParams {
-        body_mic_distance: 0.75,
+        room_mix: 0.75,
         ..MacroParams::default()
     });
     let p_arr = s_adm.params().to_array();
@@ -1167,7 +1167,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
         for &dist in &[0.0, 0.5, 1.0] {
             let mut s = SnareDrum::new(sr).expect("snare");
             s.set_macros(&MacroParams {
-                body_mic_distance: dist,
+                room_mix: dist,
                 ..MacroParams::default()
             });
             s.note_on(38, 0.85);
@@ -1254,7 +1254,7 @@ fn snare_rest_tail_rsav_relaxation_zero_rebounds_and_g3() {
     for &(dist, label) in &[(0.5, "wet"), (0.0, "dry")] {
         let mut snare = SnareDrum::new(SR_48K).expect("snare");
         snare.set_macros(&MacroParams {
-            body_mic_distance: dist,
+            room_mix: dist,
             ..MacroParams::default()
         });
         snare.reset();
@@ -1349,7 +1349,7 @@ fn snare_rest_tail_rsav_relaxation_zero_rebounds_and_g3() {
     for &(dist, label) in &[(0.5, "cal_wet_roll"), (0.0, "cal_dry_roll")] {
         let mut snare = SnareDrum::from_params(cal_p, SR_48K).expect("calibrated snare");
         snare.set_macros(&MacroParams {
-            body_mic_distance: dist,
+            room_mix: dist,
             ..MacroParams::default()
         });
         snare.reset();
@@ -1616,7 +1616,7 @@ fn rayleigh_high_alpha_accuracy_and_jk_head_presence() {
         SnarePhysicalParams::default()
     };
     let m_dry = MacroParams {
-        body_mic_distance: 0.0,
+        room_mix: 0.0,
         ..MacroParams::default()
     };
     let mut s_lo = SnareDrum::from_params(

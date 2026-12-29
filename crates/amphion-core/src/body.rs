@@ -130,28 +130,28 @@ impl CoupledDiffGfdn {
         // Two distinct common_decay_times (DiffGFDN FeedbackLoop._init_absorption):
         // Group 0 compact cavity (42..78 ms) vs Group 1 early spatial field (60..160 ms).
         let t60_cavity =
-            (0.042 + 0.040 * params.body_mic_distance + 0.032 * params.resonator_decay_time)
+            (0.042 + 0.040 * params.room_mix + 0.032 * params.resonator_decay_time)
                 .clamp(0.035, 0.125);
         let t60_early =
-            (0.052 + 0.072 * params.body_mic_distance + 0.042 * params.resonator_decay_time)
+            (0.052 + 0.072 * params.room_mix + 0.042 * params.resonator_decay_time)
                 .clamp(0.042, 0.160);
 
         let cutoff_hz = (1_100.0 + 1_500.0 * params.resonator_brightness)
             .min(sample_rate_hz * 0.42)
             .max(120.0);
         self.lp_alpha = (1.0 - (-TAU * cutoff_hz / sample_rate_hz).exp()).clamp(0.02, 0.98);
-        self.wet_gain = (0.95 + 0.55 * params.body_mic_distance) * (0.60 + 0.40 * width);
+        self.wet_gain = (0.95 + 0.55 * params.room_mix) * (0.60 + 0.40 * width);
 
         // Planar Givens inter-group coupling angle alpha around pi/4 (DiffGFDN coupled groups).
         let alpha = std::f64::consts::FRAC_PI_4
             + 0.22 * (params.body_coupling - 0.5)
-            + 0.12 * (params.body_mic_distance - 0.5);
+            + 0.12 * (params.room_mix - 0.5);
         (self.couple_sin, self.couple_cos) = alpha.sin_cos();
 
         const BASE_L: [f64; FDN_CHANNELS] = [0.50, 0.0, 0.50, 0.0, 0.50, 0.0, -0.50, 0.0];
         const BASE_R: [f64; FDN_CHANNELS] = [0.0, 0.50, 0.0, -0.50, 0.0, 0.50, 0.0, 0.50];
         const BASE_IN: [f64; FDN_CHANNELS] = [0.42, -0.36, 0.34, -0.38, 0.32, -0.35, 0.30, -0.33];
-        let cross = (0.35 * (-params.body_mic_distance * 2.2).exp()).clamp(0.0, 0.35);
+        let cross = (0.35 * (-params.room_mix * 2.2).exp()).clamp(0.0, 0.35);
         let norm = (1.0 + cross * cross).sqrt();
 
         for ch in 0..FDN_CHANNELS {
@@ -299,7 +299,7 @@ pub fn compute_stage1_mode(
         Archetype::BronzeGong => 0.9,
         Archetype::SnareMembrane => 1.3,
     } / (0.75 + 0.5 * params.body_size);
-    let distance = 0.2 + params.body_mic_distance * 3.0;
+    let distance = 0.2 + params.room_mix * 3.0;
     let width = 0.35 + params.resonator_detune_stereo * 0.65;
 
     let mode = index as f64 + 1.0;
@@ -322,7 +322,7 @@ pub fn compute_stage1_mode(
         .min(sample_rate_hz * 0.42);
     let angle = TAU * (frequency / sample_rate_hz);
     let t60 = if air {
-        0.025 + 0.05 * params.body_mic_distance
+        0.025 + 0.05 * params.room_mix
     } else {
         0.035 + 0.075 * (0.6 + 0.4 * params.resonator_decay_time) / (1.0 + frequency / 1_500.0)
     };
@@ -336,7 +336,7 @@ pub fn compute_stage1_mode(
         1.0
     };
     let spatial_gain = if air {
-        0.18 * (0.35 + params.body_mic_distance)
+        0.18 * (0.35 + params.room_mix)
     } else {
         archetype_formant_gain(patch.archetype, frequency)
     };
@@ -355,7 +355,7 @@ pub fn compute_stage1_mode(
 /// Computes direct stereo bridge-feed gains shared by CPU and GPU Stage 1.
 pub fn compute_direct_gains(patch: &PatchState) -> (f64, f64) {
     let params = patch.params.sanitized();
-    let distance = 0.2 + params.body_mic_distance * 3.0;
+    let distance = 0.2 + params.room_mix * 3.0;
     let width = 0.35 + params.resonator_detune_stereo * 0.65;
     let direct_gain = (0.36 + 0.30 * params.resonator_brightness) / (0.8 + 0.5 * distance);
     let direct_pan = 0.22 * width;
@@ -493,7 +493,7 @@ mod tests {
                     archetype,
                     params: Default::default(),
                 };
-                patch.params.body_mic_distance = distance;
+                patch.params.room_mix = distance;
                 let mut body = SimdBodySolver::default();
                 body.prepare(48_000.0, 256, &patch).unwrap();
                 assert_eq!(body.q.len(), 256);

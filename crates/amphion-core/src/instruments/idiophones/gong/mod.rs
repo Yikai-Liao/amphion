@@ -299,8 +299,8 @@ impl BronzeGong {
             out_l += v * self.design.rad_l[k];
             out_r += v * self.design.rad_r[k];
         }
-        let wet = 0.22 + 0.54 * self.macros.body_mic_distance;
-        let dry = 1.0 - 0.18 * self.macros.body_mic_distance;
+        let wet = 0.22 + 0.54 * self.macros.room_mix;
+        let dry = 1.0 - 0.18 * self.macros.room_mix;
         let g = self.output_gain;
         (g * (dry * out_l + wet * fdn_l), g * (dry * out_r + wet * fdn_r), diss)
     }
