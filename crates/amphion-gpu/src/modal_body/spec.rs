@@ -17,7 +17,7 @@ use amphion_core::phs::FdnMixerKind as CoreFdnMixerKind;
 pub const MODAL_WORKGROUP_THREADS: u32 = 256;
 
 /// Unitary orthogonal mixer family compiled into `amphion_modal_body_fdn_kernel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum FdnMixerKind {
     /// 64-channel Fast Walsh-Hadamard Transform (`233b249` ConcertPiano room/cavity FDN).
@@ -50,7 +50,7 @@ impl FdnMixerKind {
 }
 
 /// Compile-time and dispatch geometry configuration for `amphion_modal_body_fdn_kernel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModalBodyConfig {
     /// Number of persistent GPU-stepped upper/body modes (`0..=65536`).
     pub upper_modes: u32,
@@ -130,10 +130,52 @@ impl ModalBodyConfig {
         }
     }
 
+    /// Computes the smallest power-of-two delay-line stride `>= max(fdn_lens)` and
+    /// `>= mixer.default_stride()`, supporting 96/192 kHz Piano (`5,722`/`11,444`) and
+    /// 48 kHz Snare/Timpani (`3,077`) without failing validation.
+    #[inline]
+    pub fn required_fdn_stride(mixer: FdnMixerKind, fdn_lens: &[u32]) -> u32 {
+        let max_len = fdn_lens.iter().copied().max().unwrap_or(1).max(1);
+        max_len
+            .checked_next_power_of_two()
+            .unwrap_or(max_len)
+            .max(mixer.default_stride())
+    }
+
+    /// Returns a copy of this configuration with an explicit `fdn_stride`.
+    #[inline]
+    pub const fn with_fdn_stride(mut self, fdn_stride: u32) -> Self {
+        self.fdn_stride = fdn_stride;
+        self
+    }
+
+    /// Returns a copy of this configuration sized dynamically for `fdn_lens`.
+    #[inline]
+    pub fn with_fdn_lens(mut self, fdn_lens: &[u32]) -> Self {
+        if self.fdn_channels > 0 {
+            self.fdn_stride = Self::required_fdn_stride(self.mixer_kind, fdn_lens);
+        }
+        self
+    }
+
     /// Returns a copy of this configuration targeting `precision` (`F32` or native `F64`).
     #[inline]
     pub const fn with_precision(mut self, precision: GpuPrecision) -> Self {
         self.precision = precision;
+        self
+    }
+
+    /// Returns a copy of this configuration with `instances` concurrent slots.
+    #[inline]
+    pub const fn with_instances(mut self, instances: u32) -> Self {
+        self.instances = instances;
+        self
+    }
+
+    /// Returns a single-instance copy (`instances = 1`) of this configuration.
+    #[inline]
+    pub const fn single_instance(mut self) -> Self {
+        self.instances = 1;
         self
     }
 
@@ -176,26 +218,149 @@ impl ModalBodyConfig {
 ///
 /// Plane 0 of `upper_params_soa` stores **cancellation-free `dm1 = cs - 1.0 = -2*a^2/(1+a^2)`**
 /// so `q_rot = q0 + (dm1 * q0 + sn * p0)` retains full 24-bit `f32` precision even at 20 Hz!
+///
+/// Optional extensions remain 100% backward-compatible with existing 2-port tables:
+/// - **3rd longitudinal drive port**: supply 8 contiguous planes `[dm1, sn, dc, bw_v, bw_h, rad_l,
+///   rad_r, bw_l]` (`len == upper_modes * 8`) via [`Self::with_port3_weights`].
+/// - **In-kernel passive 1-pole FDN LP filter**: append scalar `lp_alpha in (0, 1]` at index
+///   `5 * fdn_channels + 2` (`len == fdn_channels * 5 + 3`) via [`Self::with_fdn_lp_alpha`].
 #[derive(Clone, Debug)]
 pub struct ModalBodyTables {
-    /// 7 contiguous SoA planes `[7][upper_modes]`: `[dm1, sn, dc, bw_v, bw_h, rad_l, rad_r]`.
+    /// 7 contiguous SoA planes `[7][upper_modes]`: `[dm1, sn, dc, bw_v, bw_h, rad_l, rad_r]`,
+    /// or 8 planes `[8][upper_modes]` appending optional longitudinal port `bw_l`.
     pub upper_params_soa: Vec<f64>,
     /// 4 contiguous SoA planes `[4][core_modes]`: `[rad_lv, rad_ld, rad_rv, rad_rd]`.
     pub core_rad_soa: Vec<f64>,
     /// Prime delay-line lengths `[fdn_channels]`, each in `1..=fdn_stride`.
     pub fdn_lens: Vec<u32>,
     /// 5 contiguous SoA planes `[5][fdn_channels]` (`fcos, fsin, fgain, frad_l, frad_r`)
-    /// plus 2 trailing scalars `[couple_cos, couple_sin]` for [`FdnMixerKind::GivensDiffGfdn8`].
+    /// plus 2 trailing scalars `[couple_cos, couple_sin]` for [`FdnMixerKind::GivensDiffGfdn8`],
+    /// and optional 3rd trailing scalar `lp_alpha in (0, 1]` (`1.0` bypasses 1-pole FDN LP).
     pub fdn_params_soa: Vec<f64>,
 }
 
 impl ModalBodyTables {
+    /// Upper SoA plane count for standard 2-port (`[fv, fh, core_l, core_r]`) bodies.
+    pub const UPPER_PLANES_2PORT: usize = 7;
+    /// Upper SoA plane count when the optional 3rd longitudinal drive port (`bw_l`) is active.
+    pub const UPPER_PLANES_3PORT: usize = 8;
+    /// Drive floats per frame in standard 2-port mode (`[fv, fh, core_l, core_r]`).
+    pub const DRIVE_STRIDE_2PORT: usize = 4;
+    /// Drive floats per frame when optional 3rd longitudinal port is enabled (`[fv, fh, core_l, core_r, fl]`).
+    pub const DRIVE_STRIDE_3PORT: usize = 5;
+
     /// Computes exact cancellation-free `dm1 = -2a^2/(1+a^2)` and `sn = 2a/(1+a^2)` from `a`.
     #[inline]
     pub fn cayley_dm1_sin(a: f64) -> (f64, f64) {
         let a2 = a * a;
         let inv = 1.0 / (1.0 + a2);
         (-2.0 * a2 * inv, 2.0 * a * inv)
+    }
+
+    /// Returns true if these tables include the optional 3rd longitudinal drive port (`bw_l`).
+    #[inline]
+    pub fn has_port3(&self, upper_modes: usize) -> bool {
+        upper_modes > 0 && self.upper_params_soa.len() == upper_modes * Self::UPPER_PLANES_3PORT
+    }
+
+    /// Returns per-frame drive stride (`4` for 2-port `[fv, fh, core_l, core_r]`, `5` for 3-port `[..., fl]`).
+    #[inline]
+    pub fn drive_stride(&self, upper_modes: usize) -> usize {
+        if self.has_port3(upper_modes) {
+            Self::DRIVE_STRIDE_3PORT
+        } else {
+            Self::DRIVE_STRIDE_2PORT
+        }
+    }
+
+    /// Returns the passive 1-pole FDN LP coefficient `lp_alpha in (0, 1]` (`1.0` = LP bypassed).
+    #[inline]
+    pub fn fdn_lp_alpha(&self, fdn_channels: usize) -> f64 {
+        if self.fdn_params_soa.len() == fdn_channels * 5 + 3 {
+            self.fdn_params_soa[fdn_channels * 5 + 2]
+        } else {
+            1.0
+        }
+    }
+
+    /// Appends or replaces the optional 3rd longitudinal bridge drive port plane `bw_l` (`len == upper_modes`).
+    pub fn with_port3_weights(
+        mut self,
+        upper_modes: usize,
+        bw_l: &[f64],
+    ) -> Result<Self, &'static str> {
+        if upper_modes == 0 || bw_l.len() != upper_modes {
+            return Err("port-3 longitudinal weight slice length must equal upper_modes");
+        }
+        if !bw_l.iter().all(|v| v.is_finite()) {
+            return Err("port-3 longitudinal weights contain non-finite values");
+        }
+        if self.upper_params_soa.len() == upper_modes * Self::UPPER_PLANES_2PORT {
+            self.upper_params_soa.extend_from_slice(bw_l);
+            Ok(self)
+        } else if self.upper_params_soa.len() == upper_modes * Self::UPPER_PLANES_3PORT {
+            let start = upper_modes * Self::UPPER_PLANES_2PORT;
+            self.upper_params_soa[start..].copy_from_slice(bw_l);
+            Ok(self)
+        } else {
+            Err("upper_params_soa length does not match 7 or 8 planes for upper_modes")
+        }
+    }
+
+    /// Sets the passive 1-pole FDN HF absorption coefficient `lp_alpha in (0, 1]` (`1.0` bypasses LP).
+    pub fn with_fdn_lp_alpha(
+        mut self,
+        fdn_channels: usize,
+        lp_alpha: f64,
+    ) -> Result<Self, &'static str> {
+        if !lp_alpha.is_finite() || lp_alpha <= 0.0 || lp_alpha > 1.0 + 1e-6 {
+            return Err("fdn_lp_alpha must be finite and within (0, 1]");
+        }
+        let clamped = lp_alpha.min(1.0);
+        if self.fdn_params_soa.len() == fdn_channels * 5 + 2 {
+            self.fdn_params_soa.push(clamped);
+            Ok(self)
+        } else if self.fdn_params_soa.len() == fdn_channels * 5 + 3 {
+            self.fdn_params_soa[fdn_channels * 5 + 2] = clamped;
+            Ok(self)
+        } else {
+            Err("fdn_params_soa length does not match fdn_channels * 5 + {2|3}")
+        }
+    }
+
+    /// Constructs silent, strictly passive neutral tables matching `cfg` (used for empty bucket slots).
+    pub fn neutral_for_config(cfg: &ModalBodyConfig, has_port3: bool) -> Result<Self, &'static str> {
+        cfg.validate()?;
+        let (um, cm, fc) = (
+            cfg.upper_modes as usize,
+            cfg.core_modes as usize,
+            cfg.fdn_channels as usize,
+        );
+        let planes = if has_port3 && um > 0 {
+            Self::UPPER_PLANES_3PORT
+        } else {
+            Self::UPPER_PLANES_2PORT
+        };
+        let mut upper_params_soa = vec![0.0_f64; um * planes];
+        for m in 0..um {
+            upper_params_soa[2 * um + m] = 0.99;
+        }
+        let core_rad_soa = vec![0.0_f64; cm * 4];
+        let fdn_lens = vec![1_u32; fc];
+        let mut fdn_params_soa = vec![0.0_f64; fc * 5 + 3];
+        for ch in 0..fc {
+            fdn_params_soa[ch] = 1.0; // cos(0) = 1
+            fdn_params_soa[2 * fc + ch] = 0.99; // passive gain
+        }
+        fdn_params_soa[5 * fc] = 1.0; // couple_cos
+        fdn_params_soa[5 * fc + 1] = 0.0; // couple_sin
+        fdn_params_soa[5 * fc + 2] = 1.0; // lp_alpha bypass
+        Ok(Self {
+            upper_params_soa,
+            core_rad_soa,
+            fdn_lens,
+            fdn_params_soa,
+        })
     }
 
     /// Repacks interleaved `233b249` piano parameter arrays (`[cs, sn, dc, ...]`) into
@@ -269,6 +434,14 @@ impl ModalBodyTables {
 
     /// Repacks a chordophone's [`ChordophoneGpuBodyTables`] into coalesced cancellation-free
     /// GPU SoA planes and matching [`ModalBodyConfig`].
+    ///
+    /// - Dynamically derives `fdn_stride` from `tbl.fdn_lens` (`>= default_stride`, power of 2).
+    /// - Converts `PreMixer` FDN radiation taps (`tbl.fdn_params_f32` planes 3 & 4) into the
+    ///   kernel's canonical `PostMixer` basis via the symmetric orthogonal involution `U = U^T`
+    ///   (handling `Fwht64`, `Fwht16`, and `GivensDiffGfdn8` uniformly).
+    /// - Keeps in-kernel `fdn_lp_alpha = 1.0` when adapting legacy `ChordophoneGpuBodyTables`
+    ///   because `from_modal_and_fdn` already pre-folded `|H_lp|` into `fgain` (preventing
+    ///   double `|H_lp|^2` HF attenuation).
     pub fn from_chordophone_tables(
         tbl: &ChordophoneGpuBodyTables,
         frames: u32,
@@ -282,8 +455,9 @@ impl ModalBodyTables {
                 couple_sin,
             } => (FdnMixerKind::GivensDiffGfdn8, couple_cos, couple_sin),
         };
-        let cfg = ModalBodyConfig::general_body(tbl.upper_modes as u32, mixer, frames, lossless);
-        let tables = Self::from_interleaved_piano(
+        let cfg = ModalBodyConfig::general_body(tbl.upper_modes as u32, mixer, frames, lossless)
+            .with_fdn_lens(&tbl.fdn_lens);
+        let mut tables = Self::from_interleaved_piano(
             tbl.upper_modes,
             0,
             tbl.fdn_channels,
@@ -294,6 +468,22 @@ impl ModalBodyTables {
             couple_cos,
             couple_sin,
         )?;
+        // Convert PreMixer radiation weights (r^T y) into canonical PostMixer basis ((U r)^T (U y)):
+        let fc = tbl.fdn_channels;
+        if fc > 0 {
+            apply_unitary_mixer_f64(
+                &mut tables.fdn_params_soa[3 * fc..4 * fc],
+                mixer,
+                couple_cos,
+                couple_sin,
+            );
+            apply_unitary_mixer_f64(
+                &mut tables.fdn_params_soa[4 * fc..5 * fc],
+                mixer,
+                couple_cos,
+                couple_sin,
+            );
+        }
         tables.validate(&cfg)?;
         Ok((cfg, tables))
     }
@@ -306,10 +496,14 @@ impl ModalBodyTables {
             cfg.core_modes as usize,
             cfg.fdn_channels as usize,
         );
-        if self.upper_params_soa.len() != um * 7
+        let upper_len_ok = self.upper_params_soa.len() == um * Self::UPPER_PLANES_2PORT
+            || (um > 0 && self.upper_params_soa.len() == um * Self::UPPER_PLANES_3PORT);
+        let fdn_len_ok = self.fdn_params_soa.len() == fc * 5 + 2
+            || self.fdn_params_soa.len() == fc * 5 + 3;
+        if !upper_len_ok
             || self.core_rad_soa.len() != cm * 4
             || self.fdn_lens.len() != fc
-            || self.fdn_params_soa.len() != fc * 5 + 2
+            || !fdn_len_ok
         {
             return Err("modal body table slice lengths mismatch config");
         }
@@ -335,6 +529,56 @@ impl ModalBodyTables {
                 return Err("fdn feedback gain exceeds passive [0, 1] bound");
             }
         }
+        if self.fdn_params_soa.len() == fc * 5 + 3 {
+            let lp_alpha = self.fdn_params_soa[5 * fc + 2];
+            if lp_alpha <= 0.0 || lp_alpha > 1.0 + 1e-6 {
+                return Err("fdn_lp_alpha out of passive (0, 1] bound");
+            }
+        }
         Ok(())
+    }
+}
+
+/// Applies the symmetric orthogonal involution `U = U^T = U^{-1}` corresponding to `kind`
+/// in place on `v` (`Fwht64`, `Fwht16`, or `GivensDiffGfdn8` Householder reflector).
+pub fn apply_unitary_mixer_f64(
+    v: &mut [f64],
+    kind: FdnMixerKind,
+    couple_cos: f64,
+    couple_sin: f64,
+) {
+    match kind {
+        FdnMixerKind::Fwht64 | FdnMixerKind::Fwht16 => {
+            let n = v.len();
+            let mut h = 1usize;
+            while h < n {
+                let mut i = 0usize;
+                while i < n {
+                    for j in i..(i + h) {
+                        let (a, b) = (v[j], v[j + h]);
+                        v[j] = a + b;
+                        v[j + h] = a - b;
+                    }
+                    i += h * 2;
+                }
+                h *= 2;
+            }
+            let scale = 1.0 / (n as f64).sqrt();
+            for x in v.iter_mut() {
+                *x *= scale;
+            }
+        }
+        FdnMixerKind::GivensDiffGfdn8 => {
+            let (ca, sa) = (couple_cos, couple_sin);
+            let s0 = 0.5 * (v[0] + v[1] + v[2] + v[3]);
+            let s1 = 0.5 * (v[4] + v[5] + v[6] + v[7]);
+            let proj = (ca * s0 + sa * s1) / (ca * ca + sa * sa).max(1e-30);
+            for x in &mut v[0..4] {
+                *x -= ca * proj;
+            }
+            for x in &mut v[4..8] {
+                *x -= sa * proj;
+            }
+        }
     }
 }

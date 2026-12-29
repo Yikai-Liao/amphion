@@ -4,8 +4,8 @@
 //! - **Hides**: `f64` reference stepping for both [`ModalBodyCpuRef`] (mirroring
 //!   [`crate::modal_body::amphion_modal_body_fdn_kernel`]) and [`AiryFvkCpuRef`]
 //!   (mirroring [`crate::airy_fvk::amphion_airy_fvk_shell_kernel`]).
-//! - **Contract**: Serves as the deterministic `f64` cross-backend parity oracle and the
-//!   allocation-free lazy CPU shadow engine for [`crate::coprocessor::CubeClBodyCoProcessor`].
+//! - **Contract**: Serves strictly as the deterministic offline `f64` cross-backend
+//!   Gate-G5 parity oracle (never instantiated as a duplicate runtime CPU resonator mirror).
 //! - **Failure**: Constructors return `Err(&'static str)` if configuration or tables fail
 //!   validation; stepping methods are infallible and allocation-free.
 
@@ -13,13 +13,17 @@ use crate::airy_fvk::spec::{
     AIRY_RSAV_FRAME_STRIDE, AiryShellConfig, AiryShellDiagnostics, AiryShellTables,
     CompiledAiryTables,
 };
-use crate::modal_body::{FdnMixerKind, ModalBodyConfig, ModalBodyTables};
+use crate::modal_body::{ModalBodyConfig, ModalBodyTables, apply_unitary_mixer_f64};
 
 /// Exact `f64` CPU reference solver matching `amphion_modal_body_fdn_kernel`.
 #[derive(Clone, Debug)]
 pub struct ModalBodyCpuRef {
     config: ModalBodyConfig,
     tables: ModalBodyTables,
+    has_port3: bool,
+    fdn_lp_alpha: f64,
+    room_mix_start: f64,
+    room_mix_end: f64,
     /// Modal energy displacements `q[upper_modes]`.
     pub upper_q: Box<[f64]>,
     /// Modal energy velocities `p[upper_modes]`.
@@ -28,6 +32,8 @@ pub struct ModalBodyCpuRef {
     pub fdn_buf: Box<[f64]>,
     /// Ring pointers `[fdn_channels]`.
     pub fdn_ptrs: Box<[usize]>,
+    /// Passive 1-pole FDN LP filter state `[fdn_channels]`.
+    pub fdn_lp_state: Box<[f64]>,
 }
 
 impl ModalBodyCpuRef {
@@ -39,14 +45,28 @@ impl ModalBodyCpuRef {
             config.fdn_channels as usize,
             config.fdn_stride as usize,
         );
+        let has_port3 = tables.has_port3(um);
+        let fdn_lp_alpha = tables.fdn_lp_alpha(fc);
         Ok(Self {
             config,
             tables,
+            has_port3,
+            fdn_lp_alpha,
+            room_mix_start: 1.0,
+            room_mix_end: 1.0,
             upper_q: vec![0.0_f64; um].into_boxed_slice(),
             upper_p: vec![0.0_f64; um].into_boxed_slice(),
             fdn_buf: vec![0.0_f64; fc * fs].into_boxed_slice(),
             fdn_ptrs: vec![0usize; fc].into_boxed_slice(),
+            fdn_lp_state: vec![0.0_f64; fc].into_boxed_slice(),
         })
+    }
+
+    /// Configures the per-block smooth passive FDN room-mix ramp `[start, end]` in `[0.0, 1.0]`
+    /// (default `(1.0, 1.0)` = full calibrated mix, `(0.0, 0.0)` = true dry bypass with FDN flush).
+    pub fn set_room_mix_ramp(&mut self, start: f64, end: f64) {
+        self.room_mix_start = start.clamp(0.0, 1.0);
+        self.room_mix_end = end.clamp(0.0, 1.0);
     }
 
     /// Resets dynamic state without allocating.
@@ -55,6 +75,7 @@ impl ModalBodyCpuRef {
         self.upper_p.fill(0.0);
         self.fdn_buf.fill(0.0);
         self.fdn_ptrs.fill(0);
+        self.fdn_lp_state.fill(0.0);
     }
 
     /// Steps `frames` audio samples into `out_l`/`out_r` without heap allocation.
@@ -74,6 +95,9 @@ impl ModalBodyCpuRef {
             self.config.fdn_stride as usize,
         );
         let lossless = self.config.lossless;
+        let has_port3 = self.has_port3;
+        let drive_stride = if has_port3 { 5 } else { 4 };
+        let use_lp = !lossless && self.fdn_lp_alpha < 0.999_999;
         let (up, cr, fp) = (
             &self.tables.upper_params_soa,
             &self.tables.core_rad_soa,
@@ -81,12 +105,21 @@ impl ModalBodyCpuRef {
         );
         let mut wm = [0.0_f64; 64];
 
+        let rm_is_unity = self.room_mix_start == 1.0 && self.room_mix_end == 1.0;
+        let inv_frames = 1.0 / (frames.max(1) as f64);
+
         for f in 0..frames {
-            let (fv, fh) = (f64::from(drive[f * 4]), f64::from(drive[f * 4 + 1]));
+            let db = f * drive_stride;
+            let (fv, fh) = (f64::from(drive[db]), f64::from(drive[db + 1]));
+            let fl = if has_port3 {
+                f64::from(drive[db + 4])
+            } else {
+                0.0
+            };
             let (mut pl, mut pr) = if lossless {
                 (0.0, 0.0)
             } else {
-                (f64::from(drive[f * 4 + 2]), f64::from(drive[f * 4 + 3]))
+                (f64::from(drive[db + 2]), f64::from(drive[db + 3]))
             };
 
             for m in 0..um {
@@ -100,33 +133,63 @@ impl ModalBodyCpuRef {
                     self.upper_p[m] = p_rot;
                 } else {
                     self.upper_q[m] = dc * q_rot;
-                    self.upper_p[m] = dc * p_rot + fv * up[3 * um + m] + fh * up[4 * um + m];
+                    let mut p_next = dc * p_rot + fv * up[3 * um + m] + fh * up[4 * um + m];
+                    if has_port3 {
+                        p_next += fl * up[7 * um + m];
+                    }
+                    self.upper_p[m] = p_next;
                 }
             }
 
             if fc > 0 {
                 for c in 0..fc {
-                    wm[c] = self.fdn_buf[c * fs + self.fdn_ptrs[c]];
+                    let mut sample = self.fdn_buf[c * fs + self.fdn_ptrs[c]];
+                    if use_lp {
+                        self.fdn_lp_state[c] +=
+                            self.fdn_lp_alpha * (sample - self.fdn_lp_state[c]);
+                        sample = self.fdn_lp_state[c];
+                    }
+                    wm[c] = sample;
                 }
-                apply_cpu_mixer(
+                apply_unitary_mixer_f64(
                     &mut wm[..fc],
                     self.config.mixer_kind,
                     fp[5 * fc],
                     fp[5 * fc + 1],
                 );
+                let mix = if lossless || rm_is_unity {
+                    1.0
+                } else {
+                    self.room_mix_start
+                        + (self.room_mix_end - self.room_mix_start) * ((f + 1) as f64) * inv_frames
+                };
                 for c in 0..fc {
                     let vb = self.upper_p[c];
                     let (fcos, fsin) = (fp[c], fp[fc + c]);
                     let fgain = if lossless { 1.0 } else { fp[2 * fc + c] };
-                    self.upper_p[c] = fcos * vb + fsin * wm[c];
-                    self.fdn_buf[c * fs + self.fdn_ptrs[c]] = fgain * (fcos * wm[c] - fsin * vb);
+                    if lossless || rm_is_unity {
+                        self.upper_p[c] = fcos * vb + fsin * wm[c];
+                        self.fdn_buf[c * fs + self.fdn_ptrs[c]] =
+                            fgain * (fcos * wm[c] - fsin * vb);
+                        if !lossless {
+                            pl += wm[c] * fp[3 * fc + c];
+                            pr += wm[c] * fp[4 * fc + c];
+                        }
+                    } else if mix <= 1e-6 {
+                        self.fdn_buf[c * fs + self.fdn_ptrs[c]] = 0.0;
+                        self.fdn_lp_state[c] = 0.0;
+                    } else {
+                        let eff_sin = fsin * mix;
+                        let eff_cos = (1.0 - eff_sin * eff_sin).max(0.0).sqrt();
+                        self.upper_p[c] = eff_cos * vb + eff_sin * wm[c];
+                        self.fdn_buf[c * fs + self.fdn_ptrs[c]] =
+                            fgain * (eff_cos * wm[c] - eff_sin * vb);
+                        pl += wm[c] * fp[3 * fc + c] * mix;
+                        pr += wm[c] * fp[4 * fc + c] * mix;
+                    }
                     self.fdn_ptrs[c] += 1;
                     if self.fdn_ptrs[c] >= self.tables.fdn_lens[c] as usize {
                         self.fdn_ptrs[c] = 0;
-                    }
-                    if !lossless {
-                        pl += wm[c] * fp[3 * fc + c];
-                        pr += wm[c] * fp[4 * fc + c];
                     }
                 }
             }
@@ -145,9 +208,17 @@ impl ModalBodyCpuRef {
             out_l[f] = pl as f32;
             out_r[f] = pr as f32;
         }
+
+        if fc > 0 && !lossless && self.room_mix_end <= 1e-6 {
+            for c in 0..fc {
+                let len = self.tables.fdn_lens[c] as usize;
+                self.fdn_buf[c * fs..c * fs + len].fill(0.0);
+                self.fdn_lp_state[c] = 0.0;
+            }
+        }
     }
 
-    /// Exact stored Hamiltonian energy (J) across modal bank and FDN delay lines.
+    /// Exact stored Hamiltonian energy (J) across modal bank, FDN delay lines, and 1-pole LP state.
     pub fn energy_j(&self) -> f64 {
         let mut e: f64 = self
             .upper_q
@@ -161,44 +232,13 @@ impl ModalBodyCpuRef {
                 e += 0.5 * self.fdn_buf[c * fs + i].powi(2);
             }
         }
+        if !self.config.lossless && (1e-12..0.999_999).contains(&self.fdn_lp_alpha) {
+            let lp_w = 0.5 * (1.0 - self.fdn_lp_alpha) / self.fdn_lp_alpha;
+            for &lp in self.fdn_lp_state.iter() {
+                e += lp_w * lp * lp;
+            }
+        }
         e
-    }
-}
-
-fn apply_cpu_mixer(v: &mut [f64], kind: FdnMixerKind, couple_cos: f64, couple_sin: f64) {
-    match kind {
-        FdnMixerKind::Fwht64 | FdnMixerKind::Fwht16 => {
-            let n = v.len();
-            let mut h = 1usize;
-            while h < n {
-                let mut i = 0usize;
-                while i < n {
-                    for j in i..(i + h) {
-                        let (a, b) = (v[j], v[j + h]);
-                        v[j] = a + b;
-                        v[j + h] = a - b;
-                    }
-                    i += h * 2;
-                }
-                h *= 2;
-            }
-            let scale = 1.0 / (n as f64).sqrt();
-            for x in v.iter_mut() {
-                *x *= scale;
-            }
-        }
-        FdnMixerKind::GivensDiffGfdn8 => {
-            let (ca, sa) = (couple_cos, couple_sin);
-            let s0 = 0.5 * (v[0] + v[1] + v[2] + v[3]);
-            let s1 = 0.5 * (v[4] + v[5] + v[6] + v[7]);
-            let proj = (ca * s0 + sa * s1) / (ca * ca + sa * sa);
-            for x in &mut v[0..4] {
-                *x -= ca * proj;
-            }
-            for x in &mut v[4..8] {
-                *x -= sa * proj;
-            }
-        }
     }
 }
 

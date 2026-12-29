@@ -16,8 +16,8 @@ use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::ConcertViolin;
 use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_gpu::{
-    CoProcessorMode, CubeClBodyCoProcessor, FdnMixerKind, GpuDevicePreference, GpuPrecision,
-    GpuRuntime, ModalBodyConfig, ModalBodyCpuRef, ModalBodyGpuEngine, ModalBodyTables,
+    FdnMixerKind, GpuDevicePreference, GpuPrecision, GpuRuntime, ModalBodyConfig, ModalBodyCpuRef,
+    ModalBodyGpuEngine, ModalBodyTables, SharedGpuScheduler,
 };
 use serde::Deserialize;
 use std::f64::consts::{PI, TAU};
@@ -870,29 +870,27 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
                 "ConcertViolin ({rt_label}/{label}) sync GPU latency exceeded budget: mean={mean_ms:.3} ms, p99={p99_ms:.3} ms"
             );
 
-            // 2. Real-time DAW `PipelinedAsync` coprocessor latency (`p99.9 < 2.6667 ms` on
+            // 2. Real-time DAW SharedGpuScheduler pipelined latency (`p99.9 < 2.6667 ms` on
             //    live ConcertViolin 512m+Fwht16 tables without desktop compositor sync fence flake).
-            let mut pipe_cp = CubeClBodyCoProcessor::new(
-                Some(runtime.clone()),
-                cfg,
-                tables.clone(),
-                CoProcessorMode::PipelinedAsync,
-            )
-            .expect("violin pipelined coproc");
+            let sched = SharedGpuScheduler::for_runtime_or_global(Some(runtime.clone()))
+                .expect("violin shared scheduler");
+            let mut pipe_slot = sched
+                .register_modal_slot(cfg, tables.clone())
+                .expect("violin shared slot");
             let blk_drv = &drive[0..128 * 4];
             for _ in 0..3 {
                 let (mut wl, mut wr) = ([0.0_f32; 128], [0.0_f32; 128]);
-                let _ = pipe_cp.process_block(&[], &[], blk_drv, &mut wl, &mut wr);
+                let _ = pipe_slot.exchange_block_pipelined(blk_drv, &mut wl, &mut wr);
                 thread::sleep(Duration::from_millis(4));
             }
-            pipe_cp.reset();
+            pipe_slot.reset();
             let mut rt_waits_ns = Vec::with_capacity(120);
             let mut rt_hits = 0_usize;
             for blk in 0..121 {
                 let (mut pl, mut pr) = ([0.0_f32; 128], [0.0_f32; 128]);
-                let st = pipe_cp.process_block(&[], &[], blk_drv, &mut pl, &mut pr);
+                let st = pipe_slot.exchange_block_pipelined(blk_drv, &mut pl, &mut pr);
                 if blk > 0 {
-                    rt_waits_ns.push(st.audio_wait_ns);
+                    rt_waits_ns.push(st.audio_overhead_ns);
                     if st.used_gpu {
                         rt_hits += 1;
                     }
