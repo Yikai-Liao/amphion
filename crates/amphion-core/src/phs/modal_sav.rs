@@ -65,7 +65,7 @@ impl ModalBank {
     /// Recomputes `r_sav = sqrt(2 * (V(x) + C_0))` from the current modal displacement `q`.
     pub fn sync_sav_from_state(&mut self) {
         if let Some(ref mut nl) = self.nonlinear {
-            let v = eval_potential_only(nl, &self.q, &self.omega_prewarped);
+            let v = eval_potential_only(nl, &self.q, &self.inv_omega_prewarped);
             match nl {
                 ModalNonlinearity::QuarticStretching {
                     shift_c0, r_sav, ..
@@ -97,12 +97,12 @@ impl ModalBank {
                 ModalNonlinearity::QuarticStretching { drift_lambda, .. }
                 | ModalNonlinearity::FactoredAiryShell { drift_lambda, .. } => *drift_lambda > 0.0,
             };
-            need.then(|| eval_potential_only(nl, &self.q, &self.omega_prewarped))
+            need.then(|| eval_potential_only(nl, &self.q, &self.inv_omega_prewarped))
         } else {
             None
         };
         let (v_pot, shift_c0, drift_lambda, r_sav, g_scratch) =
-            eval_grad_into_scratch(nl, q_ref, &self.omega_prewarped);
+            eval_grad_into_scratch(nl, q_ref, &self.inv_omega_prewarped);
         let denom_e = (2.0 * (v_pot + shift_c0)).max(1e-30).sqrt();
         let denom_curr = v_curr_opt
             .map(|vc| (2.0 * (vc + shift_c0)).max(1e-30).sqrt())
@@ -212,7 +212,7 @@ impl ModalBank {
         let Some(ref mut nl) = self.nonlinear else {
             return;
         };
-        let v_now = eval_potential_only(nl, &self.q, &self.omega_prewarped);
+        let v_now = eval_potential_only(nl, &self.q, &self.inv_omega_prewarped);
         let (shift_c0, r_sav) = match nl {
             ModalNonlinearity::QuarticStretching {
                 shift_c0, r_sav, ..
@@ -315,16 +315,13 @@ pub(crate) fn pad_nonlinearity(
     }
 }
 
-fn eval_potential_only(nl: &mut ModalNonlinearity, q: &[f64], omega: &[f64]) -> f64 {
+fn eval_potential_only(nl: &mut ModalNonlinearity, q: &[f64], inv_omega: &[f64]) -> f64 {
     match nl {
         ModalNonlinearity::QuarticStretching { alpha, gamma, .. } => {
             let mut s = 0.0_f64;
             for k in 0..q.len() {
-                let w = omega[k];
-                if w > 0.0 {
-                    let x = q[k] / w;
-                    s += gamma[k] * x * x;
-                }
+                let x = q[k] * inv_omega[k];
+                s += gamma[k] * x * x;
             }
             0.25 * (*alpha) * s * s
         }
@@ -347,15 +344,11 @@ fn eval_potential_only(nl: &mut ModalNonlinearity, q: &[f64], omega: &[f64]) -> 
                 for e in row_ptr[p] as usize..row_ptr[p + 1] as usize {
                     let j = col_j[e] as usize;
                     let k = col_k[e] as usize;
-                    if omega[j] > 0.0 && omega[k] > 0.0 {
-                        eta += gamma_val[e] * (q[j] / omega[j]) * (q[k] / omega[k]);
-                    }
+                    eta += gamma_val[e] * (q[j] * inv_omega[j]) * (q[k] * inv_omega[k]);
                 }
                 for c in curv_ptr[p] as usize..curv_ptr[p + 1] as usize {
                     let m = curv_mode[c] as usize;
-                    if omega[m] > 0.0 {
-                        eta += curv_val[c] * (q[m] / omega[m]);
-                    }
+                    eta += curv_val[c] * (q[m] * inv_omega[m]);
                 }
                 eta_scratch[p] = eta;
                 v += 0.25 * mu_p[p] * eta * eta;
@@ -368,7 +361,7 @@ fn eval_potential_only(nl: &mut ModalNonlinearity, q: &[f64], omega: &[f64]) -> 
 fn eval_grad_into_scratch<'a>(
     nl: &'a mut ModalNonlinearity,
     q: &[f64],
-    omega: &[f64],
+    inv_omega: &[f64],
 ) -> (f64, f64, f64, f64, &'a mut [f64]) {
     match nl {
         ModalNonlinearity::QuarticStretching {
@@ -379,7 +372,7 @@ fn eval_grad_into_scratch<'a>(
             g_scratch,
             r_sav,
         } => {
-            let v = eval_quartic_grad(*alpha, gamma, q, omega, g_scratch);
+            let v = eval_quartic_grad(*alpha, gamma, q, inv_omega, g_scratch);
             (v, *shift_c0, *drift_lambda, *r_sav, g_scratch)
         }
         ModalNonlinearity::FactoredAiryShell {
@@ -409,7 +402,7 @@ fn eval_grad_into_scratch<'a>(
                 curv_mode,
                 curv_val,
                 q,
-                omega,
+                inv_omega,
                 eta_scratch,
                 g_scratch,
             );
@@ -422,25 +415,17 @@ fn eval_quartic_grad(
     alpha: f64,
     gamma: &[f64],
     q: &[f64],
-    omega: &[f64],
+    inv_omega: &[f64],
     g_scratch: &mut [f64],
 ) -> f64 {
     let mut s = 0.0_f64;
     for k in 0..q.len() {
-        let w = omega[k];
-        if w > 0.0 {
-            let x = q[k] / w;
-            s += gamma[k] * x * x;
-        }
+        let x = q[k] * inv_omega[k];
+        s += gamma[k] * x * x;
     }
     let coeff = alpha * s;
     for k in 0..q.len() {
-        let w = omega[k];
-        g_scratch[k] = if w > 0.0 {
-            coeff * gamma[k] * (q[k] / w)
-        } else {
-            0.0
-        };
+        g_scratch[k] = coeff * gamma[k] * (q[k] * inv_omega[k]);
     }
     0.25 * alpha * s * s
 }
@@ -457,7 +442,7 @@ fn eval_airy_shell_grad(
     curv_mode: &[u16],
     curv_val: &[f64],
     q: &[f64],
-    omega: &[f64],
+    inv_omega: &[f64],
     eta_scratch: &mut [f64],
     g_scratch: &mut [f64],
 ) -> f64 {
@@ -467,30 +452,28 @@ fn eval_airy_shell_grad(
         let mut eta = 0.0_f64;
         for e in row_ptr[p] as usize..row_ptr[p + 1] as usize {
             let (j, k) = (col_j[e] as usize, col_k[e] as usize);
-            if omega[j] > 0.0 && omega[k] > 0.0 {
-                eta += gamma_val[e] * (q[j] / omega[j]) * (q[k] / omega[k]);
-            }
+            eta += gamma_val[e] * (q[j] * inv_omega[j]) * (q[k] * inv_omega[k]);
         }
         for c in curv_ptr[p] as usize..curv_ptr[p + 1] as usize {
             let m = curv_mode[c] as usize;
-            if omega[m] > 0.0 {
-                eta += curv_val[c] * (q[m] / omega[m]);
-            }
+            eta += curv_val[c] * (q[m] * inv_omega[m]);
         }
         eta_scratch[p] = eta;
         v += 0.25 * mu_p[p] * eta * eta;
         let wp = 0.5 * mu_p[p] * eta;
         for e in row_ptr[p] as usize..row_ptr[p + 1] as usize {
             let (j, k) = (col_j[e] as usize, col_k[e] as usize);
-            if omega[j] > 0.0 && omega[k] > 0.0 {
-                let g = gamma_val[e];
-                g_scratch[j] += wp * g * (q[k] / omega[k]);
-                g_scratch[k] += wp * g * (q[j] / omega[j]);
+            let g = gamma_val[e];
+            let iw_j = inv_omega[j];
+            let iw_k = inv_omega[k];
+            if iw_j > 0.0 && iw_k > 0.0 {
+                g_scratch[j] += wp * g * (q[k] * iw_k);
+                g_scratch[k] += wp * g * (q[j] * iw_j);
             }
         }
         for c in curv_ptr[p] as usize..curv_ptr[p + 1] as usize {
             let m = curv_mode[c] as usize;
-            if omega[m] > 0.0 {
+            if inv_omega[m] > 0.0 {
                 g_scratch[m] += wp * curv_val[c];
             }
         }

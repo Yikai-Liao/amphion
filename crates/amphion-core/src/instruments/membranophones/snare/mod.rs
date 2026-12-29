@@ -195,6 +195,13 @@ impl SnareDrum {
         if self.lossless_audit {
             self.set_lossless_audit(true);
         }
+        self.asm.hall.coupler.sync_banks(&[
+            &self.asm.batter.bank,
+            &self.asm.resonant.bank,
+            &self.asm.shell_wall.bank,
+            &self.asm.wire_coil_bank,
+        ]);
+        self.scratch.invalidate_wire_disp_cache();
         Ok(())
     }
 }
@@ -222,19 +229,24 @@ impl Instrument for SnareDrum {
         self.asm.stick.reset();
         self.asm.wire_bed.reset();
         self.asm.wire_coil_bank.reset();
+        self.asm.wire_rad_prev_v = 0.0;
+        self.asm.wire_rad_prev_p = 0.0;
         self.asm.hall.reset();
         self.strike_count = 0;
         self.active_strike_slot = 0;
         self.last_dissipated_j = 0.0;
+        self.scratch.invalidate_wire_disp_cache();
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
         if !velocity.is_finite() {
             return;
         }
+        // Modulate impact velocity smoothly by normalized CC11 expression (`default = 1.0`).
+        let eff_vel = velocity * self.expression;
         // Select alternating L/R strike position deterministically for realistic stroke nuance.
         let slot = (self.strike_count + usize::from(note % 4)) % STRIKE_SLOTS;
-        if self.asm.stick.strike_head(&self.asm.batter, slot, velocity, 1.0e-5) {
+        if self.asm.stick.strike_head(&self.asm.batter, slot, eff_vel, 1.0e-5) {
             self.strike_count = self.strike_count.wrapping_add(1);
             self.active_strike_slot = slot;
         }
@@ -251,6 +263,14 @@ impl Instrument for SnareDrum {
             // MembraneHead::set_pitch_ratio calls sync_sav_from_state() automatically!
             self.asm.batter.set_pitch_ratio(ratio);
             self.asm.resonant.set_pitch_ratio(ratio);
+            self.asm.hall.coupler.sync_banks(&[
+                &self.asm.batter.bank,
+                &self.asm.resonant.bank,
+                &self.asm.shell_wall.bank,
+                &self.asm.wire_coil_bank,
+            ]);
+            self.asm.refresh_schur_mobilities();
+            self.scratch.invalidate_wire_disp_cache();
         }
     }
 
@@ -294,6 +314,7 @@ impl Instrument for SnareDrum {
         self.asm.wire_bed.lossless_audit = enabled;
         self.asm.wire_coil_bank.set_lossless_audit(enabled);
         self.asm.hall.set_lossless_audit(enabled);
+        self.asm.refresh_schur_mobilities();
     }
 
     fn energy_ledger(&self) -> EnergyLedger {
