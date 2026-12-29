@@ -447,7 +447,7 @@ impl BowedCorpus {
         // 2. Arched spruce/maple upper shell continuum (`Q ~ 18..30` wood damping + mixed
         //    driving-point x radiation polarities restoring pole-zero wood formants and
         //    2–5 dB Mathews-Kohut vibrato harmonic AM shimmer).
-        let f_start = (b1p * profile.continuum_start_ratio).max(b1p + 120.0);
+        let f_start = (b1p * profile.continuum_start_ratio).max(b1p * 1.22);
         let f_end = profile.corpus_f_max_hz;
         let rem = (CORPUS_MODES - LOW_CORPUS_MODES) as f64;
         let bh_width = profile.continuum_bh_width.max(0.18);

@@ -26,7 +26,8 @@ pub type CelloPhysicalParams = BowedPhysicalParams;
 /// Coupled cello corpus alias.
 pub type CelloCorpus = BowedCorpus;
 
-/// Verified SI physical parameters for 4/4 concert cello strings (`C2, G2, D3, A3`).
+/// Verified SI physical parameters for 4/4 concert cello strings (`C2, G2, D3, A3`,
+/// Desvages PhD 2018 Table 4.1 geometry/tension + steel-rope/tungsten-wound viscoelastic loss).
 pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
     BowedStringSpec {
         open_midi: 36,
@@ -37,7 +38,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 172.74,
         young_pa: 22.4e9,
         torsion_speed_ratio: 3.6,
-        viscoelastic_loss_factor: 2.8e-4,
+        viscoelastic_loss_factor: 1.4e-3,
     },
     BowedStringSpec {
         open_midi: 43,
@@ -48,7 +49,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 112.67,
         young_pa: 8.6e9,
         torsion_speed_ratio: 3.9,
-        viscoelastic_loss_factor: 2.5e-4,
+        viscoelastic_loss_factor: 1.25e-3,
     },
     BowedStringSpec {
         open_midi: 50,
@@ -59,7 +60,7 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 102.60,
         young_pa: 25.0e9,
         torsion_speed_ratio: 4.2,
-        viscoelastic_loss_factor: 2.2e-4,
+        viscoelastic_loss_factor: 1.05e-3,
     },
     BowedStringSpec {
         open_midi: 57,
@@ -70,113 +71,125 @@ pub const CELLO_STRING_SPECS: [BowedStringSpec; NUM_CELLO_STRINGS] = [
         tension_n: 153.00,
         young_pa: 25.0e9,
         torsion_speed_ratio: 4.5,
-        viscoelastic_loss_factor: 1.8e-4,
+        viscoelastic_loss_factor: 7.5e-4,
     },
 ];
 
 /// Strictly passive SI parameter bounds for lightweight calibration of [`BowedCello`].
+///
+/// Ranges reflect measured 4/4 concert cello SI acoustics (Desvages 2018 / Woodhouse &
+/// Langley 2012) and clean close-mic studio presence (`room.fdn_rt60_s <= 0.42 s`,
+/// `room.fdn_wet <= 0.14`).
 pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
-    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.075, max: 0.18, default_value: 0.128, log_scale: false },
-    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.14, max: 0.31, default_value: 0.265, log_scale: false },
-    PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.18, max: 0.46, default_value: 0.41, log_scale: false },
-    PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.008, max: 0.12, default_value: 0.014, log_scale: true },
-    PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.0, max: 0.045, default_value: 0.024, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.80, max: 1.40, default_value: 1.07, log_scale: false },
-    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.22, max: 0.50, default_value: 0.37, log_scale: false },
-    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.08, max: 0.55, default_value: 0.22, log_scale: true },
-    PhysicalParamBound { name: "bow.thermal_cap_j_per_k", unit: "J/K", min: 8.0e-6, max: 1.5e-4, default_value: 2.6e-5, log_scale: true },
-    PhysicalParamBound { name: "bow.thermal_res_k_per_w", unit: "K/W", min: 80.0, max: 900.0, default_value: 380.0, log_scale: true },
-    PhysicalParamBound { name: "bow.thermal_softening_per_k", unit: "1/K", min: 0.005, max: 0.050, default_value: 0.022, log_scale: true },
-    PhysicalParamBound { name: "bow.hair_stiffness_n_m", unit: "N/m", min: 8.0e3, max: 1.0e5, default_value: 3.2e4, log_scale: true },
-    PhysicalParamBound { name: "bow.hair_damping_kg_s", unit: "kg/s", min: 0.20, max: 3.20, default_value: 1.05, log_scale: true },
-    PhysicalParamBound { name: "bow.rosin_grain_wavelength_m", unit: "m", min: 1.5e-5, max: 7.5e-5, default_value: 3.2e-5, log_scale: true },
-    PhysicalParamBound { name: "bow.rosin_asperity_depth", unit: "ratio", min: 0.02, max: 0.22, default_value: 0.08, log_scale: false },
-    PhysicalParamBound { name: "bow.rosin_long_coupling", unit: "ratio", min: 0.003, max: 0.35, default_value: 0.045, log_scale: true },
-    PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.35, max: 2.80, default_value: 0.72, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.15, max: 5.00, default_value: 1.55, log_scale: true },
-    PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.15, max: 0.95, default_value: 0.40, log_scale: false },
-    PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.05, max: 4.00, default_value: 1.10, log_scale: true },
-    PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 4.0, max: 65.0, default_value: 8.5, log_scale: true },
-    PhysicalParamBound { name: "corpus.a0_freq_hz", unit: "Hz", min: 55.0, max: 76.0, default_value: 63.5, log_scale: false },
-    PhysicalParamBound { name: "corpus.b1_minus_hz", unit: "Hz", min: 108.0, max: 145.0, default_value: 130.5, log_scale: false },
-    PhysicalParamBound { name: "corpus.b1_plus_hz", unit: "Hz", min: 158.0, max: 210.0, default_value: 178.5, log_scale: false },
-    PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 800.0, max: 2_200.0, default_value: 1_600.0, log_scale: true },
-    PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.05, max: 3.00, default_value: 0.62, log_scale: true },
-    PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.02, max: 6.00, default_value: 2.20, log_scale: true },
-    PhysicalParamBound { name: "corpus.long_bridge_hp_hz", unit: "Hz", min: 600.0, max: 3_200.0, default_value: 1_350.0, log_scale: true },
-    PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.40, max: 2.50, default_value: 1.08, log_scale: true },
-    PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.005, max: 1.00, default_value: 0.018, log_scale: true },
-    PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.95, default_value: 0.38, log_scale: true },
-    PhysicalParamBound { name: "room.fdn_wet", unit: "ratio", min: 0.01, max: 0.45, default_value: 0.14, log_scale: false },
+    PhysicalParamBound { name: "bow.position_beta", unit: "ratio", min: 0.075, max: 0.200, default_value: 0.172, log_scale: false },
+    PhysicalParamBound { name: "bow.force_schelleng", unit: "ratio", min: 0.24, max: 0.56, default_value: 0.40, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_max", unit: "m/s", min: 0.18, max: 0.46, default_value: 0.36, log_scale: false },
+    PhysicalParamBound { name: "bow.velocity_min", unit: "m/s", min: 0.006, max: 0.065, default_value: 0.018, log_scale: true },
+    PhysicalParamBound { name: "bow.bridge_shift_m", unit: "m", min: 0.008, max: 0.048, default_value: 0.032, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_static", unit: "ratio", min: 0.85, max: 1.40, default_value: 1.12, log_scale: false },
+    PhysicalParamBound { name: "bow.mu_dynamic", unit: "ratio", min: 0.24, max: 0.46, default_value: 0.36, log_scale: false },
+    PhysicalParamBound { name: "bow.v_stribeck", unit: "m/s", min: 0.060, max: 0.26, default_value: 0.11, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_cap_j_per_k", unit: "J/K", min: 5.0e-6, max: 1.2e-4, default_value: 2.0e-5, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_res_k_per_w", unit: "K/W", min: 80.0, max: 1_200.0, default_value: 520.0, log_scale: true },
+    PhysicalParamBound { name: "bow.thermal_softening_per_k", unit: "1/K", min: 0.005, max: 0.055, default_value: 0.015, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_stiffness_n_m", unit: "N/m", min: 6.0e3, max: 9.0e4, default_value: 1.8e4, log_scale: true },
+    PhysicalParamBound { name: "bow.hair_damping_kg_s", unit: "kg/s", min: 0.20, max: 2.50, default_value: 1.10, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_grain_wavelength_m", unit: "m", min: 1.4e-5, max: 7.5e-5, default_value: 2.6e-5, log_scale: true },
+    PhysicalParamBound { name: "bow.rosin_asperity_depth", unit: "ratio", min: 0.02, max: 0.11, default_value: 0.065, log_scale: false },
+    PhysicalParamBound { name: "bow.rosin_long_coupling", unit: "ratio", min: 0.02, max: 0.40, default_value: 0.14, log_scale: true },
+    PhysicalParamBound { name: "string.damping_scale", unit: "ratio", min: 0.45, max: 2.20, default_value: 0.80, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_scale", unit: "ratio", min: 0.35, max: 3.20, default_value: 0.95, log_scale: true },
+    PhysicalParamBound { name: "string.torsion_couple", unit: "ratio", min: 0.15, max: 0.85, default_value: 0.50, log_scale: false },
+    PhysicalParamBound { name: "string.sav_alpha_scale", unit: "ratio", min: 0.08, max: 4.00, default_value: 0.90, log_scale: true },
+    PhysicalParamBound { name: "bridge.coupling_kappa", unit: "N*s/m", min: 4.0, max: 36.0, default_value: 7.5, log_scale: true },
+    PhysicalParamBound { name: "corpus.a0_freq_hz", unit: "Hz", min: 56.0, max: 74.0, default_value: 62.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_minus_hz", unit: "Hz", min: 108.0, max: 142.0, default_value: 120.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.b1_plus_hz", unit: "Hz", min: 158.0, max: 196.0, default_value: 170.0, log_scale: false },
+    PhysicalParamBound { name: "corpus.bridge_hill_hz", unit: "Hz", min: 650.0, max: 1_800.0, default_value: 1_020.0, log_scale: true },
+    PhysicalParamBound { name: "corpus.bridge_hill_gain", unit: "ratio", min: 0.25, max: 1.80, default_value: 1.05, log_scale: true },
+    PhysicalParamBound { name: "corpus.upper_sheen_gain", unit: "ratio", min: 0.02, max: 0.80, default_value: 0.18, log_scale: true },
+    PhysicalParamBound { name: "corpus.long_bridge_hp_hz", unit: "Hz", min: 650.0, max: 2_600.0, default_value: 1_050.0, log_scale: true },
+    PhysicalParamBound { name: "corpus.damping_scale", unit: "ratio", min: 0.60, max: 2.20, default_value: 1.08, log_scale: true },
+    PhysicalParamBound { name: "cavity.rad_mix", unit: "ratio", min: 0.01, max: 0.80, default_value: 0.06, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_rt60_s", unit: "s", min: 0.12, max: 0.42, default_value: 0.30, log_scale: true },
+    PhysicalParamBound { name: "room.fdn_wet", unit: "ratio", min: 0.01, max: 0.14, default_value: 0.095, log_scale: false },
 ];
 
-/// Verified 4/4 Concert Cello geometric & acoustic profile.
+/// Verified 4/4 Concert Cello geometric & acoustic profile (`A0=64, B1-=120, B1+=175, BH=1050 Hz`).
 pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
     strings: CELLO_STRING_SPECS,
     param_bounds: &CELLO_PARAM_BOUNDS,
     default_active_string: 2,
     low_modes: [
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.78, q_factor: 18.0, bridge_v: 0.42, bridge_h_ratio: 0.36, cavity_area: 0.085, rad: 0.65 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.90, q_factor: 20.0, bridge_v: 0.58, bridge_h_ratio: 0.38, cavity_area: 0.110, rad: 0.95 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.00, q_factor: 22.0, bridge_v: 0.68, bridge_h_ratio: 0.38, cavity_area: 0.145, rad: -1.10 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.12, q_factor: 20.0, bridge_v: 0.56, bridge_h_ratio: 0.38, cavity_area: 0.095, rad: 0.90 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 0.91, q_factor: 20.0, bridge_v: 0.64, bridge_h_ratio: 0.38, cavity_area: 0.105, rad: 1.15 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.00, q_factor: 22.0, bridge_v: 0.78, bridge_h_ratio: 0.38, cavity_area: 0.155, rad: 1.45 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.16, q_factor: 20.0, bridge_v: -0.62, bridge_h_ratio: 0.38, cavity_area: 0.060, rad: 1.10 },
-        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.36, q_factor: 20.0, bridge_v: 0.55, bridge_h_ratio: 0.38, cavity_area: 0.030, rad: 1.05 },
+        // 0: Lower rib / neck-body coupling mode (~89 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.74, q_factor: 10.0, bridge_v: 0.20, bridge_h_ratio: 0.36, cavity_area: 0.050, rad: 0.60 },
+        // 1: CBR C-bout rhomboidal shear mode (~104 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 0.87, q_factor: 9.5, bridge_v: 0.22, bridge_h_ratio: 0.38, cavity_area: 0.068, rad: 0.68 },
+        // 2: B1- main lower corpus breathing mode (~120 Hz; low admittance prevents wolf bifurcation)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Minus, freq_ratio: 1.00, q_factor: 8.5, bridge_v: 0.24, bridge_h_ratio: 0.38, cavity_area: 0.090, rad: 0.60 },
+        // 3: B1-/B1+ transition saddle mode (~154 Hz; real cello monopole dip across 135-150 Hz)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 0.88, q_factor: 8.5, bridge_v: 0.24, bridge_h_ratio: 0.38, cavity_area: 0.065, rad: 0.56 },
+        // 4: B1+ lower top-plate monopole lobe (~166 Hz; strong woody E3 radiation, low wolf admittance)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 0.95, q_factor: 8.5, bridge_v: 0.30, bridge_h_ratio: 0.38, cavity_area: 0.095, rad: 1.72 },
+        // 5: B1+ primary spruce-plate monopole radiator (~179 Hz; strong woody F#3 radiation, wolf-free)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.02, q_factor: 9.0, bridge_v: 0.32, bridge_h_ratio: 0.38, cavity_area: 0.105, rad: 2.25 },
+        // 6: Upper-low arched-plate mode (~218 Hz; clean A3 fundamental without 240 Hz noise hump)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.25, q_factor: 9.5, bridge_v: 0.28, bridge_h_ratio: 0.38, cavity_area: 0.035, rad: 1.38 },
+        // 7: Lower-wood chest formant mode (~286 Hz; warm C#3/D3 2nd-harmonic radiation peak)
+        BowedLowModeSpec { anchor: LowModeAnchor::B1Plus, freq_ratio: 1.64, q_factor: 7.0, bridge_v: 0.30, bridge_h_ratio: 0.38, cavity_area: 0.018, rad: 2.20 },
     ],
     cavity_vol_m3: 0.028,
     fhole_area_m2: 0.0022,
-    cavity_q: 14.0,
-    cavity_rad_scale: 2.0,
-    continuum_start_ratio: 1.78,
-    continuum_ref_hz: 220.0,
-    continuum_q_base: 22.0,
+    cavity_q: 12.0,
+    cavity_rad_scale: 6.0,
+    continuum_start_ratio: 1.64,
+    continuum_ref_hz: 288.0,
+    continuum_q_base: 11.2,
     continuum_q_hf_drop: 0.25,
-    continuum_bridge_scale: 0.30,
-    continuum_rad_scale: 0.35,
-    chest_center_hz: 380.0,
-    continuum_mid_weight: 0.38,
+    continuum_bridge_scale: 0.28,
+    continuum_rad_scale: 0.66,
+    chest_center_hz: 465.0,
+    continuum_mid_weight: 0.95,
     continuum_bh_width: 0.44,
-    continuum_bh_weight: 0.45,
-    continuum_bridge_lp_hz: 3_600.0,
-    plate_lp_hz: 3_200.0,
-    upper_air_start_hz: 4_200.0,
+    continuum_bh_weight: 0.72,
+    continuum_bridge_lp_hz: 4_000.0,
+    plate_lp_hz: 3_400.0,
+    upper_air_start_hz: 2_200.0,
     corpus_f_max_hz: 15_500.0,
-    bridge_notch_hz: 3_800.0,
-    bridge_lever_per_kappa: 0.10,
-    bow_sigma_0: 14_000.0,
-    bow_sigma_1: 0.22,
+    bridge_notch_hz: 3_400.0,
+    bridge_lever_per_kappa: 0.032,
+    bow_sigma_0: 10_000.0,
+    bow_sigma_1: 0.16,
     bow_sigma_2: 0.012,
-    bow_force_clamp: (0.045, 2.25),
-    ribbon_half_width_m: 0.0045,
+    bow_force_clamp: (0.030, 3.20),
+    ribbon_half_width_m: 0.0050,
     stop_force_len_exp: 0.0,
-    bow_tau_v: (0.028, 0.012),
-    bow_tau_f: (0.009, 0.008),
-    bow_preengage_force: 0.24,
-    bow_preengage_vel: 0.14,
-    slur_gap_max_s: 0.065,
-    slur_vel_dip: 1.0,
-    attack_grab_force_boost: 0.0,
-    attack_grab_tau_s: 0.015,
-    bow_hair_mass_kg: 7.0e-4,
-    thermal_stribeck_expand: 2.8,
-    long_bridge_scale: 0.28,
+    bow_tau_v: (0.010, 0.014),
+    bow_tau_f: (0.0085, 0.0065),
+    bow_preengage_force: 0.21,
+    bow_preengage_vel: 0.23,
+    slur_gap_max_s: 0.0,
+    slur_vel_dip: 0.86,
+    attack_grab_force_boost: 0.12,
+    attack_grab_tau_s: 0.018,
+    bow_hair_mass_kg: 6.5e-4,
+    thermal_stribeck_expand: 2.0,
+    long_bridge_scale: 0.42,
     fingertip_hf_damp: 0.35,
-    rest_damp_scale: 2.2,
-    rest_damp_floor_s_inv: 12.0,
-    bow_turn_dip_s: 0.014,
-    pitch_glide_tau_s: 0.008,
-    auto_vibrato_semi: 0.125,
-    intonation_comp_semi: -0.04,
+    rest_damp_scale: 1.05,
+    rest_damp_floor_s_inv: 2.2,
+    bow_turn_dip_s: 0.012,
+    pitch_glide_tau_s: 0.0025,
+    auto_vibrato_semi: 0.218,
+    intonation_comp_semi: 0.014,
     fdn_primes_48k: [
         293.0, 349.0, 409.0, 463.0, 521.0, 577.0, 641.0, 701.0, 761.0, 823.0, 887.0, 953.0,
         1019.0, 1087.0, 1153.0, 1223.0,
     ],
-    fdn_modes: [1, 2, 4, 5, 8, 12, 17, 23, 30, 38, 48, 60, 74, 88, 102, 116],
-    fdn_lp_cutoff_hz: 3_000.0,
-    fdn_port_angle: 0.026,
-    output_gain: 18.0,
+    fdn_modes: [6, 8, 10, 13, 17, 22, 28, 35, 43, 52, 62, 74, 86, 98, 110, 122],
+    fdn_lp_cutoff_hz: 2_800.0,
+    fdn_port_angle: 0.020,
+    output_gain: 140.0,
 };
 
 /// Multiphysics 4-string Bowed Concert Cello implementing [`Instrument`].
@@ -199,6 +212,20 @@ impl BowedCello {
             sample_rate_hz,
             preset,
         )?))
+    }
+
+    /// Constructs a [`BowedCello`] from a Stage-1 SI preset and optional Stage-2 passive
+    /// [`PassiveBodyBpttPreset`].
+    pub fn from_presets(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<Self, &'static str> {
+        let mut c = Self::from_preset(sample_rate_hz, preset)?;
+        if let Some(bp) = bptt_preset {
+            c.apply_body_bptt_preset(bp)?;
+        }
+        Ok(c)
     }
 
     /// Constructs a [`BowedCello`] from explicit [`CelloPhysicalParams`].

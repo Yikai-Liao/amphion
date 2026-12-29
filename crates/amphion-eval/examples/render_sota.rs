@@ -37,7 +37,7 @@ const TARGETS: &[TargetSpec] = &[
         bench_dir: "benchmarks/chordophones/bowed_cello",
         out_wav: "renders/amphion_cello_sota.wav",
         preset_path: "data/presets/cello_calibrated.json",
-        bptt_preset_path: None,
+        bptt_preset_path: Some("data/presets/cello_bptt.json"),
     },
     TargetSpec {
         name: "erhu",
@@ -104,13 +104,15 @@ fn build_instrument(
             return Ok(Box::new(v));
         }
         "cello" => {
-            let mut c = BowedCello::new(sr)?;
-            if let Some(p) = preset {
-                apply_calibration_preset(&mut c, p)?;
-            }
-            if let Some(bp) = bptt {
-                c.apply_body_bptt_preset(bp)?;
-            }
+            let c = if let Some(p) = preset {
+                BowedCello::from_presets(sr, p, bptt)?
+            } else {
+                let mut c = BowedCello::new(sr)?;
+                if let Some(bp) = bptt {
+                    c.apply_body_bptt_preset(bp)?;
+                }
+                c
+            };
             return Ok(Box::new(c));
         }
         "erhu" => Box::new(Erhu::new(sr)?),

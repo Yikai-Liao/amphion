@@ -61,7 +61,7 @@ const TARGETS: &[TargetSpec] = &[
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 60.0,
-        body_f_max_hz: 10_000.0,
+        body_f_max_hz: 14_500.0,
     },
     TargetSpec {
         name: "erhu",
@@ -957,7 +957,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let n_parity = cli
             .bptt_parity_knots
             .unwrap_or(spec.default_bptt_parity_knots);
-        let bounds = if spec.name == "violin" {
+        let bounds = if matches!(spec.name, "violin" | "cello") {
             // Anchor lower sigma and upper FDN gain bounds strictly outside the SI baseline
             // so identity initialization has zero saturated/dead-gradient modes or FDN channels.
             let min_base_sig = baseline
@@ -970,17 +970,35 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 .iter()
                 .copied()
                 .fold(0.0_f64, f64::max);
+            let (f_max_hz, sig_floor, max_adm_log, max_rad_log, fdn_phi_max) =
+                if spec.name == "cello" {
+                    (
+                        14_500.0,
+                        (0.85 * min_base_sig).clamp(24.0, 38.0),
+                        0.025,
+                        0.24,
+                        0.030,
+                    )
+                } else {
+                    (
+                        15_000.0,
+                        (0.85 * min_base_sig).clamp(15.0, 34.0),
+                        0.06,
+                        0.28,
+                        0.056,
+                    )
+                };
             PassiveBodyBpttBounds {
                 f_min_hz: spec.body_f_min_hz,
-                f_max_hz: 15_000.0,
+                f_max_hz,
                 // Keep closed-loop bowed-string Schur bridge mobility stable (`max_admittance_log`)
-                // while allowing every mode across 180 Hz..15 kHz (including rosin air) and
+                // while allowing every mode across the corpus band (including rosin air) and
                 // close-mic FDN channel unsaturated gradients.
-                sigma_min_s_inv: (0.85 * min_base_sig).clamp(15.0, 34.0),
-                max_admittance_log: 0.06,
-                max_rad_log: 0.28,
+                sigma_min_s_inv: sig_floor,
+                max_admittance_log: max_adm_log,
+                max_rad_log,
                 fdn_phi_min_rad: 1e-4,
-                fdn_phi_max_rad: 0.056,
+                fdn_phi_max_rad: fdn_phi_max,
                 fdn_gain_min: 0.05,
                 fdn_gain_max: (max_base_gain + 0.05).clamp(0.88, 0.96),
                 max_fdn_rad_log: 0.20,
@@ -1156,6 +1174,29 @@ fn run(cli: CliArgs) -> Result<(), String> {
             }
             v_post.apply_body_bptt_preset(&s2_res.preset)?;
             let rendered_s2 = render_instrument_events(&mut v_post, &events, sr, master.len(), 128)?;
+            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
+            println!(
+                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
+                spec.name,
+                brk_s2.total_loss,
+                brk_s2.total_loss - brk.total_loss,
+                brk_s2.erb_mae_db,
+                brk_s2.octave10_mae_db,
+                brk_s2.stft_mae_db,
+                brk_s2.envelope_mae_db,
+                brk_s2.worst_1s_stft_penalty,
+                brk_s2.narrowband_comb_penalty,
+                brk_s2.dynamics_corr_penalty,
+                brk_s2.register_balance_penalty,
+                brk_s2.texture_hnr_penalty,
+            );
+        } else if spec.name == "cello" {
+            let mut c_post = BowedCello::new(sr_f)?;
+            if let Some(ref p) = active_preset {
+                apply_calibration_preset(&mut c_post, p)?;
+            }
+            c_post.apply_body_bptt_preset(&s2_res.preset)?;
+            let rendered_s2 = render_instrument_events(&mut c_post, &events, sr, master.len(), 128)?;
             let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
             println!(
                 "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",

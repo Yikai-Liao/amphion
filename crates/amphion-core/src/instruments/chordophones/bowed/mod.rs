@@ -43,6 +43,7 @@ pub struct BowedStringInstrument {
     expression: f64,
     pitch_bend_semi: f64,
     received_pitch_bend: bool,
+    received_expression: bool,
     pedal: f64,
     macros: MacroParams,
     lossless_audit: bool,
@@ -87,6 +88,7 @@ impl BowedStringInstrument {
             expression: 0.85,
             pitch_bend_semi: 0.0,
             received_pitch_bend: false,
+            received_expression: false,
             pedal: 0.0,
             macros: MacroParams::default(),
             lossless_audit: false,
@@ -421,6 +423,7 @@ impl Instrument for BowedStringInstrument {
         self.expression = 0.85;
         self.pitch_bend_semi = 0.0;
         self.received_pitch_bend = false;
+        self.received_expression = false;
         self.pedal = 0.0;
         self.sample_counter = 0;
         self.last_dissipated_j = 0.0;
@@ -453,6 +456,7 @@ impl Instrument for BowedStringInstrument {
         st.engage_bow(
             velocity,
             self.expression,
+            !self.received_expression,
             carry_vel_abs,
             self.profile,
             &self.params,
@@ -497,6 +501,7 @@ impl Instrument for BowedStringInstrument {
 
     fn set_expression(&mut self, value: f64) {
         if value.is_finite() {
+            self.received_expression = true;
             self.expression = value.clamp(0.0, 1.5);
             let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
             let s = self.active_string;
