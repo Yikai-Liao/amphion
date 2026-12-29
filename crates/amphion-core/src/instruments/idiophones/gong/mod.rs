@@ -247,9 +247,16 @@ impl BronzeGong {
                 *dst = src * nonlin_scale;
             }
         }
+        let room_active = self.macros.room_mix > 1e-6;
+        let room_scale = if room_active {
+            (2.0 * self.macros.room_mix).min(1.0)
+        } else {
+            0.0
+        };
         let fdn_scale = 0.25 + 1.50 * self.macros.body_coupling;
         let scaled_angle = (self.params.fdn_coupling_rad
             * fdn_scale
+            * room_scale
             * (48_000.0 / self.sample_rate_hz).sqrt())
         .clamp(0.0, 0.25);
         for ch in 0..GONG_FDN_CHANNELS {
@@ -276,9 +283,13 @@ impl BronzeGong {
         }
         self.frame_counter += 1;
 
-        let (fdn_l, fdn_r) = self
-            .fdn
-            .step_coupled_modal(&mut self.bank.p, &self.fdn_coupled_modes);
+        let room_active = self.macros.room_mix > 1e-6;
+        let (fdn_l, fdn_r) = if room_active {
+            self.fdn
+                .step_coupled_modal(&mut self.bank.p, &self.fdn_coupled_modes)
+        } else {
+            (0.0, 0.0)
+        };
 
         // Passive subnormal flush every 32 frames eliminates x86-64 denormal CPU stalls.
         if !self.lossless_audit && self.frame_counter % 32 == 0 {
@@ -299,7 +310,13 @@ impl BronzeGong {
             out_l += v * self.design.rad_l[k];
             out_r += v * self.design.rad_r[k];
         }
-        let wet = 0.22 + 0.54 * self.macros.room_mix;
+        let wet = if !room_active {
+            0.0
+        } else if self.macros.room_mix <= 0.5 {
+            0.98 * self.macros.room_mix
+        } else {
+            0.22 + 0.54 * self.macros.room_mix
+        };
         let dry = 1.0 - 0.18 * self.macros.room_mix;
         let g = self.output_gain;
         (g * (dry * out_l + wet * fdn_l), g * (dry * out_r + wet * fdn_r), diss)
@@ -318,9 +335,15 @@ impl Instrument for BronzeGong {
         self.dt_substep = 1.0 / substep_sr;
         self.bank.prepare(substep_sr)?;
         self.fdn.prepare(sample_rate_hz)?;
+        let room_scale = if self.macros.room_mix > 1e-6 {
+            (2.0 * self.macros.room_mix).min(1.0)
+        } else {
+            0.0
+        };
         let fdn_scale = 0.25 + 1.50 * self.macros.body_coupling;
         let scaled_angle = (self.params.fdn_coupling_rad
             * fdn_scale
+            * room_scale
             * (48_000.0 / sample_rate_hz).sqrt())
         .clamp(0.0, 0.25);
         for ch in 0..GONG_FDN_CHANNELS {
@@ -388,7 +411,12 @@ impl Instrument for BronzeGong {
     fn set_macros(&mut self, params: &MacroParams) {
         let san = params.sanitized();
         if san != self.macros {
+            let was_active = self.macros.room_mix > 1e-6;
+            let now_active = san.room_mix > 1e-6;
             self.macros = san;
+            if was_active != now_active {
+                self.fdn.reset();
+            }
             self.apply_control_mods_no_alloc();
         }
     }

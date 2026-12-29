@@ -18,6 +18,7 @@ use crate::instruments::{
 use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
 use hall::TimpaniHallFdn;
 use kettle::{CopperKettle, KETTLE_MODES};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Four-kettle orchestral concert Timpani built strictly on `amphion-core::{math, phs}`.
@@ -32,6 +33,7 @@ pub struct Timpani {
     expression: f64,
     lossless_audit: bool,
     last_dissipated_j: f64,
+    room_active: bool,
     hp_coeffs: [f64; 5],
     rad_hp_z1: [f64; 2],
     rad_hp_z2: [f64; 2],
@@ -67,6 +69,7 @@ impl Timpani {
             expression: 1.0,
             lossless_audit: false,
             last_dissipated_j: 0.0,
+            room_active: true,
             hp_coeffs,
             rad_hp_z1: [0.0; 2],
             rad_hp_z2: [0.0; 2],
@@ -83,6 +86,7 @@ impl Timpani {
     }
 
     /// Constructs a 4-kettle timpani from a calibrated preset JSON file on disk.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_preset_file(path: &Path, sample_rate_hz: f64) -> Result<Self, &'static str> {
         let params = TimpaniPhysicalParams::load_preset_file(path)?;
         Self::from_params(params, sample_rate_hz)
@@ -146,7 +150,17 @@ impl Timpani {
                 bend_ratio,
             )?;
         }
-        self.hall.update_in_place(&self.params, self.sr)
+        let room_active_next = self.macros.room_mix > 1e-6;
+        if room_active_next != self.room_active {
+            self.hall.reset();
+            self.room_active = room_active_next;
+        }
+        let room_mix_scale = if room_active_next {
+            (2.0 * self.macros.room_mix).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        self.hall.update_in_place(&self.params, self.sr, room_mix_scale)
     }
 }
 
@@ -216,7 +230,14 @@ impl Instrument for Timpani {
         let e_before = self.energy_ledger().total_j();
         // Scale FDN wet gain inversely with small physical Givens coupling angle (~0.003 rad)
         // so natural concert-hall wetness stays rich without reactive delay-line pitch pulling.
-        let wet = self.params.hall_fdn_mix * (0.012 / self.params.hall_symp_angle.max(0.0008));
+        let room_mix_scale = if self.room_active {
+            (2.0 * self.macros.room_mix).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let wet = room_mix_scale
+            * self.params.hall_fdn_mix
+            * (0.012 / self.params.hall_symp_angle.max(0.0008));
         // Precomputed 2nd-order Butterworth baffled acoustic radiation HPF at 72 Hz (half an
         // octave below G2 = 98.0 Hz so fundamental kettle boom stays intact while eliminating
         // unradiated sub-70 Hz near-field rumble).
@@ -230,7 +251,11 @@ impl Instrument for Timpani {
                 dry_l += s * (0.5 * (1.0 - pan)).sqrt();
                 dry_r += s * (0.5 * (1.0 + pan)).sqrt();
             }
-            let (fl, fr) = self.hall.step_coupled_kettles(&mut self.kettles);
+            let (fl, fr) = if self.room_active {
+                self.hall.step_coupled_kettles(&mut self.kettles)
+            } else {
+                (0.0, 0.0)
+            };
             let raw_l = dry_l + wet * fl;
             let raw_r = dry_r + wet * fr;
             let yl = b0 * raw_l + self.rad_hp_z1[0];

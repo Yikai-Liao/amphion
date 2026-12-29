@@ -201,7 +201,7 @@ fn try_wgpu_device(device: Device) -> Option<(Device, Client, GpuBackendKind)> {
 }
 
 #[cfg(any(feature = "vulkan", feature = "metal", feature = "webgpu"))]
-fn try_wgsl_fallback_client() -> Result<(Device, Client, GpuBackendKind), String> {
+fn try_wgsl_client() -> Result<(Device, Client, GpuBackendKind), String> {
     use cubecl::__private::Runtime as _;
     use cubecl::wgpu::{WgpuRuntime, WgslCompiler};
     for kind in [
@@ -308,7 +308,7 @@ fn init_backend(pref: GpuDevicePreference) -> Result<(Device, Client, GpuBackend
         GpuDevicePreference::WebGpuFallback => {
             #[cfg(any(feature = "webgpu", feature = "vulkan", feature = "metal"))]
             {
-                try_wgsl_fallback_client()
+                try_wgsl_client()
             }
             #[cfg(not(any(feature = "webgpu", feature = "vulkan", feature = "metal")))]
             Err("no adapter: amphion-gpu built without `webgpu` feature".into())
