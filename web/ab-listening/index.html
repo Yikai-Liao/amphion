@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
-  <title>Amphion 物理建模声学评测台 · 全 12 乐器视听与视觉审计 + 钢琴四方盲测</title>
+  <title>Amphion 物理建模声学评测台</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
@@ -14,12 +14,13 @@
       background-color: #090d16;
       color: #f1f5f9;
       -webkit-tap-highlight-color: transparent;
+      font-variant-numeric: tabular-nums;
     }
-    .engine-card, .suite-card, .inst-tile {
+    .inst-tile, .track-card, .blind-slot {
       transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
     }
-    .engine-card:active, .suite-card:active, .inst-tile:active {
-      transform: scale(0.985);
+    .inst-tile:active, .track-card:active, .blind-slot:active {
+      transform: scale(0.988);
     }
     input[type="range"] {
       accent-color: #3b82f6;
@@ -27,10 +28,15 @@
     .audit-img-frame img {
       cursor: zoom-in;
     }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
   </style>
 </head>
 <body class="min-h-screen antialiased selection:bg-blue-500/30 pb-12">
   <div class="max-w-6xl mx-auto px-3 sm:px-6 pt-4 sm:pt-6 space-y-4">
+
+    <!-- Unified Masthead -->
     <header class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg">
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex items-center gap-2.5 min-w-0">
@@ -38,187 +44,155 @@
             <i data-lucide="music-4" class="w-5 h-5"></i>
           </div>
           <div class="min-w-0">
-            <h1 class="text-base sm:text-lg font-bold tracking-tight text-white truncate">Amphion 物理建模声学评测台 · 全 12 乐器 &amp; 钢琴四方盲测</h1>
-            <p class="text-xs text-slate-400">5 大乐器族 12 乐器同轨切听 + 6-Panel 声谱视觉差值审计 · 12ms 零缝隙切换</p>
+            <h1 class="text-base sm:text-lg font-bold tracking-tight text-white truncate">Amphion 物理建模声学评测台</h1>
+            <p id="headerSubtitle" class="text-xs text-slate-400">全乐器多曲目统一架构 · Amphion ⇄ 外部 SOTA 12ms 零缝隙同步对比 &amp; ABX 双盲测验</p>
           </div>
         </div>
-        <div id="engineStatusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+        <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
           <span id="statusDot" class="w-2 h-2 rounded-full bg-amber-400"></span>
-          <span id="statusText">点选任意音源即时加载</span>
+          <span id="statusText">正在加载评测数据...</span>
         </div>
       </div>
 
-      <nav class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 mt-3.5 bg-slate-950/80 p-1 rounded-xl border border-slate-800/80" aria-label="主视图切换">
-        <button type="button" data-tab="suite" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold bg-blue-600 text-white shadow transition inline-flex items-center justify-center gap-1.5">
-          <span>全 12 乐器评测台</span>
-          <span class="px-1.5 py-0.5 text-[10px] font-bold rounded bg-white/15 text-white">5族</span>
+      <!-- 2 Universal Workspace Modes -->
+      <nav class="grid grid-cols-2 gap-1.5 mt-3.5 bg-slate-950/80 p-1 rounded-xl border border-slate-800/80" aria-label="主视图切换">
+        <button type="button" data-tab="compare" class="nav-tab py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold bg-blue-600 text-white shadow transition inline-flex items-center justify-center gap-1.5">
+          <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
+          <span>明牌对比 &amp; 声学审计</span>
         </button>
-        <button type="button" data-tab="ab" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition">
-          钢琴明牌 A/B/C/D
-        </button>
-        <button type="button" data-tab="blind" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition">
-          钢琴 ABX 双盲测验
-        </button>
-        <button type="button" data-tab="metrics" class="nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition">
-          钢琴声学曲线
+        <button type="button" data-tab="blind" class="nav-tab py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold text-slate-400 hover:text-white transition inline-flex items-center justify-center gap-1.5">
+          <i data-lucide="eye-off" class="w-4 h-4"></i>
+          <span>ABX 双盲测验（全乐器通用）</span>
         </button>
       </nav>
     </header>
 
-    <!-- =================================================================== -->
-    <!-- NEW: ALL-12-INSTRUMENTS MULTI-FAMILY LISTENING & VISUAL DIFF SUITE -->
-    <!-- =================================================================== -->
-    <section id="view-suite" class="space-y-4">
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 class="text-sm sm:text-base font-bold text-white">全 12 乐器多族同轨听测与声谱审计矩阵</h2>
-            <p id="suiteSummaryLine" class="text-xs text-slate-400">正在加载 12 乐器评测清单 (manifest.json)...</p>
-          </div>
-          <div id="suiteMetaBadges" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
-        </div>
+    <!-- Error Banner -->
+    <div id="errorBox" class="hidden bg-rose-950/40 border border-rose-500/40 rounded-2xl p-4 text-xs text-rose-200 flex items-center justify-between gap-3">
+      <span id="errorText">无法加载 /manifest.json</span>
+      <button type="button" id="retryBtn" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold shrink-0">重试加载</button>
+    </div>
 
-        <div id="suiteFamilyBar" class="flex flex-wrap gap-1.5" role="tablist" aria-label="按乐器族筛选"></div>
-
-        <div id="suiteInstGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-          <div class="col-span-full py-8 text-center text-xs text-slate-400">正在加载 12 乐器数据...</div>
+    <!-- Shared Instrument Selector Matrix -->
+    <section class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white">乐器评测矩阵</h2>
+          <p id="summaryLine" class="text-xs text-slate-400">正在加载评测清单...</p>
         </div>
+        <div id="metaBadges" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
       </div>
 
-      <div id="suiteErrorBox" class="hidden bg-rose-950/40 border border-rose-500/40 rounded-2xl p-4 text-xs text-rose-200 flex items-center justify-between gap-3">
-        <span id="suiteErrorText">无法加载 /manifest.json</span>
-        <button type="button" id="suiteRetryBtn" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold shrink-0">重试加载</button>
+      <div id="familyBar" class="flex flex-wrap gap-1.5" role="tablist" aria-label="按乐器族筛选"></div>
+
+      <div id="instGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+        <div class="col-span-full py-8 text-center text-xs text-slate-400">正在加载乐器清单...</div>
       </div>
+    </section>
 
-      <div id="suiteWorkspace" class="hidden space-y-4">
-        <!-- Selected Instrument Header + Concert Piano Quick Links -->
-        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="space-y-1 min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <span id="suiteInstFamBadge" class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/40"></span>
-                <h3 id="suiteInstTitle" class="text-base sm:text-lg font-extrabold text-white"></h3>
-                <span id="suiteInstModeBadge" class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-slate-800 text-slate-300 border border-slate-700"></span>
-                <span id="suiteInstGate0Badge" class="px-2 py-0.5 rounded-md text-[11px] font-bold"></span>
-              </div>
-              <p id="suiteInstPiece" class="text-xs text-slate-300"></p>
-              <p id="suiteInstDataset" class="text-[11px] text-slate-400"></p>
+    <!-- Active Instrument & Piece Workspace -->
+    <div id="workspace" class="hidden space-y-4">
+
+      <!-- Piece Header + Native Piece Switcher + Shared 12ms WebAudio Transport -->
+      <section class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="space-y-1 min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span id="instFamBadge" class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/40"></span>
+              <h3 id="instTitle" class="text-base sm:text-lg font-extrabold text-white"></h3>
+              <span id="instStatusBadge" class="px-2 py-0.5 rounded-md text-[11px] font-bold border"></span>
+              <span id="pieceModeBadge" class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-slate-800 text-slate-300 border border-slate-700"></span>
+              <span id="pieceGate0Badge" class="px-2 py-0.5 rounded-md text-[11px] font-bold border"></span>
             </div>
-            <div id="suitePianoJumpBar" class="hidden flex flex-wrap gap-1.5 shrink-0">
-              <button type="button" id="jumpPianoAbBtn" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow transition">
-                进入钢琴 4 曲明牌 A/B/C/D →
+            <p id="pieceSubtitleLine" class="text-xs text-slate-300"></p>
+            <p id="pieceDatasetLine" class="text-[11px] text-slate-400"></p>
+          </div>
+
+          <!-- Amphion vs External SOTA Comparison Pill -->
+          <div id="pieceDeltaCard" class="shrink-0 rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 text-right space-y-0.5"></div>
+        </div>
+
+        <!-- Native Piece Switcher (shown as tabs when pieces.length > 1) -->
+        <div id="pieceSwitcherWrap" class="hidden pt-1 border-t border-slate-800/80">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">选择测试曲目</span>
+            <span id="pieceCountHint" class="text-[11px] text-slate-400"></span>
+          </div>
+          <div id="pieceTabs" class="grid grid-cols-2 sm:grid-cols-4 gap-2"></div>
+        </div>
+
+        <!-- Shared Synchronized Multi-Track Player -->
+        <div class="bg-slate-950/90 border border-slate-800/90 rounded-xl p-3 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-2 min-w-0">
+              <span id="nowBadge" class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold shrink-0">当前音轨</span>
+              <span id="nowTitle" class="font-semibold text-slate-100 truncate">-</span>
+            </div>
+            <div class="flex items-center gap-3 shrink-0">
+              <button type="button" id="lufsToggleBtn" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 transition" title="利用 metrics/*.json 中的 LUFS 增益偏移对各模型做响度对齐">
+                <span id="lufsDot" class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                <span id="lufsText">LUFS 响度对齐: 开</span>
               </button>
-              <button type="button" id="jumpPianoBlindBtn" class="px-3 py-1.5 rounded-xl bg-purple-600/80 hover:bg-purple-500 text-white text-xs font-bold transition">
-                钢琴 ABX 双盲 →
-              </button>
-              <button type="button" id="jumpPianoMetricsBtn" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition">
-                钢琴 C3 曲线 →
-              </button>
+              <span class="font-mono text-slate-300 tabular-nums"><span id="curTime">00:00.0</span> / <span id="durTime">00:20.0</span></span>
             </div>
           </div>
 
-          <div id="suitePianoShowcaseRow" class="hidden bg-blue-950/25 border border-blue-500/30 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-            <div class="text-xs text-blue-200">
-              <span class="font-bold">Golden 233b249 Showcase:</span>
-              <span class="text-blue-200/80"> 音乐会三角钢琴展示曲 (00_concert_grand_showcase_233b249)</span>
+          <div class="relative h-20 w-full rounded-lg overflow-hidden bg-slate-900/90 border border-slate-800/70">
+            <canvas id="spectrumCanvas" class="w-full h-full block"></canvas>
+            <div id="loadingOverlay" class="hidden absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center gap-2 text-xs font-medium text-blue-300">
+              <span class="w-3.5 h-3.5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></span>
+              <span id="loadingText">正在并行解码多路同步音轨...</span>
             </div>
-            <audio id="suitePianoShowcaseAudio" controls preload="none" class="h-8 max-w-full"></audio>
           </div>
 
-          <!-- Synchronized Multi-Track Player -->
-          <div class="bg-slate-950/90 border border-slate-800/90 rounded-xl p-3 space-y-2.5">
-            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div class="flex items-center gap-2 min-w-0">
-                <span id="suiteNowBadge" class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold shrink-0">当前音轨</span>
-                <span id="suiteNowTitle" class="font-semibold text-slate-100 truncate">-</span>
-              </div>
-              <div class="flex items-center gap-3 shrink-0">
-                <button type="button" id="suiteLufsToggleBtn" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 transition" title="利用 metrics/*.json 中的 LUFS 增益偏移对各模型做响度对齐，确保公平盲听">
-                  <span id="suiteLufsDot" class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  <span id="suiteLufsText">LUFS 响度对齐: 开</span>
+          <div class="space-y-1">
+            <input id="seekSlider" type="range" min="0" max="20" step="0.05" value="0" aria-label="播放进度" class="w-full h-2 bg-slate-800 rounded-lg cursor-pointer" />
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button id="playPauseBtn" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow transition">
+                  <i id="playIcon" data-lucide="play" class="w-4 h-4"></i>
+                  <span id="playBtnText">播放对比</span>
                 </button>
-                <span class="font-mono text-slate-300"><span id="suiteCurTime">00:00.0</span> / <span id="suiteDurTime">00:20.0</span></span>
+                <button id="back3Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">-3s</button>
+                <button id="fwd3Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">+3s</button>
+                <button id="quickFlipMasterBtn" type="button" class="px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-500/40 text-xs font-bold transition">
+                  Master ⇄ Amphion
+                </button>
+                <button id="quickFlipSotaBtn" type="button" class="px-3 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border border-amber-500/40 text-xs font-bold transition">
+                  Amphion ⇄ 外部 SOTA
+                </button>
               </div>
+              <div id="loopBar" class="flex items-center gap-1 flex-wrap"></div>
             </div>
-
-            <div class="relative h-20 w-full rounded-lg overflow-hidden bg-slate-900/90 border border-slate-800/70">
-              <canvas id="suiteSpectrumCanvas" class="w-full h-full block"></canvas>
-              <div id="suiteLoadingOverlay" class="hidden absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center gap-2 text-xs font-medium text-blue-300">
-                <span class="w-3.5 h-3.5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></span>
-                <span id="suiteLoadingText">正在并行解码多路同步音轨...</span>
-              </div>
-            </div>
-
-            <div class="space-y-1">
-              <input id="suiteSeekSlider" type="range" min="0" max="20" step="0.05" value="0" aria-label="乐器播放进度" class="w-full h-2 bg-slate-800 rounded-lg cursor-pointer" />
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div class="flex items-center gap-1.5 flex-wrap">
-                  <button id="suitePlayPauseBtn" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow transition">
-                    <i id="suitePlayIcon" data-lucide="play" class="w-4 h-4"></i>
-                    <span id="suitePlayBtnText">播放对比</span>
-                  </button>
-                  <button id="suiteBack3Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">-3s</button>
-                  <button id="suiteFwd3Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">+3s</button>
-                  <button id="suiteQuickFlipBtn" type="button" class="px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-500/40 text-xs font-bold transition">
-                    真声 Master ⇄ Amphion SOTA
-                  </button>
-                </div>
-
-                <div id="suiteLoopBar" class="flex items-center gap-1 flex-wrap"></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Track Switcher Cards -->
-          <div class="space-y-2">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-semibold text-slate-300">点击任意模型卡片 12ms 无缝同进度切听（含真声原录、Amphion SOTA 与学术/开源基线）：</span>
-              <span class="hidden sm:inline text-[11px] text-slate-500">快捷键: M 切真声，1-9 切模型，空格暂停</span>
-            </div>
-            <div id="suiteTrackCards" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"></div>
           </div>
         </div>
+      </section>
 
-        <!-- Visual Diff & Gate-0 Alignment PNG Audit Gallery -->
-        <div id="suiteAuditSection" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
+      <!-- ================================================================= -->
+      <!-- TAB 1: COMPARE & ACOUSTIC AUDIT                                   -->
+      <!-- ================================================================= -->
+      <section id="tab-compare" class="space-y-4">
+        <!-- Track Switcher Cards -->
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 class="text-sm sm:text-base font-bold text-white">视觉声谱差值 &amp; Gate-0 对齐审计图</h3>
-              <p class="text-xs text-slate-400">6-Panel 时频谱 / 残差热图 / 包络对比与 Gate-0 乐谱对齐核验（点击图片可全屏无损放大）</p>
-            </div>
-            <div id="suiteAuditTabs" class="flex flex-wrap gap-1.5"></div>
+            <span class="text-xs font-semibold text-slate-300">同进度 12ms 无缝切听（顺序：Master → Amphion → 外部 SOTA #1 → 其他基线按 STFT 升序）：</span>
+            <span class="hidden sm:inline text-[11px] text-slate-500">快捷键: M 切真声，1–9 切音轨，空格播放/暂停</span>
           </div>
-
-          <div class="audit-img-frame bg-slate-950/90 border border-slate-800 rounded-xl p-2 space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2 px-1">
-              <span id="suiteAuditCaption" class="text-xs font-semibold text-slate-200"></span>
-              <div class="flex items-center gap-2">
-                <button type="button" id="suiteZoomImgBtn" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">全屏放大</button>
-                <a id="suiteOpenImgLink" href="#" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-xs font-medium text-blue-300 transition">新标签打开原图 ↗</a>
-              </div>
-            </div>
-            <div class="relative rounded-lg overflow-hidden bg-black/50 flex items-center justify-center min-h-[200px]">
-              <img id="suiteAuditImg" src="" alt="Visual Audit Spectrogram" loading="lazy" class="w-full h-auto max-h-[680px] object-contain" />
-            </div>
-          </div>
-
-          <div id="suiteGate0Notes" class="hidden text-xs rounded-xl p-3 bg-slate-950/70 border border-slate-800 space-y-1"></div>
+          <div id="trackCards" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"></div>
         </div>
 
-        <!-- Exact Metrics Leaderboard + 10-Band Spectral Error Chart -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Unified Metrics Leaderboard + 10-Band Spectral Error Chart -->
+        <div id="metricsSection" class="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div class="lg:col-span-7 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 class="text-sm sm:text-base font-bold text-white">客观声学指标排行榜（源自 metrics/*.json）</h3>
-                <p id="suiteMetricNote" class="text-xs text-slate-400">绿色高亮表示同列最优；点击任意行即时切换试听</p>
-              </div>
+            <div>
+              <h3 class="text-sm sm:text-base font-bold text-white">客观声学指标排行榜（源自 metrics/*.json）</h3>
+              <p id="metricsNote" class="text-xs text-slate-400">绿色高亮表示该列最优；点击任意行即时切换试听</p>
             </div>
-            <div class="overflow-x-auto rounded-xl border border-slate-800">
-              <table class="w-full text-left text-xs border-collapse">
+            <div id="metricsTableWrap" class="overflow-x-auto rounded-xl border border-slate-800">
+              <table class="w-full text-left text-xs border-collapse tabular-nums">
                 <thead class="bg-slate-950 text-slate-400 uppercase text-[11px]">
                   <tr>
-                    <th class="py-2.5 px-3 font-semibold">模型 Model</th>
+                    <th class="py-2.5 px-3 font-semibold">模型</th>
                     <th class="py-2.5 px-2 font-semibold text-right">MR-STFT ↓</th>
                     <th class="py-2.5 px-2 font-semibold text-right">ERB-24 ↓</th>
                     <th class="py-2.5 px-2 font-semibold text-right">Oct-10 ↓</th>
@@ -229,283 +203,149 @@
                     <th class="py-2.5 px-2 font-semibold text-center">Gates</th>
                   </tr>
                 </thead>
-                <tbody id="suiteMetricsTbody" class="divide-y divide-slate-800/80 bg-slate-950/40"></tbody>
+                <tbody id="metricsTbody" class="divide-y divide-slate-800/80 bg-slate-950/40"></tbody>
               </table>
+            </div>
+            <div id="metricsEmpty" class="hidden rounded-xl border border-slate-800 bg-slate-950/60 p-6 text-center text-xs text-slate-400">
+              纯物理合成试听（暂无真声/外部基线对照数据）
             </div>
           </div>
 
           <div class="lg:col-span-5 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
             <div>
               <h3 class="text-sm sm:text-base font-bold text-white">10 频带响度对齐频谱偏差 (dB vs Master)</h3>
-              <p class="text-xs text-slate-400">60 Hz – 13 kHz 逐频带偏差，越贴近 0 dB 虚线越逼真</p>
+              <p class="text-xs text-slate-400">60 Hz – 13 kHz 逐频带偏差，越贴近 0 dB 虚线越接近真声</p>
             </div>
-            <div class="relative h-72 w-full">
-              <canvas id="suiteBandChart"></canvas>
+            <div id="bandChartWrap" class="relative h-72 w-full">
+              <canvas id="bandChart"></canvas>
             </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- EXISTING CONCERT PIANO 4-WAY ABX SECTION (100% INTACT & WORKING)    -->
-    <!-- =================================================================== -->
-    <section id="transportDeck" class="hidden bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3.5">
-      <div>
-        <div class="flex items-center justify-between mb-2">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">选择 65 秒音乐会测试曲目</span>
-          <span id="pieceTagLabel" class="text-xs text-emerald-400 font-medium">未见留出测试曲</span>
-        </div>
-        <div id="pieceButtons" class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <button type="button" data-piece="01" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-blue-600/20 border-blue-500 text-white">
-            <div class="truncate">01 肖邦《激流》</div>
-            <div class="text-[11px] font-normal text-blue-200/80 truncate">高音极速炫技 Op.10-4</div>
-          </button>
-          <button type="button" data-piece="02" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
-            <div class="truncate">02 肖邦《离别》</div>
-            <div class="text-[11px] font-normal text-slate-400 truncate">歌唱连奏和声 Op.10-3</div>
-          </button>
-          <button type="button" data-piece="03" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
-            <div class="truncate">03 拉威尔《水之嬉戏》</div>
-            <div class="text-[11px] font-normal text-slate-400 truncate">印象派踏板泛音共鸣</div>
-          </button>
-          <button type="button" data-piece="04" class="piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700">
-            <div class="truncate">04 拉赫《音画》</div>
-            <div class="text-[11px] font-normal text-slate-400 truncate">十指强奏重低音 Op.39-1</div>
-          </button>
-        </div>
-      </div>
-
-      <div class="bg-slate-950/90 border border-slate-800/90 rounded-xl p-3 space-y-2.5">
-        <div class="flex items-center justify-between text-xs">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-semibold shrink-0" id="nowPlayingBadge">当前通道</span>
-            <span id="nowPlayingTitle" class="font-semibold text-slate-100 truncate">C · Amphion v7 GPU (我们最新合成)</span>
-          </div>
-          <span class="font-mono text-slate-300 shrink-0"><span id="curTimeLabel">00:00.0</span> / <span id="durTimeLabel">01:05.0</span></span>
-        </div>
-
-        <div class="relative h-20 w-full rounded-lg overflow-hidden bg-slate-900/90 border border-slate-800/70">
-          <canvas id="spectrumCanvas" class="w-full h-full block"></canvas>
-          <div id="loadingOverlay" class="hidden absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center gap-2 text-xs font-medium text-blue-300">
-            <span class="w-3.5 h-3.5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></span>
-            <span id="loadingOverlayText">正在并行解码四路无损同步音轨...</span>
-          </div>
-        </div>
-
-        <div class="space-y-1">
-          <input id="seekSlider" type="range" min="0" max="65" step="0.05" value="0" aria-label="播放进度" class="w-full h-2 bg-slate-800 rounded-lg cursor-pointer" />
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div class="flex items-center gap-1.5">
-              <button id="playPauseBtn" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow transition">
-                <i id="playIcon" data-lucide="play" class="w-4 h-4"></i>
-                <span id="playBtnText">播放对比</span>
-              </button>
-              <button id="back5Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">-5s</button>
-              <button id="fwd5Btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition">+5s</button>
-            </div>
-
-            <div class="flex items-center gap-1 flex-wrap">
-              <span class="text-[11px] text-slate-400 mr-0.5">赛段循环:</span>
-              <button type="button" data-loop="0,65" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200">全曲</button>
-              <button type="button" data-loop="0,12" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">起音 0-12s</button>
-              <button type="button" data-loop="18,32" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">高潮 18-32s</button>
-              <button type="button" data-loop="40,55" class="loop-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 border border-slate-700 text-slate-300">余韵 40-55s</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="view-ab" class="hidden space-y-3.5">
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm sm:text-base font-bold text-white">点按下方卡片无缝切听（标签前置，保持当前播放秒数）</h2>
-          <span class="hidden sm:inline text-xs text-slate-400">快捷键: 1 / 2 / 3 / 4 切音源，空格暂停</span>
-        </div>
-
-        <div id="openEngineCards" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <button type="button" data-engine="A" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">A · 真琴录音</span>
-                <span class="font-bold text-sm text-white truncate">原始 Yamaha 实录</span>
-              </div>
-              <span class="text-xs font-mono text-emerald-400 shrink-0">基准 0.00 dB</span>
-            </div>
-            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">SMD 音乐会 Yamaha Disklavier 真钢琴麦克风实录原声（非合成标准答案）。</p>
-          </button>
-
-          <button type="button" data-engine="C" class="engine-card text-left p-3.5 rounded-xl border-2 border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-blue-500/25 text-blue-200 border border-blue-400/50 shrink-0">C · 合成GPU</span>
-                <span class="font-bold text-sm text-white truncate">Amphion v7 (我们最新)</span>
-              </div>
-              <span id="maeBadgeC" class="text-xs font-mono text-blue-300 shrink-0">MAE 4.94 dB</span>
-            </div>
-            <p class="text-xs text-slate-300 mt-1.5 leading-relaxed">完整 88 键 MIT 物理核 + RTX 2080 Ti CubeCL 4,096 模态 + BPTT 校准（零采样）。</p>
-          </button>
-
-          <button type="button" data-engine="D" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">D · Unsampled</span>
-                <span class="font-bold text-sm text-white truncate">Unsampled Piano v0.2.1</span>
-              </div>
-              <span id="maeBadgeD" class="text-xs font-mono text-amber-300 shrink-0">MAE 6.21 dB</span>
-            </div>
-            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">开源 Rust 纯物理建模钢琴参照（mgth/unsampled-piano，concert_grand 预设）。</p>
-          </button>
-
-          <button type="button" data-engine="B" class="engine-card text-left p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/70 hover:border-slate-700">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-md text-xs font-extrabold bg-teal-500/20 text-teal-300 border border-teal-500/40 shrink-0">B · 合成v6</span>
-                <span class="font-bold text-sm text-white truncate">Amphion v6 (CPU基线)</span>
-              </div>
-              <span id="maeBadgeB" class="text-xs font-mono text-teal-300 shrink-0">MAE 3.85 dB</span>
-            </div>
-            <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">我们上一版 88 键 CPU 手调去玻璃基线版（高频空气泛音更亮，4-6kHz 略高于 v7）。</p>
-          </button>
-        </div>
-
-        <div class="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-          <div class="text-xs text-slate-400">单手极速互切：</div>
-          <div class="flex flex-wrap gap-1.5">
-            <button id="quickFlipAC" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
-              真琴 A ⇄ 我们 GPU C
-            </button>
-            <button id="quickFlipCD" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
-              我们 GPU C ⇄ Unsampled D
-            </button>
-            <button id="quickFlipAD" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 transition">
-              真琴 A ⇄ Unsampled D
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="view-blind" class="hidden space-y-3.5">
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="inline-flex bg-slate-950 p-1 rounded-xl border border-slate-800">
-            <button type="button" id="modeAbxBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white">标准 ABX 双盲测</button>
-            <button type="button" id="modeQuadBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white">四盲乱序猜真琴</button>
-          </div>
-          <div class="flex items-center gap-2 text-xs">
-            <span class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 font-mono" id="blindScoreBadge">战绩: 0 / 0</span>
-            <button type="button" id="resetScoreBtn" class="px-2 py-1 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-400 hover:text-white">清零</button>
-          </div>
-        </div>
-
-        <div id="abxPanel" class="space-y-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
-            <span class="text-xs font-medium text-slate-300">选择挑战合成引擎 B（与 A 原始真琴对决）：</span>
-            <select id="abxChallengerSelect" aria-label="选择挑战音源 B" class="bg-slate-900 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
-              <option value="C">B = Amphion v7 GPU (我们最新合成)</option>
-              <option value="D">B = Unsampled Piano v0.2.1 (开源物理琴)</option>
-              <option value="B">B = Amphion v6 CPU (我们上一版)</option>
-            </select>
-          </div>
-
-          <div class="grid grid-cols-3 gap-2.5">
-            <button type="button" id="abxListenA" class="p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1 transition">
-              <div class="text-xs font-bold text-emerald-400">参考 A</div>
-              <div class="text-sm font-extrabold text-white">原始真琴</div>
-              <div class="text-[11px] text-slate-400">点击试听 A</div>
-            </button>
-            <button type="button" id="abxListenB" class="p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1 transition">
-              <div class="text-xs font-bold text-blue-400">参考 B</div>
-              <div id="abxBLabel" class="text-sm font-extrabold text-white truncate">Amphion GPU</div>
-              <div class="text-[11px] text-slate-400">点击试听 B</div>
-            </button>
-            <button type="button" id="abxListenX" class="p-3.5 rounded-xl border-2 border-purple-500 bg-purple-950/30 text-center space-y-1 transition shadow-md">
-              <div class="text-xs font-bold text-purple-300">神秘盲听 X</div>
-              <div class="text-sm font-extrabold text-white">X = A 或 B ?</div>
-              <div class="text-[11px] text-purple-200/80">正在试听 X</div>
-            </button>
-          </div>
-
-          <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
-            <div class="text-xs font-semibold text-slate-300">来回切听 A / B / X 后做出你的盲测判断：</div>
-            <div class="grid grid-cols-2 gap-2.5">
-              <button type="button" id="guessXisA" class="py-2.5 px-3 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-bold transition">
-                我判断：X 是真琴 (A)
-              </button>
-              <button type="button" id="guessXisB" class="py-2.5 px-3 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/50 text-blue-200 text-xs sm:text-sm font-bold transition">
-                我判断：X 是合成琴 (B)
-              </button>
-            </div>
-            <div id="abxResultBox" class="hidden pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
-              <p id="abxResultText" class="text-xs sm:text-sm font-semibold"></p>
-              <button type="button" id="nextAbxRoundBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
-                重新洗牌下一轮 X
-              </button>
+            <div id="bandChartEmpty" class="hidden h-72 rounded-xl border border-slate-800 bg-slate-950/60 flex items-center justify-center text-center text-xs text-slate-400 px-4">
+              纯物理合成试听，暂无真声 10 频带误差曲线
             </div>
           </div>
         </div>
 
-        <div id="quadPanel" class="hidden space-y-3.5">
+        <!-- Visual Diff & Gate-0 Audit Gallery (hidden when piece has zero images) -->
+        <div id="auditSection" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <p class="text-xs text-slate-300">已将【真琴 / Amphion GPU / Unsampled Piano / Amphion v6】随机打乱为 ①②③④：</p>
-            <button type="button" id="reshuffleQuadBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
-              重新随机洗牌 ①②③④
-            </button>
+            <div>
+              <h3 class="text-sm sm:text-base font-bold text-white">视觉声谱差值 &amp; Gate-0 对齐审计图</h3>
+              <p class="text-xs text-slate-400">6-Panel 时频谱 / 残差热图 / 包络对比与 Gate-0 乐谱对齐核验（点击图片可全屏放大）</p>
+            </div>
+            <div id="auditTabs" class="flex flex-wrap gap-1.5"></div>
           </div>
 
-          <div id="quadListenGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5"></div>
+          <div class="audit-img-frame bg-slate-950/90 border border-slate-800 rounded-xl p-2 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+              <span id="auditCaption" class="text-xs font-semibold text-slate-200"></span>
+              <div class="flex items-center gap-2">
+                <button type="button" id="zoomImgBtn" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">全屏放大</button>
+                <a id="openImgLink" href="#" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-xs font-medium text-blue-300 transition">新标签打开原图 ↗</a>
+              </div>
+            </div>
+            <div class="relative rounded-lg overflow-hidden bg-black/50 flex items-center justify-center min-h-[200px]">
+              <img id="auditImg" src="" alt="Visual Audit Spectrogram" loading="lazy" class="w-full h-auto max-h-[680px] object-contain" />
+            </div>
+          </div>
 
-          <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
-            <div class="text-xs font-semibold text-slate-300">盲听完四个通道后，点击你认为【真正是雅马哈原声录音】的通道揭晓答案：</div>
-            <div id="quadGuessGrid" class="grid grid-cols-4 gap-2"></div>
-            <div id="quadRevealBox" class="hidden pt-2.5 border-t border-slate-800 space-y-2">
-              <p id="quadRevealHeadline" class="text-xs sm:text-sm font-bold"></p>
-              <div id="quadRevealList" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs"></div>
+          <div id="gate0Notes" class="hidden text-xs rounded-xl p-3 bg-slate-950/70 border border-slate-800 space-y-1"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 2: UNIVERSAL ABX BLIND TEST (ALL 12 INSTRUMENTS & ALL PIECES) -->
+      <!-- ================================================================= -->
+      <section id="tab-blind" class="hidden space-y-4">
+        <div id="blindUnavailableBox" class="hidden bg-slate-900/90 border border-slate-800 rounded-2xl p-6 text-center space-y-2 shadow-lg">
+          <div class="text-sm font-bold text-slate-200">当前曲目暂无真声 / 外部基线对照，暂不支持 ABX 双盲测验</div>
+          <p class="text-xs text-slate-400">请切换至「明牌对比 &amp; 声学审计」直接试听纯物理合成音频，或在上方矩阵选择其他乐器进行双盲对决。</p>
+        </div>
+        <div id="blindMainCard" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="inline-flex bg-slate-950 p-1 rounded-xl border border-slate-800">
+              <button type="button" id="blindModeAbxBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white">标准 ABX 双盲测</button>
+              <button type="button" id="blindModeShuffleBtn" class="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white">乱序猜真声</button>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <span id="blindScoreBadge" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 font-mono tabular-nums">战绩: 0 / 0</span>
+              <button type="button" id="resetScoreBtn" class="px-2 py-1 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-400 hover:text-white">清零</button>
+            </div>
+          </div>
+
+          <!-- Standard ABX Panel -->
+          <div id="abxPanel" class="space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+              <span class="text-xs font-medium text-slate-300">选择双盲对决组合（A vs B，神秘 X 随机等于 A 或 B）：</span>
+              <select id="abxPairSelect" aria-label="选择 ABX 对决组合" class="bg-slate-900 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5 max-w-full"></select>
+            </div>
+
+            <div class="grid grid-cols-3 gap-2.5">
+              <button type="button" id="abxListenA" class="blind-slot p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1">
+                <div class="text-xs font-bold text-emerald-400">参考 A</div>
+                <div id="abxALabel" class="text-sm font-extrabold text-white truncate">Master</div>
+                <div class="text-[11px] text-slate-400">点击试听 A</div>
+              </button>
+              <button type="button" id="abxListenB" class="blind-slot p-3.5 rounded-xl border-2 border-slate-800 bg-slate-950/80 text-center space-y-1">
+                <div class="text-xs font-bold text-blue-400">参考 B</div>
+                <div id="abxBLabel" class="text-sm font-extrabold text-white truncate">Amphion</div>
+                <div class="text-[11px] text-slate-400">点击试听 B</div>
+              </button>
+              <button type="button" id="abxListenX" class="blind-slot p-3.5 rounded-xl border-2 border-purple-500 bg-purple-950/30 text-center space-y-1 shadow-md">
+                <div class="text-xs font-bold text-purple-300">神秘盲听 X</div>
+                <div class="text-sm font-extrabold text-white">X = A 或 B ?</div>
+                <div class="text-[11px] text-purple-200/80">点击试听 X</div>
+              </button>
+            </div>
+
+            <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+              <div class="text-xs font-semibold text-slate-300">来回切听 A / B / X 后提交判断：</div>
+              <div class="grid grid-cols-2 gap-2.5">
+                <button type="button" id="guessXisA" class="py-2.5 px-3 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/50 text-emerald-200 text-xs sm:text-sm font-bold transition">
+                  我判断：X = A
+                </button>
+                <button type="button" id="guessXisB" class="py-2.5 px-3 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/50 text-blue-200 text-xs sm:text-sm font-bold transition">
+                  我判断：X = B
+                </button>
+              </div>
+              <div id="abxResultBox" class="hidden pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <p id="abxResultText" class="text-xs sm:text-sm font-semibold"></p>
+                <button type="button" id="nextAbxBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
+                  重新洗牌下一轮 X
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- All-Tracks Shuffled Guess Master Panel -->
+          <div id="shufflePanel" class="hidden space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p id="shufflePrompt" class="text-xs text-slate-300">已将当前曲目的全部音轨随机打乱：</p>
+              <button type="button" id="reshuffleBtn" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">
+                重新随机洗牌
+              </button>
+            </div>
+
+            <div id="shuffleListenGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5"></div>
+
+            <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+              <div class="text-xs font-semibold text-slate-300">点击你认为是【真声原录 Master】的编号揭晓答案：</div>
+              <div id="shuffleGuessGrid" class="flex flex-wrap gap-2"></div>
+              <div id="shuffleRevealBox" class="hidden pt-2.5 border-t border-slate-800 space-y-2">
+                <p id="shuffleRevealHeadline" class="text-xs sm:text-sm font-bold"></p>
+                <div id="shuffleRevealList" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs"></div>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-    </section>
-
-    <section id="view-metrics" class="hidden space-y-4">
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 class="text-sm sm:text-base font-bold text-white">10 频带长期频谱偏差曲线（相对于原始真琴 0 dB 基准）</h2>
-            <p class="text-xs text-slate-400">越贴近 0 dB 虚线越接近真琴录音；4 曲综合 MAE：Amphion v6 4.15 dB · Amphion v7 GPU 4.20 dB · Unsampled Piano 5.64 dB</p>
-          </div>
-          <select id="metricPieceSelect" aria-label="选择频谱对比曲目" class="bg-slate-950 border border-slate-700 text-white text-xs font-semibold rounded-lg px-2.5 py-1.5">
-            <option value="mean">4 首音乐会曲目总体平均</option>
-            <option value="01">01 肖邦《激流》Op.10 No.4</option>
-            <option value="02">02 肖邦《离别》Op.10 No.3</option>
-            <option value="03">03 拉威尔《水之嬉戏》</option>
-            <option value="04">04 拉赫《音画》Op.39 No.1</option>
-          </select>
-        </div>
-        <div class="relative h-72 w-full">
-          <canvas id="bandErrorChart"></canvas>
-        </div>
-      </div>
-
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3">
-        <div>
-          <h2 class="text-sm sm:text-base font-bold text-white">单音 C3 (130.8 Hz) 同响度 (0-200ms RMS 对齐, 15ms 窗) 击弦与余韵包络</h2>
-          <p class="text-xs text-slate-400">对比真琴 40ms 音板蓄能绽放弧与双斜率拐点 vs Amphion v7 GPU vs Unsampled Piano v0.2.1</p>
-        </div>
-        <div class="relative h-72 w-full">
-          <canvas id="envelopeChart"></canvas>
-        </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
     <footer class="text-center text-[11px] text-slate-500 pt-2">
-      Amphion Physical Modeling Acoustics Benchmark · <span id="footerManifestMeta">Pure physical synthesis, zero samples</span>
+      Amphion Physical Modeling Acoustics Benchmark · <span id="footerMeta">Pure physical synthesis, zero samples</span>
     </footer>
   </div>
 
-  <!-- Full-Resolution Image Zoom Lightbox -->
+  <!-- Full-Resolution Lightbox -->
   <div id="imgLightbox" class="hidden fixed inset-0 z-50 bg-black/90 backdrop-blur-sm p-3 sm:p-6 flex flex-col items-center justify-center gap-3">
     <div class="w-full max-w-6xl flex items-center justify-between gap-2 text-xs text-slate-200">
       <span id="lightboxCaption" class="font-semibold truncate"></span>
@@ -520,8 +360,6 @@
   </div>
 
   <script>
-    const AUDIO_BASE = "/audio";
-
     function escHtml(s) {
       return String(s == null ? "" : s)
         .replace(/&/g, "&amp;")
@@ -531,161 +369,15 @@
         .replace(/'/g, "&#39;");
     }
 
-    // =====================================================================
-    // EXISTING CONCERT PIANO 4-WAY ABX ENGINE (100% PRESERVED)
-    // =====================================================================
-    const ENGINES = {
-      A: { key: "A", shortTag: "A · 真琴录音", name: "原始 Yamaha 实录", badgeClass: "bg-emerald-500/20 text-emerald-300", borderActive: "border-emerald-500 bg-emerald-950/25 shadow-md shadow-emerald-950/40" },
-      C: { key: "C", shortTag: "C · 合成GPU", name: "Amphion v7 GPU (我们最新)", badgeClass: "bg-blue-500/25 text-blue-200", borderActive: "border-blue-500 bg-blue-950/30 shadow-md shadow-blue-950/40" },
-      D: { key: "D", shortTag: "D · Unsampled", name: "Unsampled Piano v0.2.1", badgeClass: "bg-amber-500/20 text-amber-300", borderActive: "border-amber-500 bg-amber-950/25 shadow-md shadow-amber-950/40" },
-      B: { key: "B", shortTag: "B · 合成v6", name: "Amphion v6 CPU (上一版)", badgeClass: "bg-teal-500/20 text-teal-300", borderActive: "border-teal-500 bg-teal-950/25 shadow-md shadow-teal-950/40" }
-    };
-
-    const PIECES = {
-      "01": {
-        id: "01",
-        title: "01 肖邦 Op.10 No.4《激流》",
-        tag: "未见留出测试曲 · 高音极速炫技",
-        urls: {
-          A: AUDIO_BASE + "/01_A_real.mp3?r=233b249",
-          B: AUDIO_BASE + "/01_B_amphion_v6.mp3?r=233b249",
-          C: AUDIO_BASE + "/01_C_amphion_gpu.mp3?r=233b249",
-          D: AUDIO_BASE + "/01_D_unsampled.mp3?r=233b249"
-        },
-        mae: { B: 3.85, C: 4.94, D: 6.21 },
-        bands: {
-          v6: [-0.62, 7.09, 2.72, -0.18, -9.68, -2.73, 0.37, 2.51, -2.89, -9.72],
-          v7: [0.00, 7.76, 0.58, -0.45, -7.73, -3.58, -2.80, -2.98, -9.34, -14.23],
-          unsampled: [-5.39, 1.45, 2.90, -1.96, -6.73, -3.96, -4.34, -8.46, -11.29, -15.68]
-        }
-      },
-      "02": {
-        id: "02",
-        title: "02 肖邦 Op.10 No.3《离别》",
-        tag: "复音校准锚定曲 · 歌唱性连奏",
-        urls: {
-          A: AUDIO_BASE + "/02_A_real.mp3?r=233b249",
-          B: AUDIO_BASE + "/02_B_amphion_v6.mp3?r=233b249",
-          C: AUDIO_BASE + "/02_C_amphion_gpu.mp3?r=233b249",
-          D: AUDIO_BASE + "/02_D_unsampled.mp3?r=233b249"
-        },
-        mae: { B: 5.33, C: 4.87, D: 5.53 },
-        bands: {
-          v6: [2.36, 8.89, 2.51, 0.70, -7.97, -0.62, 3.96, 12.55, 4.11, -9.64],
-          v7: [3.07, 10.15, 1.24, 1.40, -4.31, -0.89, 1.94, 8.09, -2.96, -14.65],
-          unsampled: [-7.67, 4.79, 1.11, -0.09, -2.56, -5.14, -5.37, -11.01, -8.66, -8.91]
-        }
-      },
-      "03": {
-        id: "03",
-        title: "03 拉威尔《水之嬉戏》",
-        tag: "未见留出测试曲 · 印象派泛音踏板",
-        urls: {
-          A: AUDIO_BASE + "/03_A_real.mp3?r=233b249",
-          B: AUDIO_BASE + "/03_B_amphion_v6.mp3?r=233b249",
-          C: AUDIO_BASE + "/03_C_amphion_gpu.mp3?r=233b249",
-          D: AUDIO_BASE + "/03_D_unsampled.mp3?r=233b249"
-        },
-        mae: { B: 4.96, C: 4.61, D: 4.93 },
-        bands: {
-          v6: [7.54, 6.86, 6.31, 1.94, -4.78, -0.28, 4.60, 8.09, -2.40, -6.82],
-          v7: [5.09, 6.30, 3.33, 1.08, -3.27, -1.26, 0.44, 1.54, -9.74, -14.02],
-          unsampled: [-2.38, 0.89, 2.80, -3.10, -5.39, -5.61, 0.84, -8.48, -12.15, -7.65]
-        }
-      },
-      "04": {
-        id: "04",
-        title: "04 拉赫《音画练习曲》Op.39-1",
-        tag: "未见留出测试曲 · 十指强奏重低音",
-        urls: {
-          A: AUDIO_BASE + "/04_A_real.mp3?r=233b249",
-          B: AUDIO_BASE + "/04_B_amphion_v6.mp3?r=233b249",
-          C: AUDIO_BASE + "/04_C_amphion_gpu.mp3?r=233b249",
-          D: AUDIO_BASE + "/04_D_unsampled.mp3?r=233b249"
-        },
-        mae: { B: 3.93, C: 4.31, D: 6.10 },
-        bands: {
-          v6: [5.24, 4.24, 2.53, -4.13, -5.67, -1.45, 1.23, 3.47, -2.87, -8.43],
-          v7: [4.47, 5.29, 0.78, -4.05, -3.27, -2.05, -1.51, -1.89, -8.72, -11.06],
-          unsampled: [-4.37, -0.16, 1.94, -6.57, -2.57, -2.83, -4.66, -8.29, -13.05, -16.55]
-        }
-      }
-    };
-
-    const BAND_LABELS = ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"];
-    const MEAN_BANDS = {
-      v6: [3.63, 6.77, 3.52, -0.42, -7.02, -1.27, 2.54, 6.66, -1.01, -8.65],
-      v7: [3.16, 7.37, 1.48, -0.51, -4.64, -1.95, -0.48, 1.19, -7.69, -13.49],
-      unsampled: [-4.95, 1.74, 2.19, -2.93, -4.31, -4.38, -3.38, -9.06, -11.29, -12.20]
-    };
-
-    const C3_ENV = {
-      labels: ["0ms", "10ms", "20ms", "30ms", "40ms", "60ms", "100ms", "150ms", "250ms", "500ms", "700ms", "900ms"],
-      real: [-12.52, -10.70, -10.10, -9.35, -9.22, -10.70, -12.41, -14.38, -17.32, -22.71, -24.40, -26.06],
-      v7: [-10.15, -7.84, -9.60, -10.77, -10.32, -12.62, -13.28, -14.41, -15.56, -18.86, -21.16, -23.46],
-      unsampled: [-12.32, -10.66, -10.61, -11.60, -11.54, -12.04, -12.22, -12.55, -13.50, -15.05, -16.91, -18.23],
-      v6: [-11.18, -8.42, -10.04, -11.85, -10.43, -12.04, -12.74, -14.49, -15.05, -18.29, -20.22, -21.93]
-    };
-
-    const state = {
-      activeTab: "suite",
-      pieceId: "01",
-      activeEngine: "C",
-      displayLabelOverride: null,
-      isPlaying: false,
-      loopStart: 0,
-      loopEnd: 65,
-      duration: 65.0,
-      offsetSec: 0.0,
-      startedAtCtxTime: 0.0,
-      audioCtx: null,
-      analyser: null,
-      masterGain: null,
-      bufferCache: {},
-      loadingPiece: null,
-      activeNodes: null,
-      useFallbackAudio: false,
-      htmlAudioPool: {},
-      blindMode: "abx",
-      abxChallenger: "C",
-      abxSecretX: "C",
-      abxSelectedSlot: "X",
-      abxRevealed: false,
-      quadOrder: ["C", "A", "D", "B"],
-      quadActiveIdx: 0,
-      quadRevealed: false,
-      scoreCorrect: 0,
-      scoreTotal: 0
-    };
-
-    let rafId = null;
-    let bandChart = null;
-    let envChart = null;
-
-    function loadSavedScore() {
-      try {
-        const raw = localStorage.getItem("amphion_ab_score_v1");
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (typeof parsed.c === "number" && typeof parsed.t === "number") {
-            state.scoreCorrect = parsed.c;
-            state.scoreTotal = parsed.t;
-          }
-        }
-      } catch (_) {}
+    function fmtNum(v, dec) {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+      return Number(v).toFixed(dec);
     }
 
-    function saveScore() {
-      try {
-        localStorage.setItem("amphion_ab_score_v1", JSON.stringify({ c: state.scoreCorrect, t: state.scoreTotal }));
-      } catch (_) {}
-    }
-
-    function setStatus(colorClass, text) {
-      const dot = document.getElementById("statusDot");
-      const lbl = document.getElementById("statusText");
-      dot.className = "w-2 h-2 rounded-full " + colorClass;
-      lbl.textContent = text;
+    function fmtDelta(v, dec, suffix) {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+      const n = Number(v);
+      return (n > 0 ? "+" : "") + n.toFixed(dec) + (suffix || "");
     }
 
     function formatSec(sec, maxDur) {
@@ -696,1720 +388,1211 @@
       return String(m).padStart(2, "0") + ":" + String(rem).padStart(4, "0");
     }
 
-    function ensureAudioContext() {
-      if (!state.audioCtx) {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (Ctx) {
-          state.audioCtx = new Ctx();
-          state.masterGain = state.audioCtx.createGain();
-          state.analyser = state.audioCtx.createAnalyser();
-          state.analyser.fftSize = 256;
-          state.analyser.smoothingTimeConstant = 0.8;
-          state.masterGain.connect(state.analyser);
-          state.analyser.connect(state.audioCtx.destination);
-        } else {
-          state.useFallbackAudio = true;
-        }
-      }
-      if (state.audioCtx && state.audioCtx.state === "suspended") {
-        state.audioCtx.resume();
-      }
-    }
+    const CIRCLED = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"];
+    const CHART_PALETTE = ["#3b82f6", "#f59e0b", "#94a3b8", "#38bdf8", "#a855f7", "#2dd4bf", "#fb7185"];
 
-    async function loadPieceBuffers(pieceId) {
-      if (state.bufferCache[pieceId]) return state.bufferCache[pieceId];
-      if (state.useFallbackAudio) return null;
-
-      ensureAudioContext();
-      if (state.useFallbackAudio) return null;
-
-      state.loadingPiece = pieceId;
-      const overlay = document.getElementById("loadingOverlay");
-      const overlayTxt = document.getElementById("loadingOverlayText");
-      overlay.classList.remove("hidden");
-      setStatus("bg-blue-400 animate-pulse", "正在加载 4 路同步音轨...");
-
-      const piece = PIECES[pieceId];
-      const keys = ["A", "B", "C", "D"];
-      let doneCount = 0;
-
-      try {
-        const pairs = await Promise.all(keys.map(async (k) => {
-          const resp = await fetch(piece.urls[k], { mode: "cors" });
-          if (!resp.ok) throw new Error("HTTP " + resp.status);
-          const arr = await resp.arrayBuffer();
-          const audioBuf = await state.audioCtx.decodeAudioData(arr);
-          doneCount += 1;
-          overlayTxt.textContent = "已解码同步音轨 " + doneCount + " / 4 ...";
-          return [k, audioBuf];
-        }));
-
-        const map = {};
-        for (const [k, b] of pairs) map[k] = b;
-        state.bufferCache[pieceId] = map;
-        if (map.A && map.A.duration) {
-          state.duration = Math.min(65.0, map.A.duration);
-        }
-        overlay.classList.add("hidden");
-        setStatus("bg-emerald-400", "4 路采样级零延迟同步已就绪");
-        return map;
-      } catch (err) {
-        overlay.classList.add("hidden");
-        state.useFallbackAudio = true;
-        initFallbackPool(pieceId);
-        setStatus("bg-amber-400", "流式同步模式已就绪");
-        return null;
-      } finally {
-        state.loadingPiece = null;
-      }
-    }
-
-    function initFallbackPool(pieceId) {
-      if (state.htmlAudioPool[pieceId]) return state.htmlAudioPool[pieceId];
-      const piece = PIECES[pieceId];
-      const pool = {};
-      for (const k of ["A", "B", "C", "D"]) {
-        const a = new Audio();
-        a.crossOrigin = "anonymous";
-        a.preload = "auto";
-        a.src = piece.urls[k];
-        pool[k] = a;
-      }
-      state.htmlAudioPool[pieceId] = pool;
-      return pool;
-    }
-
-    function getCurrentPlaybackTime() {
-      if (!state.isPlaying) return state.offsetSec;
-      if (state.useFallbackAudio) {
-        const pool = state.htmlAudioPool[state.pieceId];
-        const el = pool && pool[state.activeEngine];
-        return el ? el.currentTime : state.offsetSec;
-      }
-      if (!state.audioCtx) return state.offsetSec;
-      return state.offsetSec + (state.audioCtx.currentTime - state.startedAtCtxTime);
-    }
-
-    function stopActiveNodes() {
-      if (state.activeNodes) {
-        for (const k of ["A", "B", "C", "D"]) {
-          const item = state.activeNodes[k];
-          if (item && item.src) {
-            try { item.src.stop(0); } catch (_) {}
-            try { item.src.disconnect(); } catch (_) {}
-            try { item.gain.disconnect(); } catch (_) {}
-          }
-        }
-        state.activeNodes = null;
-      }
-      const pool = state.htmlAudioPool[state.pieceId];
-      if (pool) {
-        for (const k of ["A", "B", "C", "D"]) {
-          try { pool[k].pause(); } catch (_) {}
-        }
-      }
-    }
-
-    async function startPlaybackAt(sec) {
-      pauseSuitePlayback();
-      ensureAudioContext();
-      const clamped = Math.max(state.loopStart, Math.min(state.loopEnd - 0.1, sec));
-      stopActiveNodes();
-
-      const bufs = await loadPieceBuffers(state.pieceId);
-      if (state.useFallbackAudio || !bufs) {
-        const pool = initFallbackPool(state.pieceId);
-        const target = pool[state.activeEngine];
-        target.currentTime = clamped;
-        try {
-          await target.play();
-          state.isPlaying = true;
-          state.offsetSec = clamped;
-        } catch (_) {
-          setStatus("bg-rose-400", "请再次点按播放以授权音频");
-        }
-        updateTransportUI();
-        return;
-      }
-
-      const now = state.audioCtx.currentTime;
-      const nodes = {};
-      for (const k of ["A", "B", "C", "D"]) {
-        const src = state.audioCtx.createBufferSource();
-        src.buffer = bufs[k];
-        const g = state.audioCtx.createGain();
-        g.gain.setValueAtTime(k === state.activeEngine ? 1.0 : 0.0, now);
-        src.connect(g);
-        g.connect(state.masterGain);
-        src.start(0, clamped);
-        nodes[k] = { src, gain: g };
-      }
-      state.activeNodes = nodes;
-      state.offsetSec = clamped;
-      state.startedAtCtxTime = now;
-      state.isPlaying = true;
-      updateTransportUI();
-    }
-
-    function pausePlayback() {
-      const cur = getCurrentPlaybackTime();
-      stopActiveNodes();
-      state.offsetSec = Math.max(0, Math.min(state.duration, cur));
-      state.isPlaying = false;
-      updateTransportUI();
-    }
-
-    async function switchActiveEngine(newEngineKey, customDisplayLabel, autoPlayIfPaused) {
-      const prevEngine = state.activeEngine;
-      state.activeEngine = newEngineKey;
-      state.displayLabelOverride = customDisplayLabel || null;
-
-      if (!state.isPlaying) {
-        updateAllSelectionCards();
-        updateNowPlayingHeader();
-        if (autoPlayIfPaused) {
-          await startPlaybackAt(state.offsetSec);
-        }
-        return;
-      }
-
-      if (state.useFallbackAudio) {
-        const pool = initFallbackPool(state.pieceId);
-        const oldEl = pool[prevEngine];
-        const newEl = pool[newEngineKey];
-        const t = oldEl ? oldEl.currentTime : state.offsetSec;
-        if (newEngineKey !== prevEngine) {
-          newEl.currentTime = t;
-          try { await newEl.play(); } catch (_) {}
-          if (oldEl) oldEl.pause();
-        }
-      } else if (state.activeNodes && state.audioCtx) {
-        const now = state.audioCtx.currentTime;
-        for (const k of ["A", "B", "C", "D"]) {
-          const g = state.activeNodes[k].gain.gain;
-          g.cancelScheduledValues(now);
-          g.setValueAtTime(g.value, now);
-          g.linearRampToValueAtTime(k === newEngineKey ? 1.0 : 0.0, now + 0.012);
-        }
-      }
-
-      updateAllSelectionCards();
-      updateNowPlayingHeader();
-    }
-
-    function updateNowPlayingHeader() {
-      const badge = document.getElementById("nowPlayingBadge");
-      const title = document.getElementById("nowPlayingTitle");
-      if (state.displayLabelOverride) {
-        badge.textContent = "盲测通道";
-        title.textContent = state.displayLabelOverride + " · " + PIECES[state.pieceId].title;
-      } else {
-        const info = ENGINES[state.activeEngine];
-        badge.textContent = info.shortTag;
-        title.textContent = info.name + " · " + PIECES[state.pieceId].title;
-      }
-    }
-
-    function updateTransportUI() {
-      const btnTxt = document.getElementById("playBtnText");
-      const iconEl = document.getElementById("playIcon");
-      btnTxt.textContent = state.isPlaying ? "暂停播放" : "播放对比";
-      iconEl.setAttribute("data-lucide", state.isPlaying ? "pause" : "play");
-      if (window.lucide) window.lucide.createIcons();
-      updateNowPlayingHeader();
-    }
-
-    function updateAllSelectionCards() {
-      document.querySelectorAll(".piece-btn").forEach((btn) => {
-        const pid = btn.getAttribute("data-piece");
-        const active = pid === state.pieceId;
-        btn.className = "piece-btn text-left px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition " +
-          (active ? "bg-blue-600/20 border-blue-500 text-white shadow" : "bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700");
-      });
-      document.getElementById("pieceTagLabel").textContent = PIECES[state.pieceId].tag;
-
-      const pMae = PIECES[state.pieceId].mae;
-      document.getElementById("maeBadgeC").textContent = "MAE " + pMae.C.toFixed(2) + " dB";
-      document.getElementById("maeBadgeD").textContent = "MAE " + pMae.D.toFixed(2) + " dB";
-      document.getElementById("maeBadgeB").textContent = "MAE " + pMae.B.toFixed(2) + " dB";
-
-      document.querySelectorAll("#openEngineCards .engine-card").forEach((card) => {
-        const ek = card.getAttribute("data-engine");
-        const active = state.activeTab === "ab" && ek === state.activeEngine;
-        card.className = "engine-card text-left p-3.5 rounded-xl border-2 " +
-          (active ? ENGINES[ek].borderActive : "border-slate-800 bg-slate-950/70 hover:border-slate-700");
-      });
-
-      const slotStyles = {
-        A: ["abxListenA", "border-emerald-500 bg-emerald-950/30 shadow-md"],
-        B: ["abxListenB", "border-blue-500 bg-blue-950/30 shadow-md"],
-        X: ["abxListenX", "border-purple-500 bg-purple-950/30 shadow-md"]
-      };
-      for (const sKey of ["A", "B", "X"]) {
-        const el = document.getElementById(slotStyles[sKey][0]);
-        const isSel = state.activeTab === "blind" && state.blindMode === "abx" && state.abxSelectedSlot === sKey;
-        el.className = "p-3.5 rounded-xl border-2 text-center space-y-1 transition " +
-          (isSel ? slotStyles[sKey][1] : "border-slate-800 bg-slate-950/80 hover:border-slate-700");
-      }
-
-      renderQuadCards();
-    }
-
-    function randomBit() {
-      if (window.crypto && window.crypto.getRandomValues) {
-        const arr = new Uint32Array(1);
-        window.crypto.getRandomValues(arr);
-        return (arr[0] & 1) === 1;
-      }
-      return Math.random() < 0.5;
-    }
-
-    function startNewAbxRound(keepPlaying) {
-      state.abxChallenger = document.getElementById("abxChallengerSelect").value;
-      const challName = state.abxChallenger === "C" ? "Amphion GPU" : (state.abxChallenger === "D" ? "Unsampled" : "Amphion v6");
-      document.getElementById("abxBLabel").textContent = challName;
-      state.abxSecretX = randomBit() ? "A" : state.abxChallenger;
-      state.abxRevealed = false;
-      state.abxSelectedSlot = "X";
-      document.getElementById("abxResultBox").classList.add("hidden");
-      switchActiveEngine(state.abxSecretX, "神秘音源 X（盲测中）", Boolean(keepPlaying));
-      updateAllSelectionCards();
-    }
-
-    function submitAbxGuess(guessedSlot) {
-      if (state.abxRevealed) return;
-      state.abxRevealed = true;
-      const actualSlot = state.abxSecretX === "A" ? "A" : "B";
-      const ok = guessedSlot === actualSlot;
-      state.scoreTotal += 1;
-      if (ok) state.scoreCorrect += 1;
-      saveScore();
-      updateScoreBadge();
-
-      const box = document.getElementById("abxResultBox");
-      const txt = document.getElementById("abxResultText");
-      const trueName = ENGINES[state.abxSecretX].name;
-      box.classList.remove("hidden");
-      txt.className = "text-xs sm:text-sm font-bold " + (ok ? "text-emerald-400" : "text-amber-300");
-      txt.textContent = (ok ? "判断正确！ " : "被骗过啦！ ") + "本轮 X 真实身份是：" + (actualSlot === "A" ? "A · " : "B · ") + trueName;
-    }
-
-    function shuffleArray(arr) {
-      const a = arr.slice();
-      for (let i = a.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        const tmp = a[i];
-        a[i] = a[j];
-        a[j] = tmp;
-      }
-      return a;
-    }
-
-    function startNewQuadRound(keepPlaying) {
-      state.quadOrder = shuffleArray(["A", "C", "D", "B"]);
-      state.quadActiveIdx = 0;
-      state.quadRevealed = false;
-      document.getElementById("quadRevealBox").classList.add("hidden");
-      renderQuadCards();
-      switchActiveEngine(state.quadOrder[0], "四盲通道 ①", Boolean(keepPlaying));
-    }
-
-    function renderQuadCards() {
-      const numerals = ["①", "②", "③", "④"];
-      const listenGrid = document.getElementById("quadListenGrid");
-      const guessGrid = document.getElementById("quadGuessGrid");
-      if (!listenGrid || !guessGrid) return;
-
-      listenGrid.innerHTML = "";
-      guessGrid.innerHTML = "";
-
-      state.quadOrder.forEach((engKey, idx) => {
-        const active = state.activeTab === "blind" && state.blindMode === "quad" && state.quadActiveIdx === idx;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "p-3.5 rounded-xl border-2 text-center space-y-1 transition " +
-          (active ? "border-purple-500 bg-purple-950/35 shadow-md" : "border-slate-800 bg-slate-950/80 hover:border-slate-700");
-        const subtitle = state.quadRevealed ? ENGINES[engKey].shortTag : "点击无缝试听";
-        btn.innerHTML =
-          '<div class="text-xs font-bold text-purple-300">盲听通道 ' + numerals[idx] + '</div>' +
-          '<div class="text-sm font-extrabold text-white truncate">' + (state.quadRevealed ? ENGINES[engKey].name : "匿名音源 " + numerals[idx]) + '</div>' +
-          '<div class="text-[11px] text-slate-400 truncate">' + subtitle + '</div>';
-        btn.addEventListener("click", () => {
-          state.quadActiveIdx = idx;
-          const lbl = state.quadRevealed ? ENGINES[engKey].name : ("四盲通道 " + numerals[idx]);
-          switchActiveEngine(engKey, lbl, true);
-        });
-        listenGrid.appendChild(btn);
-
-        const gBtn = document.createElement("button");
-        gBtn.type = "button";
-        gBtn.disabled = state.quadRevealed;
-        gBtn.className = "py-2 px-2 rounded-xl border text-xs font-bold transition " +
-          (state.quadRevealed
-            ? (engKey === "A" ? "bg-emerald-600/30 border-emerald-500 text-emerald-200" : "bg-slate-900 border-slate-800 text-slate-500")
-            : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-white");
-        gBtn.textContent = "猜 " + numerals[idx] + " 是真琴";
-        gBtn.addEventListener("click", () => submitQuadGuess(idx));
-        guessGrid.appendChild(gBtn);
-      });
-    }
-
-    function submitQuadGuess(guessedIdx) {
-      if (state.quadRevealed) return;
-      state.quadRevealed = true;
-      const numerals = ["①", "②", "③", "④"];
-      const pickedKey = state.quadOrder[guessedIdx];
-      const realIdx = state.quadOrder.indexOf("A");
-      const ok = pickedKey === "A";
-
-      state.scoreTotal += 1;
-      if (ok) state.scoreCorrect += 1;
-      saveScore();
-      updateScoreBadge();
-      renderQuadCards();
-
-      const revBox = document.getElementById("quadRevealBox");
-      const revHead = document.getElementById("quadRevealHeadline");
-      const revList = document.getElementById("quadRevealList");
-      revBox.classList.remove("hidden");
-      revHead.className = "text-xs sm:text-sm font-bold " + (ok ? "text-emerald-400" : "text-amber-300");
-      revHead.textContent = ok
-        ? ("一击命中！通道 " + numerals[realIdx] + " 正是原始 Yamaha 真琴实录。")
-        : ("你选的通道 " + numerals[guessedIdx] + " 其实是【" + ENGINES[pickedKey].name + "】！真琴在通道 " + numerals[realIdx] + "。");
-
-      revList.innerHTML = state.quadOrder.map((k, i) => (
-        '<div class="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between">' +
-          '<span class="font-bold text-slate-300">通道 ' + numerals[i] + '</span>' +
-          '<span class="text-slate-100 font-semibold">' + ENGINES[k].shortTag + '</span>' +
-        '</div>'
-      )).join("");
-    }
-
-    function updateScoreBadge() {
-      const pct = state.scoreTotal > 0 ? Math.round((state.scoreCorrect / state.scoreTotal) * 100) : 0;
-      document.getElementById("blindScoreBadge").textContent =
-        "战绩: " + state.scoreCorrect + " / " + state.scoreTotal + (state.scoreTotal > 0 ? (" (" + pct + "%)") : "");
-    }
-
-    // =====================================================================
-    // NEW: ALL-12-INSTRUMENTS MULTI-FAMILY LISTENING & VISUAL DIFF ENGINE
-    // =====================================================================
-    const FAMILY_STYLES = {
-      keyboard:       { dot: "bg-blue-400",    badge: "bg-blue-500/20 text-blue-300 border-blue-500/40",       activeTile: "border-blue-500 bg-blue-950/35 shadow-md shadow-blue-950/40" },
-      chordophones:   { dot: "bg-emerald-400", badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40", activeTile: "border-emerald-500 bg-emerald-950/30 shadow-md shadow-emerald-950/40" },
-      aerophones:     { dot: "bg-cyan-400",    badge: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",       activeTile: "border-cyan-500 bg-cyan-950/30 shadow-md shadow-cyan-950/40" },
-      membranophones: { dot: "bg-amber-400",   badge: "bg-amber-500/20 text-amber-300 border-amber-500/40",    activeTile: "border-amber-500 bg-amber-950/30 shadow-md shadow-amber-950/40" },
-      idiophones:     { dot: "bg-rose-400",    badge: "bg-rose-500/20 text-rose-300 border-rose-500/40",       activeTile: "border-rose-500 bg-rose-950/30 shadow-md shadow-rose-950/40" }
-    };
-
-    const ROLE_STYLES = {
-      master:        { tag: "Master · 真声",  color: "#10b981", badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40", active: "border-emerald-500 bg-emerald-950/30 shadow-md shadow-emerald-950/40" },
-      amphion_sota:  { tag: "Amphion SOTA",  color: "#3b82f6", badge: "bg-blue-500/25 text-blue-200 border-blue-400/50",          active: "border-blue-500 bg-blue-950/35 shadow-md shadow-blue-950/40" },
-      amphion_alt:   { tag: "Amphion 对比",   color: "#06b6d4", badge: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",          active: "border-cyan-500 bg-cyan-950/30 shadow-md shadow-cyan-950/40" },
-      baseline_acad: { tag: "Acad SOTA",     color: "#a855f7", badge: "bg-purple-500/20 text-purple-300 border-purple-500/40",    active: "border-purple-500 bg-purple-950/30 shadow-md shadow-purple-950/40" },
-      baseline_oss:  { tag: "OSS Baseline",  color: "#f59e0b", badge: "bg-amber-500/20 text-amber-300 border-amber-500/40",       active: "border-amber-500 bg-amber-950/30 shadow-md shadow-amber-950/40" }
-    };
-
-    const suiteState = {
+    const state = {
       manifest: null,
-      familyFilter: "all",
-      selectedInstId: null,
-      activeTrackId: null,
-      activeImgIdx: 0,
+      activeTab: "compare",
+      family: "all",
+      instId: null,
+      pieceId: null,
+      trackId: null,
+      auditIdx: 0,
       lufsMatch: true,
+
       isPlaying: false,
       loopStart: 0,
       loopEnd: 20,
       duration: 20,
       offsetSec: 0,
       startedAtCtxTime: 0,
-      bufferCache: {},
+      audioCtx: null,
+      analyser: null,
+      masterGain: null,
       activeNodes: null,
-      useFallbackAudio: false,
-      htmlAudioPool: {},
-      loadSeq: 0,
-      bandChart: null
+      bufferCache: {},
+      loadingKey: null,
+      rafId: null,
+      bandChart: null,
+
+      blindMode: "abx",
+      abxPairs: [],
+      abxPairIdx: 0,
+      abxSecretIsB: false,
+      abxSelectedSlot: "X",
+      abxRevealed: false,
+      shuffleOrder: [],
+      shuffleActiveIdx: 0,
+      shuffleRevealed: false,
+      scoreCorrect: 0,
+      scoreTotal: 0,
     };
 
-    function getSelectedInstrument() {
-      if (!suiteState.manifest || !suiteState.selectedInstId) return null;
-      return suiteState.manifest.instruments.find((x) => x.id === suiteState.selectedInstId) || null;
-    }
-
-    function getTrackGainLinear(track) {
-      if (!suiteState.lufsMatch || !track || track.role === "master") return 1.0;
-      const gDb = track.metrics && typeof track.metrics.gain_matched_db === "number" ? track.metrics.gain_matched_db : 0.0;
-      // Clamp to [-12, +12] dB to stay clean and avoid digital clipping while matching perceptual LUFS
-      const clampedDb = Math.max(-12.0, Math.min(12.0, gDb));
-      return Math.pow(10, clampedDb / 20.0);
-    }
-
-    function getSuiteHeadroomScale(inst) {
-      if (!suiteState.lufsMatch || !inst) return 1.0;
-      let maxGain = 1.0;
-      for (const t of inst.tracks) {
-        const g = getTrackGainLinear(t);
-        if (g > maxGain) maxGain = g;
-      }
-      // If any track needs boost (>1.0), scale master headroom gently down so loud boosts don't clip
-      return maxGain > 1.25 ? Math.max(0.45, 1.0 / Math.sqrt(maxGain)) : 1.0;
-    }
-
-    async function loadSuiteManifest(initialInstFromUrl) {
-      const errBox = document.getElementById("suiteErrorBox");
-      errBox.classList.add("hidden");
+    function loadScore() {
       try {
-        const resp = await fetch("/manifest.json", { cache: "no-cache" });
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        const data = await resp.json();
-        suiteState.manifest = data;
-
-        const insts = data.instruments || [];
-        const mrWins = insts.filter((x) => x.amphion_beats_baseline_mr_stft).length;
-        const octWins = insts.filter((x) => x.amphion_beats_baseline_oct10).length;
-        const totalTracks = insts.reduce((acc, x) => acc + (x.tracks ? x.tracks.length : 0), 0);
-        const totalImgs = insts.reduce((acc, x) => acc + (x.audit_images ? x.audit_images.length : 0), 0);
-
-        document.getElementById("suiteSummaryLine").textContent =
-          "覆盖 5 大乐器族 · " + insts.length + " 种真实乐器 · " + totalTracks + " 条 320kbps 同步音轨 · " + totalImgs + " 张高分辨率视觉审计图";
-
-        document.getElementById("suiteMetaBadges").innerHTML =
-          '<span class="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold">Oct-10 胜出 ' + octWins + '/' + insts.length + '</span>' +
-          '<span class="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/35 text-blue-300 font-semibold">MR-STFT 胜出 ' + mrWins + '/' + insts.length + '</span>' +
-          '<span class="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400 font-mono">rev ' + escHtml(data.revision || "-") + '</span>';
-
-        document.getElementById("footerManifestMeta").textContent =
-          "Manifest rev " + (data.revision || "-") + " · synced " + (data.generated_at || "") + " · Pure physical synthesis, zero samples";
-
-        renderSuiteFamilyBar();
-
-        const targetInst =
-          (initialInstFromUrl && insts.find((x) => x.id === initialInstFromUrl || x.slug === initialInstFromUrl)) ||
-          insts.find((x) => x.id === "aerophones/trumpet") ||
-          insts[0];
-        if (targetInst) {
-          selectSuiteInstrument(targetInst.id, false);
+        const raw = localStorage.getItem("amphion_blind_score_v2");
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (typeof p.c === "number" && typeof p.t === "number") {
+            state.scoreCorrect = p.c;
+            state.scoreTotal = p.t;
+          }
         }
+      } catch (_) {}
+    }
+
+    function saveScore() {
+      try {
+        localStorage.setItem("amphion_blind_score_v2", JSON.stringify({ c: state.scoreCorrect, t: state.scoreTotal }));
+      } catch (_) {}
+    }
+
+    function setStatus(dotClass, text) {
+      document.getElementById("statusDot").className = "w-2 h-2 rounded-full " + dotClass;
+      document.getElementById("statusText").textContent = text;
+    }
+
+    function getInst() {
+      if (!state.manifest) return null;
+      return state.manifest.instruments.find(x => x.id === state.instId) || null;
+    }
+
+    function getPiece() {
+      const inst = getInst();
+      if (!inst || !inst.pieces.length) return null;
+      return inst.pieces.find(p => p.id === state.pieceId) || inst.pieces[0];
+    }
+
+    function getTrack(piece, trackId) {
+      if (!piece) return null;
+      return piece.tracks.find(t => t.id === trackId) || piece.tracks[0] || null;
+    }
+
+    function roleStyle(role) {
+      if (role === "master") {
+        return {
+          badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+          active: "border-emerald-500 bg-emerald-950/30 shadow-md shadow-emerald-950/40",
+          chip: "bg-emerald-500/20 text-emerald-300",
+        };
+      }
+      if (role === "amphion") {
+        return {
+          badge: "bg-blue-500/25 text-blue-200 border-blue-400/50",
+          active: "border-blue-500 bg-blue-950/35 shadow-md shadow-blue-950/40",
+          chip: "bg-blue-500/25 text-blue-200",
+        };
+      }
+      if (role === "external_sota") {
+        return {
+          badge: "bg-amber-500/20 text-amber-300 border-amber-500/45",
+          active: "border-amber-500 bg-amber-950/25 shadow-md shadow-amber-950/40",
+          chip: "bg-amber-500/20 text-amber-300",
+        };
+      }
+      if (role === "baseline_acad") {
+        return {
+          badge: "bg-purple-500/15 text-purple-300 border-purple-500/35",
+          active: "border-purple-400 bg-purple-950/25 shadow-md",
+          chip: "bg-purple-500/20 text-purple-300",
+        };
+      }
+      return {
+        badge: "bg-slate-800 text-slate-300 border-slate-700",
+        active: "border-slate-400 bg-slate-800/60 shadow-md",
+        chip: "bg-slate-700 text-slate-200",
+      };
+    }
+
+    function statusStyle(status) {
+      if (status === "verified") return "bg-emerald-500/15 text-emerald-300 border-emerald-500/40";
+      if (status === "wip") return "bg-amber-500/15 text-amber-300 border-amber-500/40";
+      return "bg-slate-800 text-slate-300 border-slate-700";
+    }
+
+    function ensureAudioCtx() {
+      if (!state.audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return false;
+        state.audioCtx = new Ctx();
+        state.masterGain = state.audioCtx.createGain();
+        state.analyser = state.audioCtx.createAnalyser();
+        state.analyser.fftSize = 256;
+        state.analyser.smoothingTimeConstant = 0.8;
+        state.masterGain.connect(state.analyser);
+        state.analyser.connect(state.audioCtx.destination);
+      }
+      if (state.audioCtx.state === "suspended") state.audioCtx.resume();
+      return true;
+    }
+
+    function computeTrackGain(track) {
+      if (!state.lufsMatch || !track || track.role === "master") return 1.0;
+      const gDb = track.metrics && track.metrics.gain_matched_db;
+      if (typeof gDb !== "number" || !Number.isFinite(gDb)) return 1.0;
+      return Math.min(3.162, Math.max(0.1, Math.pow(10, gDb / 20)));
+    }
+
+    function pieceCacheKey(inst, piece) {
+      return inst.id + "::" + piece.id;
+    }
+
+    async function loadPieceBuffers(inst, piece) {
+      const ck = pieceCacheKey(inst, piece);
+      if (state.bufferCache[ck]) return state.bufferCache[ck];
+      if (!ensureAudioCtx()) return null;
+
+      state.loadingKey = ck;
+      const overlay = document.getElementById("loadingOverlay");
+      const ltext = document.getElementById("loadingText");
+      overlay.classList.remove("hidden");
+      ltext.textContent = "正在并行解码 " + piece.tracks.length + " 路同步音轨...";
+      setStatus("bg-blue-400 animate-pulse", "正在解码音轨...");
+
+      let done = 0;
+      try {
+        const pairs = await Promise.all(piece.tracks.map(async (t) => {
+          const resp = await fetch(t.url, { mode: "cors" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status + " " + t.url);
+          const arr = await resp.arrayBuffer();
+          const buf = await state.audioCtx.decodeAudioData(arr);
+          done += 1;
+          ltext.textContent = "已解码 " + done + " / " + piece.tracks.length + " 路...";
+          return [t.id, buf];
+        }));
+        const map = {};
+        for (const [id, buf] of pairs) map[id] = buf;
+        state.bufferCache[ck] = map;
+        overlay.classList.add("hidden");
+        setStatus("bg-emerald-400", piece.tracks.length + " 路音轨已就绪 (12ms 零缝隙)");
+        return map;
       } catch (err) {
-        document.getElementById("suiteErrorText").textContent = "无法加载 /manifest.json：" + err.message;
-        errBox.classList.remove("hidden");
+        overlay.classList.add("hidden");
+        setStatus("bg-rose-400", "音轨解码失败");
+        console.error(err);
+        return null;
+      } finally {
+        state.loadingKey = null;
       }
     }
 
-    function renderSuiteFamilyBar() {
-      const bar = document.getElementById("suiteFamilyBar");
-      if (!suiteState.manifest) return;
-      const insts = suiteState.manifest.instruments || [];
-      const pills = [{ id: "all", label: "全部 (" + insts.length + ")" }];
-      for (const f of suiteState.manifest.families || []) {
-        const cnt = insts.filter((x) => x.family === f.id).length;
-        pills.push({ id: f.id, label: f.name_zh + " " + f.name + " (" + cnt + ")" });
+    function getCurrentTimeSec() {
+      if (!state.isPlaying || !state.audioCtx) return state.offsetSec;
+      const elapsed = state.audioCtx.currentTime - state.startedAtCtxTime;
+      const span = Math.max(0.25, state.loopEnd - state.loopStart);
+      if (elapsed >= span) {
+        return state.loopStart + (elapsed % span);
       }
-      bar.innerHTML = "";
-      for (const p of pills) {
-        const active = suiteState.familyFilter === p.id;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "px-3 py-1.5 rounded-xl text-xs font-semibold border transition " +
-          (active ? "bg-blue-600 border-blue-500 text-white shadow" : "bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white");
-        btn.textContent = p.label;
+      return state.offsetSec + elapsed;
+    }
+
+    function stopActiveNodes() {
+      if (state.activeNodes) {
+        for (const id of Object.keys(state.activeNodes)) {
+          try { state.activeNodes[id].src.stop(); } catch (_) {}
+          try { state.activeNodes[id].gain.disconnect(); } catch (_) {}
+        }
+        state.activeNodes = null;
+      }
+    }
+
+    function applyGains(smoothSec) {
+      if (!state.activeNodes || !state.audioCtx) return;
+      const piece = getPiece();
+      const now = state.audioCtx.currentTime;
+      const fade = smoothSec != null ? smoothSec : 0.012;
+      for (const id of Object.keys(state.activeNodes)) {
+        const node = state.activeNodes[id];
+        const t = getTrack(piece, id);
+        const target = (id === state.trackId) ? computeTrackGain(t) : 0.0;
+        node.gain.gain.cancelScheduledValues(now);
+        node.gain.gain.setValueAtTime(node.gain.gain.value, now);
+        node.gain.gain.linearRampToValueAtTime(target, now + fade);
+      }
+    }
+
+    async function startPlayback(fromSec) {
+      const inst = getInst();
+      const piece = getPiece();
+      if (!inst || !piece) return;
+      ensureAudioCtx();
+      const buffers = await loadPieceBuffers(inst, piece);
+      if (!buffers) return;
+      if (pieceCacheKey(inst, piece) !== pieceCacheKey(getInst(), getPiece())) return;
+
+      stopActiveNodes();
+      const startAt = Math.max(state.loopStart, Math.min(state.loopEnd - 0.1, fromSec != null ? fromSec : state.offsetSec));
+      const nodes = {};
+      const now = state.audioCtx.currentTime + 0.015;
+      const span = Math.max(0.25, state.loopEnd - state.loopStart);
+
+      for (const t of piece.tracks) {
+        const buf = buffers[t.id];
+        if (!buf) continue;
+        const src = state.audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        src.loopStart = Math.max(0, Math.min(buf.duration - 0.25, state.loopStart));
+        src.loopEnd = Math.max(src.loopStart + 0.25, Math.min(buf.duration, state.loopEnd));
+        const g = state.audioCtx.createGain();
+        g.gain.setValueAtTime(t.id === state.trackId ? computeTrackGain(t) : 0.0, now);
+        src.connect(g);
+        g.connect(state.masterGain);
+        src.start(now, Math.min(startAt, buf.duration - 0.05));
+        nodes[t.id] = { src, gain: g };
+      }
+      state.activeNodes = nodes;
+      state.offsetSec = startAt;
+      state.startedAtCtxTime = now;
+      state.isPlaying = true;
+      updatePlayUI();
+      startRaf();
+    }
+
+    function pausePlayback() {
+      if (state.isPlaying) {
+        state.offsetSec = getCurrentTimeSec();
+      }
+      stopActiveNodes();
+      state.isPlaying = false;
+      updatePlayUI();
+    }
+
+    function switchTrack(trackId, badgeOverride, titleOverride) {
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+      const t = getTrack(piece, trackId);
+      if (!t) return;
+      state.trackId = t.id;
+      applyGains(0.012);
+      updateNowPlaying(badgeOverride, titleOverride);
+      renderTrackCards();
+      renderMetricsTable();
+    }
+
+    function updateNowPlaying(badgeOverride, titleOverride) {
+      const piece = getPiece();
+      const t = getTrack(piece, state.trackId);
+      const badgeEl = document.getElementById("nowBadge");
+      const titleEl = document.getElementById("nowTitle");
+      if (badgeOverride != null && titleOverride != null) {
+        badgeEl.textContent = badgeOverride;
+        badgeEl.className = "px-2 py-0.5 rounded text-[11px] font-bold shrink-0 bg-purple-500/25 text-purple-200 border border-purple-500/40";
+        titleEl.textContent = titleOverride;
+        return;
+      }
+      if (!t) {
+        badgeEl.textContent = "—";
+        titleEl.textContent = "—";
+        return;
+      }
+      const st = roleStyle(t.role);
+      badgeEl.textContent = t.badge || t.role;
+      badgeEl.className = "px-2 py-0.5 rounded text-[11px] font-bold shrink-0 border " + st.badge;
+      titleEl.textContent = t.label;
+    }
+
+    function updatePlayUI() {
+      const icon = document.getElementById("playIcon");
+      const txt = document.getElementById("playBtnText");
+      if (state.isPlaying) {
+        icon.setAttribute("data-lucide", "pause");
+        txt.textContent = "暂停";
+      } else {
+        icon.setAttribute("data-lucide", "play");
+        txt.textContent = "播放对比";
+      }
+      if (window.lucide) lucide.createIcons();
+    }
+
+    function startRaf() {
+      if (state.rafId != null) return;
+      const canvas = document.getElementById("spectrumCanvas");
+      const ctx = canvas.getContext("2d");
+      const tick = () => {
+        const dpr = window.devicePixelRatio || 1;
+        const w = canvas.clientWidth || 600;
+        const h = canvas.clientHeight || 80;
+        if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+          canvas.width = Math.floor(w * dpr);
+          canvas.height = Math.floor(h * dpr);
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        if (state.isPlaying && state.analyser) {
+          const cur = getCurrentTimeSec();
+          document.getElementById("curTime").textContent = formatSec(cur);
+          document.getElementById("seekSlider").value = String(cur.toFixed(2));
+          const data = new Uint8Array(state.analyser.frequencyBinCount);
+          state.analyser.getByteFrequencyData(data);
+          const bars = 64;
+          const bw = w / bars;
+          for (let i = 0; i < bars; i++) {
+            const idx = Math.floor((i / bars) * (data.length * 0.72));
+            const val = data[idx] / 255;
+            const bh = Math.max(2, val * (h - 8));
+            ctx.fillStyle = val > 0.72 ? "#38bdf8" : "#3b82f6";
+            ctx.fillRect(i * bw + 1, h - bh, Math.max(1, bw - 2), bh);
+          }
+          state.rafId = requestAnimationFrame(tick);
+        } else {
+          ctx.fillStyle = "rgba(148,163,184,0.22)";
+          const bars = 64;
+          const bw = w / bars;
+          for (let i = 0; i < bars; i++) {
+            const bh = 6 + 4 * Math.sin(i * 0.45);
+            ctx.fillRect(i * bw + 1, h - bh, Math.max(1, bw - 2), bh);
+          }
+          state.rafId = null;
+        }
+      };
+      state.rafId = requestAnimationFrame(tick);
+    }
+
+    function renderFamilyBar() {
+      const bar = document.getElementById("familyBar");
+      const allCount = state.manifest.instruments.length;
+      const items = [{ id: "all", label: "全部 (" + allCount + ")" }];
+      for (const f of state.manifest.families) {
+        const cnt = state.manifest.instruments.filter(x => x.family === f.id).length;
+        if (cnt > 0) items.push({ id: f.id, label: f.name_zh + " (" + cnt + ")" });
+      }
+      bar.innerHTML = items.map(it => {
+        const active = state.family === it.id;
+        return `<button type="button" data-fam="${escHtml(it.id)}" class="px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+          active
+            ? "bg-blue-600 border-blue-500 text-white shadow"
+            : "bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700"
+        }">${escHtml(it.label)}</button>`;
+      }).join("");
+      bar.querySelectorAll("button").forEach(btn => {
         btn.addEventListener("click", () => {
-          suiteState.familyFilter = p.id;
-          renderSuiteFamilyBar();
-          renderSuiteInstGrid();
+          state.family = btn.dataset.fam;
+          renderFamilyBar();
+          renderInstGrid();
         });
-        bar.appendChild(btn);
-      }
+      });
     }
 
-    function renderSuiteInstGrid() {
-      const grid = document.getElementById("suiteInstGrid");
-      if (!suiteState.manifest) return;
-      const all = suiteState.manifest.instruments || [];
-      const list = suiteState.familyFilter === "all" ? all : all.filter((x) => x.family === suiteState.familyFilter);
-      grid.innerHTML = "";
-
-      for (const inst of list) {
-        const active = inst.id === suiteState.selectedInstId;
-        const fStyle = FAMILY_STYLES[inst.family] || FAMILY_STYLES.keyboard;
-        const bestAmp = (inst.tracks || []).find((t) => t.id === inst.best_amphion_id) || (inst.tracks || []).find((t) => t.is_amphion);
-        const bm = bestAmp ? bestAmp.metrics || {} : {};
-        const mrTxt = bm.mr_stft_mae_db != null ? ("STFT " + bm.mr_stft_mae_db.toFixed(2)) : "";
-        const octTxt = bm.octave_10_mae_db != null ? ("Oct10 " + bm.octave_10_mae_db.toFixed(2)) : "";
-
-        let winPill = "";
-        if (inst.amphion_beats_baseline_mr_stft && inst.amphion_beats_baseline_oct10) {
-          winPill = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">双料 #1</span>';
-        } else if (inst.amphion_beats_baseline_mr_stft) {
-          winPill = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">STFT #1</span>';
-        } else if (inst.amphion_beats_baseline_oct10) {
-          winPill = '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shrink-0">Oct10 #1</span>';
-        }
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "inst-tile text-left p-3 rounded-xl border-2 space-y-1.5 " +
-          (active ? fStyle.activeTile : "border-slate-800 bg-slate-950/70 hover:border-slate-700");
-        btn.innerHTML =
-          '<div class="flex items-center justify-between gap-1.5">' +
-            '<div class="flex items-center gap-1.5 min-w-0">' +
-              '<span class="w-2 h-2 rounded-full shrink-0 ' + fStyle.dot + '"></span>' +
-              '<span class="font-bold text-xs sm:text-sm text-white truncate">' + escHtml(inst.name_zh) + '</span>' +
-            '</div>' +
-            winPill +
-          '</div>' +
-          '<div class="text-[11px] text-slate-400 truncate">' + escHtml(inst.name) + ' · ' + ((inst.tracks || []).length) + ' 轨' + (inst.audit_images && inst.audit_images.length ? (' · ' + inst.audit_images.length + ' 图') : '') + '</div>' +
-          '<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-300">' +
-            (mrTxt ? '<span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">' + escHtml(mrTxt) + ' dB</span>' : '') +
-            (octTxt ? '<span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">' + escHtml(octTxt) + ' dB</span>' : '') +
-          '</div>';
-        btn.addEventListener("click", () => selectSuiteInstrument(inst.id, true));
-        grid.appendChild(btn);
-      }
+    function renderDeltaBadge(delta, label) {
+      if (delta === null || delta === undefined) return "";
+      const win = delta <= 0;
+      const cls = win
+        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+        : "bg-amber-500/15 text-amber-300 border-amber-500/35";
+      return `<span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${cls}">${escHtml(label)} ${escHtml(fmtDelta(delta, 2, " dB"))}</span>`;
     }
 
-    function selectSuiteInstrument(instId, updateHash) {
-      if (!suiteState.manifest) return;
-      const inst = suiteState.manifest.instruments.find((x) => x.id === instId);
+    function renderInstGrid() {
+      const grid = document.getElementById("instGrid");
+      const list = state.manifest.instruments.filter(x => state.family === "all" || x.family === state.family);
+      grid.innerHTML = list.map(inst => {
+        const active = inst.id === state.instId;
+        const sm = inst.summary || {};
+        const famObj = state.manifest.families.find(f => f.id === inst.family);
+        const multiBadge = inst.piece_count > 1
+          ? `<span class="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/35 text-[10px] font-bold">${inst.piece_count} 曲</span>`
+          : "";
+        return `
+          <button type="button" data-inst="${escHtml(inst.id)}" class="inst-tile text-left rounded-xl p-3 border-2 space-y-2 ${
+            active
+              ? "border-blue-500 bg-blue-950/35 shadow-md shadow-blue-950/40"
+              : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
+          }">
+            <div class="flex items-start justify-between gap-1.5">
+              <div class="min-w-0">
+                <div class="text-[10px] text-slate-400">${escHtml(famObj ? famObj.name_zh : inst.family)}</div>
+                <div class="font-bold text-sm text-white truncate">${escHtml(inst.name_zh)}</div>
+                <div class="text-[11px] text-slate-400 truncate">${escHtml(inst.name)}</div>
+              </div>
+              <div class="flex flex-col items-end gap-1 shrink-0">
+                <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusStyle(inst.status)}">${escHtml(inst.status_label)}</span>
+                ${multiBadge}
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-800/70">
+              ${renderDeltaBadge(sm.mr_stft_delta_db, "STFT")}
+              ${renderDeltaBadge(sm.oct10_delta_db, "Oct10")}
+            </div>
+          </button>`;
+      }).join("");
+      grid.querySelectorAll("button[data-inst]").forEach(btn => {
+        btn.addEventListener("click", () => selectInstrument(btn.dataset.inst));
+      });
+    }
+
+    function selectInstrument(instId) {
+      const inst = state.manifest.instruments.find(x => x.id === instId);
       if (!inst) return;
-
-      const wasPlaying = suiteState.isPlaying;
-      pauseSuitePlayback();
-      suiteState.selectedInstId = inst.id;
-      suiteState.activeImgIdx = 0;
-      suiteState.duration = inst.duration_s || 20.0;
-      suiteState.loopStart = 0;
-      suiteState.loopEnd = suiteState.duration;
-      suiteState.offsetSec = 0;
-
-      // Default active track: primary Amphion SOTA if present, else first track
-      const defTrack = (inst.tracks || []).find((t) => t.id === inst.best_amphion_id) ||
-                       (inst.tracks || []).find((t) => t.is_amphion) ||
-                       (inst.tracks || [])[0];
-      suiteState.activeTrackId = defTrack ? defTrack.id : null;
-
-      if (updateHash) {
-        try {
-          history.replaceState(null, "", "#suite/" + inst.id);
-        } catch (_) {}
-      }
-
-      document.getElementById("suiteWorkspace").classList.remove("hidden");
-      renderSuiteInstGrid();
-      renderSuiteWorkspace(inst);
-
-      if (wasPlaying) {
-        startSuitePlaybackAt(0);
-      } else {
-        // Pre-warm audio buffers quietly in background if AudioContext already exists, else load on first click
-        updateSuiteNowHeader();
-      }
+      pausePlayback();
+      state.instId = inst.id;
+      state.pieceId = inst.pieces[0] ? inst.pieces[0].id : null;
+      selectPiece(state.pieceId, true);
+      renderInstGrid();
     }
 
-    function renderSuiteWorkspace(inst) {
-      const fMeta = (suiteState.manifest.families || []).find((f) => f.id === inst.family);
-      const fStyle = FAMILY_STYLES[inst.family] || FAMILY_STYLES.keyboard;
+    function selectPiece(pieceId, fromInstSwitch) {
+      const inst = getInst();
+      if (!inst) return;
+      const piece = inst.pieces.find(p => p.id === pieceId) || inst.pieces[0];
+      if (!piece) return;
+      if (!fromInstSwitch) pausePlayback();
+      state.pieceId = piece.id;
+      state.auditIdx = 0;
+      state.duration = piece.duration_s || 20;
+      state.loopStart = 0;
+      state.loopEnd = state.duration;
+      state.offsetSec = 0;
 
-      const famBadge = document.getElementById("suiteInstFamBadge");
-      famBadge.className = "px-2 py-0.5 rounded-md text-[11px] font-bold border " + fStyle.badge;
-      famBadge.textContent = fMeta ? (fMeta.name_zh + " · " + fMeta.name) : inst.family;
+      const ampTrack = piece.tracks.find(t => t.role === "amphion");
+      state.trackId = ampTrack ? ampTrack.id : (piece.tracks[0] ? piece.tracks[0].id : null);
 
-      document.getElementById("suiteInstTitle").textContent = inst.name_zh + " (" + inst.name + ")";
-      document.getElementById("suiteInstModeBadge").textContent = inst.mode || "pitched";
+      initBlindForPiece(piece);
+      renderWorkspace();
+      document.getElementById("workspace").classList.remove("hidden");
 
-      const g0 = inst.gate0 || { verdict: "N/A", anomalies: [] };
-      const g0Badge = document.getElementById("suiteInstGate0Badge");
-      if (g0.verdict === "PASS") {
-        g0Badge.className = "px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40";
-        g0Badge.textContent = "Gate-0 PASS";
-      } else if (g0.verdict === "FAIL") {
-        g0Badge.className = "px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40";
-        g0Badge.textContent = "Gate-0 Note";
-      } else {
-        g0Badge.className = "px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-800 text-slate-400 border border-slate-700";
-        g0Badge.textContent = "Gate-0 " + g0.verdict;
-      }
-
-      document.getElementById("suiteInstPiece").textContent = "测试曲目：" + (inst.piece_title || inst.subtitle || "");
-      const dsParts = [];
-      if (inst.dataset) dsParts.push("数据源：" + inst.dataset);
-      if (inst.license) dsParts.push("许可：" + inst.license);
-      document.getElementById("suiteInstDataset").textContent = dsParts.join(" · ");
-
-      // Piano special bridge
-      const pianoJump = document.getElementById("suitePianoJumpBar");
-      const showcaseRow = document.getElementById("suitePianoShowcaseRow");
-      const showcaseAudio = document.getElementById("suitePianoShowcaseAudio");
-      if (inst.has_full_piano_abx) {
-        pianoJump.classList.remove("hidden");
-        if (inst.showcase_url) {
-          showcaseRow.classList.remove("hidden");
-          if (showcaseAudio.getAttribute("data-src") !== inst.showcase_url) {
-            showcaseAudio.src = inst.showcase_url;
-            showcaseAudio.setAttribute("data-src", inst.showcase_url);
-          }
-        } else {
-          showcaseRow.classList.add("hidden");
-        }
-      } else {
-        pianoJump.classList.add("hidden");
-        showcaseRow.classList.add("hidden");
-        try { showcaseAudio.pause(); } catch (_) {}
-      }
-
-      // Loop buttons adapted to instrument duration
-      const dur = Math.max(4, Math.round(suiteState.duration));
-      const t1 = Math.min(8, Math.round(dur * 0.38));
-      const t2s = Math.round(dur * 0.30);
-      const t2e = Math.round(dur * 0.72);
-      const t3s = Math.round(dur * 0.62);
-      const loops = [
-        { label: "全曲", s: 0, e: suiteState.duration },
-        { label: "前段 0-" + t1 + "s", s: 0, e: t1 },
-        { label: "中段 " + t2s + "-" + t2e + "s", s: t2s, e: t2e },
-        { label: "尾段 " + t3s + "-" + dur + "s", s: t3s, e: suiteState.duration }
-      ];
-      const loopBar = document.getElementById("suiteLoopBar");
-      loopBar.innerHTML = '<span class="text-[11px] text-slate-400 mr-0.5">循环:</span>';
-      loops.forEach((lp, idx) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "suite-loop-btn px-2 py-1 rounded-lg text-[11px] transition " +
-          (idx === 0 ? "font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200" : "font-medium bg-slate-800 border border-slate-700 text-slate-300");
-        b.textContent = lp.label;
-        b.addEventListener("click", () => {
-          suiteState.loopStart = lp.s;
-          suiteState.loopEnd = lp.e;
-          loopBar.querySelectorAll(".suite-loop-btn").forEach((x) => {
-            const act = x === b;
-            x.className = "suite-loop-btn px-2 py-1 rounded-lg text-[11px] transition " +
-              (act ? "font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200" : "font-medium bg-slate-800 border border-slate-700 text-slate-300");
-          });
-          const cur = getSuitePlaybackTime();
-          if (cur < lp.s || cur >= lp.e) {
-            if (suiteState.isPlaying) startSuitePlaybackAt(lp.s);
-            else suiteState.offsetSec = lp.s;
-          }
-        });
-        loopBar.appendChild(b);
-      });
-
-      const slider = document.getElementById("suiteSeekSlider");
-      slider.max = suiteState.duration.toFixed(2);
+      const slider = document.getElementById("seekSlider");
+      slider.max = String(state.duration);
       slider.value = "0";
-      document.getElementById("suiteDurTime").textContent = formatSec(suiteState.duration, suiteState.duration);
-      document.getElementById("suiteCurTime").textContent = "00:00.0";
+      document.getElementById("curTime").textContent = "00:00.0";
+      document.getElementById("durTime").textContent = formatSec(state.duration);
 
-      renderSuiteTrackCards(inst);
-      renderSuiteAuditSection(inst);
-      renderSuiteMetricsTable(inst);
-      renderSuiteBandChart(inst);
-      updateSuiteNowHeader();
-      updateSuiteTransportUI();
+      if (state.activeTab === "blind") {
+        applyBlindSelectionAudio();
+      } else {
+        updateNowPlaying();
+      }
+      startRaf();
     }
 
-    function renderSuiteTrackCards(inst) {
-      const container = document.getElementById("suiteTrackCards");
-      container.innerHTML = "";
-      (inst.tracks || []).forEach((t, idx) => {
-        const rs = ROLE_STYLES[t.role] || ROLE_STYLES.baseline_oss;
-        const active = t.id === suiteState.activeTrackId;
-        const m = t.metrics || {};
-        const pills = [];
-        if (t.role === "master") {
-          pills.push('<span class="text-emerald-400">0.00 dB 基准</span>');
-        } else {
-          if (m.mr_stft_mae_db != null) pills.push('<span>STFT ' + m.mr_stft_mae_db.toFixed(2) + ' dB</span>');
-          if (m.erb_24_mae_db != null) pills.push('<span>ERB24 ' + m.erb_24_mae_db.toFixed(2) + '</span>');
-          if (m.octave_10_mae_db != null) pills.push('<span>Oct10 ' + m.octave_10_mae_db.toFixed(2) + '</span>');
-          if (m.chroma_cosine != null) pills.push('<span>Chroma ' + m.chroma_cosine.toFixed(3) + '</span>');
-        }
-        const sub = [];
-        if (m.candidate_lufs != null) sub.push("LUFS " + m.candidate_lufs.toFixed(1));
-        if (m.rtf != null) sub.push("RTF " + m.rtf.toFixed(3) + "x");
-        if (m.backend) sub.push(m.backend);
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "suite-card text-left p-3 rounded-xl border-2 space-y-1.5 " +
-          (active ? rs.active : "border-slate-800 bg-slate-950/70 hover:border-slate-700");
-        btn.innerHTML =
-          '<div class="flex items-center justify-between gap-2">' +
-            '<span class="px-2 py-0.5 rounded-md text-[11px] font-extrabold border shrink-0 ' + rs.badge + '">' + escHtml(rs.tag) + '</span>' +
-            '<span class="text-[10px] font-mono text-slate-400 shrink-0">' + (idx === 0 && t.role === "master" ? "[M]" : ("[" + (idx + 1) + "]")) + '</span>' +
-          '</div>' +
-          '<div class="font-bold text-xs sm:text-sm text-white truncate">' + escHtml(t.label) + '</div>' +
-          '<div class="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-300">' + pills.join("") + '</div>' +
-          (sub.length ? '<div class="text-[10px] font-mono text-slate-500">' + escHtml(sub.join(" · ")) + '</div>' : '');
-
-        btn.addEventListener("click", () => switchSuiteTrack(t.id, true));
-        container.appendChild(btn);
+    function renderLoopBar() {
+      const bar = document.getElementById("loopBar");
+      const d = state.duration;
+      const segs = [
+        [0, d, "全曲"],
+        [0, Math.min(d, Math.max(4, Math.round(d * 0.22))), "起音"],
+        [Math.round(d * 0.28), Math.min(d, Math.round(d * 0.56)), "中段"],
+        [Math.round(d * 0.65), d, "尾段"],
+      ];
+      bar.innerHTML = `<span class="text-[11px] text-slate-400 mr-0.5">循环:</span>` + segs.map(([a, b, lbl]) => {
+        const active = Math.abs(state.loopStart - a) < 0.2 && Math.abs(state.loopEnd - b) < 0.2;
+        return `<button type="button" data-a="${a}" data-b="${b}" class="px-2 py-1 rounded-lg text-[11px] font-semibold border transition ${
+          active ? "bg-blue-600/30 border-blue-500/60 text-blue-200" : "bg-slate-800 border-slate-700 text-slate-300 hover:border-slate-600"
+        }">${escHtml(lbl)}</button>`;
+      }).join("");
+      bar.querySelectorAll("button").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const a = parseFloat(btn.dataset.a);
+          const b = parseFloat(btn.dataset.b);
+          state.loopStart = a;
+          state.loopEnd = b;
+          if (state.offsetSec < a || state.offsetSec >= b) state.offsetSec = a;
+          renderLoopBar();
+          if (state.isPlaying) startPlayback(state.offsetSec);
+        });
       });
     }
 
-    function renderSuiteAuditSection(inst) {
-      const sec = document.getElementById("suiteAuditSection");
-      const imgs = inst.audit_images || [];
-      if (imgs.length === 0) {
+    function renderWorkspace() {
+      const inst = getInst();
+      const piece = getPiece();
+      if (!inst || !piece) return;
+
+      const famObj = state.manifest.families.find(f => f.id === inst.family);
+      document.getElementById("instFamBadge").textContent = famObj ? famObj.name_zh : inst.family;
+      document.getElementById("instTitle").textContent = inst.name_zh + " · " + inst.name;
+      const stEl = document.getElementById("instStatusBadge");
+      stEl.textContent = inst.status_label;
+      stEl.className = "px-2 py-0.5 rounded-md text-[11px] font-bold border " + statusStyle(inst.status);
+
+      document.getElementById("pieceModeBadge").textContent = piece.mode;
+      const g0 = (piece.gate0 && piece.gate0.verdict) || "N/A";
+      const g0El = document.getElementById("pieceGate0Badge");
+      if (piece.showcase_only) {
+        g0El.textContent = "纯物理合成试听（暂无真声/外部基线对照）";
+        g0El.className = "px-2 py-0.5 rounded-md text-[11px] font-bold border bg-blue-500/15 text-blue-300 border-blue-500/40";
+      } else {
+        g0El.textContent = "Gate-0: " + g0;
+        g0El.className = "px-2 py-0.5 rounded-md text-[11px] font-bold border " + (
+          g0 === "PASS" ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40" : "bg-amber-500/15 text-amber-300 border-amber-500/40"
+        );
+      }
+
+      document.getElementById("pieceSubtitleLine").textContent =
+        inst.pieces.length > 1 ? (piece.title + (piece.subtitle ? " · " + piece.subtitle : "")) : piece.title;
+      document.getElementById("pieceDatasetLine").textContent =
+        [piece.dataset, piece.license, formatSec(piece.duration_s)].filter(Boolean).join(" · ");
+
+      const dc = document.getElementById("pieceDeltaCard");
+      const avs = piece.amphion_vs_sota;
+      if (avs) {
+        dc.innerHTML = `
+          <div class="text-[10px] font-semibold text-slate-400">Amphion vs 外部 SOTA (${escHtml(avs.best_external_label)})</div>
+          <div class="flex flex-wrap justify-end gap-1.5 pt-0.5">
+            ${renderDeltaBadge(avs.mr_stft_delta_db, "STFT")}
+            ${renderDeltaBadge(avs.oct10_delta_db, "Oct10")}
+          </div>`;
+        dc.classList.remove("hidden");
+      } else {
+        dc.classList.add("hidden");
+      }
+
+      // Native multi-piece switcher
+      const pWrap = document.getElementById("pieceSwitcherWrap");
+      if (inst.pieces.length > 1) {
+        pWrap.classList.remove("hidden");
+        document.getElementById("pieceCountHint").textContent = "共 " + inst.pieces.length + " 首测试曲";
+        const pTabs = document.getElementById("pieceTabs");
+        pTabs.innerHTML = inst.pieces.map(p => {
+          const active = p.id === piece.id;
+          return `<button type="button" data-piece="${escHtml(p.id)}" class="text-left px-3 py-2 rounded-xl border text-xs transition ${
+            active
+              ? "bg-blue-600/20 border-blue-500 text-white font-semibold"
+              : "bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700"
+          }">
+            <div class="truncate font-semibold">${escHtml(p.title)}</div>
+            <div class="text-[10px] text-slate-400 truncate mt-0.5">${escHtml(p.subtitle || "")}</div>
+          </button>`;
+        }).join("");
+        pTabs.querySelectorAll("button[data-piece]").forEach(btn => {
+          btn.addEventListener("click", () => selectPiece(btn.dataset.piece, false));
+        });
+      } else {
+        pWrap.classList.add("hidden");
+      }
+
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const hasSota = piece.tracks.some(t => t.role === "external_sota");
+      document.getElementById("quickFlipMasterBtn").classList.toggle("hidden", !hasMaster);
+      document.getElementById("quickFlipSotaBtn").classList.toggle("hidden", !hasSota);
+      document.getElementById("lufsToggleBtn").classList.toggle("hidden", !hasMaster);
+
+      renderLoopBar();
+      renderTrackCards();
+      renderMetricsTable();
+      renderBandChart();
+      renderAuditSection();
+      renderBlindPanel();
+    }
+
+    function renderTrackCards() {
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+      const box = document.getElementById("trackCards");
+      box.innerHTML = piece.tracks.map((t, idx) => {
+        const active = t.id === state.trackId;
+        const st = roleStyle(t.role);
+        const m = t.metrics || {};
+        const rankPill = (t.external_rank && t.external_rank >= 2)
+          ? `<span class="text-[10px] font-mono text-slate-400">#${t.external_rank}</span>`
+          : (t.external_rank === 1 ? `<span class="text-[10px] font-mono text-amber-300">#1</span>` : "");
+        const metricsRow = t.role === "master"
+          ? `<div class="text-xs text-slate-400 mt-1.5">LUFS <span class="text-slate-200 font-mono">${fmtNum(m.candidate_lufs, 2)}</span> · ${fmtNum(m.duration_s || piece.duration_s, 2)}s</div>`
+          : `<div class="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-400 mt-1.5 font-mono">
+              <span>STFT <b class="text-slate-100">${fmtNum(m.mr_stft_mae_db, 2)}</b></span>
+              <span>ERB <b class="text-slate-100">${fmtNum(m.erb_24_mae_db, 2)}</b></span>
+              <span>Oct10 <b class="text-slate-100">${fmtNum(m.octave_10_mae_db, 2)}</b></span>
+              <span>LUFS <b class="text-slate-200">${fmtNum(m.candidate_lufs, 2)}</b></span>
+            </div>`;
+        return `
+          <button type="button" data-tid="${escHtml(t.id)}" class="track-card text-left p-3 rounded-xl border-2 ${
+            active ? st.active : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
+          }">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0 ${st.badge}">${escHtml(t.badge || t.role)}</span>
+                ${rankPill}
+              </div>
+              <span class="text-[10px] font-mono text-slate-500 shrink-0">${idx === 0 ? "M" : idx}</span>
+            </div>
+            <div class="font-bold text-sm text-white truncate mt-1.5">${escHtml(t.label)}</div>
+            ${metricsRow}
+          </button>`;
+      }).join("");
+      box.querySelectorAll("button[data-tid]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          switchTrack(btn.dataset.tid);
+          if (!state.isPlaying) startPlayback(state.offsetSec);
+        });
+      });
+    }
+
+    function renderMetricsTable() {
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+      const rows = piece.tracks.filter(t => t.role !== "master");
+      const best = (field, hi) => {
+        const vals = rows.map(r => r.metrics && r.metrics[field]).filter(v => typeof v === "number");
+        if (!vals.length) return null;
+        return hi ? Math.max(...vals) : Math.min(...vals);
+      };
+      const bMr = best("mr_stft_mae_db", false);
+      const bErb = best("erb_24_mae_db", false);
+      const bOct = best("octave_10_mae_db", false);
+      const bCh = best("chroma_cosine", true);
+      const bF0 = best("pitch_cent_error_p90", false);
+
+      const cell = (val, dec, target) => {
+        if (val === null || val === undefined) return `<td class="py-2 px-2 text-right text-slate-500">—</td>`;
+        const isBest = target !== null && Math.abs(val - target) < 1e-6;
+        return `<td class="py-2 px-2 text-right font-mono ${isBest ? "text-emerald-300 font-bold" : "text-slate-200"}">${fmtNum(val, dec)}</td>`;
+      };
+
+      const tbody = document.getElementById("metricsTbody");
+      const hasRefMetrics = rows.some(r => r.metrics && (r.metrics.mr_stft_mae_db != null || r.metrics.erb_24_mae_db != null || r.metrics.octave_10_mae_db != null));
+      document.getElementById("metricsTableWrap").classList.toggle("hidden", !hasRefMetrics);
+      document.getElementById("metricsEmpty").classList.toggle("hidden", hasRefMetrics);
+      if (!hasRefMetrics) {
+        tbody.innerHTML = "";
+        return;
+      }
+      tbody.innerHTML = rows.map(t => {
+        const m = t.metrics || {};
+        const st = roleStyle(t.role);
+        const active = t.id === state.trackId;
+        const gatesOk = (m.dc_gate_pass !== false) && (m.ultrasonic_gate_pass !== false);
+        const gatesHtml = (m.dc_gate_pass === undefined && m.ultrasonic_gate_pass === undefined)
+          ? `<span class="text-slate-500">—</span>`
+          : (gatesOk
+            ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">PASS</span>`
+            : `<span class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px] font-bold">FAIL</span>`);
+        return `
+          <tr data-tid="${escHtml(t.id)}" class="cursor-pointer transition ${active ? "bg-blue-950/40" : "hover:bg-slate-900/80"}">
+            <td class="py-2 px-3">
+              <div class="flex items-center gap-1.5">
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold border shrink-0 ${st.badge}">${escHtml(t.badge || t.role)}</span>
+                <span class="font-semibold text-white truncate max-w-[160px]">${escHtml(t.label)}</span>
+              </div>
+            </td>
+            ${cell(m.mr_stft_mae_db, 3, bMr)}
+            ${cell(m.erb_24_mae_db, 2, bErb)}
+            ${cell(m.octave_10_mae_db, 2, bOct)}
+            ${cell(m.chroma_cosine, 3, bCh)}
+            ${cell(m.pitch_cent_error_p90, 1, bF0)}
+            <td class="py-2 px-2 text-right font-mono text-slate-300">${fmtNum(m.candidate_lufs, 2)}</td>
+            <td class="py-2 px-2 text-right font-mono text-slate-300">${m.rtf != null ? fmtNum(m.rtf, 2) + "x" : "—"}</td>
+            <td class="py-2 px-2 text-center">${gatesHtml}</td>
+          </tr>`;
+      }).join("");
+      tbody.querySelectorAll("tr[data-tid]").forEach(tr => {
+        tr.addEventListener("click", () => {
+          switchTrack(tr.dataset.tid);
+          if (!state.isPlaying) startPlayback(state.offsetSec);
+        });
+      });
+    }
+
+    function renderBandChart() {
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+      const canvas = document.getElementById("bandChart");
+      const ctx = canvas.getContext("2d");
+      if (state.bandChart) {
+        state.bandChart.destroy();
+        state.bandChart = null;
+      }
+      const datasets = [];
+      let pIdx = 0;
+      for (const t of piece.tracks) {
+        if (t.role === "master") continue;
+        const arr = t.metrics && t.metrics.octave_10_signed_db;
+        if (!Array.isArray(arr) || !arr.some(v => v !== null)) continue;
+        let color = CHART_PALETTE[pIdx % CHART_PALETTE.length];
+        if (t.role === "amphion") color = "#3b82f6";
+        else if (t.role === "external_sota") color = "#f59e0b";
+        else pIdx = Math.max(pIdx, 2);
+        datasets.push({
+          label: t.role === "external_sota" ? (t.label + " (外部 SOTA)") : t.label,
+          data: arr,
+          borderColor: color,
+          backgroundColor: color + "22",
+          borderWidth: t.role === "amphion" ? 3 : (t.role === "external_sota" ? 2.5 : 1.5),
+          tension: 0.25,
+          pointRadius: t.role === "amphion" ? 3 : 2,
+          borderDash: (t.role === "amphion" || t.role === "external_sota") ? [] : [4, 3],
+        });
+        pIdx += 1;
+      }
+      const hasAnyBands = datasets.length > 0;
+      document.getElementById("bandChartWrap").classList.toggle("hidden", !hasAnyBands);
+      document.getElementById("bandChartEmpty").classList.toggle("hidden", hasAnyBands);
+      if (!hasAnyBands) return;
+      state.bandChart = new Chart(ctx, {
+        type: "line",
+        data: { labels: state.manifest.band_labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { labels: { color: "#cbd5e1", font: { size: 11 } } },
+          },
+          scales: {
+            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.08)" } },
+            y: {
+              ticks: { color: "#94a3b8", font: { size: 10 }, callback: v => v + " dB" },
+              grid: { color: ctx => ctx.tick && ctx.tick.value === 0 ? "rgba(16,185,129,0.55)" : "rgba(148,163,184,0.08)" },
+            },
+          },
+        },
+      });
+    }
+
+    function renderAuditSection() {
+      const piece = getPiece();
+      const sec = document.getElementById("auditSection");
+      if (!piece || !piece.audit_images || !piece.audit_images.length) {
         sec.classList.add("hidden");
         return;
       }
       sec.classList.remove("hidden");
-      const tabsEl = document.getElementById("suiteAuditTabs");
-      tabsEl.innerHTML = "";
-      imgs.forEach((im, idx) => {
-        const active = idx === suiteState.activeImgIdx;
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition " +
-          (active ? "bg-blue-600 border-blue-500 text-white" : "bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700");
-        b.textContent = im.kind === "gate0" ? "Gate-0 对齐图" : im.label.replace("6-Panel 声谱视觉差值 · ", "Visual Diff · ");
-        b.addEventListener("click", () => {
-          suiteState.activeImgIdx = idx;
-          renderSuiteAuditSection(inst);
+      const imgs = piece.audit_images;
+      if (state.auditIdx >= imgs.length) state.auditIdx = 0;
+      const tabs = document.getElementById("auditTabs");
+      tabs.innerHTML = imgs.map((im, idx) => `
+        <button type="button" data-idx="${idx}" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+          idx === state.auditIdx
+            ? "bg-blue-600 border-blue-500 text-white"
+            : "bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700"
+        }">${escHtml(im.kind === "gate0" ? "Gate-0 对齐" : (idx === 0 ? "Amphion 差值" : im.label.replace(/^6-Panel 声谱视觉差值 · /, "")))}</button>
+      `).join("");
+      tabs.querySelectorAll("button[data-idx]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.auditIdx = parseInt(btn.dataset.idx, 10);
+          renderAuditSection();
         });
-        tabsEl.appendChild(b);
       });
 
-      const cur = imgs[suiteState.activeImgIdx] || imgs[0];
-      document.getElementById("suiteAuditCaption").textContent = cur.label + " (" + cur.filename + ")";
-      const imgEl = document.getElementById("suiteAuditImg");
-      imgEl.src = cur.url;
-      imgEl.alt = cur.label;
-      document.getElementById("suiteOpenImgLink").href = cur.url;
+      const cur = imgs[state.auditIdx];
+      document.getElementById("auditCaption").textContent = cur.label;
+      document.getElementById("auditImg").src = cur.url;
+      document.getElementById("openImgLink").href = cur.url;
 
-      const notesEl = document.getElementById("suiteGate0Notes");
-      const anom = (inst.gate0 && inst.gate0.anomalies) ? inst.gate0.anomalies : [];
-      if (anom.length > 0) {
-        notesEl.classList.remove("hidden");
-        notesEl.innerHTML =
-          '<div class="font-semibold text-amber-300">Gate-0 审计注记：</div>' +
-          anom.map((a) => '<div class="text-slate-300 font-mono text-[11px]">• ' + escHtml(a) + '</div>').join("");
+      const notes = document.getElementById("gate0Notes");
+      const anoms = (piece.gate0 && piece.gate0.anomalies) || [];
+      if (anoms.length) {
+        notes.classList.remove("hidden");
+        notes.innerHTML = `<div class="font-bold text-slate-200">Gate-0 核验备注</div>` +
+          anoms.map(a => `<div class="text-slate-400">• ${escHtml(a)}</div>`).join("");
       } else {
-        notesEl.classList.add("hidden");
+        notes.classList.add("hidden");
       }
     }
 
-    function renderSuiteMetricsTable(inst) {
-      const tbody = document.getElementById("suiteMetricsTbody");
-      const noteEl = document.getElementById("suiteMetricNote");
-      noteEl.textContent = inst.metric_note || "绿色高亮表示同列最优（MR-STFT/ERB-24/Oct-10/F0 越低越好，Chroma 越高越好）；点击任意行切换试听";
-
-      const nonMaster = (inst.tracks || []).filter((t) => t.role !== "master");
-      const bestMin = (k) => {
-        const vals = nonMaster.map((t) => t.metrics && t.metrics[k]).filter((v) => typeof v === "number");
-        return vals.length ? Math.min(...vals) : null;
-      };
-      const bestMax = (k) => {
-        const vals = nonMaster.map((t) => t.metrics && t.metrics[k]).filter((v) => typeof v === "number");
-        return vals.length ? Math.max(...vals) : null;
-      };
-
-      const minStft = bestMin("mr_stft_mae_db");
-      const minErb = bestMin("erb_24_mae_db");
-      const minOct = bestMin("octave_10_mae_db");
-      const maxChr = bestMax("chroma_cosine");
-      const minF0 = bestMin("pitch_cent_error_p90");
-
-      tbody.innerHTML = "";
-      for (const t of inst.tracks || []) {
-        const m = t.metrics || {};
-        const rs = ROLE_STYLES[t.role] || ROLE_STYLES.baseline_oss;
-        const active = t.id === suiteState.activeTrackId;
-        const tr = document.createElement("tr");
-        tr.className = "cursor-pointer transition " + (active ? "bg-blue-950/40" : "hover:bg-slate-900/70");
-        tr.addEventListener("click", () => switchSuiteTrack(t.id, true));
-
-        const fmtCell = (val, digits, isBest, suffix) => {
-          if (val == null || typeof val !== "number") return '<span class="text-slate-600">—</span>';
-          const cls = isBest ? "text-emerald-400 font-bold" : "text-slate-200";
-          return '<span class="' + cls + '">' + val.toFixed(digits) + (suffix || "") + '</span>';
-        };
-
-        let gatesHtml = '<span class="text-slate-600">—</span>';
-        if (t.role !== "master" && (m.dc_gate_pass != null || m.ultrasonic_gate_pass != null)) {
-          const ok = m.dc_gate_pass !== false && m.ultrasonic_gate_pass !== false;
-          gatesHtml = ok
-            ? '<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">PASS</span>'
-            : '<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">WARN</span>';
+    // =====================================================================
+    // UNIVERSAL BLIND ABX ENGINE (works on ANY instrument & ANY piece)
+    // =====================================================================
+    function initBlindForPiece(piece) {
+      const m = piece.tracks.find(t => t.role === "master");
+      const a = piece.tracks.find(t => t.role === "amphion");
+      const ext = piece.tracks.find(t => t.role === "external_sota");
+      const pairs = [];
+      if (m && a) pairs.push({ a, b: a, ref: m, label: "Master (真声) vs Amphion" });
+      if (m && ext) pairs.push({ a: m, b: ext, ref: m, label: "Master (真声) vs " + ext.label + " (外部 SOTA)" });
+      if (a && ext) pairs.push({ a, b: ext, ref: a, label: "Amphion vs " + ext.label + " (外部 SOTA)" });
+      for (const t of piece.tracks) {
+        if (m && (t.role === "baseline_acad" || t.role === "baseline_oss")) {
+          pairs.push({ a: m, b: t, ref: m, label: "Master (真声) vs " + t.label });
         }
+      }
+      // Normalize slot A = ref
+      state.abxPairs = pairs.map(p => ({ a: p.ref, b: p.b, label: p.label }));
+      state.abxPairIdx = 0;
+      state.abxSecretIsB = Math.random() >= 0.5;
+      state.abxSelectedSlot = "X";
+      state.abxRevealed = false;
+      state.shuffleOrder = piece.tracks.map(t => t.id).sort(() => Math.random() - 0.5);
+      state.shuffleActiveIdx = 0;
+      state.shuffleRevealed = false;
+    }
 
-        tr.innerHTML =
-          '<td class="py-2 px-3">' +
-            '<div class="flex items-center gap-1.5">' +
-              '<span class="w-2 h-2 rounded-full shrink-0" style="background:' + rs.color + '"></span>' +
-              '<span class="font-semibold text-white whitespace-nowrap">' + escHtml(t.label) + '</span>' +
-            '</div>' +
-          '</td>' +
-          '<td class="py-2 px-2 text-right font-mono">' + (t.role === "master" ? '<span class="text-emerald-400">0.00</span>' : fmtCell(m.mr_stft_mae_db, 2, m.mr_stft_mae_db === minStft)) + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono">' + (t.role === "master" ? '<span class="text-emerald-400">0.00</span>' : fmtCell(m.erb_24_mae_db, 2, m.erb_24_mae_db === minErb)) + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono">' + (t.role === "master" ? '<span class="text-emerald-400">0.00</span>' : fmtCell(m.octave_10_mae_db, 2, m.octave_10_mae_db === minOct)) + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono">' + (t.role === "master" ? '<span class="text-emerald-400">1.000</span>' : fmtCell(m.chroma_cosine, 3, m.chroma_cosine === maxChr)) + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono">' + (t.role === "master" ? '<span class="text-slate-500">0</span>' : fmtCell(m.pitch_cent_error_p90, 1, m.pitch_cent_error_p90 === minF0, "¢")) + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono text-slate-300">' + (m.candidate_lufs != null ? m.candidate_lufs.toFixed(1) : "—") + '</td>' +
-          '<td class="py-2 px-2 text-right font-mono text-slate-300">' + (m.rtf != null ? m.rtf.toFixed(3) + "x" : "—") + '</td>' +
-          '<td class="py-2 px-2 text-center">' + gatesHtml + '</td>';
-        tbody.appendChild(tr);
+    function updateBlindScoreUI() {
+      const pct = state.scoreTotal > 0 ? Math.round((state.scoreCorrect / state.scoreTotal) * 100) + "%" : "—";
+      document.getElementById("blindScoreBadge").textContent = "战绩: " + state.scoreCorrect + " / " + state.scoreTotal + " (" + pct + ")";
+    }
+
+    function applyBlindSelectionAudio() {
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+      if (state.blindMode === "abx") {
+        const pair = state.abxPairs[state.abxPairIdx];
+        if (!pair) return;
+        let tid = pair.a.id;
+        let lbl = "盲听 A";
+        if (state.abxSelectedSlot === "B") { tid = pair.b.id; lbl = "盲听 B"; }
+        else if (state.abxSelectedSlot === "X") {
+          tid = state.abxSecretIsB ? pair.b.id : pair.a.id;
+          lbl = "神秘 X";
+        }
+        switchTrack(tid, lbl, state.abxRevealed ? getTrack(piece, tid).label : "盲测模式（已隐藏身份）");
+      } else {
+        const tid = state.shuffleOrder[state.shuffleActiveIdx];
+        if (!tid) return;
+        const sym = CIRCLED[state.shuffleActiveIdx] || ("#" + (state.shuffleActiveIdx + 1));
+        switchTrack(tid, "盲听 " + sym, state.shuffleRevealed ? getTrack(piece, tid).label : "盲测乱序通道 " + sym);
       }
     }
 
-    function renderSuiteBandChart(inst) {
-      if (!window.Chart) return;
-      const cvs = document.getElementById("suiteBandChart");
-      if (!cvs) return;
-      if (suiteState.bandChart) {
-        suiteState.bandChart.destroy();
-        suiteState.bandChart = null;
+    function renderBlindPanel() {
+      updateBlindScoreUI();
+      const piece = getPiece();
+      if (!piece) return;
+      const hasMaster = piece.tracks.some(t => t.role === "master");
+      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
+      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
+      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
+      if (!canBlind) return;
+
+      const isAbx = state.blindMode === "abx";
+      document.getElementById("blindModeAbxBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold " + (isAbx ? "bg-blue-600 text-white" : "text-slate-400 hover:text-white");
+      document.getElementById("blindModeShuffleBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold " + (!isAbx ? "bg-blue-600 text-white" : "text-slate-400 hover:text-white");
+      document.getElementById("abxPanel").classList.toggle("hidden", !isAbx);
+      document.getElementById("shufflePanel").classList.toggle("hidden", isAbx);
+
+      // Populate ABX pairs dropdown
+      const sel = document.getElementById("abxPairSelect");
+      sel.innerHTML = state.abxPairs.map((p, i) => `<option value="${i}" ${i === state.abxPairIdx ? "selected" : ""}>${escHtml(p.label)}</option>`).join("");
+      const pair = state.abxPairs[state.abxPairIdx];
+      if (pair) {
+        document.getElementById("abxALabel").textContent = pair.a.label;
+        document.getElementById("abxBLabel").textContent = pair.b.label;
+        document.getElementById("guessXisA").textContent = "我判断：X = A (" + pair.a.label + ")";
+        document.getElementById("guessXisB").textContent = "我判断：X = B (" + pair.b.label + ")";
       }
+      const mark = (el, active, cls) => {
+        el.className = "blind-slot p-3.5 rounded-xl border-2 text-center space-y-1 " + (active ? cls : "border-slate-800 bg-slate-950/80");
+      };
+      mark(document.getElementById("abxListenA"), state.abxSelectedSlot === "A", "border-emerald-500 bg-emerald-950/30 shadow-md");
+      mark(document.getElementById("abxListenB"), state.abxSelectedSlot === "B", "border-blue-500 bg-blue-950/30 shadow-md");
+      mark(document.getElementById("abxListenX"), state.abxSelectedSlot === "X", "border-purple-500 bg-purple-950/30 shadow-md");
+      document.getElementById("abxResultBox").classList.toggle("hidden", !state.abxRevealed);
 
-      const labels = (suiteState.manifest && suiteState.manifest.band_labels) || BAND_LABELS;
-      const palette = ["#3b82f6", "#06b6d4", "#f59e0b", "#a855f7", "#ec4899", "#94a3b8"];
-      const datasets = [
-        {
-          label: "Master 0 dB 基准",
-          data: labels.map(() => 0),
-          borderColor: "#10b981",
-          borderDash: [5, 5],
-          borderWidth: 2,
-          pointRadius: 0
-        }
-      ];
-
-      let cIdx = 0;
-      for (const t of inst.tracks || []) {
-        if (t.role === "master") continue;
-        const arr = t.metrics && t.metrics.octave_10_signed_db;
-        if (!Array.isArray(arr) || arr.length !== labels.length) continue;
-        const col = t.role === "amphion_sota" ? "#3b82f6" : palette[(cIdx + 1) % palette.length];
-        cIdx += 1;
-        datasets.push({
-          label: t.label,
-          data: arr,
-          borderColor: col,
-          borderWidth: t.role === "amphion_sota" ? 2.8 : 1.8,
-          borderDash: t.role === "amphion_alt" ? [4, 3] : [],
-          tension: 0.25,
-          pointRadius: t.role === "amphion_sota" ? 3 : 2
+      // Shuffle panel
+      document.getElementById("shufflePrompt").textContent = "已将当前曲目的全部 " + state.shuffleOrder.length + " 路音轨随机打乱：";
+      const sGrid = document.getElementById("shuffleListenGrid");
+      const gGrid = document.getElementById("shuffleGuessGrid");
+      sGrid.innerHTML = state.shuffleOrder.map((tid, idx) => {
+        const active = state.shuffleActiveIdx === idx;
+        const sym = CIRCLED[idx] || ("#" + (idx + 1));
+        const t = getTrack(piece, tid);
+        return `<button type="button" data-idx="${idx}" class="blind-slot p-3.5 rounded-xl border-2 text-center space-y-1 ${
+          active ? "border-purple-500 bg-purple-950/30 shadow-md" : "border-slate-800 bg-slate-950/80 hover:border-slate-700"
+        }">
+          <div class="text-lg font-extrabold text-white">${sym}</div>
+          <div class="text-[11px] ${active ? "text-purple-200" : "text-slate-400"} truncate">${state.shuffleRevealed && t ? escHtml(t.label) : "点击试听"}</div>
+        </button>`;
+      }).join("");
+      sGrid.querySelectorAll("button[data-idx]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.shuffleActiveIdx = parseInt(btn.dataset.idx, 10);
+          renderBlindPanel();
+          applyBlindSelectionAudio();
+          if (!state.isPlaying) startPlayback(state.offsetSec);
         });
-      }
-
-      suiteState.bandChart = new Chart(cvs.getContext("2d"), {
-        type: "line",
-        data: { labels, datasets },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 10 } } }
-          },
-          scales: {
-            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
-            y: {
-              ticks: { color: "#94a3b8", callback: (v) => v + " dB" },
-              grid: { color: "rgba(148,163,184,0.12)" }
-            }
-          }
-        }
       });
+
+      gGrid.innerHTML = state.shuffleOrder.map((tid, idx) => {
+        const sym = CIRCLED[idx] || ("#" + (idx + 1));
+        return `<button type="button" data-guess="${idx}" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-emerald-600/30 border border-slate-700 hover:border-emerald-500/50 text-white text-sm font-bold transition">${sym}</button>`;
+      }).join("");
+      gGrid.querySelectorAll("button[data-guess]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          if (state.shuffleRevealed) return;
+          const idx = parseInt(btn.dataset.guess, 10);
+          const picked = getTrack(piece, state.shuffleOrder[idx]);
+          const correct = picked && picked.role === "master";
+          state.shuffleRevealed = true;
+          state.scoreTotal += 1;
+          if (correct) state.scoreCorrect += 1;
+          saveScore();
+          const hl = document.getElementById("shuffleRevealHeadline");
+          hl.textContent = correct ? ("猜对了！" + (CIRCLED[idx] || idx + 1) + " 正是真声原录 Master！") : ("猜错了，你选的是 " + (picked ? picked.label : "?") + "。完整揭晓如下：");
+          hl.className = "text-xs sm:text-sm font-bold " + (correct ? "text-emerald-300" : "text-amber-300");
+          document.getElementById("shuffleRevealList").innerHTML = state.shuffleOrder.map((tid, i) => {
+            const t = getTrack(piece, tid);
+            const st = roleStyle(t.role);
+            return `<div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+              <span><b>${CIRCLED[i] || i + 1}</b> ${escHtml(t.label)}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${st.badge}">${escHtml(t.badge || t.role)}</span>
+            </div>`;
+          }).join("");
+          document.getElementById("shuffleRevealBox").classList.remove("hidden");
+          renderBlindPanel();
+          applyBlindSelectionAudio();
+        });
+      });
+      document.getElementById("shuffleRevealBox").classList.toggle("hidden", !state.shuffleRevealed);
     }
 
-    async function loadSuiteBuffers(inst) {
-      if (!inst) return null;
-      if (suiteState.bufferCache[inst.id]) return suiteState.bufferCache[inst.id];
-      if (suiteState.useFallbackAudio) return null;
-
-      ensureAudioContext();
-      if (state.useFallbackAudio || !state.audioCtx) {
-        suiteState.useFallbackAudio = true;
-        return null;
+    function switchTab(tab) {
+      state.activeTab = tab;
+      document.querySelectorAll(".nav-tab").forEach(btn => {
+        const active = btn.dataset.tab === tab;
+        btn.className = "nav-tab py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 " + (
+          active ? "bg-blue-600 text-white shadow" : "text-slate-400 hover:text-white"
+        );
+      });
+      document.getElementById("tab-compare").classList.toggle("hidden", tab !== "compare");
+      document.getElementById("tab-blind").classList.toggle("hidden", tab !== "blind");
+      if (tab === "blind") {
+        renderBlindPanel();
+        applyBlindSelectionAudio();
+      } else {
+        updateNowPlaying();
+        renderTrackCards();
+        renderMetricsTable();
       }
+    }
 
-      const mySeq = ++suiteState.loadSeq;
-      const overlay = document.getElementById("suiteLoadingOverlay");
-      const overlayTxt = document.getElementById("suiteLoadingText");
-      overlay.classList.remove("hidden");
-      overlayTxt.textContent = "正在并行解码 " + inst.tracks.length + " 路同步音轨...";
-      setStatus("bg-blue-400 animate-pulse", "正在解码 " + inst.name_zh + " (" + inst.tracks.length + " 轨)...");
-
-      let done = 0;
+    async function loadManifest() {
+      const errBox = document.getElementById("errorBox");
+      errBox.classList.add("hidden");
       try {
-        const pairs = await Promise.all(inst.tracks.map(async (t) => {
-          const resp = await fetch(t.url, { mode: "cors" });
-          if (!resp.ok) throw new Error("HTTP " + resp.status + " (" + t.id + ")");
-          const arr = await resp.arrayBuffer();
-          const buf = await state.audioCtx.decodeAudioData(arr);
-          done += 1;
-          if (mySeq === suiteState.loadSeq) {
-            overlayTxt.textContent = "已解码同步音轨 " + done + " / " + inst.tracks.length + " ...";
-          }
-          return [t.id, buf];
-        }));
-        if (mySeq !== suiteState.loadSeq) return null;
+        const resp = await fetch("/manifest.json?t=" + Date.now(), { cache: "no-store" });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const m = await resp.json();
+        state.manifest = m;
 
-        const map = {};
-        let minDur = Infinity;
-        for (const [tid, buf] of pairs) {
-          map[tid] = buf;
-          if (buf && buf.duration && buf.duration < minDur) minDur = buf.duration;
+        const verified = m.instruments.filter(x => x.status === "verified").length;
+        const totalPieces = m.instruments.reduce((acc, x) => acc + x.piece_count, 0);
+        document.getElementById("headerSubtitle").textContent =
+          "全 " + m.instruments.length + " 乐器多曲目统一架构 · Amphion ⇄ 外部 SOTA 12ms 零缝隙同步对比 & ABX 双盲测验";
+        document.getElementById("summaryLine").textContent =
+          m.families.length + " 大乐器族 · " + m.instruments.length + " 乐器 · " + totalPieces + " 首曲目 · " + verified + " 已验收";
+        document.getElementById("metaBadges").innerHTML = `
+          <span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 font-mono">rev ${escHtml(m.revision)}</span>
+          <span class="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold">已验收 ${verified}</span>
+          <span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono">${escHtml(m.schema_version)}</span>`;
+        document.getElementById("footerMeta").textContent =
+          "rev " + m.revision + " · " + m.generated_at + " · Pure physical synthesis, zero samples";
+
+        renderFamilyBar();
+        if (!state.instId) {
+          const defaultInst = m.instruments.find(x => x.id === "keyboard/concert_piano") || m.instruments[0];
+          if (defaultInst) selectInstrument(defaultInst.id);
+        } else {
+          renderInstGrid();
+          renderWorkspace();
         }
-        suiteState.bufferCache[inst.id] = map;
-        if (Number.isFinite(minDur) && minDur > 1.0) {
-          suiteState.duration = minDur;
-          if (suiteState.loopEnd > minDur || suiteState.loopStart === 0) {
-            suiteState.loopEnd = Math.min(suiteState.loopEnd, minDur);
-          }
-          document.getElementById("suiteSeekSlider").max = minDur.toFixed(2);
-          document.getElementById("suiteDurTime").textContent = formatSec(minDur, minDur);
-        }
-        overlay.classList.add("hidden");
-        setStatus("bg-emerald-400", inst.name_zh + " " + inst.tracks.length + " 路采样级同步已就绪");
-        return map;
+        setStatus("bg-emerald-400", "点选任意音源即时加载");
       } catch (err) {
-        if (mySeq === suiteState.loadSeq) {
-          overlay.classList.add("hidden");
-          suiteState.useFallbackAudio = true;
-          initSuiteFallbackPool(inst);
-          setStatus("bg-amber-400", "流式同步模式已就绪");
-        }
-        return null;
+        errBox.classList.remove("hidden");
+        document.getElementById("errorText").textContent = "无法加载 /manifest.json: " + err.message;
+        setStatus("bg-rose-400", "清单加载失败");
       }
     }
 
-    function initSuiteFallbackPool(inst) {
-      if (suiteState.htmlAudioPool[inst.id]) return suiteState.htmlAudioPool[inst.id];
-      const pool = {};
-      for (const t of inst.tracks) {
-        const a = new Audio();
-        a.crossOrigin = "anonymous";
-        a.preload = "auto";
-        a.src = t.url;
-        pool[t.id] = a;
-      }
-      suiteState.htmlAudioPool[inst.id] = pool;
-      return pool;
-    }
-
-    function getSuitePlaybackTime() {
-      if (!suiteState.isPlaying) return suiteState.offsetSec;
-      if (suiteState.useFallbackAudio) {
-        const pool = suiteState.htmlAudioPool[suiteState.selectedInstId];
-        const el = pool && pool[suiteState.activeTrackId];
-        return el ? el.currentTime : suiteState.offsetSec;
-      }
-      if (!state.audioCtx) return suiteState.offsetSec;
-      return suiteState.offsetSec + (state.audioCtx.currentTime - suiteState.startedAtCtxTime);
-    }
-
-    function stopSuiteNodes() {
-      if (suiteState.activeNodes) {
-        for (const tid of Object.keys(suiteState.activeNodes)) {
-          const item = suiteState.activeNodes[tid];
-          if (item && item.src) {
-            try { item.src.stop(0); } catch (_) {}
-            try { item.src.disconnect(); } catch (_) {}
-            try { item.gain.disconnect(); } catch (_) {}
-          }
-        }
-        suiteState.activeNodes = null;
-      }
-      const pool = suiteState.htmlAudioPool[suiteState.selectedInstId];
-      if (pool) {
-        for (const tid of Object.keys(pool)) {
-          try { pool[tid].pause(); } catch (_) {}
-        }
-      }
-    }
-
-    async function startSuitePlaybackAt(sec) {
-      const inst = getSelectedInstrument();
-      if (!inst || !suiteState.activeTrackId) return;
-      pausePlayback();
-      ensureAudioContext();
-
-      const clamped = Math.max(suiteState.loopStart, Math.min(Math.max(0.1, suiteState.loopEnd - 0.1), sec));
-      stopSuiteNodes();
-
-      const bufs = await loadSuiteBuffers(inst);
-      // Re-check instrument did not change mid-fetch
-      if (suiteState.selectedInstId !== inst.id) return;
-
-      if (suiteState.useFallbackAudio || !bufs) {
-        const pool = initSuiteFallbackPool(inst);
-        const target = pool[suiteState.activeTrackId];
-        if (!target) return;
-        target.currentTime = clamped;
-        try {
-          await target.play();
-          suiteState.isPlaying = true;
-          suiteState.offsetSec = clamped;
-        } catch (_) {
-          setStatus("bg-rose-400", "请再次点按播放以授权音频");
-        }
-        updateSuiteTransportUI();
-        return;
-      }
-
-      const now = state.audioCtx.currentTime;
-      const headroom = getSuiteHeadroomScale(inst);
-      const nodes = {};
-      for (const t of inst.tracks) {
-        const buf = bufs[t.id];
-        if (!buf) continue;
-        const src = state.audioCtx.createBufferSource();
-        src.buffer = buf;
-        const g = state.audioCtx.createGain();
-        const targetGain = t.id === suiteState.activeTrackId ? (getTrackGainLinear(t) * headroom) : 0.0;
-        g.gain.setValueAtTime(targetGain, now);
-        src.connect(g);
-        g.connect(state.masterGain);
-        src.start(0, Math.min(clamped, Math.max(0, buf.duration - 0.05)));
-        nodes[t.id] = { src, gain: g, track: t };
-      }
-      suiteState.activeNodes = nodes;
-      suiteState.offsetSec = clamped;
-      suiteState.startedAtCtxTime = now;
-      suiteState.isPlaying = true;
-      updateSuiteTransportUI();
-    }
-
-    function pauseSuitePlayback() {
-      const cur = getSuitePlaybackTime();
-      stopSuiteNodes();
-      suiteState.offsetSec = Math.max(0, Math.min(suiteState.duration, cur));
-      suiteState.isPlaying = false;
-      updateSuiteTransportUI();
-    }
-
-    function applySuiteNodeGains() {
-      const inst = getSelectedInstrument();
-      if (!inst || !suiteState.activeNodes || !state.audioCtx) return;
-      const now = state.audioCtx.currentTime;
-      const headroom = getSuiteHeadroomScale(inst);
-      for (const tid of Object.keys(suiteState.activeNodes)) {
-        const item = suiteState.activeNodes[tid];
-        const g = item.gain.gain;
-        const target = tid === suiteState.activeTrackId ? (getTrackGainLinear(item.track) * headroom) : 0.0;
-        g.cancelScheduledValues(now);
-        g.setValueAtTime(g.value, now);
-        g.linearRampToValueAtTime(target, now + 0.012);
-      }
-    }
-
-    async function switchSuiteTrack(newTrackId, autoPlayIfPaused) {
-      const inst = getSelectedInstrument();
-      if (!inst) return;
-      const prevId = suiteState.activeTrackId;
-      suiteState.activeTrackId = newTrackId;
-
-      if (!suiteState.isPlaying) {
-        renderSuiteTrackCards(inst);
-        renderSuiteMetricsTable(inst);
-        updateSuiteNowHeader();
-        if (autoPlayIfPaused) {
-          await startSuitePlaybackAt(suiteState.offsetSec);
-        }
-        return;
-      }
-
-      if (suiteState.useFallbackAudio) {
-        const pool = initSuiteFallbackPool(inst);
-        const oldEl = pool[prevId];
-        const newEl = pool[newTrackId];
-        const t = oldEl ? oldEl.currentTime : suiteState.offsetSec;
-        if (newTrackId !== prevId && newEl) {
-          newEl.currentTime = t;
-          try { await newEl.play(); } catch (_) {}
-          if (oldEl) oldEl.pause();
-        }
-      } else {
-        applySuiteNodeGains();
-      }
-
-      renderSuiteTrackCards(inst);
-      renderSuiteMetricsTable(inst);
-      updateSuiteNowHeader();
-    }
-
-    function updateSuiteNowHeader() {
-      const inst = getSelectedInstrument();
-      const badge = document.getElementById("suiteNowBadge");
-      const title = document.getElementById("suiteNowTitle");
-      if (!inst) return;
-      const track = (inst.tracks || []).find((t) => t.id === suiteState.activeTrackId);
-      if (!track) return;
-      const rs = ROLE_STYLES[track.role] || ROLE_STYLES.baseline_oss;
-      badge.className = "px-2 py-0.5 rounded font-semibold shrink-0 border " + rs.badge;
-      badge.textContent = rs.tag;
-      title.textContent = track.label + " · " + inst.name_zh;
-    }
-
-    function updateSuiteTransportUI() {
-      const btnTxt = document.getElementById("suitePlayBtnText");
-      const iconEl = document.getElementById("suitePlayIcon");
-      if (!btnTxt || !iconEl) return;
-      btnTxt.textContent = suiteState.isPlaying ? "暂停播放" : "播放对比";
-      iconEl.setAttribute("data-lucide", suiteState.isPlaying ? "pause" : "play");
-      if (window.lucide) window.lucide.createIcons();
-      updateSuiteNowHeader();
-    }
-
-    function openLightbox(url, caption) {
-      document.getElementById("lightboxImg").src = url;
-      document.getElementById("lightboxCaption").textContent = caption || "";
-      document.getElementById("lightboxOpenLink").href = url;
+    function openLightbox() {
+      const piece = getPiece();
+      if (!piece || !piece.audit_images[state.auditIdx]) return;
+      const cur = piece.audit_images[state.auditIdx];
+      document.getElementById("lightboxCaption").textContent = cur.label;
+      document.getElementById("lightboxImg").src = cur.url;
+      document.getElementById("lightboxOpenLink").href = cur.url;
       document.getElementById("imgLightbox").classList.remove("hidden");
     }
 
-    function closeLightbox() {
-      document.getElementById("imgLightbox").classList.add("hidden");
-    }
-
-    // =====================================================================
-    // SHARED RAF TICK & SPECTRUM RENDERER
-    // =====================================================================
-    function drawBarsOnCanvas(cvsId, isPlaying, useFallback, activeColor) {
-      const cvs = document.getElementById(cvsId);
-      if (!cvs) return;
-      const dpr = window.devicePixelRatio || 1;
-      const w = cvs.clientWidth;
-      const h = cvs.clientHeight;
-      if (w === 0 || h === 0) return;
-      if (cvs.width !== Math.floor(w * dpr) || cvs.height !== Math.floor(h * dpr)) {
-        cvs.width = Math.floor(w * dpr);
-        cvs.height = Math.floor(h * dpr);
-      }
-      const ctx = cvs.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-
-      const bars = 48;
-      const gap = 2;
-      const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
-
-      let freqData = null;
-      if (isPlaying && state.analyser && !useFallback) {
-        freqData = new Uint8Array(state.analyser.frequencyBinCount);
-        state.analyser.getByteFrequencyData(freqData);
-      }
-
-      for (let i = 0; i < bars; i++) {
-        let norm = 0.08;
-        if (freqData) {
-          const bin = Math.min(freqData.length - 1, Math.floor(Math.pow(i / bars, 1.35) * (freqData.length * 0.72)) + 1);
-          norm = Math.max(0.06, freqData[bin] / 255.0);
-        } else if (isPlaying) {
-          const t = performance.now() * 0.004;
-          norm = 0.15 + 0.35 * Math.abs(Math.sin(t + i * 0.35)) * Math.exp(-i / 32);
-        }
-        const bh = Math.max(4, norm * (h - 10));
-        const x = i * (barW + gap);
-        const y = h - bh;
-        ctx.fillStyle = activeColor;
-        ctx.globalAlpha = 0.25 + 0.75 * norm;
-        ctx.beginPath();
-        ctx.roundRect(x, y, barW, bh, 2);
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1.0;
-    }
-
-    function tickLoop() {
-      // Piano deck tick
-      if (state.activeTab === "ab" || state.activeTab === "blind") {
-        const slider = document.getElementById("seekSlider");
-        const curLbl = document.getElementById("curTimeLabel");
-        const durLbl = document.getElementById("durTimeLabel");
-        durLbl.textContent = formatSec(state.duration, state.duration);
-
-        if (state.isPlaying) {
-          const t = getCurrentPlaybackTime();
-          if (t >= state.loopEnd || t >= state.duration) {
-            startPlaybackAt(state.loopStart);
-          } else {
-            slider.value = t.toFixed(2);
-            curLbl.textContent = formatSec(t, state.duration);
-          }
-        } else {
-          slider.value = state.offsetSec.toFixed(2);
-          curLbl.textContent = formatSec(state.offsetSec, state.duration);
-        }
-
-        const colorMap = { A: "#10b981", C: "#3b82f6", D: "#f59e0b", B: "#14b8a6" };
-        const activeColor = state.displayLabelOverride ? "#a855f7" : (colorMap[state.activeEngine] || "#3b82f6");
-        drawBarsOnCanvas("spectrumCanvas", state.isPlaying, state.useFallbackAudio, activeColor);
-      }
-
-      // 12-Instrument Suite deck tick
-      if (state.activeTab === "suite" && suiteState.selectedInstId) {
-        const slider = document.getElementById("suiteSeekSlider");
-        const curLbl = document.getElementById("suiteCurTime");
-        const durLbl = document.getElementById("suiteDurTime");
-        durLbl.textContent = formatSec(suiteState.duration, suiteState.duration);
-
-        if (suiteState.isPlaying) {
-          const t = getSuitePlaybackTime();
-          if (t >= suiteState.loopEnd || t >= suiteState.duration) {
-            startSuitePlaybackAt(suiteState.loopStart);
-          } else {
-            slider.value = t.toFixed(2);
-            curLbl.textContent = formatSec(t, suiteState.duration);
-          }
-        } else {
-          slider.value = suiteState.offsetSec.toFixed(2);
-          curLbl.textContent = formatSec(suiteState.offsetSec, suiteState.duration);
-        }
-
-        const inst = getSelectedInstrument();
-        const trk = inst && (inst.tracks || []).find((x) => x.id === suiteState.activeTrackId);
-        const col = trk && ROLE_STYLES[trk.role] ? ROLE_STYLES[trk.role].color : "#3b82f6";
-        drawBarsOnCanvas("suiteSpectrumCanvas", suiteState.isPlaying, suiteState.useFallbackAudio, col);
-      }
-
-      rafId = requestAnimationFrame(tickLoop);
-    }
-
-    function initOrUpdateCharts() {
-      if (!window.Chart) return;
-      const sel = document.getElementById("metricPieceSelect").value;
-      const bandSrc = sel === "mean" ? MEAN_BANDS : PIECES[sel].bands;
-
-      const ctx1 = document.getElementById("bandErrorChart").getContext("2d");
-      if (bandChart) bandChart.destroy();
-      bandChart = new Chart(ctx1, {
-        type: "line",
-        data: {
-          labels: BAND_LABELS,
-          datasets: [
-            {
-              label: "原始 Yamaha 真琴基准 (0 dB)",
-              data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-              borderColor: "#10b981",
-              borderDash: [5, 5],
-              borderWidth: 2,
-              pointRadius: 0
-            },
-            {
-              label: "C · Amphion v7 GPU (我们最新)",
-              data: bandSrc.v7,
-              borderColor: "#3b82f6",
-              backgroundColor: "rgba(59,130,246,0.12)",
-              borderWidth: 2.6,
-              tension: 0.25
-            },
-            {
-              label: "D · Unsampled Piano v0.2.1",
-              data: bandSrc.unsampled,
-              borderColor: "#f59e0b",
-              borderWidth: 2.2,
-              tension: 0.25
-            },
-            {
-              label: "B · Amphion v6 CPU (上一版)",
-              data: bandSrc.v6,
-              borderColor: "#14b8a6",
-              borderWidth: 2.0,
-              tension: 0.25
-            }
-          ]
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { labels: { color: "#cbd5e1", boxWidth: 14, font: { size: 11 } } }
-          },
-          scales: {
-            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
-            y: {
-              min: -18,
-              max: 14,
-              ticks: { color: "#94a3b8", callback: (v) => v + " dB" },
-              grid: { color: "rgba(148,163,184,0.12)" }
-            }
-          }
-        }
+    function bindEvents() {
+      document.querySelectorAll(".nav-tab").forEach(btn => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
       });
-
-      const ctx2 = document.getElementById("envelopeChart").getContext("2d");
-      if (envChart) envChart.destroy();
-      envChart = new Chart(ctx2, {
-        type: "line",
-        data: {
-          labels: C3_ENV.labels,
-          datasets: [
-            {
-              label: "A · 真实 Yamaha C5 (40ms绽放+双斜率)",
-              data: C3_ENV.real,
-              borderColor: "#10b981",
-              borderWidth: 2.8,
-              tension: 0.2
-            },
-            {
-              label: "C · Amphion v7 GPU (我们最新)",
-              data: C3_ENV.v7,
-              borderColor: "#3b82f6",
-              borderWidth: 2.5,
-              tension: 0.2
-            },
-            {
-              label: "D · Unsampled Piano v0.2.1",
-              data: C3_ENV.unsampled,
-              borderColor: "#f59e0b",
-              borderWidth: 2.2,
-              tension: 0.2
-            },
-            {
-              label: "B · Amphion v6 CPU",
-              data: C3_ENV.v6,
-              borderColor: "#14b8a6",
-              borderWidth: 1.8,
-              borderDash: [4, 3],
-              tension: 0.2
-            }
-          ]
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { labels: { color: "#cbd5e1", boxWidth: 14, font: { size: 11 } } }
-          },
-          scales: {
-            x: { ticks: { color: "#94a3b8", font: { size: 10 } }, grid: { color: "rgba(148,163,184,0.1)" } },
-            y: {
-              ticks: { color: "#94a3b8", callback: (v) => v + " dB" },
-              grid: { color: "rgba(148,163,184,0.12)" }
-            }
-          }
-        }
-      });
-    }
-
-    function switchTab(tabName, updateHash) {
-      const prevTab = state.activeTab;
-      if (prevTab === "suite" && tabName !== "suite") {
-        pauseSuitePlayback();
-      } else if (prevTab !== "suite" && tabName === "suite") {
-        pausePlayback();
-      }
-
-      state.activeTab = tabName;
-      document.querySelectorAll(".nav-tab").forEach((btn) => {
-        const active = btn.getAttribute("data-tab") === tabName;
-        const isSuite = btn.getAttribute("data-tab") === "suite";
-        btn.className = "nav-tab py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold transition " +
-          (isSuite ? "inline-flex items-center justify-center gap-1.5 " : "") +
-          (active ? "bg-blue-600 text-white shadow" : "text-slate-400 hover:text-white");
-      });
-
-      document.getElementById("view-suite").classList.toggle("hidden", tabName !== "suite");
-      document.getElementById("view-ab").classList.toggle("hidden", tabName !== "ab");
-      document.getElementById("view-blind").classList.toggle("hidden", tabName !== "blind");
-      document.getElementById("view-metrics").classList.toggle("hidden", tabName !== "metrics");
-      document.getElementById("transportDeck").classList.toggle("hidden", tabName === "metrics" || tabName === "suite");
-
-      if (updateHash !== false) {
-        try {
-          const nextHash = tabName === "suite" && suiteState.selectedInstId
-            ? ("#suite/" + suiteState.selectedInstId)
-            : ("#" + tabName);
-          history.replaceState(null, "", nextHash);
-        } catch (_) {}
-      }
-
-      if (tabName === "ab") {
-        state.displayLabelOverride = null;
-        switchActiveEngine(state.activeEngine, null, false);
-      } else if (tabName === "blind") {
-        if (state.blindMode === "abx") {
-          const eng = state.abxSelectedSlot === "A" ? "A" : (state.abxSelectedSlot === "B" ? state.abxChallenger : state.abxSecretX);
-          const lbl = state.abxSelectedSlot === "X" ? "神秘音源 X（盲测中）" : ("参考 " + state.abxSelectedSlot);
-          switchActiveEngine(eng, lbl, false);
-        } else {
-          const numerals = ["①", "②", "③", "④"];
-          switchActiveEngine(state.quadOrder[state.quadActiveIdx], "四盲通道 " + numerals[state.quadActiveIdx], false);
-        }
-      } else if (tabName === "metrics") {
-        initOrUpdateCharts();
-      } else if (tabName === "suite") {
-        const inst = getSelectedInstrument();
-        if (inst) renderSuiteBandChart(inst);
-      }
-      updateAllSelectionCards();
-    }
-
-    window.addEventListener("DOMContentLoaded", () => {
-      loadSavedScore();
-      updateScoreBadge();
-
-      document.querySelectorAll(".nav-tab").forEach((btn) => {
-        btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
-      });
-
-      // Piano jump buttons from Concert Piano card in 12-instrument suite
-      document.getElementById("jumpPianoAbBtn").addEventListener("click", () => switchTab("ab"));
-      document.getElementById("jumpPianoBlindBtn").addEventListener("click", () => switchTab("blind"));
-      document.getElementById("jumpPianoMetricsBtn").addEventListener("click", () => switchTab("metrics"));
-
-      // Suite controls
-      document.getElementById("suiteRetryBtn").addEventListener("click", () => loadSuiteManifest());
-      document.getElementById("suitePlayPauseBtn").addEventListener("click", () => {
-        if (suiteState.isPlaying) pauseSuitePlayback();
-        else startSuitePlaybackAt(suiteState.offsetSec);
-      });
-      document.getElementById("suiteBack3Btn").addEventListener("click", () => {
-        const next = Math.max(suiteState.loopStart, getSuitePlaybackTime() - 3.0);
-        if (suiteState.isPlaying) startSuitePlaybackAt(next);
-        else suiteState.offsetSec = next;
-      });
-      document.getElementById("suiteFwd3Btn").addEventListener("click", () => {
-        const next = Math.min(suiteState.loopEnd - 0.3, getSuitePlaybackTime() + 3.0);
-        if (suiteState.isPlaying) startSuitePlaybackAt(next);
-        else suiteState.offsetSec = next;
-      });
-      document.getElementById("suiteSeekSlider").addEventListener("input", (e) => {
-        const val = parseFloat(e.target.value) || 0;
-        if (suiteState.isPlaying) startSuitePlaybackAt(val);
-        else suiteState.offsetSec = val;
-      });
-      document.getElementById("suiteQuickFlipBtn").addEventListener("click", () => {
-        const inst = getSelectedInstrument();
-        if (!inst || !inst.tracks || inst.tracks.length < 2) return;
-        const masterTrack = inst.tracks.find((t) => t.role === "master") || inst.tracks[0];
-        const ampTrack = inst.tracks.find((t) => t.id === inst.best_amphion_id) || inst.tracks.find((t) => t.is_amphion) || inst.tracks[1];
-        const nextId = suiteState.activeTrackId === masterTrack.id ? ampTrack.id : masterTrack.id;
-        switchSuiteTrack(nextId, true);
-      });
-      document.getElementById("suiteLufsToggleBtn").addEventListener("click", () => {
-        suiteState.lufsMatch = !suiteState.lufsMatch;
-        const btn = document.getElementById("suiteLufsToggleBtn");
-        const dot = document.getElementById("suiteLufsDot");
-        const txt = document.getElementById("suiteLufsText");
-        if (suiteState.lufsMatch) {
-          btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 transition";
-          dot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400";
-          txt.textContent = "LUFS 响度对齐: 开";
-        } else {
-          btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 transition";
-          dot.className = "w-1.5 h-1.5 rounded-full bg-slate-500";
-          txt.textContent = "LUFS 响度对齐: 关 (原始电平)";
-        }
-        applySuiteNodeGains();
-      });
-
-      // Audit Lightbox triggers
-      const triggerZoom = () => {
-        const inst = getSelectedInstrument();
-        if (!inst || !inst.audit_images || !inst.audit_images.length) return;
-        const cur = inst.audit_images[suiteState.activeImgIdx] || inst.audit_images[0];
-        openLightbox(cur.url, inst.name_zh + " · " + cur.label);
-      };
-      document.getElementById("suiteAuditImg").addEventListener("click", triggerZoom);
-      document.getElementById("suiteZoomImgBtn").addEventListener("click", triggerZoom);
-      document.getElementById("lightboxCloseBtn").addEventListener("click", closeLightbox);
-      document.getElementById("imgLightbox").addEventListener("click", (e) => {
-        if (e.target === e.currentTarget) closeLightbox();
-      });
-
-      // Existing Concert Piano Controls (100% preserved)
-      document.querySelectorAll(".piece-btn").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const newPid = btn.getAttribute("data-piece");
-          if (newPid === state.pieceId) return;
-          const wasPlaying = state.isPlaying;
-          pausePlayback();
-          state.pieceId = newPid;
-          state.offsetSec = state.loopStart;
-          document.getElementById("metricPieceSelect").value = newPid;
-          if (state.activeTab === "blind") {
-            if (state.blindMode === "abx") startNewAbxRound(false);
-            else startNewQuadRound(false);
-          }
-          updateAllSelectionCards();
-          updateNowPlayingHeader();
-          if (wasPlaying) {
-            await startPlaybackAt(state.offsetSec);
-          } else {
-            loadPieceBuffers(newPid);
-          }
-        });
-      });
-
+      document.getElementById("retryBtn").addEventListener("click", loadManifest);
       document.getElementById("playPauseBtn").addEventListener("click", () => {
         if (state.isPlaying) pausePlayback();
-        else startPlaybackAt(state.offsetSec);
+        else startPlayback(state.offsetSec);
+      });
+      document.getElementById("back3Btn").addEventListener("click", () => {
+        const t = Math.max(state.loopStart, getCurrentTimeSec() - 3);
+        state.offsetSec = t;
+        document.getElementById("curTime").textContent = formatSec(t);
+        document.getElementById("seekSlider").value = String(t);
+        if (state.isPlaying) startPlayback(t);
+      });
+      document.getElementById("fwd3Btn").addEventListener("click", () => {
+        const t = Math.min(state.loopEnd - 0.1, getCurrentTimeSec() + 3);
+        state.offsetSec = t;
+        document.getElementById("curTime").textContent = formatSec(t);
+        document.getElementById("seekSlider").value = String(t);
+        if (state.isPlaying) startPlayback(t);
+      });
+      document.getElementById("seekSlider").addEventListener("input", e => {
+        const t = parseFloat(e.target.value);
+        state.offsetSec = t;
+        document.getElementById("curTime").textContent = formatSec(t);
+      });
+      document.getElementById("seekSlider").addEventListener("change", e => {
+        const t = parseFloat(e.target.value);
+        if (state.isPlaying) startPlayback(t);
+      });
+      document.getElementById("lufsToggleBtn").addEventListener("click", () => {
+        state.lufsMatch = !state.lufsMatch;
+        const dot = document.getElementById("lufsDot");
+        const txt = document.getElementById("lufsText");
+        const btn = document.getElementById("lufsToggleBtn");
+        if (state.lufsMatch) {
+          dot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400";
+          txt.textContent = "LUFS 响度对齐: 开";
+          btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 transition";
+        } else {
+          dot.className = "w-1.5 h-1.5 rounded-full bg-slate-500";
+          txt.textContent = "LUFS 响度对齐: 关";
+          btn.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 transition";
+        }
+        applyGains(0.015);
+      });
+      document.getElementById("quickFlipMasterBtn").addEventListener("click", () => {
+        const piece = getPiece();
+        if (!piece) return;
+        const m = piece.tracks.find(t => t.role === "master");
+        const a = piece.tracks.find(t => t.role === "amphion");
+        if (!m || !a) return;
+        switchTrack(state.trackId === m.id ? a.id : m.id);
+        if (!state.isPlaying) startPlayback(state.offsetSec);
+      });
+      document.getElementById("quickFlipSotaBtn").addEventListener("click", () => {
+        const piece = getPiece();
+        if (!piece) return;
+        const a = piece.tracks.find(t => t.role === "amphion");
+        const s = piece.tracks.find(t => t.role === "external_sota");
+        if (!a || !s) return;
+        switchTrack(state.trackId === a.id ? s.id : a.id);
+        if (!state.isPlaying) startPlayback(state.offsetSec);
       });
 
-      document.getElementById("back5Btn").addEventListener("click", () => {
-        const next = Math.max(state.loopStart, getCurrentPlaybackTime() - 5.0);
-        if (state.isPlaying) startPlaybackAt(next);
-        else state.offsetSec = next;
-      });
-
-      document.getElementById("fwd5Btn").addEventListener("click", () => {
-        const next = Math.min(state.loopEnd - 0.5, getCurrentPlaybackTime() + 5.0);
-        if (state.isPlaying) startPlaybackAt(next);
-        else state.offsetSec = next;
-      });
-
-      document.getElementById("seekSlider").addEventListener("input", (e) => {
-        const val = parseFloat(e.target.value) || 0;
-        if (state.isPlaying) startPlaybackAt(val);
-        else state.offsetSec = val;
-      });
-
-      document.querySelectorAll(".loop-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const [s, e] = btn.getAttribute("data-loop").split(",").map(Number);
-          state.loopStart = s;
-          state.loopEnd = e;
-          document.querySelectorAll(".loop-btn").forEach((b) => {
-            const act = b === btn;
-            b.className = "loop-btn px-2 py-1 rounded-lg text-[11px] transition " +
-              (act ? "font-semibold bg-blue-600/30 border border-blue-500/60 text-blue-200" : "font-medium bg-slate-800 border border-slate-700 text-slate-300");
-          });
-          const cur = getCurrentPlaybackTime();
-          if (cur < s || cur >= e) {
-            if (state.isPlaying) startPlaybackAt(s);
-            else state.offsetSec = s;
-          }
-        });
-      });
-
-      document.querySelectorAll("#openEngineCards .engine-card").forEach((card) => {
-        card.addEventListener("click", () => {
-          const ek = card.getAttribute("data-engine");
-          switchActiveEngine(ek, null, true);
-        });
-      });
-
-      document.getElementById("quickFlipAC").addEventListener("click", () => {
-        const next = state.activeEngine === "A" ? "C" : "A";
-        switchActiveEngine(next, null, true);
-      });
-      document.getElementById("quickFlipCD").addEventListener("click", () => {
-        const next = state.activeEngine === "C" ? "D" : "C";
-        switchActiveEngine(next, null, true);
-      });
-      document.getElementById("quickFlipAD").addEventListener("click", () => {
-        const next = state.activeEngine === "A" ? "D" : "A";
-        switchActiveEngine(next, null, true);
-      });
-
-      document.getElementById("modeAbxBtn").addEventListener("click", () => {
+      // Blind mode events
+      document.getElementById("blindModeAbxBtn").addEventListener("click", () => {
         state.blindMode = "abx";
-        document.getElementById("modeAbxBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white";
-        document.getElementById("modeQuadBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white";
-        document.getElementById("abxPanel").classList.remove("hidden");
-        document.getElementById("quadPanel").classList.add("hidden");
-        startNewAbxRound(state.isPlaying);
+        renderBlindPanel();
+        applyBlindSelectionAudio();
       });
-
-      document.getElementById("modeQuadBtn").addEventListener("click", () => {
-        state.blindMode = "quad";
-        document.getElementById("modeQuadBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-600 text-white";
-        document.getElementById("modeAbxBtn").className = "px-3 py-1.5 rounded-lg text-xs font-bold text-slate-400 hover:text-white";
-        document.getElementById("quadPanel").classList.remove("hidden");
-        document.getElementById("abxPanel").classList.add("hidden");
-        startNewQuadRound(state.isPlaying);
+      document.getElementById("blindModeShuffleBtn").addEventListener("click", () => {
+        state.blindMode = "shuffle";
+        renderBlindPanel();
+        applyBlindSelectionAudio();
       });
-
-      document.getElementById("abxChallengerSelect").addEventListener("change", () => {
-        startNewAbxRound(state.isPlaying);
-      });
-
-      document.getElementById("abxListenA").addEventListener("click", () => {
-        state.abxSelectedSlot = "A";
-        switchActiveEngine("A", "参考 A · 原始真琴", true);
-      });
-      document.getElementById("abxListenB").addEventListener("click", () => {
-        state.abxSelectedSlot = "B";
-        switchActiveEngine(state.abxChallenger, "参考 B · " + ENGINES[state.abxChallenger].name, true);
-      });
-      document.getElementById("abxListenX").addEventListener("click", () => {
+      document.getElementById("abxPairSelect").addEventListener("change", e => {
+        state.abxPairIdx = parseInt(e.target.value, 10) || 0;
+        state.abxSecretIsB = Math.random() >= 0.5;
         state.abxSelectedSlot = "X";
-        switchActiveEngine(state.abxSecretX, "神秘音源 X（盲测中）", true);
+        state.abxRevealed = false;
+        renderBlindPanel();
+        applyBlindSelectionAudio();
       });
-
-      document.getElementById("guessXisA").addEventListener("click", () => submitAbxGuess("A"));
-      document.getElementById("guessXisB").addEventListener("click", () => submitAbxGuess("B"));
-      document.getElementById("nextAbxRoundBtn").addEventListener("click", () => startNewAbxRound(state.isPlaying));
-      document.getElementById("reshuffleQuadBtn").addEventListener("click", () => startNewQuadRound(state.isPlaying));
-
+      ["A", "B", "X"].forEach(slot => {
+        document.getElementById("abxListen" + slot).addEventListener("click", () => {
+          state.abxSelectedSlot = slot;
+          renderBlindPanel();
+          applyBlindSelectionAudio();
+          if (!state.isPlaying) startPlayback(state.offsetSec);
+        });
+      });
+      const submitAbx = (guessIsB) => {
+        if (state.abxRevealed) return;
+        const pair = state.abxPairs[state.abxPairIdx];
+        if (!pair) return;
+        const ok = (guessIsB === state.abxSecretIsB);
+        state.abxRevealed = true;
+        state.scoreTotal += 1;
+        if (ok) state.scoreCorrect += 1;
+        saveScore();
+        const actual = state.abxSecretIsB ? ("B (" + pair.b.label + ")") : ("A (" + pair.a.label + ")");
+        const el = document.getElementById("abxResultText");
+        el.textContent = (ok ? "答对了！神秘 X 确实是 " : "答错了，神秘 X 实际是 ") + actual;
+        el.className = "text-xs sm:text-sm font-semibold " + (ok ? "text-emerald-300" : "text-amber-300");
+        renderBlindPanel();
+        applyBlindSelectionAudio();
+      };
+      document.getElementById("guessXisA").addEventListener("click", () => submitAbx(false));
+      document.getElementById("guessXisB").addEventListener("click", () => submitAbx(true));
+      document.getElementById("nextAbxBtn").addEventListener("click", () => {
+        state.abxSecretIsB = Math.random() >= 0.5;
+        state.abxSelectedSlot = "X";
+        state.abxRevealed = false;
+        renderBlindPanel();
+        applyBlindSelectionAudio();
+      });
+      document.getElementById("reshuffleBtn").addEventListener("click", () => {
+        const piece = getPiece();
+        if (!piece) return;
+        state.shuffleOrder = piece.tracks.map(t => t.id).sort(() => Math.random() - 0.5);
+        state.shuffleActiveIdx = 0;
+        state.shuffleRevealed = false;
+        renderBlindPanel();
+        applyBlindSelectionAudio();
+      });
       document.getElementById("resetScoreBtn").addEventListener("click", () => {
         state.scoreCorrect = 0;
         state.scoreTotal = 0;
         saveScore();
-        updateScoreBadge();
+        updateBlindScoreUI();
       });
 
-      document.getElementById("metricPieceSelect").addEventListener("change", () => {
-        initOrUpdateCharts();
+      // Lightbox
+      document.getElementById("auditImg").addEventListener("click", openLightbox);
+      document.getElementById("zoomImgBtn").addEventListener("click", openLightbox);
+      document.getElementById("lightboxCloseBtn").addEventListener("click", () => {
+        document.getElementById("imgLightbox").classList.add("hidden");
+      });
+      document.getElementById("imgLightbox").addEventListener("click", e => {
+        if (e.target.id === "imgLightbox") document.getElementById("imgLightbox").classList.add("hidden");
       });
 
-      window.addEventListener("keydown", (e) => {
+      // Keyboard shortcuts
+      document.addEventListener("keydown", e => {
+        if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
         if (e.key === "Escape") {
-          closeLightbox();
+          document.getElementById("imgLightbox").classList.add("hidden");
           return;
         }
-        if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
-
-        if (state.activeTab === "suite") {
-          const inst = getSelectedInstrument();
-          if (e.code === "Space") {
-            e.preventDefault();
-            if (suiteState.isPlaying) pauseSuitePlayback();
-            else startSuitePlaybackAt(suiteState.offsetSec);
-          } else if (inst && inst.tracks) {
-            if (e.key.toLowerCase() === "m") {
-              const master = inst.tracks.find((t) => t.role === "master");
-              if (master) switchSuiteTrack(master.id, suiteState.isPlaying);
-            } else if (/^[1-9]$/.test(e.key)) {
-              const idx = parseInt(e.key, 10) - 1;
-              if (inst.tracks[idx]) switchSuiteTrack(inst.tracks[idx].id, suiteState.isPlaying);
-            }
-          }
-          return;
-        }
-
         if (e.code === "Space") {
           e.preventDefault();
           if (state.isPlaying) pausePlayback();
-          else startPlaybackAt(state.offsetSec);
-        } else if (state.activeTab === "ab") {
-          if (e.key === "1" || e.key.toLowerCase() === "a") switchActiveEngine("A", null, state.isPlaying);
-          if (e.key === "2" || e.key.toLowerCase() === "c") switchActiveEngine("C", null, state.isPlaying);
-          if (e.key === "3" || e.key.toLowerCase() === "d") switchActiveEngine("D", null, state.isPlaying);
-          if (e.key === "4" || e.key.toLowerCase() === "b") switchActiveEngine("B", null, state.isPlaying);
+          else startPlayback(state.offsetSec);
+          return;
+        }
+        const piece = getPiece();
+        if (!piece || state.activeTab !== "compare") return;
+        if (e.key.toLowerCase() === "m") {
+          const m = piece.tracks.find(t => t.role === "master");
+          if (m) switchTrack(m.id);
+        } else if (/^[1-9]$/.test(e.key)) {
+          const idx = parseInt(e.key, 10);
+          if (piece.tracks[idx]) switchTrack(piece.tracks[idx].id);
         }
       });
+    }
 
-      // Initialize Concert Piano state cleanly
-      startNewAbxRound(false);
-      state.displayLabelOverride = null;
-      state.activeEngine = "C";
-      updateAllSelectionCards();
-      updateTransportUI();
-
-      // Deep-link parsing (#suite/<family>/<slug>, #ab, #blind, #metrics, or ?inst=...)
-      const hash = (window.location.hash || "").replace(/^#/, "");
-      const qInst = new URLSearchParams(window.location.search).get("inst");
-      let initTab = "suite";
-      let initInst = qInst || null;
-      if (hash === "ab" || hash === "blind" || hash === "metrics") {
-        initTab = hash;
-      } else if (hash.startsWith("suite/")) {
-        initTab = "suite";
-        initInst = hash.slice(6);
-      }
-
-      switchTab(initTab, false);
-      loadSuiteManifest(initInst);
-
-      if (window.lucide) window.lucide.createIcons();
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(tickLoop);
-    });
+    loadScore();
+    bindEvents();
+    if (window.lucide) lucide.createIcons();
+    loadManifest();
   </script>
 </body>
 </html>

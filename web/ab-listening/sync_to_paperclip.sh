@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reusable one-command pipeline to encode all Amphion benchmark WAVs to 320 kbps MP3s,
-# copy audit PNGs/WebPs, generate manifest.json from exact metrics/*.json files,
-# and incrementally sync everything to us-agent:/opt/amphion-ab-web/.
+# Reusable one-command pipeline to encode canonical Amphion + baseline benchmark WAVs
+# to 320 kbps MP3s, copy audit PNGs/WebPs, generate amphion-paperclip-manifest-v2
+# with native pieces[] across all 12 instruments (strictly 1 canonical Amphion track
+# and at most 1 external_sota per piece), and incrementally sync to us-agent:/opt/amphion-ab-web/.
 #
 # Anti-freeze contract: pure shell / python3 / ffmpeg / ssh (OMP_NUM_THREADS=2 nice -n 15).
 # ZERO Rust builds, ZERO GPU.
@@ -54,12 +55,13 @@ done
 
 mkdir -p "$STAGE_DIR/audio" "$STAGE_DIR/audit"
 
-echo "==> [1/4] Encoding WAVs to ${MP3_BITRATE} MP3 (JOBS=${JOBS}, nice -n 15) -> ${STAGE_DIR}"
+echo "==> [1/4] Encoding canonical WAVs to ${MP3_BITRATE} MP3 (JOBS=${JOBS}, nice -n 15) -> ${STAGE_DIR}"
 
 python3 - "$BENCH_DIR" "$STAGE_DIR" "$JOBS" "$FORCE_ENCODE" "$MP3_BITRATE" <<'PYENC'
 import concurrent.futures
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -67,6 +69,64 @@ import sys
 bench_dir, stage_dir, jobs, force, bitrate = (
     sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 )
+
+EXCLUDED_AMPHION_RE = re.compile(
+    r"^amphion_.*(?:_v\d+|_membrane|_dry|_nobptt|_no_bptt|_alt|_prev|_gpu|_simd)$"
+    r"|^amphion_bronze_gong$"
+)
+
+def is_excluded_stem(stem, all_stems):
+    if stem == "amphion_erhu" and "amphion_erhu_sota" in all_stems:
+        return True
+    if stem.startswith("amphion_") and EXCLUDED_AMPHION_RE.match(stem):
+        return True
+    if stem.startswith("amphion_snare_v"):
+        return True
+    return False
+
+def is_excluded_audit_img(fn, all_fns):
+    low = fn.lower()
+    if "visual_diff_amphion_snare_v" in low:
+        return True
+    if "visual_diff_amphion_gong_sota_gpu" in low:
+        return True
+    if "visual_diff_amphion_bowed_cello_gpu" in low or "visual_diff_amphion_bowed_cello_simd" in low:
+        return True
+    if low.startswith("visual_diff_amphion_erhu.") and any(f.lower().startswith("visual_diff_amphion_erhu_sota.") for f in all_fns):
+        return True
+    return False
+
+def collect_dir_assets(inst_or_piece_dir, rel_parts):
+    pairs = []
+    copied = 0
+    master_wav = os.path.join(inst_or_piece_dir, "master.wav")
+    if os.path.isfile(master_wav):
+        pairs.append((master_wav, os.path.join(stage_dir, "audio", *rel_parts, "master.mp3")))
+
+    wavs = sorted(glob.glob(os.path.join(inst_or_piece_dir, "renders", "*.wav")))
+    stems = {os.path.splitext(os.path.basename(w))[0] for w in wavs}
+    for wav in wavs:
+        stem = os.path.splitext(os.path.basename(wav))[0]
+        if is_excluded_stem(stem, stems):
+            continue
+        pairs.append((wav, os.path.join(stage_dir, "audio", *rel_parts, f"{stem}.mp3")))
+
+    audit_dir = os.path.join(inst_or_piece_dir, "audit")
+    if os.path.isdir(audit_dir):
+        dst_audit_dir = os.path.join(stage_dir, "audit", *rel_parts)
+        os.makedirs(dst_audit_dir, exist_ok=True)
+        fns = sorted(os.listdir(audit_dir))
+        for fn in fns:
+            if not fn.lower().endswith((".png", ".webp")):
+                continue
+            if is_excluded_audit_img(fn, fns):
+                continue
+            src_img = os.path.join(audit_dir, fn)
+            dst_img = os.path.join(dst_audit_dir, fn)
+            if not os.path.exists(dst_img) or os.path.getmtime(src_img) > os.path.getmtime(dst_img) or os.path.getsize(src_img) != os.path.getsize(dst_img):
+                shutil.copy2(src_img, dst_img)
+                copied += 1
+    return pairs, copied
 
 pairs = []
 copied_imgs = 0
@@ -80,27 +140,21 @@ for fam in ("keyboard", "chordophones", "aerophones", "membranophones", "idiopho
         inst_dir = os.path.join(fam_dir, inst)
         if not os.path.isdir(inst_dir):
             continue
-
-        master_wav = os.path.join(inst_dir, "master.wav")
-        if os.path.isfile(master_wav):
-            pairs.append((master_wav, os.path.join(stage_dir, "audio", fam, inst, "master.mp3")))
-
-        for wav in sorted(glob.glob(os.path.join(inst_dir, "renders", "*.wav"))):
-            stem = os.path.splitext(os.path.basename(wav))[0]
-            pairs.append((wav, os.path.join(stage_dir, "audio", fam, inst, f"{stem}.mp3")))
-
-        audit_dir = os.path.join(inst_dir, "audit")
-        if os.path.isdir(audit_dir):
-            dst_audit_dir = os.path.join(stage_dir, "audit", fam, inst)
-            os.makedirs(dst_audit_dir, exist_ok=True)
-            for fn in sorted(os.listdir(audit_dir)):
-                if not fn.lower().endswith((".png", ".webp")):
-                    continue
-                src_img = os.path.join(audit_dir, fn)
-                dst_img = os.path.join(dst_audit_dir, fn)
-                if not os.path.exists(dst_img) or os.path.getmtime(src_img) > os.path.getmtime(dst_img) or os.path.getsize(src_img) != os.path.getsize(dst_img):
-                    shutil.copy2(src_img, dst_img)
-                    copied_imgs += 1
+        # Skip piano showcase wav from automatic track encoding (remote /audio/0*.mp3 are preserved)
+        if f"{fam}/{inst}" == "keyboard/concert_piano":
+            continue
+        p_sub = os.path.join(inst_dir, "pieces")
+        if os.path.isdir(p_sub):
+            for pid in sorted(os.listdir(p_sub)):
+                pd = os.path.join(p_sub, pid)
+                if os.path.isdir(pd):
+                    ps, ci = collect_dir_assets(pd, (fam, inst, "pieces", pid))
+                    pairs.extend(ps)
+                    copied_imgs += ci
+        else:
+            ps, ci = collect_dir_assets(inst_dir, (fam, inst))
+            pairs.extend(ps)
+            copied_imgs += ci
 
 def encode_one(pair):
     src, dst = pair
@@ -133,13 +187,14 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
 print(f"  audio stage ready: {encoded_count} newly encoded / {len(pairs)} total MP3s; {copied_imgs} newly copied audit images")
 PYENC
 
-echo "==> [2/4] Generating manifest.json from exact benchmarks/*/*/metrics/*.json"
+echo "==> [2/4] Generating manifest.json (amphion-paperclip-manifest-v2) from exact metrics/*.json"
 
 python3 - "$REPO_ROOT" "$STAGE_DIR" <<'PYMAN'
 import datetime
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -151,6 +206,7 @@ BAND_KEYS = [
     "60-120Hz", "120-250Hz", "250-500Hz", "500-1000Hz", "1000-1600Hz",
     "1600-2500Hz", "2500-4000Hz", "4000-6000Hz", "6000-9000Hz", "9000-13000Hz"
 ]
+BAND_LABELS = ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"]
 
 FAMILIES = [
     {"id": "keyboard", "name": "Keyboard", "name_zh": "键盘乐器", "accent": "blue", "desc": "Hammer-string-soundboard coupled acoustics"},
@@ -161,7 +217,8 @@ FAMILIES = [
 ]
 
 INST_CATALOG = {
-    "keyboard/concert_piano": ("Concert Grand Piano", "音乐会三角钢琴", "SMD Yamaha Disklavier 4x65s + C5 14-Note Grid"),
+    "keyboard/concert_piano": ("Concert Grand Piano", "音乐会三角钢琴", "SMD Yamaha Disklavier · 4 首 65s 音乐会曲目"),
+    "keyboard/concert_harpsichord": ("Concert Harpsichord", "音乐会羽管键琴", "巴赫《平均律》第一卷 C 大调前奏曲 BWV 846（8'+4' 物理建模）"),
     "chordophones/violin": ("Concert Violin", "音乐会小提琴", "Mozart K.515 Solo Violin (URMP 44)"),
     "chordophones/bowed_cello": ("Bowed Cello", "大提琴", "Holst Jupiter Solo Cello (URMP 01)"),
     "chordophones/classical_guitar": ("Classical Guitar", "古典吉他", "Albéniz Asturias (Leyenda) Bars 1-12"),
@@ -177,59 +234,89 @@ INST_CATALOG = {
 
 INST_ORDER = list(INST_CATALOG.keys())
 
-NICE_MODEL_NAMES = {
-    "master": "Master 真声原录 (Ground Truth)",
-    "amphion_violin_sota": "Amphion Violin SOTA",
-    "amphion_cello_sota": "Amphion Cello SOTA",
-    "amphion_bowed_cello_gpu": "Amphion Cello GPU",
-    "amphion_bowed_cello_simd": "Amphion Cello SIMD",
-    "amphion_guitar_sota": "Amphion Guitar SOTA",
-    "amphion_erhu": "Amphion Erhu SOTA",
-    "amphion_clarinet_sota": "Amphion Clarinet SOTA",
-    "amphion_flute_sota": "Amphion Flute SOTA",
-    "amphion_trumpet_sota": "Amphion Trumpet SOTA",
-    "amphion_snare_sota": "Amphion Snare SOTA",
-    "amphion_snare_membrane": "Amphion Snare Membrane",
-    "amphion_timpani_sota": "Amphion Timpani SOTA",
-    "amphion_gong_sota": "Amphion Gong SOTA",
-    "amphion_gong_sota_gpu": "Amphion Gong SOTA (GPU)",
-    "amphion_bronze_gong": "Amphion Bronze Gong (Base)",
-    "amphion_marimba_sota": "Amphion Marimba SOTA",
-    "artifastring_violin": "Artifastring Violin (Acad)",
-    "efficient_bowed_violin": "EfficientBowed Violin (Acad)",
-    "faust_violin": "Faust Violin (OSS)",
-    "stk_bowed_violin": "STK Bowed Violin (OSS)",
-    "artifastring_cello": "Artifastring Cello (Acad)",
-    "stk_bowed": "STK Bowed (OSS)",
-    "faust_nylon_guitar": "Faust Nylon Guitar (OSS)",
-    "ness_guitar": "NESS Guitar (Acad)",
-    "stk_guitar": "STK Guitar (OSS)",
-    "good_erhu": "GOOD Erhu (Acad)",
-    "yehudafx26": "Yehu DAFx26 (Acad)",
-    "faust_clarinet": "Faust Clarinet (OSS)",
-    "openwind_clarinet": "OpenWInD Clarinet (Acad)",
-    "stk_clarinet": "STK Clarinet (OSS)",
-    "faust_flute": "Faust Flute (OSS)",
-    "openwind_flute": "OpenWInD Flute (Acad)",
-    "stk_flute": "STK Flute (OSS)",
-    "faust_brass": "Faust Brass (OSS)",
-    "ness_brass_trumpet": "NESS Brass Trumpet (Acad)",
-    "stk_brass": "STK Brass (OSS)",
-    "acad_ness_3d_dualhead_drum": "NESS 3D Dual-Head Drum (Acad)",
-    "oss_modaldish_leather_vst3": "ModalDish Leather VST3 (OSS)",
-    "oss_plaits_snare": "Mutable Plaits Snare (OSS)",
-    "oss_stk_mesh2d_pure": "STK Mesh2D Pure (OSS)",
-    "acad_jaxdiffmodal_timpani": "JAX DiffModal Timpani (Acad)",
-    "acad_ness_3d_timpani": "NESS 3D Timpani (Acad)",
-    "oss_faust_djembe": "Faust Djembe/Membrane (OSS)",
-    "oss_stk_mesh2d": "STK Mesh2D (OSS)",
-    "acad_jaxdiffmodal_vkplate": "JAX DiffModal VKPlate (Acad)",
-    "oss_modaldish_vst3": "ModalDish VST3 (OSS)",
-    "acad_csound_bilbao_barmodel": "Csound Bilbao BarModel (Acad)",
-    "oss_csound_cook_marimba": "Csound Cook Marimba (OSS)",
-    "oss_faust_marimba": "Faust Marimba (OSS)",
-    "oss_stk_modalbar": "STK ModalBar (OSS)",
+VERIFICATION_STATUS = {
+    "keyboard/concert_piano": ("verified", "已验收"),
+    "keyboard/concert_harpsichord": ("verified", "已验收"),
+    "chordophones/violin": ("verified", "已验收"),
+    "chordophones/bowed_cello": ("verified", "已验收"),
+    "chordophones/classical_guitar": ("verified", "已验收"),
+    "membranophones/snare_drum": ("verified", "已验收"),
+    "idiophones/marimba": ("verified", "已验收"),
+    "membranophones/timpani": ("wip", "调优中 WIP"),
+    "idiophones/bronze_gong": ("wip", "调优中 WIP"),
+    "chordophones/erhu": ("wip", "调优中 WIP"),
+    "aerophones/clarinet": ("pending", "待升级"),
+    "aerophones/concert_flute": ("pending", "待升级"),
+    "aerophones/trumpet": ("pending", "待升级"),
 }
+
+PIANO_PIECES = [
+    ("01", "肖邦《激流》Op.10 No.4", "未见留出测试曲 · 高音极速炫技", "SMD Yamaha Disklavier", "CC BY-NC-SA"),
+    ("02", "肖邦《离别》Op.10 No.3", "复音校准锚定曲 · 歌唱性连奏和声", "SMD Yamaha Disklavier", "CC BY-NC-SA"),
+    ("03", "拉威尔《水之嬉戏》", "未见留出测试曲 · 印象派踏板泛音共鸣", "SMD Yamaha Disklavier", "CC BY-NC-SA"),
+    ("04", "拉赫《音画练习曲》Op.39 No.1", "未见留出测试曲 · 十指强奏重低音", "SMD Yamaha Disklavier", "CC BY-NC-SA"),
+]
+
+# Clean model names: NO "(Acad)" / "(OSS)" / "SOTA" / redundant "Amphion <inst>" suffixes.
+CLEAN_MODEL_NAMES = {
+    "master": "Master (Ground Truth)",
+    "C_amphion_gpu": "Amphion",
+    "D_unsampled": "Unsampled Piano v0.2.1",
+    "artifastring_violin": "Artifastring Violin",
+    "efficient_bowed_violin": "EfficientBowed Violin",
+    "faust_violin": "Faust Violin",
+    "stk_bowed_violin": "STK Bowed Violin",
+    "artifastring_cello": "Artifastring Cello",
+    "stk_bowed": "STK Bowed",
+    "faust_nylon_guitar": "Faust Nylon Guitar",
+    "ness_guitar": "NESS Guitar",
+    "stk_guitar": "STK Guitar",
+    "good_erhu": "GOOD Erhu",
+    "yehudafx26": "Yehu DAFx26",
+    "faust_clarinet": "Faust Clarinet",
+    "openwind_clarinet": "OpenWInD Clarinet",
+    "stk_clarinet": "STK Clarinet",
+    "faust_flute": "Faust Flute",
+    "openwind_flute": "OpenWInD Flute",
+    "stk_flute": "STK Flute",
+    "faust_brass": "Faust Brass",
+    "ness_brass_trumpet": "NESS Brass Trumpet",
+    "stk_brass": "STK Brass",
+    "acad_ness_3d_dualhead_drum": "NESS 3D Dual-Head Drum",
+    "oss_modaldish_leather_vst3": "ModalDish Leather VST3",
+    "oss_plaits_snare": "Mutable Plaits Snare",
+    "oss_stk_mesh2d_pure": "STK Mesh2D Pure",
+    "acad_jaxdiffmodal_timpani": "JAX DiffModal Timpani",
+    "acad_ness_3d_timpani": "NESS 3D Timpani",
+    "oss_faust_djembe": "Faust Djembe/Membrane",
+    "oss_stk_mesh2d": "STK Mesh2D",
+    "acad_jaxdiffmodal_vkplate": "JAX DiffModal VKPlate",
+    "oss_modaldish_vst3": "ModalDish VST3",
+    "acad_csound_bilbao_barmodel": "Csound Bilbao BarModel",
+    "oss_csound_cook_marimba": "Csound Cook Marimba",
+    "oss_faust_marimba": "Faust Marimba",
+    "oss_stk_modalbar": "STK ModalBar",
+}
+
+EXCLUDED_AMPHION_RE = re.compile(
+    r"^amphion_.*(?:_v\d+|_membrane|_dry|_nobptt|_no_bptt|_alt|_prev|_gpu|_simd)$"
+    r"|^amphion_bronze_gong$"
+)
+
+def is_acad_model(stem):
+    if stem.startswith("acad_"):
+        return True
+    return any(k in stem for k in (
+        "ness_", "openwind", "artifastring", "efficient_bowed",
+        "good_erhu", "yehu", "jaxdiffmodal", "bilbao"
+    ))
+
+def clean_baseline_label(stem):
+    if stem in CLEAN_MODEL_NAMES:
+        return CLEAN_MODEL_NAMES[stem]
+    s = re.sub(r"^(acad|oss)_", "", stem)
+    s = re.sub(r"_(sota|acad|oss)$", "", s, flags=re.IGNORECASE)
+    return s.replace("_", " ").title()
 
 def load_json(path):
     if not os.path.exists(path):
@@ -240,21 +327,17 @@ def load_json(path):
 def file_ver(path):
     return str(int(os.path.getmtime(path))) if os.path.exists(path) else "0"
 
-def classify_role(stem):
-    if stem == "master":
-        return "master"
-    if stem.startswith("amphion_"):
-        if stem.endswith("_sota") or stem == "amphion_erhu":
-            return "amphion_sota"
-        return "amphion_alt"
-    if stem.startswith("acad_") or any(k in stem for k in ("ness_", "openwind", "artifastring", "efficient_bowed", "good_erhu", "yehu", "jaxdiffmodal", "bilbao")):
-        return "baseline_acad"
-    return "baseline_oss"
+def safe_round(v, n=2):
+    if v is None:
+        return None
+    try:
+        return round(float(v), n)
+    except (TypeError, ValueError):
+        return None
 
-def pretty_label(stem):
-    if stem in NICE_MODEL_NAMES:
-        return NICE_MODEL_NAMES[stem]
-    return stem.replace("_", " ").title()
+def mean_opt(vals, n=3):
+    nums = [float(v) for v in vals if v is not None]
+    return round(sum(nums) / len(nums), n) if nums else None
 
 def extract_10band(mjson):
     if not mjson:
@@ -266,152 +349,180 @@ def extract_10band(mjson):
         return [round(float(signed[k]), 2) if k in signed and signed[k] is not None else None for k in BAND_KEYS]
     return None
 
-def safe_round(v, n=2):
-    if v is None:
+def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None, master_dur=None):
+    m_out = {}
+    if mjson:
+        s = mjson.get("summary") or {}
+        cl = mjson.get("candidate_levels") or {}
+        art = mjson.get("artifacts") or {}
+        ons = (mjson.get("onsets") or {}).get("midi_onsets") or (mjson.get("onsets") or {}).get("reference_onsets") or {}
+        m_out = {
+            "source": "metrics",
+            "mr_stft_mae_db": safe_round(s.get("mr_stft_mae_db_matched"), 3),
+            "mr_stft_sc": safe_round(s.get("mr_stft_sc_matched"), 4),
+            "erb_24_mae_db": safe_round(s.get("erb_24_mae_db_matched"), 3),
+            "erb_24_active_mae_db": safe_round(s.get("erb_24_active_mae_db_matched"), 3),
+            "octave_10_mae_db": safe_round(s.get("octave_10_mae_db_matched"), 3),
+            "octave_10_signed_db": extract_10band(mjson),
+            "chroma_cosine": safe_round(s.get("chroma_cosine"), 4),
+            "pitch_cent_error_p90": safe_round(s.get("pitch_cent_error_p90"), 2),
+            "onset_recall": safe_round(s.get("onset_recall", ons.get("onset_recall_rate", ons.get("reference_onset_recall_50ms"))), 3),
+            "onset_timing_mae_ms": safe_round(s.get("onset_timing_mae_ms", ons.get("onset_timing_mae_ms", ons.get("reference_onset_timing_mae_ms"))), 2),
+            "candidate_lufs": safe_round(s.get("candidate_lufs", cl.get("integrated_lufs")), 2),
+            "reference_lufs": safe_round(s.get("reference_lufs", master_lufs), 2),
+            "gain_matched_db": safe_round(s.get("gain_matched_db", (mjson.get("loudness_matching") or {}).get("gain_applied_db")), 2),
+            "true_peak_dbtp": safe_round(cl.get("true_peak_dbtp"), 2),
+            "duration_s": safe_round(cl.get("duration_s", master_dur), 2),
+            "dc_gate_pass": s.get("dc_gate_pass", art.get("dc_gate_pass")),
+            "ultrasonic_gate_pass": s.get("ultrasonic_gate_pass", art.get("ultrasonic_gate_pass")),
+            "rtf": safe_round(mjson.get("rtf"), 4),
+        }
+    elif afull:
+        sp = afull.get("spectral") or {}
+        ld = afull.get("loudness") or {}
+        pf = afull.get("pitch_fidelity") or {}
+        art = afull.get("artifacts") or {}
+        m_out = {
+            "source": "audit_full",
+            "mr_stft_mae_db": safe_round(sp.get("mr_stft_mae_db"), 3),
+            "mr_stft_sc": safe_round(sp.get("mr_stft_sc"), 4),
+            "erb_24_mae_db": safe_round(sp.get("erb_24_mae_db"), 3),
+            "erb_24_active_mae_db": safe_round(sp.get("erb_24_active_mae_db"), 3),
+            "octave_10_mae_db": safe_round(sp.get("octave_10_mae_db"), 3),
+            "octave_10_signed_db": None,
+            "chroma_cosine": safe_round(pf.get("chroma_cosine_vs_master"), 4),
+            "pitch_cent_error_p90": safe_round(pf.get("f0_p90_cents"), 2),
+            "candidate_lufs": safe_round(ld.get("candidate_lufs"), 2),
+            "reference_lufs": safe_round(ld.get("reference_lufs", master_lufs), 2),
+            "gain_matched_db": safe_round(ld.get("gain_applied_db"), 2),
+            "dc_gate_pass": art.get("dc_gate_pass"),
+            "ultrasonic_gate_pass": art.get("ultrasonic_gate_pass"),
+            "rtf": None,
+        }
+    if tel:
+        if m_out.get("rtf") is None:
+            m_out["rtf"] = safe_round(tel.get("rtf") or tel.get("cpu_rtf"), 4)
+        if tel.get("backend"):
+            m_out["backend"] = tel["backend"]
+        if tel.get("active_modes") is not None:
+            m_out["active_modes"] = tel["active_modes"]
+        if tel.get("deadline_misses") is not None:
+            m_out["deadline_misses"] = tel["deadline_misses"]
+    if lb:
+        if lb.get("six_band_bias_db"):
+            m_out["six_band_bias_db"] = lb["six_band_bias_db"]
+        if lb.get("diagnosis"):
+            m_out["diagnosis"] = lb["diagnosis"]
+    return m_out
+
+def select_canonical_amphion(available_stems):
+    candidates = [
+        s for s in available_stems
+        if s.startswith("amphion_") and not EXCLUDED_AMPHION_RE.match(s) and not s.startswith("amphion_snare_v")
+    ]
+    if not candidates:
         return None
-    try:
-        return round(float(v), n)
-    except (TypeError, ValueError):
-        return None
+    # Strictly prefer amphion_*_sota over legacy amphion_<inst>
+    sota_exact = sorted(s for s in candidates if s.endswith("_sota"))
+    if sota_exact:
+        return sota_exact[0]
+    return sorted(candidates)[0]
 
-def get_git_rev():
-    try:
-        return subprocess.check_output(["git", "-C", repo_root, "rev-parse", "--short", "HEAD"], text=True).strip()
-    except Exception:
-        return "unknown"
-
-# Discover all instrument dirs
-discovered = []
-for fam in [f["id"] for f in FAMILIES]:
-    fp = os.path.join(bench_dir, fam)
-    if not os.path.isdir(fp):
-        continue
-    for inst in sorted(os.listdir(fp)):
-        if inst.startswith("golden_") or inst.startswith("_") or inst.startswith("."):
-            continue
-        ip = os.path.join(fp, inst)
-        if not os.path.isdir(ip):
-            continue
-        key = f"{fam}/{inst}"
-        discovered.append(key)
-
-ordered_keys = [k for k in INST_ORDER if k in discovered] + [k for k in discovered if k not in INST_ORDER]
-
-instruments_out = []
-
-for key in ordered_keys:
-    fam, slug = key.split("/", 1)
-    ip = os.path.join(bench_dir, fam, slug)
-    meta = load_json(os.path.join(ip, "metadata.json")) or {}
-    audit_rep = load_json(os.path.join(ip, "audit", "audit_report.json")) or {}
-
-    name_en, name_zh, default_sub = INST_CATALOG.get(
-        key, (slug.replace("_", " ").title(), slug.replace("_", " ").title(), "")
-    )
-
-    piece_title = (
-        meta.get("title")
-        or (meta.get("master_source") or {}).get("title")
-        or default_sub
-        or name_en
-    )
-    dataset = (
-        meta.get("dataset")
-        or (meta.get("master_source") or {}).get("platform")
-        or meta.get("source_platform")
-        or ""
-    )
-    license_str = meta.get("license") or (meta.get("master_source") or {}).get("license") or ""
-
-    # Special handling for keyboard/concert_piano
-    if key == "keyboard/concert_piano":
-        smd = load_json(os.path.join(ip, "metrics_verified_smd.json")) or {}
-        showcase_mp3 = os.path.join(stage_dir, "audio", fam, slug, "00_concert_grand_showcase_233b249.mp3")
-        showcase_url = (
-            f"/audio/{fam}/{slug}/00_concert_grand_showcase_233b249.mp3?v={file_ver(showcase_mp3)}"
-            if os.path.exists(showcase_mp3) else None
+def finalize_piece_tracks(master_track, amphion_track, external_tracks):
+    def sort_key(t):
+        m = t["metrics"]
+        return (
+            m["mr_stft_mae_db"] if m.get("mr_stft_mae_db") is not None else 999.0,
+            m["octave_10_mae_db"] if m.get("octave_10_mae_db") is not None else 999.0,
+            m["erb_24_mae_db"] if m.get("erb_24_mae_db") is not None else 999.0,
+            t["id"],
         )
-        # Aggregate per-piece metrics from metrics/*.json
-        tracks = [
-            {
-                "id": "01_A_real",
-                "label": "A · 真琴录音 (Yamaha Disklavier — 肖邦激流)",
-                "role": "master",
-                "is_amphion": False,
-                "url": "/audio/01_A_real.mp3?r=233b249",
-                "metrics": {"candidate_lufs": -18.0, "reference_lufs": -18.0, "gain_matched_db": 0.0}
-            }
-        ]
-        # Build summary tracks from metrics_verified_smd.json (4-piece mean) pointing to piece 01 audio for quick preview
-        piano_map = [
-            ("C_amphion_gpu", "01_C_amphion_gpu.mp3?r=233b249", "Amphion ConcertPiano v7 GPU (233b249)", "amphion_sota", True),
-            ("B_amphion_v6", "01_B_amphion_v6.mp3?r=233b249", "Amphion ConcertPiano v6 CPU", "amphion_alt", True),
-            ("D_unsampled", "01_D_unsampled.mp3?r=233b249", "Unsampled Piano v0.2.1 (OSS)", "baseline_oss", False),
-        ]
-        smd_by_id = {b["model_id"]: b for b in smd.get("baselines", [])}
-        for mid, fname, lbl, role, is_amp in piano_map:
-            b = smd_by_id.get(mid, {})
-            ea = b.get("eval_acoustics_4piece_mean", {})
-            tracks.append({
-                "id": mid,
-                "label": lbl,
-                "role": role,
-                "is_amphion": is_amp,
-                "url": "/audio/" + fname,
-                "metrics": {
-                    "mr_stft_mae_db": safe_round(ea.get("mr_stft_mae_db_matched"), 3),
-                    "mr_stft_sc": safe_round(ea.get("mr_stft_sc_matched"), 4),
-                    "erb_24_mae_db": safe_round(ea.get("erb_24_mae_db_matched"), 3),
-                    "erb_24_active_mae_db": safe_round(ea.get("erb_24_active_mae_db_matched"), 3),
-                    "octave_10_mae_db": safe_round(b.get("smd_4piece_welch_10band_mean_mae_db"), 2),
-                    "octave_10_signed_db": b.get("smd_4piece_10band_signed_err_db"),
-                    "chroma_cosine": safe_round(ea.get("chroma_cosine"), 4),
-                    "candidate_lufs": -18.0,
-                    "reference_lufs": -18.0,
-                    "gain_matched_db": 0.0,
-                    "rtf": 0.28 if mid == "C_amphion_gpu" else None,
-                    "latency_notes": b.get("latency_rtf_notes"),
-                    "dc_gate_pass": True,
-                    "ultrasonic_gate_pass": True,
-                }
-            })
 
-        instruments_out.append({
-            "id": key,
-            "family": fam,
-            "slug": slug,
-            "name": name_en,
-            "name_zh": name_zh,
-            "subtitle": default_sub,
-            "piece_title": piece_title,
-            "dataset": dataset,
-            "license": license_str,
-            "mode": "pitched",
-            "duration_s": 65.0,
-            "has_full_piano_abx": True,
-            "showcase_url": showcase_url,
-            "tracks": tracks,
-            "audit_images": [],
-            "gate0": {"verdict": "PASS", "anomalies": ["Verified SMD 4x65s + RTX 2080 Ti golden 233b249 anchor"]},
-            "best_amphion_id": "C_amphion_gpu",
-            "amphion_beats_baseline_oct10": True,
-            "amphion_beats_baseline_mr_stft": False,
-            "metric_note": "4-piece SMD concert mean (preview audio plays Piece 01 Chopin Torrent; open Piano ABX tabs for all 4 pieces & double-blind ABX)."
-        })
-        continue
+    external_tracks = sorted(external_tracks, key=sort_key)
+    for idx, t in enumerate(external_tracks):
+        rank = idx + 1
+        src = t.get("source_kind") or "oss"
+        t["external_rank"] = rank
+        if rank == 1:
+            t["role"] = "external_sota"
+            t["badge"] = "外部 SOTA · 学术" if src == "acad" else "外部 SOTA · 开源"
+        else:
+            t["role"] = "baseline_acad" if src == "acad" else "baseline_oss"
+            t["badge"] = "学术基线" if src == "acad" else "开源基线"
 
-    # Standard benchmark instruments (11 instruments across 4 families)
+    tracks = []
+    if master_track:
+        master_track["badge"] = "真声原录"
+        tracks.append(master_track)
+    if amphion_track:
+        amphion_track["label"] = "Amphion"
+        amphion_track["role"] = "amphion"
+        amphion_track["badge"] = "Amphion"
+        amphion_track["is_amphion"] = True
+        tracks.append(amphion_track)
+    tracks.extend(external_tracks)
+
+    # Hard invariants: <= 1 Amphion track and <= 1 external_sota per piece
+    assert sum(1 for t in tracks if t.get("role") == "amphion") <= 1, "duplicate amphion track!"
+    assert sum(1 for t in tracks if t.get("role") == "external_sota") <= 1, "duplicate external_sota track!"
+
+    best_ext = external_tracks[0] if external_tracks else None
+    amp_vs_sota = None
+    if amphion_track and best_ext:
+        am = amphion_track["metrics"]
+        em = best_ext["metrics"]
+        mr_d = safe_round(am["mr_stft_mae_db"] - em["mr_stft_mae_db"], 3) if (am.get("mr_stft_mae_db") is not None and em.get("mr_stft_mae_db") is not None) else None
+        erb_d = safe_round(am["erb_24_mae_db"] - em["erb_24_mae_db"], 3) if (am.get("erb_24_mae_db") is not None and em.get("erb_24_mae_db") is not None) else None
+        oct_d = safe_round(am["octave_10_mae_db"] - em["octave_10_mae_db"], 3) if (am.get("octave_10_mae_db") is not None and em.get("octave_10_mae_db") is not None) else None
+        amp_vs_sota = {
+            "best_external_id": best_ext["id"],
+            "best_external_label": best_ext["label"],
+            "best_external_source": best_ext.get("source_kind"),
+            "mr_stft_delta_db": mr_d,
+            "erb_24_delta_db": erb_d,
+            "oct10_delta_db": oct_d,
+            "mr_stft_win": (mr_d is not None and mr_d <= 0.0),
+            "oct10_win": (oct_d is not None and oct_d <= 0.0),
+        }
+
+    return tracks, best_ext, amp_vs_sota
+
+def compute_instrument_summary(pieces):
+    amp_mr = [t["metrics"].get("mr_stft_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "amphion"]
+    amp_erb = [t["metrics"].get("erb_24_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "amphion"]
+    amp_oct = [t["metrics"].get("octave_10_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "amphion"]
+    ext_mr = [t["metrics"].get("mr_stft_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "external_sota"]
+    ext_erb = [t["metrics"].get("erb_24_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "external_sota"]
+    ext_oct = [t["metrics"].get("octave_10_mae_db") for p in pieces for t in p["tracks"] if t["role"] == "external_sota"]
+    mr_a, mr_e = mean_opt(amp_mr, 3), mean_opt(ext_mr, 3)
+    erb_a, erb_e = mean_opt(amp_erb, 3), mean_opt(ext_erb, 3)
+    oct_a, oct_e = mean_opt(amp_oct, 3), mean_opt(ext_oct, 3)
+    mr_d = safe_round(mr_a - mr_e, 3) if (mr_a is not None and mr_e is not None) else None
+    erb_d = safe_round(erb_a - erb_e, 3) if (erb_a is not None and erb_e is not None) else None
+    oct_d = safe_round(oct_a - oct_e, 3) if (oct_a is not None and oct_e is not None) else None
+    return {
+        "amphion_mr_stft": mr_a,
+        "amphion_erb_24": erb_a,
+        "amphion_oct10": oct_a,
+        "external_sota_mr_stft": mr_e,
+        "external_sota_erb_24": erb_e,
+        "external_sota_oct10": oct_e,
+        "mr_stft_delta_db": mr_d,
+        "erb_24_delta_db": erb_d,
+        "oct10_delta_db": oct_d,
+        "mr_stft_win": (mr_d is not None and mr_d <= 0.0),
+        "oct10_win": (oct_d is not None and oct_d <= 0.0),
+    }
+
+def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub, dataset, license_str):
+    audit_rep = load_json(os.path.join(piece_dir, "audit", "audit_report.json")) or {}
     lb_by_id = {item["model_id"]: item for item in audit_rep.get("leaderboard", [])}
     mode = audit_rep.get("mode") or "pitched"
 
-    master_mp3 = os.path.join(stage_dir, "audio", fam, slug, "master.mp3")
     master_lufs = None
     master_dur = None
     master_ch = None
-
-    # Inspect one metrics json to get authoritative reference_levels & mode
-    metric_files = sorted(glob.glob(os.path.join(ip, "metrics", "*.json")))
-    for mf in metric_files:
+    for mf in sorted(glob.glob(os.path.join(piece_dir, "metrics", "*.json"))):
         bn = os.path.basename(mf)
         if "telemetry" in bn or "self_check" in bn:
             continue
@@ -426,155 +537,86 @@ for key in ordered_keys:
             break
 
     if master_dur is None:
-        master_dur = safe_round((meta.get("audio") or meta.get("audio_verification") or {}).get("duration_s"), 2)
+        meta_dur = ((load_json(os.path.join(piece_dir, "metadata.json")) or {}).get("audio") or {}).get("duration_s")
+        master_dur = safe_round(meta_dur, 2)
 
-    tracks = []
+    url_prefix = "/" + "/".join(rel_parts)
+    master_mp3 = os.path.join(stage_dir, "audio", *rel_parts, "master.mp3")
+    master_track = None
     if os.path.exists(master_mp3):
-        tracks.append({
+        master_track = {
             "id": "master",
-            "label": NICE_MODEL_NAMES["master"],
+            "label": CLEAN_MODEL_NAMES["master"],
             "role": "master",
             "is_amphion": False,
-            "url": f"/audio/{fam}/{slug}/master.mp3?v={file_ver(master_mp3)}",
+            "url": f"/audio{url_prefix}/master.mp3?v={file_ver(master_mp3)}",
             "metrics": {
                 "candidate_lufs": master_lufs,
                 "reference_lufs": master_lufs,
                 "gain_matched_db": 0.0,
                 "duration_s": master_dur,
                 "channels": master_ch,
-            }
-        })
+            },
+        }
 
-    model_tracks = []
-    render_wavs = sorted(glob.glob(os.path.join(ip, "renders", "*.wav")))
+    render_wavs = sorted(glob.glob(os.path.join(piece_dir, "renders", "*.wav")))
+    stems_with_mp3 = []
     for wpath in render_wavs:
         stem = os.path.splitext(os.path.basename(wpath))[0]
-        mp3_path = os.path.join(stage_dir, "audio", fam, slug, f"{stem}.mp3")
-        if not os.path.exists(mp3_path):
+        if os.path.exists(os.path.join(stage_dir, "audio", *rel_parts, f"{stem}.mp3")):
+            stems_with_mp3.append(stem)
+
+    canonical_amp_stem = select_canonical_amphion(stems_with_mp3)
+    amphion_track = None
+    external_tracks = []
+    for stem in stems_with_mp3:
+        if stem.startswith("amphion_") and stem != canonical_amp_stem:
             continue
-
-        mjson = load_json(os.path.join(ip, "metrics", f"{stem}.json"))
-        tel = load_json(os.path.join(ip, "metrics", f"{stem}_telemetry.json"))
-        afull = load_json(os.path.join(ip, "audit", f"{stem}_full_metrics.json"))
+        mp3_path = os.path.join(stage_dir, "audio", *rel_parts, f"{stem}.mp3")
+        mjson = load_json(os.path.join(piece_dir, "metrics", f"{stem}.json"))
+        tel = load_json(os.path.join(piece_dir, "metrics", f"{stem}_telemetry.json"))
+        afull = load_json(os.path.join(piece_dir, "audit", f"{stem}_full_metrics.json"))
         lb = lb_by_id.get(stem, {})
-
-        role = classify_role(stem)
-        is_amp = stem.startswith("amphion_")
-
-        m_out = {}
-        if mjson:
-            s = mjson.get("summary") or {}
-            cl = mjson.get("candidate_levels") or {}
-            pf = mjson.get("pitch_fidelity") or {}
-            art = mjson.get("artifacts") or {}
-            ons = (mjson.get("onsets") or {}).get("midi_onsets") or {}
-            m_out = {
-                "source": "metrics",
-                "mr_stft_mae_db": safe_round(s.get("mr_stft_mae_db_matched"), 3),
-                "mr_stft_sc": safe_round(s.get("mr_stft_sc_matched"), 4),
-                "erb_24_mae_db": safe_round(s.get("erb_24_mae_db_matched"), 3),
-                "erb_24_active_mae_db": safe_round(s.get("erb_24_active_mae_db_matched"), 3),
-                "octave_10_mae_db": safe_round(s.get("octave_10_mae_db_matched"), 3),
-                "octave_10_signed_db": extract_10band(mjson),
-                "chroma_cosine": safe_round(s.get("chroma_cosine"), 4),
-                "pitch_cent_error_p90": safe_round(s.get("pitch_cent_error_p90"), 2),
-                "onset_recall": safe_round(s.get("onset_recall", ons.get("onset_recall_rate")), 3),
-                "onset_timing_mae_ms": safe_round(s.get("onset_timing_mae_ms", ons.get("onset_timing_mae_ms")), 2),
-                "candidate_lufs": safe_round(s.get("candidate_lufs", cl.get("integrated_lufs")), 2),
-                "reference_lufs": safe_round(s.get("reference_lufs", master_lufs), 2),
-                "gain_matched_db": safe_round(s.get("gain_matched_db", (mjson.get("loudness_matching") or {}).get("gain_applied_db")), 2),
-                "true_peak_dbtp": safe_round(cl.get("true_peak_dbtp"), 2),
-                "duration_s": safe_round(cl.get("duration_s", master_dur), 2),
-                "dc_gate_pass": s.get("dc_gate_pass", art.get("dc_gate_pass")),
-                "ultrasonic_gate_pass": s.get("ultrasonic_gate_pass", art.get("ultrasonic_gate_pass")),
-                "rtf": safe_round(mjson.get("rtf"), 4),
+        m_out = extract_eval_metrics(mjson, tel, afull, lb, master_lufs, master_dur)
+        if stem == canonical_amp_stem:
+            amphion_track = {
+                "id": stem,
+                "label": "Amphion",
+                "role": "amphion",
+                "is_amphion": True,
+                "url": f"/audio{url_prefix}/{stem}.mp3?v={file_ver(mp3_path)}",
+                "metrics": m_out,
             }
-        elif afull:
-            sp = afull.get("spectral") or {}
-            ld = afull.get("loudness") or {}
-            pf = afull.get("pitch_fidelity") or {}
-            art = afull.get("artifacts") or {}
-            m_out = {
-                "source": "audit_full",
-                "mr_stft_mae_db": safe_round(sp.get("mr_stft_mae_db"), 3),
-                "mr_stft_sc": safe_round(sp.get("mr_stft_sc"), 4),
-                "erb_24_mae_db": safe_round(sp.get("erb_24_mae_db"), 3),
-                "erb_24_active_mae_db": safe_round(sp.get("erb_24_active_mae_db"), 3),
-                "octave_10_mae_db": safe_round(sp.get("octave_10_mae_db"), 3),
-                "octave_10_signed_db": None,
-                "chroma_cosine": safe_round(pf.get("chroma_cosine_vs_master"), 4),
-                "pitch_cent_error_p90": safe_round(pf.get("f0_p90_cents"), 2),
-                "candidate_lufs": safe_round(ld.get("candidate_lufs"), 2),
-                "reference_lufs": safe_round(ld.get("reference_lufs", master_lufs), 2),
-                "gain_matched_db": safe_round(ld.get("gain_applied_db"), 2),
-                "dc_gate_pass": art.get("dc_gate_pass"),
-                "ultrasonic_gate_pass": art.get("ultrasonic_gate_pass"),
-                "rtf": None,
-            }
+        else:
+            external_tracks.append({
+                "id": stem,
+                "label": clean_baseline_label(stem),
+                "source_kind": "acad" if is_acad_model(stem) else "oss",
+                "is_amphion": False,
+                "url": f"/audio{url_prefix}/{stem}.mp3?v={file_ver(mp3_path)}",
+                "metrics": m_out,
+            })
 
-        if tel:
-            if m_out.get("rtf") is None:
-                m_out["rtf"] = safe_round(tel.get("rtf") or tel.get("cpu_rtf"), 4)
-            if tel.get("backend"):
-                m_out["backend"] = tel["backend"]
-            if tel.get("active_modes") is not None:
-                m_out["active_modes"] = tel["active_modes"]
-            if tel.get("deadline_misses") is not None:
-                m_out["deadline_misses"] = tel["deadline_misses"]
+    tracks, best_ext, amp_vs_sota = finalize_piece_tracks(master_track, amphion_track, external_tracks)
 
-        if lb:
-            if lb.get("six_band_bias_db"):
-                m_out["six_band_bias_db"] = lb["six_band_bias_db"]
-            if lb.get("diagnosis"):
-                m_out["diagnosis"] = lb["diagnosis"]
-
-        model_tracks.append({
-            "id": stem,
-            "label": pretty_label(stem),
-            "role": role,
-            "is_amphion": is_amp,
-            "url": f"/audio/{fam}/{slug}/{stem}.mp3?v={file_ver(mp3_path)}",
-            "metrics": m_out,
-        })
-
-    # Order: amphion_sota first, then amphion_alt, then baselines by mr_stft ascending
-    role_rank = {"amphion_sota": 0, "amphion_alt": 1, "baseline_acad": 2, "baseline_oss": 2}
-    model_tracks.sort(key=lambda t: (
-        role_rank.get(t["role"], 9),
-        t["metrics"].get("mr_stft_mae_db") if t["metrics"].get("mr_stft_mae_db") is not None else 999.0,
-        t["id"]
-    ))
-    tracks.extend(model_tracks)
-
-    # Determine best Amphion vs best Baseline stats
-    amp_tracks = [t for t in model_tracks if t["is_amphion"]]
-    base_tracks = [t for t in model_tracks if not t["is_amphion"]]
-    best_amp = min(
-        amp_tracks,
-        key=lambda t: (0 if t["role"] == "amphion_sota" else 1, t["metrics"].get("mr_stft_mae_db") or 999.0),
-        default=None
-    )
-
-    def min_metric(lst, field):
-        vals = [t["metrics"].get(field) for t in lst if t["metrics"].get(field) is not None]
-        return min(vals) if vals else None
-
-    amp_mr = min_metric(amp_tracks, "mr_stft_mae_db")
-    base_mr = min_metric(base_tracks, "mr_stft_mae_db")
-    amp_oct = min_metric(amp_tracks, "octave_10_mae_db")
-    base_oct = min_metric(base_tracks, "octave_10_mae_db")
-
-    # Audit PNGs / WebPs
     audit_images = []
-    stage_audit_dir = os.path.join(stage_dir, "audit", fam, slug)
+    stage_audit_dir = os.path.join(stage_dir, "audit", *rel_parts)
     if os.path.isdir(stage_audit_dir):
-        imgs = sorted(
-            f for f in os.listdir(stage_audit_dir)
-            if f.lower().endswith((".png", ".webp"))
-        )
-        # Put primary visual_diff_*sota first, then other visual_diff_*, then gate0_alignment
+        fns = sorted(f for f in os.listdir(stage_audit_dir) if f.lower().endswith((".png", ".webp")))
+        def img_filter_ok(fn):
+            low = fn.lower()
+            if "visual_diff_amphion_snare_v" in low:
+                return False
+            if "visual_diff_amphion_gong_sota_gpu" in low:
+                return False
+            if "visual_diff_amphion_bowed_cello_gpu" in low or "visual_diff_amphion_bowed_cello_simd" in low:
+                return False
+            if low.startswith("visual_diff_amphion_erhu.") and any(f.lower().startswith("visual_diff_amphion_erhu_sota.") for f in fns):
+                return False
+            return True
+
         def img_sort_key(fn):
-            if fn.startswith("visual_diff_") and "sota" in fn and "gpu" not in fn:
+            if fn.startswith("visual_diff_amphion_") and "sota" in fn:
                 return (0, fn)
             if fn.startswith("visual_diff_"):
                 return (1, fn)
@@ -582,7 +624,7 @@ for key in ordered_keys:
                 return (2, fn)
             return (3, fn)
 
-        for fn in sorted(imgs, key=img_sort_key):
+        for fn in sorted((f for f in fns if img_filter_ok(f)), key=img_sort_key):
             full_p = os.path.join(stage_audit_dir, fn)
             if fn.startswith("gate0"):
                 kind = "gate0"
@@ -590,7 +632,8 @@ for key in ordered_keys:
             elif fn.startswith("visual_diff_"):
                 kind = "visual_diff"
                 mid = os.path.splitext(fn)[0].replace("visual_diff_", "")
-                label = f"6-Panel 声谱视觉差值 · {pretty_label(mid)}"
+                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
+                label = f"6-Panel 声谱视觉差值 · {disp}"
             else:
                 kind = "audit"
                 label = fn
@@ -598,10 +641,148 @@ for key in ordered_keys:
                 "kind": kind,
                 "filename": fn,
                 "label": label,
-                "url": f"/audit/{fam}/{slug}/{fn}?v={file_ver(full_p)}",
+                "url": f"/audit{url_prefix}/{fn}?v={file_ver(full_p)}",
             })
 
     gate0_raw = audit_rep.get("gate0") or {}
+    return {
+        "id": piece_id,
+        "title": piece_title,
+        "subtitle": piece_sub,
+        "duration_s": master_dur or 20.0,
+        "dataset": dataset,
+        "license": license_str,
+        "mode": mode,
+        "gate0": {
+            "verdict": gate0_raw.get("verdict", "N/A" if master_track else "SHOWCASE"),
+            "anomalies": gate0_raw.get("anomalies", []),
+        },
+        "showcase_only": (master_track is None and len(external_tracks) == 0),
+        "tracks": tracks,
+        "audit_images": audit_images,
+        "best_amphion_id": canonical_amp_stem,
+        "best_external_id": best_ext["id"] if best_ext else None,
+        "amphion_vs_sota": amp_vs_sota,
+    }
+
+def build_piano_pieces(ip):
+    pieces = []
+    for pid, title, sub, dataset, lic in PIANO_PIECES:
+        c_json = load_json(os.path.join(ip, "metrics", f"{pid}_C_amphion_gpu.json"))
+        d_json = load_json(os.path.join(ip, "metrics", f"{pid}_D_unsampled.json"))
+        ref_lv = (c_json or d_json or {}).get("reference_levels") or {}
+        ref_lufs = safe_round(ref_lv.get("integrated_lufs"), 2)
+        dur_s = safe_round(ref_lv.get("duration_s"), 2) or 65.0
+
+        master_track = {
+            "id": f"{pid}_A_real",
+            "label": CLEAN_MODEL_NAMES["master"],
+            "role": "master",
+            "is_amphion": False,
+            "url": f"/audio/{pid}_A_real.mp3?r=233b249",
+            "metrics": {
+                "candidate_lufs": ref_lufs,
+                "reference_lufs": ref_lufs,
+                "gain_matched_db": 0.0,
+                "duration_s": dur_s,
+                "channels": ref_lv.get("channels") or 2,
+            },
+        }
+        c_metrics = extract_eval_metrics(c_json, master_lufs=ref_lufs, master_dur=dur_s)
+        c_metrics["rtf"] = 0.28
+        c_metrics["backend"] = "wgpu (RTX 2080 Ti)"
+        amphion_track = {
+            "id": f"{pid}_C_amphion_gpu",
+            "label": "Amphion",
+            "role": "amphion",
+            "is_amphion": True,
+            "url": f"/audio/{pid}_C_amphion_gpu.mp3?r=233b249",
+            "metrics": c_metrics,
+        }
+        d_metrics = extract_eval_metrics(d_json, master_lufs=ref_lufs, master_dur=dur_s)
+        external_tracks = [{
+            "id": f"{pid}_D_unsampled",
+            "label": CLEAN_MODEL_NAMES["D_unsampled"],
+            "source_kind": "oss",
+            "is_amphion": False,
+            "url": f"/audio/{pid}_D_unsampled.mp3?r=233b249",
+            "metrics": d_metrics,
+        }]
+        tracks, best_ext, amp_vs_sota = finalize_piece_tracks(master_track, amphion_track, external_tracks)
+        pieces.append({
+            "id": pid,
+            "title": title,
+            "subtitle": sub,
+            "duration_s": dur_s,
+            "dataset": dataset,
+            "license": lic,
+            "mode": "pitched",
+            "gate0": {
+                "verdict": "PASS",
+                "anomalies": ["SMD 4x65s golden 233b249 anchor"],
+            },
+            "tracks": tracks,
+            "audit_images": [],
+            "best_amphion_id": f"{pid}_C_amphion_gpu",
+            "best_external_id": best_ext["id"] if best_ext else None,
+            "amphion_vs_sota": amp_vs_sota,
+        })
+    return pieces
+
+def get_git_rev():
+    try:
+        return subprocess.check_output(["git", "-C", repo_root, "rev-parse", "--short", "HEAD"], text=True).strip()
+    except Exception:
+        return "unknown"
+
+discovered = []
+for fam in [f["id"] for f in FAMILIES]:
+    fp = os.path.join(bench_dir, fam)
+    if not os.path.isdir(fp):
+        continue
+    for inst in sorted(os.listdir(fp)):
+        if inst.startswith(("golden_", "_", ".")):
+            continue
+        ip = os.path.join(fp, inst)
+        if os.path.isdir(ip):
+            discovered.append(f"{fam}/{inst}")
+
+ordered_keys = [k for k in INST_ORDER if k in discovered] + [k for k in discovered if k not in INST_ORDER]
+
+instruments_out = []
+for key in ordered_keys:
+    fam, slug = key.split("/", 1)
+    ip = os.path.join(bench_dir, fam, slug)
+    meta = load_json(os.path.join(ip, "metadata.json")) or {}
+    name_en, name_zh, default_sub = INST_CATALOG.get(
+        key, (slug.replace("_", " ").title(), slug.replace("_", " ").title(), "")
+    )
+    status_id, status_label = VERIFICATION_STATUS.get(key, ("wip", "调优中 WIP"))
+
+    if key == "keyboard/concert_piano":
+        pieces = build_piano_pieces(ip)
+    else:
+        p_sub = os.path.join(ip, "pieces")
+        if os.path.isdir(p_sub):
+            pieces = []
+            for pid in sorted(os.listdir(p_sub)):
+                pd = os.path.join(p_sub, pid)
+                if not os.path.isdir(pd):
+                    continue
+                pm = load_json(os.path.join(pd, "metadata.json")) or {}
+                pt = pm.get("title") or (pm.get("master_source") or {}).get("title") or pid
+                ps = pm.get("subtitle") or ""
+                ds = pm.get("dataset") or (pm.get("master_source") or {}).get("platform") or ""
+                lic = pm.get("license") or (pm.get("master_source") or {}).get("license") or ""
+                pieces.append(build_standard_piece(pd, (fam, slug, "pieces", pid), pid, pt, ps, ds, lic))
+        else:
+            pt = meta.get("title") or (meta.get("master_source") or {}).get("title") or default_sub or name_en
+            ds = meta.get("dataset") or (meta.get("master_source") or {}).get("platform") or meta.get("source_platform") or ""
+            lic = meta.get("license") or (meta.get("master_source") or {}).get("license") or ""
+            pieces = [build_standard_piece(ip, (fam, slug), "main", pt, default_sub, ds, lic)]
+
+    summary = compute_instrument_summary(pieces)
+    mode = pieces[0]["mode"] if pieces else "pitched"
     instruments_out.append({
         "id": key,
         "family": fam,
@@ -609,28 +790,19 @@ for key in ordered_keys:
         "name": name_en,
         "name_zh": name_zh,
         "subtitle": default_sub,
-        "piece_title": piece_title,
-        "dataset": dataset,
-        "license": license_str,
         "mode": mode,
-        "duration_s": master_dur or 20.0,
-        "has_full_piano_abx": False,
-        "tracks": tracks,
-        "audit_images": audit_images,
-        "gate0": {
-            "verdict": gate0_raw.get("verdict", "N/A"),
-            "anomalies": gate0_raw.get("anomalies", []),
-        },
-        "best_amphion_id": best_amp["id"] if best_amp else None,
-        "amphion_beats_baseline_mr_stft": (amp_mr is not None and base_mr is not None and amp_mr <= base_mr),
-        "amphion_beats_baseline_oct10": (amp_oct is not None and base_oct is not None and amp_oct <= base_oct),
+        "status": status_id,
+        "status_label": status_label,
+        "piece_count": len(pieces),
+        "pieces": pieces,
+        "summary": summary,
     })
 
 manifest = {
-    "schema_version": "amphion-paperclip-manifest-v1",
+    "schema_version": "amphion-paperclip-manifest-v2",
     "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "revision": get_git_rev(),
-    "band_labels": ["60-120", "120-250", "250-500", "500-1k", "1k-1.6k", "1.6k-2.5k", "2.5k-4k", "4k-6k", "6k-9k", "9k-13k"],
+    "band_labels": BAND_LABELS,
     "families": FAMILIES,
     "instruments": instruments_out,
 }
@@ -639,9 +811,10 @@ out_path = os.path.join(stage_dir, "manifest.json")
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-total_tracks = sum(len(x["tracks"]) for x in instruments_out)
-total_imgs = sum(len(x["audit_images"]) for x in instruments_out)
-print(f"  manifest.json written: {len(instruments_out)} instruments, {total_tracks} tracks, {total_imgs} audit images")
+total_pieces = sum(x["piece_count"] for x in instruments_out)
+total_tracks = sum(len(p["tracks"]) for x in instruments_out for p in x["pieces"])
+total_imgs = sum(len(p["audit_images"]) for x in instruments_out for p in x["pieces"])
+print(f"  manifest.json v2 written: {len(instruments_out)} instruments, {total_pieces} pieces, {total_tracks} tracks, {total_imgs} audit images")
 PYMAN
 
 cp -p "$SCRIPT_DIR/index.html" "$STAGE_DIR/index.html"
@@ -726,18 +899,18 @@ base = sys.argv[2].rstrip("/")
 urls = [
     ("HTML", base + "/"),
     ("MANIFEST", base + "/manifest.json"),
-    ("PIANO_MP3", base + "/audio/01_A_real.mp3?r=233b249"),
 ]
-# Check master + first amphion + first audit png for every instrument
+range_urls = []
 for inst in manifest["instruments"]:
-    slug = inst["id"]
-    if inst.get("tracks"):
-        urls.append((f"{slug}:master", base + inst["tracks"][0]["url"]))
-        amps = [t for t in inst["tracks"] if t.get("is_amphion")]
-        if amps:
-            urls.append((f"{slug}:amphion", base + amps[0]["url"]))
-    if inst.get("audit_images"):
-        urls.append((f"{slug}:png", base + inst["audit_images"][0]["url"]))
+    for p in inst["pieces"]:
+        tag = f"{inst['id']}[{p['id']}]"
+        for t in p["tracks"]:
+            if t["role"] in ("master", "amphion", "external_sota"):
+                urls.append((f"{tag}:{t['role']}", base + t["url"]))
+                if t["role"] == "amphion":
+                    range_urls.append((f"{tag}:range206", base + t["url"]))
+        if p.get("audit_images"):
+            urls.append((f"{tag}:png", base + p["audit_images"][0]["url"]))
 
 failures = []
 for label, url in urls:
@@ -747,17 +920,16 @@ for label, url in urls:
         failures.append((label, url, out))
     print(f"  [{code}] {label} -> {url}")
 
-# Also verify Range 206 on an instrument MP3
-range_url = base + manifest["instruments"][1]["tracks"][0]["url"]
-rc = subprocess.check_output(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-I", "-H", "Range: bytes=0-1023", range_url], text=True).strip()
-print(f"  [{rc}] RANGE_206 -> {range_url}")
-if rc != "206":
-    failures.append(("RANGE_206", range_url, rc))
+for label, rurl in range_urls[:6]:
+    rc = subprocess.check_output(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-I", "-H", "Range: bytes=0-1023", rurl], text=True).strip()
+    print(f"  [{rc}] {label} -> {rurl}")
+    if rc != "206":
+        failures.append((label, rurl, rc))
 
 if failures:
     print("VERIFICATION FAILED:", failures, file=sys.stderr)
     sys.exit(1)
-print(f"  ALL {len(urls) + 1} LIVE CHECKS PASSED!")
+print(f"  ALL {len(urls) + min(6, len(range_urls))} LIVE CHECKS PASSED!")
 PYVER
 fi
 

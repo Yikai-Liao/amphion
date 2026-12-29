@@ -1,0 +1,11 @@
+{
+  "instrument": "concert_harpsichord",
+  "title": "巴赫《平均律》第一卷 C 大调前奏曲 BWV 846（8'+4' 物理建模）",
+  "dataset": "Amphion Showcase (b62cbb1)",
+  "license": "Pure Physical Synthesis (zero samples)",
+  "audio": {
+    "duration_s": 11.49,
+    "sample_rate_hz": 48000,
+    "channels": 2
+  }
+}
