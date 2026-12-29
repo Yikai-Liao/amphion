@@ -16,7 +16,7 @@ pub mod chordophones;
 pub mod gpu_export;
 /// Idiophone instrument family (`BronzeGong`, `Marimba`).
 pub mod idiophones;
-/// Keyboard instrument family (`ConcertPiano`).
+/// Keyboard instrument family (`ConcertPiano`, `Harpsichord`).
 pub mod keyboard;
 /// Membranophone instrument family (`SnareDrum`, `Timpani`).
 pub mod membranophones;

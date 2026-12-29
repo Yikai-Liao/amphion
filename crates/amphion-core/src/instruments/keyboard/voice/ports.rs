@@ -1,9 +1,11 @@
-//! Free-vibration passive port couplings for [`KeyVoice`]: Kirchhoff-Carrier SAV tension
-//! modulation, bridge-pin microslip, nonlinear felt damper contact, and longitudinal precursors.
+//! Free-vibration passive port couplings for struck piano [`KeyVoice`]:
+//! delegates Kirchhoff-Carrier SAV to [`super::choir::step_kirchhoff_sav_cayley`] and adds
+//! bridge-pin microslip, nonlinear piano felt damper contact, and longitudinal precursors.
 
-use super::super::piano_spec::{LONG_MODES, MAX_PARTIALS, PianoPhysicalSpec};
+use super::super::piano_spec::{LONG_MODES, PianoPhysicalSpec};
 use super::super::string_scale::KeyScale;
-use super::{KeyVoice, PianoMacroMods};
+use super::choir::step_kirchhoff_sav_cayley;
+use super::{KeyVoice, KeyboardMacroMods};
 use crate::phs::{DiracJunction, ModalBank, PrimitiveUsageCounters};
 
 impl KeyVoice {
@@ -16,15 +18,28 @@ impl KeyVoice {
         core_board: &mut ModalBank,
         dt: f64,
         lossless: bool,
-        mods: &PianoMacroMods,
+        mods: &KeyboardMacroMods,
         counters: &mut PrimitiveUsageCounters,
     ) -> (f64, f64) {
         for slot in &mut self.slots {
             slot.step_exact_simd(None);
         }
         let n_act = self.active_partials;
-        let (sl1, highest_live, max_q) =
-            self.step_sav_cayley(sc, n_act, dt, lossless, mods.sav_scale, counters);
+        let (sl1, highest_live, max_q, _) = step_kirchhoff_sav_cayley(
+            &mut self.slots[..sc.n_slots],
+            &mut self.psi_sav,
+            &sc.pol_gamma,
+            sc.sqrt_m_single,
+            sc.sav_sqrt_eal,
+            sc.sav_loss_decay,
+            &sc.part_inv_omega0,
+            &sc.slope_k,
+            n_act,
+            dt,
+            lossless,
+            mods.sav_scale,
+            counters,
+        );
         let check_damper = sc.has_damper && self.damper_gap_m < 0.0024 && n_act > 0;
         let (wd, vd) = if check_damper {
             self.gather_damper_state(sc, n_act)
@@ -65,62 +80,6 @@ impl KeyVoice {
             vd[m] = v_m;
         }
         (wd, vd)
-    }
-
-    fn step_sav_cayley(
-        &mut self,
-        sc: &KeyScale,
-        n_act: usize,
-        dt: f64,
-        lossless: bool,
-        sav_scale: f64,
-        counters: &mut PrimitiveUsageCounters,
-    ) -> (f64, usize, f64) {
-        let inv_sqrt_m = 1.0 / sc.sqrt_m_single;
-        let pref = 0.5 * sc.sav_sqrt_eal * sav_scale * inv_sqrt_m;
-        let mut b_vec = [0.0_f64; MAX_PARTIALS];
-        let (mut a_sav, mut f_sav0, mut sl1, mut highest_live, mut max_q) =
-            (0.0, 0.0, 0.0, 0usize, 0.0_f64);
-        for k in 0..n_act {
-            let inv_w_sm = inv_sqrt_m / sc.part_omega0[k];
-            let (mut q_proj, mut p_proj, mut amp) = (0.0, 0.0, 0.0_f64);
-            for m in 0..sc.n_slots {
-                let (q, p) = (self.slots[m].q[k], self.slots[m].p[k]);
-                q_proj += sc.pol_gamma[m] * q;
-                p_proj += sc.pol_gamma[m] * p;
-                amp = amp.max((q.abs() + p.abs()) * inv_w_sm);
-            }
-            if lossless || amp > 1.0e-7 {
-                highest_live = k + 1;
-            }
-            max_q = max_q.max(amp);
-            let q_disp = q_proj * inv_w_sm;
-            let sk = sc.slope_k[k];
-            if k == 0 {
-                sl1 = sk * q_disp;
-            }
-            let bk = pref * (sk * sk) * q_disp;
-            b_vec[k] = bk;
-            a_sav += sc.n_slots as f64 * bk * bk;
-            f_sav0 += bk * p_proj;
-        }
-        if n_act > 0 {
-            let (_, psi_bar) =
-                DiracJunction::cayley_2way_counted(counters, a_sav, 1.0, f_sav0, self.psi_sav, dt);
-            let psi_plus = 2.0 * psi_bar - self.psi_sav;
-            self.psi_sav = if lossless {
-                psi_plus
-            } else {
-                psi_plus * sc.sav_loss_decay
-            };
-            for k in 0..n_act {
-                let dp = dt * psi_bar * b_vec[k];
-                for m in 0..sc.n_slots {
-                    self.slots[m].p[k] -= sc.pol_gamma[m] * dp;
-                }
-            }
-        }
-        (sl1, highest_live, max_q)
     }
 
     fn step_pin_microslip(
@@ -277,7 +236,7 @@ impl KeyVoice {
                 );
                 net_fv += fl_mid;
                 vl -= dt * kap_l * vsb_mid;
-                for (p_b, &c) in core_board.p.iter_mut().zip(&sc.sb_coupling) {
+                for (p_b, &c) in core_board.p.iter_mut().zip(sc.sb_coupling.iter()) {
                     *p_b += dt * c * fl_mid;
                 }
             }

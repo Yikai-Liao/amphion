@@ -1,6 +1,8 @@
-//! Per-key dynamic piano voice assembling [`ModalBank`], [`PortExciter`] (`HammerAction2Dof`),
-//! and [`DiracJunction::cayley_2way_counted`] with zero audio-thread allocations.
+//! Per-key dynamic keyboard voices sharing common string-choir bridge/SAV/damper ports
+//! (`choir`) while keeping struck piano [`KeyVoice`] and plucked [`PluckedKeyVoice`] strictly
+//! distinct with zero cross-instrument dead fields.
 
+pub(crate) mod choir;
 mod contact;
 mod ports;
 
@@ -8,28 +10,39 @@ use super::piano_spec::{LONG_MODES, PianoPhysicalSpec};
 use super::string_scale::KeyScale;
 use crate::phs::exciter::CROWN_QUAD_PTS;
 use crate::phs::{
-    DiracJunction, HammerAction2Dof, ModalBank, ModalBankSpec, ModalDiscretization,
-    PassiveSubsystem, PortExciter, PrimitiveUsageCounters,
+    HammerAction2Dof, ModalBank, ModalBankSpec, ModalDiscretization, PassiveSubsystem, PortExciter,
+    PrimitiveUsageCounters,
 };
+pub(crate) use choir::{PluckedKeyVoice, couple_choir_bridge_axis};
 use std::f64::consts::PI;
 
-/// Macro-driven physical scale multipliers (all equal to `1.0` at default `0.5` macros).
+/// Macro-driven physical scale multipliers shared across keyboard instruments
+/// (all equal to `1.0` at default `0.5` macros).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PianoMacroMods {
+pub struct KeyboardMacroMods {
+    /// Hammer felt stiffness or plectrum tip stiffness scale.
     pub felt_stiff_scale: f64,
+    /// Hammer C2 felt transition depth scale.
     pub felt_c2_scale: f64,
+    /// Felt hysteresis / plectrum damping scale.
     pub hyst_scale: f64,
+    /// Keybed wood action or jack-fall mechanical knock scale.
     pub action_wood_scale: f64,
+    /// Kirchhoff-Carrier SAV axial stretching scale.
     pub sav_scale: f64,
+    /// Bridge-to-upper-spruce coupling scale.
     pub bridge_upper_scale: f64,
+    /// Upper spruce radiation brightness scale.
     pub upper_rad_scale: f64,
+    /// Stereo M/S width multiplier.
     pub stereo_width: f64,
-    pub fdn_wet_scale: f64,
+    /// Direct soundboard dry radiation scale.
     pub direct_dry_scale: f64,
+    /// Sympathetic harp coupling scale.
     pub symp_scale: f64,
 }
 
-impl Default for PianoMacroMods {
+impl Default for KeyboardMacroMods {
     fn default() -> Self {
         Self {
             felt_stiff_scale: 1.0,
@@ -40,14 +53,16 @@ impl Default for PianoMacroMods {
             bridge_upper_scale: 1.0,
             upper_rad_scale: 1.0,
             stereo_width: 1.0,
-            fdn_wet_scale: 1.0,
             direct_dry_scale: 1.0,
             symp_scale: 1.0,
         }
     }
 }
 
-/// Complete dynamic state for one piano key (1-3 unison string [`ModalBank`]s,
+/// Backward-compatible alias for [`KeyboardMacroMods`].
+pub(crate) type PianoMacroMods = KeyboardMacroMods;
+
+/// Complete dynamic state for one struck piano key (1-3 unison string [`ModalBank`]s,
 /// 2-DOF C2 wool-crown [`PortExciter`], optional longitudinal [`ModalBank`], SAV, pin, damper).
 #[derive(Clone, Debug)]
 pub(crate) struct KeyVoice {
@@ -196,7 +211,7 @@ impl KeyVoice {
         spec: &PianoPhysicalSpec,
         vel_norm: f64,
         una_corda: f64,
-        mods: &PianoMacroMods,
+        mods: &KeyboardMacroMods,
     ) {
         if !self.active {
             for slot in &mut self.slots {
@@ -240,7 +255,7 @@ impl KeyVoice {
         spec: &PianoPhysicalSpec,
         v_h: f64,
         una_corda: f64,
-        mods: &PianoMacroMods,
+        mods: &KeyboardMacroMods,
     ) {
         let kt = ki as f64 / 87.0;
         let d_c2 = (spec.hammer.felt_c2_transition_bass_m * (1.0 - kt)
@@ -269,12 +284,16 @@ impl KeyVoice {
         dt: f64,
         counters: &mut PrimitiveUsageCounters,
     ) -> (f64, f64) {
-        let fv = self.couple_single_bridge_axis(
+        let n_sb = sc.sb_coupling.len().min(core_board.padded_len);
+        // Core piano FEM modes are strictly sorted ascending in frequency.
+        let board_all_active = n_sb > 0 && core_board.omega_prewarped[n_sb - 1] > 0.0;
+        let fv = couple_choir_bridge_axis(
+            &mut self.slots[..sc.n_slots],
             &sc.pol_gamma,
+            &sc.bridge_phi_norm,
             &sc.sb_coupling,
-            sc.bridge_inv_m_cum[n_act],
             sc.bridge_sb_inv_mass,
-            sc,
+            board_all_active,
             core_board,
             n_act,
             dt,
@@ -283,55 +302,19 @@ impl KeyVoice {
         if !sc.has_horiz_pol {
             return (fv, 0.0);
         }
-        let fh = self.couple_single_bridge_axis(
+        let fh = couple_choir_bridge_axis(
+            &mut self.slots[..sc.n_slots],
             &sc.pol_horiz,
+            &sc.bridge_phi_norm,
             &sc.sb_coupling_h,
-            sc.bridge_inv_m_horiz_cum[n_act],
             sc.bridge_sb_horiz_inv_mass,
-            sc,
+            board_all_active,
             core_board,
             n_act,
             dt,
             counters,
         );
         (fv, fh)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn couple_single_bridge_axis(
-        &mut self,
-        pol: &[f64; 3],
-        sb_phi: &[f64],
-        a_inv: f64,
-        b_inv: f64,
-        sc: &KeyScale,
-        core_board: &mut ModalBank,
-        n_act: usize,
-        dt: f64,
-        counters: &mut PrimitiveUsageCounters,
-    ) -> f64 {
-        let v_sb: f64 = sb_phi
-            .iter()
-            .zip(&core_board.p[..sb_phi.len()])
-            .map(|(a, b)| a * b)
-            .sum();
-        let mut f0 = 0.0_f64;
-        for k in 0..n_act {
-            let vp: f64 = (0..sc.n_slots).map(|m| pol[m] * self.slots[m].p[k]).sum();
-            f0 += sc.bridge_phi_norm[k] * vp;
-        }
-        let (f_mid, vsb_mid) =
-            DiracJunction::cayley_2way_counted(counters, a_inv, b_inv, f0, v_sb, dt);
-        for k in 0..n_act {
-            let dp = dt * vsb_mid * sc.bridge_phi_norm[k];
-            for m in 0..sc.n_slots {
-                self.slots[m].p[k] -= pol[m] * dp;
-            }
-        }
-        for (p_b, &c) in core_board.p.iter_mut().zip(sb_phi) {
-            *p_b += dt * c * f_mid;
-        }
-        f_mid
     }
 
     pub(crate) fn sync_sav_from_state(&mut self, sc: &KeyScale, sav_scale: f64) {
@@ -363,9 +346,14 @@ impl KeyVoice {
         let h = self.hammer_ref();
         let h_tot = h.hamiltonian_energy_j();
         lin += h_tot - h.last_felt_energy_j;
+        let damper_e = 0.5
+            * (self.psi_damper[0] * self.psi_damper[0]
+                + self.psi_damper[1] * self.psi_damper[1]
+                + self.psi_damper[2] * self.psi_damper[2]);
         let nl = h.last_felt_energy_j
             + 0.5 * self.psi_sav * self.psi_sav
-            + 0.5 * self.pin_bristle * self.pin_bristle;
+            + 0.5 * self.pin_bristle * self.pin_bristle
+            + damper_e;
         (lin, nl)
     }
 

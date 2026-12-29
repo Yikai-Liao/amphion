@@ -3,7 +3,7 @@
 
 use super::super::piano_spec::{MAX_PARTIALS, PianoPhysicalSpec};
 use super::super::string_scale::{HammerShankStepMatrix, KeyScale};
-use super::{KeyVoice, PianoMacroMods};
+use super::{KeyVoice, KeyboardMacroMods};
 use crate::phs::exciter::CROWN_QUAD_PTS;
 use crate::phs::{ModalBank, PrimitiveUsageCounters};
 
@@ -61,7 +61,7 @@ impl KeyVoice {
         core_board: &mut ModalBank,
         dt: f64,
         lossless: bool,
-        mods: &PianoMacroMods,
+        mods: &KeyboardMacroMods,
         counters: &mut PrimitiveUsageCounters,
     ) -> (f64, f64) {
         let n_sub = spec.solver.hammer_substeps.max(2);
