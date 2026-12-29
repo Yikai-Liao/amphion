@@ -56,6 +56,32 @@ fn dot_f64_impl<S: Simd>(simd: S, a: &[f64], b: &[f64]) -> f64 {
     total
 }
 
+/// Computes `y[i] += alpha * x[i]` in place using adaptive-width `f64s` SIMD lanes.
+#[inline]
+pub fn axpy_f64(level: Level, alpha: f64, x: &[f64], y: &mut [f64]) {
+    debug_assert_eq!(x.len(), y.len());
+    dispatch!(level, simd => axpy_f64_impl(simd, alpha, x, y));
+}
+
+#[simd]
+fn axpy_f64_impl<S: Simd>(simd: S, alpha: f64, x: &[f64], y: &mut [f64]) {
+    let lanes = S::f64s::LEN;
+    let n = x.len().min(y.len());
+    let vec_end = (n / lanes) * lanes;
+    let va = S::f64s::splat(simd, alpha);
+    let mut i = 0;
+    while i < vec_end {
+        let vx = S::f64s::from_slice(simd, &x[i..i + lanes]);
+        let vy = S::f64s::from_slice(simd, &y[i..i + lanes]);
+        (vy + va * vx).store_slice(&mut y[i..i + lanes]);
+        i += lanes;
+    }
+    while i < n {
+        y[i] += alpha * x[i];
+        i += 1;
+    }
+}
+
 /// Computes `sum_i a[i] * b[i]` using adaptive-width `f32s` SIMD lanes.
 #[inline]
 pub fn dot_f32(level: Level, a: &[f32], b: &[f32]) -> f32 {
@@ -140,6 +166,36 @@ fn modal_energy_f64_impl<S: Simd>(simd: S, q: &[f64], p: &[f64]) -> f64 {
         i += 1;
     }
     0.5 * total
+}
+
+/// Computes `sum_i w[i] * (q[i]^2 + p[i]^2)` using adaptive-width `f64s` SIMD lanes.
+#[inline]
+pub fn weighted_modal_energy_f64(level: Level, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
+    debug_assert_eq!(w.len(), q.len());
+    debug_assert_eq!(q.len(), p.len());
+    dispatch!(level, simd => weighted_modal_energy_f64_impl(simd, w, q, p))
+}
+
+#[simd]
+fn weighted_modal_energy_f64_impl<S: Simd>(simd: S, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
+    let lanes = S::f64s::LEN;
+    let n = w.len().min(q.len()).min(p.len());
+    let vec_end = (n / lanes) * lanes;
+    let mut acc = S::f64s::splat(simd, 0.0);
+    let mut i = 0;
+    while i < vec_end {
+        let vw = S::f64s::from_slice(simd, &w[i..i + lanes]);
+        let vq = S::f64s::from_slice(simd, &q[i..i + lanes]);
+        let vp = S::f64s::from_slice(simd, &p[i..i + lanes]);
+        acc += vw * (vq * vq + vp * vp);
+        i += lanes;
+    }
+    let mut total: f64 = acc.as_slice().iter().copied().sum();
+    while i < n {
+        total += w[i] * (q[i] * q[i] + p[i] * p[i]);
+        i += 1;
+    }
+    total
 }
 
 /// PLIM-SAV-PH Pass 1: computes midpoint predictor `(q_mid, p_mid) = A_0^{-1} (q, p)`.

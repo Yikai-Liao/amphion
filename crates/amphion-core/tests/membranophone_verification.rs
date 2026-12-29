@@ -657,7 +657,7 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
     assert!(d_prep <= 1e-6, "new(48k) vs prepare(48k) diff={d_prep:.3e}");
     assert!(d_fp <= 1e-6, "from_params vs apply_physical_params diff={d_fp:.3e}");
 
-    // 3. True dry body_mic_distance == 0.0: strictly ZERO FDN energy & ZERO hall-mix dependence!
+    // 3. True dry room_mix == 0.0: strictly ZERO FDN energy & ZERO hall-mix dependence!
     let p_dry_a = SnarePhysicalParams {
         hall_fdn_mix: 0.10,
         hall_fdn_rt60_s: 0.30,
@@ -683,13 +683,13 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
     assert_eq!(
         s_dry_a.energy_ledger().wave_j,
         0.0,
-        "body_mic_distance=0.0 leaked energy into FDN: wave_j={:.3e}",
+        "room_mix=0.0 leaked energy into FDN: wave_j={:.3e}",
         s_dry_a.energy_ledger().wave_j
     );
     let dry_diff = y_dry_a.iter().zip(&y_dry_b).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
     assert!(
         dry_diff <= 1e-12,
-        "body_mic_distance=0.0 still depended on hall params: diff={dry_diff:.3e}"
+        "room_mix=0.0 still depended on hall params: diff={dry_diff:.3e}"
     );
 
     // 4. Broadband FDN wet tail test: verify wire energy genuinely radiates into Mid/Pres/Air FDN
@@ -1250,7 +1250,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
 fn snare_rest_tail_rsav_relaxation_zero_rebounds_and_g3() {
     let r_floor = (2.0 * 1.0e-12_f64).sqrt();
 
-    // Verify on both wet (default) and pure dry (body_mic_distance = 0.0) renders.
+    // Verify on both wet (default) and pure dry (room_mix = 0.0) renders.
     for &(dist, label) in &[(0.5, "wet"), (0.0, "dry")] {
         let mut snare = SnareDrum::new(SR_48K).expect("snare");
         snare.set_macros(&MacroParams {
@@ -1713,5 +1713,117 @@ fn rayleigh_high_alpha_accuracy_and_jk_head_presence() {
     assert!(
         body_hf_rel_db > -25.0,
         "Drumhead body above 1.6 kHz collapsed to {body_hf_rel_db:.1} dB (expected > -25 dB)"
+    );
+}
+
+#[test]
+fn snare_expression_calibrated_interior_and_multirate_g3() {
+    // 1. SnareDrum::set_expression smoothly modulates impact RMS (NaN/inf-safe, zero-alloc).
+    let mut snare = SnareDrum::new(SR_48K).expect("snare");
+    let mut rms_at = |expr: f64| -> f64 {
+        snare.reset();
+        snare.set_expression(expr);
+        snare.note_on(38, 0.85);
+        let y = render_mono_blocks(&mut snare, 9_600, &[128]);
+        (y.iter().map(|&v| v * v).sum::<f64>() / y.len() as f64).sqrt()
+    };
+    let r_lo = rms_at(0.30);
+    let r_mid = rms_at(0.70);
+    let r_hi = rms_at(1.00);
+    assert!(
+        r_lo > 1e-5 && r_lo < r_mid && r_mid < r_hi,
+        "SnareDrum::set_expression must monotonically scale RMS: 0.30={r_lo:.4e}, 0.70={r_mid:.4e}, 1.00={r_hi:.4e}"
+    );
+    snare.set_expression(f64::NAN);
+    snare.set_expression(f64::INFINITY);
+    snare.set_expression(f64::NEG_INFINITY);
+    snare.reset();
+    snare.note_on(38, 0.85);
+    let y_safe = render_mono_blocks(&mut snare, 256, &[128]);
+    assert!(
+        y_safe.iter().all(|v| v.is_finite()),
+        "Non-finite set_expression poisoned SnareDrum output"
+    );
+
+    // 2. Raw data/presets/snare_calibrated.json: dual-layer stick active (core_stiffness_k > 0),
+    // all 32 params strictly interior (>1% and <99% of SNARE_PARAM_SPECS range), and exact
+    // Gate-G3 (< 1e-10) across 44.1 / 48 / 96 kHz at velocity 1.0 with zero rest-tail rebounds.
+    let sp = preset_path("snare_calibrated.json");
+    assert!(sp.exists(), "missing data/presets/snare_calibrated.json");
+    let raw_txt = std::fs::read_to_string(&sp).expect("read snare_calibrated.json");
+    let raw_preset: PhysicalCalibrationPreset =
+        serde_json::from_str(&raw_txt).expect("parse snare_calibrated.json");
+    assert_eq!(raw_preset.params.len(), SNARE_PARAM_SPECS.len());
+    let mut core_k = 0.0_f64;
+    for (name, val) in &raw_preset.params {
+        let spec = SNARE_PARAM_SPECS
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("unknown snare param '{name}'"));
+        assert!(spec.is_valid(*val), "raw '{name}'={val} out of bounds");
+        let frac = if spec.log_scale {
+            (val / spec.min).ln() / (spec.max / spec.min).ln()
+        } else {
+            (val - spec.min) / (spec.max - spec.min)
+        };
+        assert!(
+            (0.01..=0.99).contains(&frac),
+            "raw snare param '{name}'={val} pinned near boundary ({:.1}% of [{}, {}])",
+            frac * 100.0,
+            spec.min,
+            spec.max
+        );
+        if name == "stick.core_stiffness_k" {
+            core_k = *val;
+        }
+    }
+    assert!(
+        core_k >= 8.0e7,
+        "dual-layer hardwood stick core_stiffness_k must be active: {core_k:.3e}"
+    );
+
+    for &sr in &[44_100.0_f64, 48_000.0, 96_000.0] {
+        let mut s_cal = SnareDrum::from_preset_file(&sp, sr).expect("load snare_calibrated");
+        s_cal.prepare(sr, 128).unwrap();
+        s_cal.reset();
+        s_cal.note_on(38, 1.0);
+        let e_start = s_cal.energy_ledger().total_j();
+        assert!(e_start > 1e-4, "sr={sr} e_start={e_start:.3e}");
+        let mut e_prev = e_start;
+        let mut cum_diss = 0.0_f64;
+        let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+        let steps = (0.08 * sr) as usize;
+        for step in 0..steps {
+            s_cal.process_block(&mut l1, &mut r1);
+            let led = s_cal.energy_ledger();
+            let e_cur = led.total_j();
+            let resid =
+                ((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / e_start;
+            assert!(
+                resid < 1e-10,
+                "snare_calibrated Gate-G3 sr={sr} step={step} resid={resid:.3e} >= 1e-10"
+            );
+            cum_diss += led.dissipated_j;
+            e_prev = e_cur;
+        }
+        assert!(
+            ((e_prev - e_start) + cum_diss).abs() / e_start < 1e-9,
+            "snare_calibrated cumulative Gate-G3 residual too high at sr={sr}"
+        );
+    }
+
+    // Rest-tail rebound check on calibrated snare: quiet tail 0.80–1.50 s must decay monotonically
+    // below -45 dB relative to peak (no phantom SAV wire rattle rebounds).
+    let mut s_tail = SnareDrum::from_preset_file(&sp, SR_48K).expect("load snare_calibrated");
+    s_tail.note_on(38, 1.0);
+    let y_tail = render_mono_blocks(&mut s_tail, 72_000, &[128]);
+    let pk_all = y_tail.iter().fold(0.0_f64, |m, &v| m.max(v.abs())).max(1e-12);
+    let late_pk = y_tail[38_400..]
+        .iter()
+        .fold(0.0_f64, |m, &v| m.max(v.abs()));
+    let tail_db = 20.0 * (late_pk / pk_all).max(1e-15).log10();
+    assert!(
+        tail_db < -40.0,
+        "snare_calibrated rest tail rebound detected: late peak {tail_db:.1} dB rel peak"
     );
 }

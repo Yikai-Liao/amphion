@@ -13,6 +13,17 @@ use crate::phs::{DiracJunction, MAX_SCHUR_PORTS, van_walstijn_contact_guard};
 /// Worst-case active-set iterations: 1 stick + `SNARE_WIRE_POINTS` wires + 1 final verified solve.
 const MAX_ACTIVE_SET_PASSES: usize = SNARE_WIRE_POINTS + 2;
 
+/// Per-step cached free velocities and Berger cross-mobilities (invariant across active-set passes).
+struct StepSchurCache {
+    w_cav_free: f64,
+    w_berger_free: f64,
+    y_bag: f64,
+    y_bgg: f64,
+    v_s0: f64,
+    y_sg: f64,
+    v_ri0: [f64; SNARE_WIRE_POINTS],
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_simultaneous_ports(
     asm: &SnareAssembly,
@@ -28,18 +39,68 @@ pub(crate) fn solve_simultaneous_ports(
     lossless: bool,
 ) -> (f64, f64, f64, [f64; SNARE_WIRE_POINTS]) {
     let h = 0.5 * dt;
+    let level = asm.batter.bank.simd_level();
+    let u_b0 = asm.batter.bank.gather_port_velocity(&asm.batter.area_acc);
+    let u_r0 = asm
+        .resonant
+        .bank
+        .gather_port_velocity(&asm.resonant.area_acc);
+    let u_s0 = asm
+        .shell_wall
+        .bank
+        .gather_port_velocity(&asm.shell_wall.area_acc);
+    let (v_s0, y_sg) = if stick_p.active {
+        let acc_s = &asm.batter.strike_accesses[strike_slot];
+        (
+            asm.batter.bank.gather_port_velocity(acc_s),
+            simd::dot3_f64(
+                level,
+                &acc_s.phi,
+                &asm.batter.g_berger,
+                &asm.batter.bank.inv_mid_denom,
+            ),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let mut v_ri0 = [0.0_f64; SNARE_WIRE_POINTS];
+    for i in 0..SNARE_WIRE_POINTS {
+        if wire_p.active[i] {
+            v_ri0[i] = wire_p.v_r0[i];
+        }
+    }
+    let cache = StepSchurCache {
+        w_cav_free: u_h0 - u_b0 - u_r0 - u_s0,
+        w_berger_free: simd::dot_f64(level, &asm.batter.g_berger, &asm.batter.bank.p_mid),
+        y_bag: simd::dot3_f64(
+            level,
+            &asm.batter.area_acc.phi,
+            &asm.batter.g_berger,
+            &asm.batter.bank.inv_mid_denom,
+        ),
+        y_bgg: simd::dot3_f64(
+            level,
+            &asm.batter.g_berger,
+            &asm.batter.g_berger,
+            &asm.batter.bank.inv_mid_denom,
+        ),
+        v_s0,
+        y_sg,
+        v_ri0,
+    };
+
     for pass in 0..MAX_ACTIVE_SET_PASSES {
         let (n_ports, stick_idx, wire_idx) = assign_active_ports(stick_p, wire_p);
         let f0 = fill_schur_system(
             asm,
             sc,
+            &cache,
             n_ports,
             stick_idx,
             &wire_idx,
             strike_slot,
             p_cav_n,
             r_berger_n,
-            u_h0,
             y_h,
             stick_p,
             wire_p,
@@ -106,73 +167,40 @@ fn assign_active_ports(
 fn fill_schur_system(
     asm: &SnareAssembly,
     sc: &mut SnareStepScratch,
+    cache: &StepSchurCache,
     n_ports: usize,
     stick_idx: Option<usize>,
     wire_idx: &[usize; SNARE_WIRE_POINTS],
     strike_slot: usize,
     p_cav_n: f64,
     r_berger_n: f64,
-    u_h0: f64,
     y_h: f64,
     stick_p: &StickContactPred,
     wire_p: &WirePred,
     h: f64,
 ) -> [f64; MAX_SCHUR_PORTS] {
-    let level = asm.batter.bank.simd_level();
     sc.ws.clear(n_ports);
     let mut f0 = [0.0_f64; MAX_SCHUR_PORTS];
     let mut w_free = [0.0_f64; MAX_SCHUR_PORTS];
 
-    let u_b0 = asm.batter.bank.gather_port_velocity(&asm.batter.area_acc);
-    let u_r0 = asm
-        .resonant
-        .bank
-        .gather_port_velocity(&asm.resonant.area_acc);
-    let u_s0 = asm
-        .shell_wall
-        .bank
-        .gather_port_velocity(&asm.shell_wall.area_acc);
-    w_free[0] = u_h0 - u_b0 - u_r0 - u_s0;
+    w_free[0] = cache.w_cav_free;
     f0[0] = p_cav_n;
     sc.ws.k_port[0][0] = -h * asm.cavity.port.k_air;
 
-    w_free[1] = simd::dot_f64(level, &asm.batter.g_berger, &asm.batter.bank.p_mid);
+    w_free[1] = cache.w_berger_free;
     f0[1] = r_berger_n;
     sc.ws.k_port[1][1] = -h;
 
-    let y_baa = asm
-        .batter
-        .bank
-        .port_mobility(&asm.batter.area_acc, &asm.batter.area_acc);
-    let y_raa = asm
-        .resonant
-        .bank
-        .port_mobility(&asm.resonant.area_acc, &asm.resonant.area_acc);
-    let y_saa = asm
-        .shell_wall
-        .bank
-        .port_mobility(&asm.shell_wall.area_acc, &asm.shell_wall.area_acc);
-    let y_bag = simd::dot3_f64(
-        level,
-        &asm.batter.area_acc.phi,
-        &asm.batter.g_berger,
-        &asm.batter.bank.inv_mid_denom,
-    );
-    let y_bgg = simd::dot3_f64(
-        level,
-        &asm.batter.g_berger,
-        &asm.batter.g_berger,
-        &asm.batter.bank.inv_mid_denom,
-    );
-    sc.ws.y_port[0][0] = y_h + y_baa + y_raa + y_saa;
-    sc.ws.y_port[0][1] = -y_bag;
-    sc.ws.y_port[1][0] = -y_bag;
-    sc.ws.y_port[1][1] = y_bgg;
+    let mob = &asm.schur_mob;
+    sc.ws.y_port[0][0] = y_h + mob.y_baa + mob.y_raa + mob.y_saa;
+    sc.ws.y_port[0][1] = -cache.y_bag;
+    sc.ws.y_port[1][0] = -cache.y_bag;
+    sc.ws.y_port[1][1] = cache.y_bgg;
 
     if let Some(si) = stick_idx {
-        fill_stick_port(asm, sc, si, strike_slot, stick_p, h, &mut f0, &mut w_free);
+        fill_stick_port(asm, sc, cache, si, strike_slot, stick_p, h, &mut f0, &mut w_free);
     }
-    fill_wire_ports(asm, sc, wire_idx, wire_p, h, &mut f0, &mut w_free);
+    fill_wire_ports(asm, sc, cache, wire_idx, wire_p, h, &mut f0, &mut w_free);
 
     for i in 0..n_ports {
         let mut yf = 0.0_f64;
@@ -188,6 +216,7 @@ fn fill_schur_system(
 fn fill_stick_port(
     asm: &SnareAssembly,
     sc: &mut SnareStepScratch,
+    cache: &StepSchurCache,
     si: usize,
     strike_slot: usize,
     stick_p: &StickContactPred,
@@ -195,48 +224,39 @@ fn fill_stick_port(
     f0: &mut [f64; MAX_SCHUR_PORTS],
     w_free: &mut [f64; MAX_SCHUR_PORTS],
 ) {
-    let level = asm.batter.bank.simd_level();
-    let acc_s = &asm.batter.strike_accesses[strike_slot];
-    let v_s0 = asm.batter.bank.gather_port_velocity(acc_s);
-    w_free[si] = asm.stick.sav.vel_m_s - v_s0;
+    let mob = &asm.schur_mob;
+    w_free[si] = asm.stick.sav.vel_m_s - cache.v_s0;
     f0[si] = stick_p.g * asm.stick.sav.r_sav;
     sc.ws.k_port[si][si] = -(h * stick_p.g * stick_p.g + stick_p.r_hc);
-    let y_sa = asm.batter.bank.port_mobility(acc_s, &asm.batter.area_acc);
-    let y_sg = simd::dot3_f64(
-        level,
-        &acc_s.phi,
-        &asm.batter.g_berger,
-        &asm.batter.bank.inv_mid_denom,
-    );
-    let y_ss = asm.batter.bank.port_mobility(acc_s, acc_s) + 1.0 / asm.stick.sav.mass_kg;
+    let y_sa = mob.y_sa[strike_slot];
+    let y_ss = mob.y_ss_head[strike_slot] + 1.0 / asm.stick.sav.mass_kg;
     sc.ws.y_port[0][si] = y_sa;
     sc.ws.y_port[si][0] = y_sa;
-    sc.ws.y_port[1][si] = -y_sg;
-    sc.ws.y_port[si][1] = -y_sg;
+    sc.ws.y_port[1][si] = -cache.y_sg;
+    sc.ws.y_port[si][1] = -cache.y_sg;
     sc.ws.y_port[si][si] = y_ss;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_wire_ports(
     asm: &SnareAssembly,
     sc: &mut SnareStepScratch,
+    cache: &StepSchurCache,
     wire_idx: &[usize; SNARE_WIRE_POINTS],
     wire_p: &WirePred,
     h: f64,
     f0: &mut [f64; MAX_SCHUR_PORTS],
     w_free: &mut [f64; MAX_SCHUR_PORTS],
 ) {
+    let mob = &asm.schur_mob;
     for i in 0..SNARE_WIRE_POINTS {
         let pi = wire_idx[i];
         if pi == usize::MAX {
             continue;
         }
-        let v_ri0 = asm.resonant.bank.gather_port_velocity(&asm.wire_accesses[i]);
-        w_free[pi] = wire_p.v_w0[i] - v_ri0;
+        w_free[pi] = wire_p.v_w0[i] - cache.v_ri0[i];
         f0[pi] = wire_p.g[i] * asm.wire_bed.r_sav;
-        let y_ra = asm
-            .resonant
-            .bank
-            .port_mobility(&asm.wire_accesses[i], &asm.resonant.area_acc);
+        let y_ra = mob.y_wire_area[i];
         sc.ws.y_port[0][pi] = y_ra;
         sc.ws.y_port[pi][0] = y_ra;
         for j in i..SNARE_WIRE_POINTS {
@@ -244,11 +264,7 @@ fn fill_wire_ports(
             if pj == usize::MAX {
                 continue;
             }
-            let y_ij = asm
-                .resonant
-                .bank
-                .port_mobility(&asm.wire_accesses[i], &asm.wire_accesses[j])
-                + if i == j { wire_p.y_w[i] } else { 0.0 };
+            let y_ij = mob.y_wire_wire[i][j] + if i == j { wire_p.y_w[i] } else { 0.0 };
             sc.ws.y_port[pi][pj] = y_ij;
             sc.ws.y_port[pj][pi] = y_ij;
             let k_ij =

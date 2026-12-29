@@ -112,8 +112,12 @@ pub struct ModalBank {
     pub zoh_v: Box<[f64]>,
     /// Effective discrete angular frequencies `omega_tilde` (`0.0` for culled modes).
     pub omega_prewarped: Box<[f64]>,
+    /// Precomputed reciprocal `1 / omega_prewarped` (`0.0` for culled modes) for branchless SIMD.
+    pub(crate) inv_omega_prewarped: Box<[f64]>,
     /// Active damping array (`0.0` in lossless audit, else `sigma_s_inv`).
     pub sigma_eff: Box<[f64]>,
+    /// Precomputed unforced Cayley exact dissipation weight `0.5 * (1 - exp(-2 * sigma * dt))` (`0.0` if culled or lossless).
+    pub(crate) diss_weight: Box<[f64]>,
     /// Midpoint denominator inverse `1 / (1 + dt * sigma_eff + (0.5 * dt * omega)^2)`.
     pub inv_mid_denom: Box<[f64]>,
     /// Dynamic modal coordinate `q` (`[padded_len]`).
@@ -181,7 +185,9 @@ impl ModalBank {
             zoh_q: z(),
             zoh_v: z(),
             omega_prewarped: z(),
+            inv_omega_prewarped: z(),
             sigma_eff: z(),
+            diss_weight: z(),
             inv_mid_denom: z(),
             q: z(),
             p: z(),
@@ -308,14 +314,12 @@ impl ModalBank {
                 &q_slice[start..end],
             );
         }
-        let mut sum = 0.0_f64;
-        for k in start..end {
-            let w = self.omega_prewarped[k];
-            if w > 0.0 {
-                sum += access.phi[k] * (q_slice[k] / w);
-            }
-        }
-        sum
+        simd::dot3_f64(
+            self.simd_level,
+            &access.phi[start..end],
+            &q_slice[start..end],
+            &self.inv_omega_prewarped[start..end],
+        )
     }
 
     /// Pass 3a: scatters port force `force` into `(q_mid, p_mid)` without reflecting yet.
@@ -495,15 +499,12 @@ impl ModalBank {
             if self.discretization == ModalDiscretization::ExactZoh {
                 self.exact_zoh_dissipation_j(ext_force_access, dt)
             } else {
-                let mut sum = 0.0_f64;
-                for k in 0..self.padded_len {
-                    let sig = self.sigma_eff[k];
-                    if self.omega_prewarped[k] > 0.0 && sig > 0.0 {
-                        let one_m_dc2 = -(-2.0 * sig * dt).exp_m1();
-                        sum += 0.5 * one_m_dc2 * (self.q[k] * self.q[k] + self.p[k] * self.p[k]);
-                    }
-                }
-                sum
+                simd::weighted_modal_energy_f64(
+                    self.simd_level,
+                    &self.diss_weight,
+                    &self.q,
+                    &self.p,
+                )
             }
         } else {
             0.0
@@ -693,7 +694,9 @@ impl ModalBank {
 
     fn cull_mode(&mut self, k: usize) {
         self.omega_prewarped[k] = 0.0;
+        self.inv_omega_prewarped[k] = 0.0;
         self.sigma_eff[k] = 0.0;
+        self.diss_weight[k] = 0.0;
         self.inv_mid_denom[k] = 0.0;
         (self.a_qq[k], self.a_qp[k], self.a_pq[k], self.a_pp[k]) = (0.0, 0.0, 0.0, 0.0);
         (self.zoh_q[k], self.zoh_v[k], self.q[k], self.p[k]) = (0.0, 0.0, 0.0, 0.0);
@@ -703,6 +706,8 @@ impl ModalBank {
     fn discretize_mode(&mut self, k: usize, w0: f64, sig: f64, dt: f64) {
         if self.discretization == ModalDiscretization::ExactZoh {
             self.omega_prewarped[k] = w0;
+            self.inv_omega_prewarped[k] = if w0 > 0.0 { 1.0 / w0 } else { 0.0 };
+            self.diss_weight[k] = 0.0;
             self.inv_mid_denom[k] = 1.0 / (1.0 + dt * sig + (0.5 * w0 * dt).powi(2));
             let (cqq, cqv, cvq, cvv) = exact_oscillator_zoh_2x2(w0, sig, dt);
             (self.a_qq[k], self.a_qp[k], self.a_pq[k], self.a_pp[k]) = (cqq, cqv, cvq, cvv);
@@ -716,7 +721,14 @@ impl ModalBank {
         } else {
             0.5 * w0 * dt
         };
-        self.omega_prewarped[k] = if prewarp { (2.0 / dt) * a } else { w0 };
+        let om = if prewarp { (2.0 / dt) * a } else { w0 };
+        self.omega_prewarped[k] = om;
+        self.inv_omega_prewarped[k] = if om > 0.0 { 1.0 / om } else { 0.0 };
+        self.diss_weight[k] = if sig > 0.0 {
+            0.5 * (-(-2.0 * sig * dt).exp_m1())
+        } else {
+            0.0
+        };
         let dc = (-sig * dt).exp();
         let inv = 1.0 / (1.0 + a * a);
         let (cs, sn) = ((1.0 - a * a) * inv, 2.0 * a * inv);

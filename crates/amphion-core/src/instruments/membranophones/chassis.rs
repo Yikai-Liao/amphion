@@ -9,7 +9,7 @@
 //!   shell-wall resonance (`~260–880 Hz`), geometry-invariant cylindrical cavity modal pairing,
 //!   Phase-1 dual-layer SI `MalletContactSav` contact prediction & phantom-energy-free re-strike,
 //!   Phase-1 `SubspaceFdnCoupler` impedance-matched multi-bank hall exchange with true dry
-//!   `body_mic_distance == 0.0` decoupling, and native per-step Gate-G3 physical dissipation.
+//!   `room_mix == 0.0` decoupling, and native per-step Gate-G3 physical dissipation.
 //! - **Contract**:
 //!   - Designed for direct composition by `SnareDrum`, `Timpani`, and future drums (`Tom`,
 //!     `BassDrum`, `Taiko`) without flag-bloated god-structs.
@@ -126,6 +126,10 @@ pub struct HeadDampingProfile {
     pub high_azimuthal_base_mult: f64,
     /// Linear slope per azimuthal order above `m = 3` (`0.0` open; `0.14` kettle).
     pub high_azimuthal_slope: f64,
+    /// Kelvin-Voigt viscoelastic plate-bending loss tangent `tan(delta_kv) >= 0` (`0.0` disabled;
+    /// `~0.10–0.18` coated Mylar film), adding physical flexural dissipation
+    /// `sigma_kv(f) = pi * f * tan(delta_kv) * (flex * nu^2) / (1 + flex * nu^2)`.
+    pub kv_loss_tangent: f64,
 }
 
 impl HeadDampingProfile {
@@ -139,7 +143,15 @@ impl HeadDampingProfile {
             radial_overtone_mult: 1.0,
             high_azimuthal_base_mult: 1.0,
             high_azimuthal_slope: 0.0,
+            kv_loss_tangent: 0.0,
         }
+    }
+
+    /// Returns a copy with Kelvin-Voigt viscoelastic flexural bending loss tangent `tan_delta`.
+    #[inline]
+    pub const fn with_kv_loss_tangent(mut self, tan_delta: f64) -> Self {
+        self.kv_loss_tangent = tan_delta;
+        self
     }
 
     /// Baffled parabolic copper kettle damping profile for orchestral `Timpani` (`0.50..260 s^-1`,
@@ -153,6 +165,7 @@ impl HeadDampingProfile {
             radial_overtone_mult: 1.85,
             high_azimuthal_base_mult: 1.35,
             high_azimuthal_slope: 0.14,
+            kv_loss_tangent: 0.0,
         }
     }
 }
@@ -426,7 +439,13 @@ impl MembraneHead {
                 1.0
             };
             let nu_damp = (m.alpha / anchor_mode.alpha.max(1.0)).max(0.25);
-            let mut sig = (tuning.sigma0_s_inv * mode_rad_mult * nu_damp.powf(tuning.sigma_freq_exp))
+            let bend_frac = (flex * nu * nu) / (1.0 + flex * nu * nu);
+            let sigma_kv = PI
+                * self.bank.freq_hz[k]
+                * tuning.damping.kv_loss_tangent.max(0.0)
+                * bend_frac;
+            let mut sig = (tuning.sigma0_s_inv * mode_rad_mult * nu_damp.powf(tuning.sigma_freq_exp)
+                + sigma_kv)
                 .max(sigma_min);
             if let Some(s_max) = tuning.damping.sigma_max_s_inv {
                 sig = sig.min(s_max.max(sigma_min));
@@ -701,6 +720,12 @@ pub struct CylindricalShellWall {
     pub f_min_hz: f64,
     /// Bearing-edge rim Givens coupling angle at 48 kHz.
     pub rim_couple_angle_48k: f64,
+    /// Precomputed per-mode inhomogeneous bearing-edge Givens cosines (`[n_modes]`).
+    rim_cos: Box<[f64]>,
+    /// Precomputed per-mode inhomogeneous bearing-edge Givens sines (`[n_modes]`).
+    rim_sin: Box<[f64]>,
+    /// Sample rate at which `rim_cos` / `rim_sin` were prepared.
+    prepared_sr: f64,
     /// Cavity cross-mode Givens coupling angle at 48 kHz.
     pub cavity_couple_angle_48k: f64,
     /// Acoustic radiation gain scalar.
@@ -824,9 +849,10 @@ impl CylindricalShellWall {
         let base_area_gain =
             -spec.cavity_pressure_coupling.max(0.0) * (wall_area / (nm as f64).sqrt()) / modal_mass.sqrt();
         for (k, &f) in freqs.iter().enumerate() {
-            // Smooth modal breathing taper: lower ovalizing/breathing modes couple slightly stronger
-            // to uniform cavity pressure than higher short-wavelength shell bending modes.
-            let taper = 1.0 / (1.0 + 0.35 * ((f / f_lo) - 1.0).max(0.0));
+            // Smooth modal breathing taper: for a rigid 6 mm maple drum shell (`380-680 Hz`),
+            // acoustic wavelengths (`0.5-0.9 m`) exceed shell depth (`0.14 m`), so uniform internal
+            // cavity pressure excites the full ovalizing shell band cleanly.
+            let taper = 1.0 / (1.0 + 0.12 * ((f / f_lo) - 1.0).max(0.0));
             area_phi[k] = base_area_gain * taper;
         }
         let area_acc = ModalAccess::from_normalized(&area_phi, bank.padded_len);
@@ -842,6 +868,11 @@ impl CylindricalShellWall {
             spec.areal_density_kg_m2,
         );
 
+        let rim_angle = spec.rim_couple_angle_48k.clamp(0.0, 0.35);
+        let mut rim_cos = vec![1.0_f64; nm].into_boxed_slice();
+        let mut rim_sin = vec![0.0_f64; nm].into_boxed_slice();
+        Self::fill_rim_givens(&mut rim_cos, &mut rim_sin, rim_angle, sample_rate_hz);
+
         Ok(Self {
             bank,
             area_acc,
@@ -854,10 +885,32 @@ impl CylindricalShellWall {
             depth_m: spec.depth_m,
             areal_density_kg_m2: spec.areal_density_kg_m2,
             f_min_hz: f_lo,
-            rim_couple_angle_48k: spec.rim_couple_angle_48k.clamp(0.0, 0.35),
+            rim_couple_angle_48k: rim_angle,
+            rim_cos,
+            rim_sin,
+            prepared_sr: sample_rate_hz.max(1000.0),
             cavity_couple_angle_48k: spec.cavity_couple_angle_48k.clamp(0.0, 0.35),
             rad_gain: spec.rad_gain.max(0.0),
         })
+    }
+
+    fn fill_rim_givens(
+        rim_cos: &mut [f64],
+        rim_sin: &mut [f64],
+        rim_couple_angle_48k: f64,
+        sample_rate_hz: f64,
+    ) {
+        let sr_scale = (48_000.0 / sample_rate_hz.max(1000.0)).sqrt();
+        for k in 0..rim_cos.len().min(rim_sin.len()) {
+            // Physically non-uniform circumferential bearing-edge impedance across lug casings,
+            // ply seam, and strainer hardware (`0.55..1.45x` around mean `rim_couple_angle_48k`):
+            // prevents degenerate 40-mode coherent Rabi beating while preserving exact `||p||^2`.
+            let frac = ((k as f64 + 0.5) * 0.618_033_988_75).fract();
+            let ang_k = (rim_couple_angle_48k * (0.55 + 0.90 * frac) * sr_scale).clamp(0.0, FRAC_PI_4);
+            let (s, c) = ang_k.sin_cos();
+            rim_sin[k] = s;
+            rim_cos[k] = c;
+        }
     }
 
     fn fill_shell_rad_weights(
@@ -879,10 +932,10 @@ impl CylindricalShellWall {
             let f = freqs_hz[k].max(80.0);
             let kr = (TAU * f / C_AIR) * radius_m;
             let rad_eff = kr / (1.0 + kr * kr).sqrt();
-            // Higher circumferential shell-bending modes exhibit stronger local multipole
-            // cancellation than low ovalizing modes, avoiding a sharp upper band-edge spike.
+            // Higher circumferential shell-bending modes exhibit mild local multipole
+            // cancellation while keeping full 400-650 Hz maple shell warmth and projection.
             let u_band = k as f64 / n_m1;
-            let multipole_taper = (1.0 - 0.55 * u_band * u_band).max(0.25);
+            let multipole_taper = (1.0 - 0.22 * u_band * u_band).max(0.50);
             let sgn = rad_signs.get(k).copied().unwrap_or(1.0);
             out[k] = sgn * geom_scale * rad_eff * multipole_taper;
         }
@@ -911,6 +964,13 @@ impl CylindricalShellWall {
         self.cavity_couple_angle_48k = cavity_couple_angle_48k.clamp(0.0, 0.35);
         self.rad_gain = rad_gain.max(0.0);
         self.bank.prepare(sample_rate_hz)?;
+        Self::fill_rim_givens(
+            &mut self.rim_cos,
+            &mut self.rim_sin,
+            self.rim_couple_angle_48k,
+            sample_rate_hz,
+        );
+        self.prepared_sr = sample_rate_hz.max(1000.0);
         Self::fill_shell_rad_weights(
             &mut self.rad_weights,
             &self.bank.freq_hz,
@@ -932,9 +992,18 @@ impl CylindricalShellWall {
         mut cavity_bank: Option<&mut ModalBank>,
         sample_rate_hz: f64,
     ) -> (f64, u64) {
-        let sr_scale = (48_000.0 / sample_rate_hz.max(1000.0)).sqrt();
-        let ang_rim = (self.rim_couple_angle_48k * sr_scale).clamp(0.0, FRAC_PI_4);
-        let (sr_s, sr_c) = ang_rim.sin_cos();
+        let sr_clamped = sample_rate_hz.max(1000.0);
+        let sr_scale = (48_000.0 / sr_clamped).sqrt();
+        let has_rim = self.rim_couple_angle_48k > 0.0;
+        if has_rim && (sr_clamped - self.prepared_sr).abs() > 1e-6 {
+            Self::fill_rim_givens(
+                &mut self.rim_cos,
+                &mut self.rim_sin,
+                self.rim_couple_angle_48k,
+                sr_clamped,
+            );
+            self.prepared_sr = sr_clamped;
+        }
         let ang_cav = (self.cavity_couple_angle_48k * sr_scale).clamp(0.0, FRAC_PI_4);
         let (sc_s, sc_c) = ang_cav.sin_cos();
         let mut solves = 0_u64;
@@ -944,10 +1013,11 @@ impl CylindricalShellWall {
                 continue;
             }
             let mut ps = self.bank.p[k];
-            if ang_rim > 0.0 {
+            if has_rim {
                 let hk = self.rim_head_modes[k];
                 if hk < top_bank.padded_len && top_bank.omega_prewarped[hk] > 0.0 {
-                    let (ph, ps1) = DiracJunction::givens_2way(sr_c, sr_s, top_bank.p[hk], ps);
+                    let (ph, ps1) =
+                        DiracJunction::givens_2way(self.rim_cos[k], self.rim_sin[k], top_bank.p[hk], ps);
                     top_bank.p[hk] = ph;
                     ps = ps1;
                     solves += 1;
@@ -1071,6 +1141,12 @@ pub struct ShellCavity {
     pub pair_bottom: Box<[usize]>,
     /// Non-axisymmetric cross-mode Givens coupling angle at 48 kHz (`rad`).
     pub cross_mode_angle_48k: f64,
+    /// Precomputed per-mode cylindrical Neumann-Dirichlet modal overlap Givens cosines.
+    cross_cos: Box<[f64]>,
+    /// Precomputed per-mode cylindrical Neumann-Dirichlet modal overlap Givens sines.
+    cross_sin: Box<[f64]>,
+    /// Sample rate at which `cross_cos` / `cross_sin` were prepared.
+    prepared_sr: f64,
     /// Previous vent volume velocity `u_h_mid` for physical radiation acceleration `dU/dt`.
     pub prev_u_h: f64,
     /// Smoothed vent acceleration state (physical acoustic vent inertia LP).
@@ -1158,6 +1234,12 @@ impl ShellCavity {
             (None, Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
         };
 
+        let cross_ang = cross_mode_angle_48k.clamp(0.0, 0.45);
+        let n_cross = pair_top.len();
+        let mut cross_cos = vec![1.0_f64; n_cross].into_boxed_slice();
+        let mut cross_sin = vec![0.0_f64; n_cross].into_boxed_slice();
+        Self::fill_cross_givens(&mut cross_cos, &mut cross_sin, cross_ang, sample_rate_hz);
+
         Ok(Self {
             volume_m3: vol,
             k_air_nom,
@@ -1165,11 +1247,33 @@ impl ShellCavity {
             mode_bank,
             pair_top,
             pair_bottom,
-            cross_mode_angle_48k: cross_mode_angle_48k.clamp(0.0, 0.45),
+            cross_mode_angle_48k: cross_ang,
+            cross_cos,
+            cross_sin,
+            prepared_sr: sample_rate_hz.max(1000.0),
             prev_u_h: 0.0,
             vent_lp: 0.0,
-            vent_lp_cutoff_hz: spec.vent_lp_cutoff_hz.max(100.0),
+            vent_lp_cutoff_hz: spec.vent_lp_cutoff_hz.max(40.0),
         })
+    }
+
+    fn fill_cross_givens(
+        cross_cos: &mut [f64],
+        cross_sin: &mut [f64],
+        cross_mode_angle_48k: f64,
+        sample_rate_hz: f64,
+    ) {
+        let sr_scale = (48_000.0 / sample_rate_hz.max(1000.0)).sqrt();
+        for j in 0..cross_cos.len().min(cross_sin.len()) {
+            // Physically varying Neumann-to-Dirichlet radial/axial overlap across cylindrical
+            // air modes (`0.60..1.40x` around mean `cross_mode_angle_48k`): prevents degenerate
+            // uniform Rabi splitting while preserving exact orthogonal `||p||^2` conservation.
+            let frac = ((j as f64 + 0.5) * 0.754_877_666_25).fract();
+            let ang_j = (cross_mode_angle_48k * (0.60 + 0.80 * frac) * sr_scale).clamp(0.0, 0.45);
+            let (s, c) = ang_j.sin_cos();
+            cross_sin[j] = s;
+            cross_cos[j] = c;
+        }
     }
 
     /// Updates bulk stiffness, vent resistance, and cross-mode coupling without allocating.
@@ -1184,6 +1288,13 @@ impl ShellCavity {
         self.port.r_h = vent_resistance.max(0.0);
         self.port.prepare(sample_rate_hz)?;
         self.cross_mode_angle_48k = cross_mode_angle_48k.clamp(0.0, 0.45);
+        Self::fill_cross_givens(
+            &mut self.cross_cos,
+            &mut self.cross_sin,
+            self.cross_mode_angle_48k,
+            sample_rate_hz,
+        );
+        self.prepared_sr = sample_rate_hz.max(1000.0);
         if let Some(ref mut cb) = self.mode_bank {
             cb.prepare(sample_rate_hz)?;
         }
@@ -1210,7 +1321,7 @@ impl ShellCavity {
         let vent_diss = self.port.neck_dissipation_j(u_h_mid, dt);
         let raw_accel = (u_h_mid - self.prev_u_h) * sr;
         self.prev_u_h = u_h_mid;
-        let a = (1.0 - (-TAU * self.vent_lp_cutoff_hz / sr).exp()).clamp(0.02, 1.0);
+        let a = (1.0 - (-TAU * self.vent_lp_cutoff_hz / sr).exp()).clamp(0.002, 1.0);
         self.vent_lp += a * (raw_accel - self.vent_lp);
         (self.vent_lp, vent_diss)
     }
@@ -1227,14 +1338,23 @@ impl ShellCavity {
             return (0.0, 0);
         };
         let diss = cb.step_exact_simd_with_dissipation(None);
-        let ang = (self.cross_mode_angle_48k * (48_000.0 / sample_rate_hz.max(1000.0)).sqrt())
-            .clamp(0.0, 0.45);
-        let (sn, cs) = ang.sin_cos();
+        let sr_clamped = sample_rate_hz.max(1000.0);
+        if self.cross_mode_angle_48k > 0.0 && (sr_clamped - self.prepared_sr).abs() > 1e-6 {
+            Self::fill_cross_givens(
+                &mut self.cross_cos,
+                &mut self.cross_sin,
+                self.cross_mode_angle_48k,
+                sr_clamped,
+            );
+            self.prepared_sr = sr_clamped;
+        }
         let n_modes = self.pair_top.len().min(cb.padded_len);
         for j in 0..n_modes {
             if cb.omega_prewarped[j] <= 0.0 {
                 continue;
             }
+            let cs = self.cross_cos[j];
+            let sn = self.cross_sin[j];
             let mut pc = cb.p[j];
             let tk = self.pair_top[j];
             if tk < top_bank.padded_len && top_bank.omega_prewarped[tk] > 0.0 {
@@ -1556,7 +1676,7 @@ impl DualLayerStick {
 ///
 /// Enforces impedance-matched per-channel wave-port angles & stereo radiation weights,
 /// continuous RT60 & air-absorption LP preservation across `prepare(sr)`, true dry
-/// `body_mic_distance == 0.0` decoupling (`sin_port == 0`, `(wet_l, wet_r) == (0, 0)`),
+/// `room_mix == 0.0` decoupling (`sin_port == 0`, `(wet_l, wet_r) == (0, 0)`),
 /// and native exact per-step dissipation accounting.
 #[derive(Clone, Debug)]
 pub struct MembranophoneHallCoupler {
@@ -1644,14 +1764,14 @@ impl MembranophoneHallCoupler {
         })
     }
 
-    /// Maps normalized VST/macro `body_mic_distance in [0.0, 1.0]` to `SubspaceFdnCoupler::room_mix`:
+    /// Maps normalized VST/macro `room_mix in [0.0, 1.0]` to `SubspaceFdnCoupler::room_mix`:
     /// - `0.0` -> `0.0` (strictly dry: zero FDN port coupling and zero wet stereo output!)
     /// - `0.5` (default) -> `1.0` (nominal calibrated concert presence)
     /// - `1.0` -> `2.0` (distant room mic)
     #[inline]
-    pub fn set_body_mic_distance(&mut self, body_mic_distance: f64) {
-        let d = if body_mic_distance.is_finite() {
-            body_mic_distance.clamp(0.0, 1.0)
+    pub fn set_room_mix(&mut self, room_mix: f64) {
+        let d = if room_mix.is_finite() {
+            room_mix.clamp(0.0, 1.0)
         } else {
             0.5
         };

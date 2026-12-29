@@ -3,131 +3,131 @@
   "params": [
     [
       "batter.f01_hz",
-      187.0
+      187.17562643799738
     ],
     [
       "batter.sigma0_s_inv",
-      17.0
+      18.9
     ],
     [
       "batter.sigma_freq_exp",
-      0.95
+      1.18
     ],
     [
       "batter.mono_damp_mult",
-      0.86
+      1.92
     ],
     [
       "batter.berger_scale",
-      0.86
+      1.6
     ],
     [
       "batter.flex_stiffness",
-      0.000108
+      8.846715839104607e-05
     ],
     [
       "resonant.freq_ratio",
-      1.27
+      1.3073981833295387
     ],
     [
       "resonant.sigma0_s_inv",
-      33.0
+      53.0
     ],
     [
       "shell.wall_sigma0_s_inv",
-      39.5
+      36.706427355401594
     ],
     [
       "shell.wall_rim_couple",
-      0.0062
+      0.038
     ],
     [
       "shell.wall_rad_gain",
-      2.8
+      3.68
     ],
     [
       "cavity.coupling_scale",
-      0.48
+      1.44
     ],
     [
       "cavity.vent_resistance",
-      53000.0
+      10800.0
     ],
     [
       "cavity.cross_mode_couple",
-      0.036
+      0.041055033809786465
     ],
     [
       "stick.v_min_m_s",
-      0.13
+      0.032
     ],
     [
       "stick.v_max_m_s",
-      5.5
+      9.3
     ],
     [
       "stick.stiffness_k",
-      10800000.0
+      21500000.0
     ],
     [
       "stick.core_stiffness_k",
-      0.0
+      265000000.0
     ],
     [
       "stick.damping_eta",
-      0.28
+      0.355
     ],
     [
       "stick.strike_radius_frac",
-      0.408
+      0.415
     ],
     [
       "snare.wire_stiffness_k",
-      10200000.0
+      25125229.96120467
     ],
     [
       "snare.wire_clearance_um",
-      3.1
+      2.1
     ],
     [
       "snare.wire_stagger_um",
-      50.0
+      52.0
     ],
     [
       "snare.coil_couple_angle",
-      0.0155
+      0.16841731787504657
     ],
     [
       "snare.coil_sigma0_s_inv",
-      18.6
+      21.8
     ],
     [
       "snare.coil_rad_gain",
-      0.90
+      6.72
     ],
     [
       "snare.coil_rad_tilt",
-      -0.20
+      0.2
     ],
     [
       "snare.body_rad_tilt",
-      0.08
+      0.18
     ],
     [
       "hall.fdn_mix",
-      0.22
+      0.14
     ],
     [
       "hall.fdn_rt60_s",
-      1.42
+      1.6
     ],
     [
       "hall.fdn_lp_hz",
-      5200.0
+      3600.0
     ],
     [
       "hall.wire_port_angle",
-      0.09
+      0.022
     ]
   ]
 }

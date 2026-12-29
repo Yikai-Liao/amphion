@@ -1,7 +1,10 @@
 //! Unified simultaneous `PLIM-SAV-PH` midpoint step and exact Gate-G3 energy ledger
 //! for [`super::SnareDrum`].
 
-use super::assembly::{SNARE_WIRE_POINTS, SnareAssembly, WIRE_COIL_MODES};
+use super::assembly::{SNARE_WIRE_POINTS, SnareAssembly};
+use super::builders::{
+    BODY_BATTER_WEIGHT, BODY_RESONANT_WEIGHT, BODY_SHELL_WEIGHT, DRY_RAD_SCALE, WIRE_RAD_WEIGHT,
+};
 use super::schur::solve_simultaneous_ports;
 use super::spec::SnarePhysicalParams;
 use crate::instruments::membranophones::chassis::{StickContactPred, relax_contact_rsav};
@@ -16,6 +19,11 @@ use crate::phs::{
 pub(crate) struct SnareStepScratch {
     pub ws: SchurPortWorkspace,
     pub dirac_counters: PrimitiveUsageCounters,
+    /// Cached resonant-head displacements at the 12 wire points from end of previous frame
+    /// (since neither cavity cross-modes nor FDN modify `resonant.bank.q`, this avoids
+    /// computing 12 × `dot3_f64(144)` twice per sample).
+    pub w_res_cached: [f64; SNARE_WIRE_POINTS],
+    pub w_res_valid: bool,
 }
 
 impl SnareStepScratch {
@@ -23,12 +31,20 @@ impl SnareStepScratch {
         Self {
             ws: SchurPortWorkspace::new(MAX_SCHUR_PORTS),
             dirac_counters: PrimitiveUsageCounters::default(),
+            w_res_cached: [0.0; SNARE_WIRE_POINTS],
+            w_res_valid: false,
         }
+    }
+
+    #[inline]
+    pub fn invalidate_wire_disp_cache(&mut self) {
+        self.w_res_valid = false;
     }
 }
 
 pub(crate) struct WirePred {
     pub v_w0: [f64; SNARE_WIRE_POINTS],
+    pub v_r0: [f64; SNARE_WIRE_POINTS],
     pub y_w: [f64; SNARE_WIRE_POINTS],
     pub delta: [f64; SNARE_WIRE_POINTS],
     pub g: [f64; SNARE_WIRE_POINTS],
@@ -75,13 +91,18 @@ pub(crate) fn step_snare_frame(
         .batter
         .bank
         .current_port_displacement(&asm.batter.strike_accesses[strike_slot]);
-    let mut w_res_n = [0.0_f64; SNARE_WIRE_POINTS];
-    for i in 0..SNARE_WIRE_POINTS {
-        w_res_n[i] = asm
-            .resonant
-            .bank
-            .current_port_displacement(&asm.wire_accesses[i]);
-    }
+    let w_res_n = if sc.w_res_valid {
+        sc.w_res_cached
+    } else {
+        let mut arr = [0.0_f64; SNARE_WIRE_POINTS];
+        for i in 0..SNARE_WIRE_POINTS {
+            arr[i] = asm
+                .resonant
+                .bank
+                .current_port_displacement(&asm.wire_accesses[i]);
+        }
+        arr
+    };
     let r_berger_n = asm.batter.eval_berger_gradient();
 
     asm.batter.bank.predict_midpoint_simd(dt);
@@ -137,6 +158,7 @@ pub(crate) fn step_snare_frame(
     );
     let wire_bed_diss = commit_wire_bed_and_dissipation(
         asm,
+        sc,
         &wire_p,
         &f_wires,
         dt,
@@ -198,6 +220,7 @@ fn predict_wires(
     let h = 0.5 * dt;
     let mut wp = WirePred {
         v_w0: [0.0; SNARE_WIRE_POINTS],
+        v_r0: [0.0; SNARE_WIRE_POINTS],
         y_w: [0.0; SNARE_WIRE_POINTS],
         delta: [0.0; SNARE_WIRE_POINTS],
         g: [0.0; SNARE_WIRE_POINTS],
@@ -207,6 +230,7 @@ fn predict_wires(
     let mut v_pot_total = 0.0_f64;
     for i in 0..SNARE_WIRE_POINTS {
         let v_r0 = asm.resonant.bank.gather_port_velocity(&asm.wire_accesses[i]);
+        wp.v_r0[i] = v_r0;
         let m = asm.wire_bed.wire_mass_kg[i];
         let w = asm.wire_bed.wire_omega[i];
         let sig = if lossless {
@@ -286,6 +310,7 @@ fn apply_modal_updates(
 
 fn commit_wire_bed_and_dissipation(
     asm: &mut SnareAssembly,
+    sc: &mut SnareStepScratch,
     wire_p: &WirePred,
     f_wires: &[f64; SNARE_WIRE_POINTS],
     dt: f64,
@@ -324,7 +349,7 @@ fn commit_wire_bed_and_dissipation(
             // Exact analytical dissipation `integral_0^dt m * w^2 * sig_q * x(t)^2 dt` guarantees
             // `min_eff_sigma >= 30 s^-1` across all 12 wire strands (eliminating velocity-rotation
             // Zeno position pinning while keeping `lossless == true` strictly conservative).
-            const WIRE_CREEP_SIGMA_S_INV: f64 = 30.0;
+            const WIRE_CREEP_SIGMA_S_INV: f64 = 36.0;
             let decay_q = (-WIRE_CREEP_SIGMA_S_INV * dt).exp();
             let one_minus_sq = -(-2.0 * WIRE_CREEP_SIGMA_S_INV * dt).exp_m1();
             let m = asm.wire_bed.wire_mass_kg[i];
@@ -346,12 +371,14 @@ fn commit_wire_bed_and_dissipation(
             .resonant
             .bank
             .current_port_displacement(&asm.wire_accesses[i]);
+        sc.w_res_cached[i] = w_res_new;
         let d_new = asm.wire_bed.wire_pos[i] - w_res_new - asm.wire_bed.clearance_m[i];
         if d_new > 0.0 {
             let p = asm.wire_bed.exponent_p[i];
             v_now += (asm.wire_bed.stiffness_k[i] / (p + 1.0)) * d_new.powf(p + 1.0);
         }
     }
+    sc.w_res_valid = true;
     let rsav_diss = relax_contact_rsav(
         &mut asm.wire_bed.r_sav,
         v_now,
@@ -370,54 +397,48 @@ fn step_wire_coils_and_dissipation(
 ) -> (f64, f64) {
     let coil_diss = asm.wire_coil_bank.step_exact_simd_with_dissipation(None);
     let sr_scale = (48_000.0 / sr).sqrt();
-    // Physical soldered brass snare end-plate mechanical momentum scattering across all 12 strands:
-    // distributes center-head impact energy smoothly across all 12 strands (and all 1024 dense
-    // helical wire coil modes) via exact orthogonal 2-way Givens rotations (`||p||^2` conserved),
-    // eliminating sparse single-strand modal gaps and periodic `k * f_res` rectifier combs while
-    // `WIRE_CREEP_SIGMA_S_INV` guarantees uniform >= 30 s^-1 position relaxation (zero Zeno trap).
+    // Inhomogeneous passive brass end-plate / adjacent-strand momentum sharing across the 12
+    // snare wires (`0.08..0.16 rad` at 48 kHz -> inharmonic eigenfrequencies 450–1,150 Hz, strictly
+    // below the 1.6–2.5 kHz snare crack band while breaking synchronous 210 Hz pulse-train combs
+    // and conserving exact `||p||^2`).
     let mut pw_arr = [0.0_f64; SNARE_WIRE_POINTS];
     for i in 0..SNARE_WIRE_POINTS {
         pw_arr[i] = asm.wire_bed.wire_mass_kg[i].sqrt() * asm.wire_bed.wire_vel[i];
     }
-    let plate_ang = (0.42 * sr_scale).clamp(0.0, 0.65);
-    let (sp_s, sp_c) = plate_ang.sin_cos();
-    for stride in [1_usize, 5_usize] {
-        for i in 0..SNARE_WIRE_POINTS {
-            let j = (i + stride) % SNARE_WIRE_POINTS;
-            let (a, b) = DiracJunction::givens_2way(sp_c, sp_s, pw_arr[i], pw_arr[j]);
-            pw_arr[i] = a;
-            pw_arr[j] = b;
-        }
+    let sr_lin = 48_000.0 / sr;
+    for i in 0..SNARE_WIRE_POINTS {
+        let j = (i + 1) % SNARE_WIRE_POINTS;
+        let frac = ((i as f64 + 0.5) * 0.618_033_988).fract();
+        let plate_ang = ((0.08 + 0.08 * frac) * sr_lin).clamp(0.0, 0.25);
+        let (sp_s, sp_c) = plate_ang.sin_cos();
+        let (a, b) = DiracJunction::givens_2way(sp_c, sp_s, pw_arr[i], pw_arr[j]);
+        pw_arr[i] = a;
+        pw_arr[j] = b;
     }
-    let ang_wire = (params.snare_coil_couple_angle * sr_scale).clamp(0.0, 0.40);
+    // Contiguous-SIMD broadband orthogonal subspace Givens wave-port per snare strand:
+    // couples each wire's impact momentum instantaneously and symmetrically across its full
+    // 560 Hz - 16.5 kHz helical steel coil slice (`||u_i||_2 == 1` over active modes -> exact
+    // Gate-G2/G3 conservation with zero sequential bias and zero non-contiguous scalar bottleneck).
+    let ang_wire = (params.snare_coil_couple_angle * sr_scale).clamp(0.0, std::f64::consts::FRAC_PI_4);
     let (sw_s, sw_c) = ang_wire.sin_cos();
+    let level = asm.wire_coil_bank.simd_level();
     let mut wire_drive_tap = 0.0_f64;
     for i in 0..SNARE_WIRE_POINTS {
         let sqrt_m = asm.wire_bed.wire_mass_kg[i].sqrt();
         let mut pw = pw_arr[i];
         wire_drive_tap += if i % 2 == 0 { pw } else { -pw };
-        // Coprime stride (29, gcd(29, 85) = 1) interleaves low, mid, and high wire octaves
-        // uniformly through every wire's Givens cascade across the full wire coil modal band.
-        let modes_per_wire = WIRE_COIL_MODES / SNARE_WIRE_POINTS;
-        let start = (i * 11) % modes_per_wire;
-        for step_k in 0..modes_per_wire {
-            let k_ord = (start + step_k * 29) % modes_per_wire;
-            let m_idx = (i + k_ord * SNARE_WIRE_POINTS).min(WIRE_COIL_MODES - 1);
-            if asm.wire_coil_bank.omega_prewarped[m_idx] > 0.0 {
-                let (pw_next, pm_next) =
-                    DiracJunction::givens_2way(sw_c, sw_s, pw, asm.wire_coil_bank.p[m_idx]);
-                pw = pw_next;
-                asm.wire_coil_bank.p[m_idx] = pm_next;
+        if asm.wire_strand_active[i] {
+            let s0 = asm.wire_block_offsets[i];
+            let s1 = asm.wire_block_offsets[i + 1];
+            let u_slice = &asm.wire_subspace_u[s0..s1];
+            let p_slice = &mut asm.wire_coil_bank.p[s0..s1];
+            let v_sub = simd::dot_f64(level, u_slice, p_slice);
+            let (pw_next, v_next) = DiracJunction::givens_2way(sw_c, sw_s, pw, v_sub);
+            let dv = v_next - v_sub;
+            if dv != 0.0 {
+                simd::axpy_f64(level, dv, u_slice, p_slice);
             }
-        }
-        if i < (WIRE_COIL_MODES % SNARE_WIRE_POINTS) {
-            let m_tail = modes_per_wire * SNARE_WIRE_POINTS + i;
-            if asm.wire_coil_bank.omega_prewarped[m_tail] > 0.0 {
-                let (pw_next, pm_next) =
-                    DiracJunction::givens_2way(sw_c, sw_s, pw, asm.wire_coil_bank.p[m_tail]);
-                pw = pw_next;
-                asm.wire_coil_bank.p[m_tail] = pm_next;
-            }
+            pw = pw_next;
         }
         asm.wire_bed.wire_vel[i] = pw / sqrt_m;
     }
@@ -435,19 +456,27 @@ fn mix_stereo_radiation(
 ) -> (f64, f64) {
     let rad_batter = asm.batter.radiate_pressure();
     let rad_resonant = asm.resonant.radiate_pressure();
-    let rad_wire = simd::dot_f64(
+    let rad_wire_v = simd::dot_f64(
         asm.wire_coil_bank.simd_level(),
         &asm.wire_rad_w,
         &asm.wire_coil_bank.p,
     );
-    // Physical monopole acoustic radiation pressure p_rad = (rho_0 / 4*pi*r) * dU/dt from 7mm vent.
-    let rad_vent = vent_accel * 0.40e-5;
-    // Front/overhead concert mic blend: direct top batter head + shell-diffracted bottom head + maple shell + vent.
-    let body = (0.42 * rad_batter - 0.32 * rad_resonant) + 0.52 * shell_rad + rad_vent;
-    let wire = params.snare_coil_rad_gain * rad_wire * 0.44;
-    let dry_l = 0.0155 * (body + 1.015 * wire);
-    let dry_r = 0.0155 * (body + 0.985 * wire);
-    // Note: when body_mic_distance == 0.0, SubspaceFdnCoupler outputs (0.0, 0.0) identically!
+    let rad_wire = asm.wire_rad_b0 * (rad_wire_v - asm.wire_rad_prev_v)
+        + asm.wire_rad_a1 * asm.wire_rad_prev_p;
+    asm.wire_rad_prev_v = rad_wire_v;
+    asm.wire_rad_prev_p = rad_wire;
+    // Physical monopole acoustic radiation pressure p_rad = -(rho_0 / 4*pi*r) * dU/dt from 8mm shell vent
+    // (`u_h_mid = u_h0 - h*y_h*p_cav_mid`, so outward air-puff acceleration is `-vent_accel`; 62 Hz
+    // viscous jet inertia LP captures authentic 25-80 Hz Helmholtz chest puff with zero DC).
+    let rad_vent = -vent_accel * 1.55e-3;
+    // Close concert mic blend: direct top batter head + shell-diffracted bottom head + maple shell + vent.
+    let body = (BODY_BATTER_WEIGHT * rad_batter + BODY_RESONANT_WEIGHT * rad_resonant)
+        + BODY_SHELL_WEIGHT * shell_rad
+        + rad_vent;
+    let wire = params.snare_coil_rad_gain * rad_wire * WIRE_RAD_WEIGHT;
+    let dry_l = DRY_RAD_SCALE * (body + 1.015 * wire);
+    let dry_r = DRY_RAD_SCALE * (body + 0.985 * wire);
+    // Note: when room_mix == 0.0, SubspaceFdnCoupler outputs (0.0, 0.0) identically!
     (dry_l + fdn_l, dry_r + fdn_r)
 }
 
