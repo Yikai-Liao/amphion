@@ -447,7 +447,7 @@ impl BowedCorpus {
         // 2. Arched spruce/maple upper shell continuum (`Q ~ 18..30` wood damping + mixed
         //    driving-point x radiation polarities restoring pole-zero wood formants and
         //    2–5 dB Mathews-Kohut vibrato harmonic AM shimmer).
-        let f_start = (b1p * profile.continuum_start_ratio).max(b1p + 120.0);
+        let f_start = (b1p * profile.continuum_start_ratio).max(b1p * 1.22);
         let f_end = profile.corpus_f_max_hz;
         let rem = (CORPUS_MODES - LOW_CORPUS_MODES) as f64;
         let bh_width = profile.continuum_bh_width.max(0.18);
@@ -653,7 +653,7 @@ impl BowedCorpus {
             self.sample_rate_hz,
         );
         // Scale exported FDN radiation weights by live `room_mix` so GPU wet radiation matches
-        // `SubspaceFdnCoupler::step_modal_bank` identically across all `body_mic_distance` settings.
+        // `SubspaceFdnCoupler::step_modal_bank` identically across all `room_mix` settings.
         let mix = self.room.room_mix() as f32;
         for ch in 0..tbl.fdn_channels {
             tbl.fdn_params_f32[ch * 5 + 3] *= mix;

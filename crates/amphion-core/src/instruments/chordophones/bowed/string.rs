@@ -484,6 +484,7 @@ impl BowedString {
         &mut self,
         velocity: f64,
         expression: f64,
+        use_gm2_vel_curve: bool,
         carry_vel_abs: f64,
         profile: &BowedFamilyProfile,
         params: &BowedPhysicalParams,
@@ -518,7 +519,8 @@ impl BowedString {
             return;
         }
         self.note_vel_norm = velocity.clamp(0.05, 1.0);
-        let (v_mag, effort, lift) = self.compute_si_bow_kinematics(expression, params);
+        let (v_mag, effort, lift) =
+            self.compute_si_bow_kinematics(expression, use_gm2_vel_curve, params);
         self.update_dynamic_beta(effort, profile, params, beta_offset);
         self.set_schelleng_targets(v_mag, lift, profile, params, beta_offset);
 
@@ -596,14 +598,16 @@ impl BowedString {
     }
 
     /// Maps MIDI `(note_vel_norm, expression)` directly onto physical SI bow velocity
-    /// across `[bow.velocity_min, bow.velocity_max]` (`m / s`) modulated by the official
-    /// MMA General MIDI 2 `CC11` square-law expression transducer (`40 * log10(cc11 / 127)`
-    /// dB `=> expr^2`), with equal-bridge-force impedance scaling `Z_ref / Z_0` and smooth
-    /// *al niente* bow-lift feathering as `expression -> 0`.
+    /// across `[bow.velocity_min, bow.velocity_max]` (`m / s`) obeying the official MMA
+    /// General MIDI 2 / DLS-2 square-law dynamic transducer (`40 * log10(val / 127)` dB):
+    /// when continuous `CC11` expression is active (`use_gm2_vel_curve == false`), `expr^2`
+    /// carries the square-law phrasing curve; on velocity-only MIDI streams (`CC11` absent),
+    /// `note_vel_norm^2` carries the standard GM2 square-law dynamic range.
     #[inline]
     fn compute_si_bow_kinematics(
         &self,
         expression: f64,
+        use_gm2_vel_curve: bool,
         params: &BowedPhysicalParams,
     ) -> (f64, f64, f64) {
         let expr = expression.clamp(0.0, 1.5);
@@ -612,7 +616,12 @@ impl BowedString {
         }
         let v_min = params.bow_velocity_min.max(1e-3);
         let v_max = params.bow_velocity_max.max(v_min * 1.25);
-        let v_stroke = v_min + (v_max - v_min) * self.note_vel_norm;
+        let vel_drive = if use_gm2_vel_curve {
+            self.note_vel_norm * self.note_vel_norm
+        } else {
+            self.note_vel_norm
+        };
+        let v_stroke = v_min + (v_max - v_min) * vel_drive;
         let expr_gm2 = expr * expr;
         let v_req = (v_stroke * expr_gm2 * self.z_power_comp).clamp(0.0, v_max * 1.65);
         let effort = ((v_stroke / v_max) * expr_gm2).clamp(0.0, 1.40);
@@ -644,7 +653,7 @@ impl BowedString {
             (self.target_vel, self.target_force) = (0.0, 0.0);
             return;
         }
-        let (v_mag, effort, lift) = self.compute_si_bow_kinematics(expression, params);
+        let (v_mag, effort, lift) = self.compute_si_bow_kinematics(expression, false, params);
         self.update_dynamic_beta(effort, profile, params, beta_offset);
         self.set_schelleng_targets(v_mag, lift, profile, params, beta_offset);
     }
