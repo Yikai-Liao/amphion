@@ -31,12 +31,14 @@ pub mod metrics;
 pub mod oracle;
 
 pub use calibrator::{
-    AdamOptimizer, BpttFdCheck, BpttFdReport, BpttGradients, CalibrationConfig, CalibrationResult,
-    CalibrationTarget, CmaEs, CmaEsConfig, ModalFdnBpttModel, ObjectiveBreakdown,
-    PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients, PassiveBodyBpttPreset,
-    PassiveBodyOperators, PhysicalCalibrator, SplitMix64, Stage2BodyBpttCalibrator,
-    Stage2BpttConfig, Stage2BpttResult, evaluate_objective_breakdown,
-    mr_stft_envelope_loss_and_grad,
+    AdamOptimizer, BpttFdCheck, BpttFdReport, BpttGradients, CalibrationConfig,
+    CalibrationProvenance, CalibrationResult, CalibrationTarget, CmaEs, CmaEsConfig,
+    ModalFdnBpttModel, ObjectiveBreakdown, PassiveBodyBaseline, PassiveBodyBpttBounds,
+    PassiveBodyBpttGradients, PassiveBodyBpttPreset, PassiveBodyOperators, PhysicalCalibrator,
+    Sha256Hasher, SplitMix64, Stage2BodyBpttCalibrator, Stage2BpttConfig, Stage2BpttResult,
+    build_calibration_provenance, evaluate_objective_breakdown, hash_calibration_dataset_files,
+    mr_stft_envelope_loss_and_grad, resolve_git_rev, sha256_hex,
+    utc_timestamp_iso8601_from_unix_secs, utc_timestamp_now_iso8601,
 };
 pub use io::{
     AudioBuffer, MidiEvent, MidiEventKind, ScoreNote, extract_score_notes, load_wav, midi_to_hz,

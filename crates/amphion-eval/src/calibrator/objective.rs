@@ -3,7 +3,7 @@
 //! [`super::physical_calibrator::PhysicalCalibrator`].
 
 use super::physical_calibrator::CalibrationConfig;
-use crate::io::{AudioBuffer, MidiEvent, extract_score_notes};
+use crate::io::{AudioBuffer, MidiEvent, extract_score_notes, midi_to_hz};
 use crate::metrics::fft::{
     Radix2Fft, centered_stft_power_with_plan, erb_band_bins, periodic_hann, symmetric_hann,
 };
@@ -11,7 +11,18 @@ use crate::metrics::spectral::{ACTIVE_FRAME_FLOOR, OCTAVE_10_BANDS, POWER_FLOOR}
 use amphion_core::instruments::PhysicalParamBound;
 use serde::{Deserialize, Serialize};
 
-/// Per-component breakdown of the v2 perceptual calibration objective.
+const ATTACK_SIX_BANDS_HZ: [(f64, f64); 6] = [
+    (20.0, 80.0),
+    (80.0, 250.0),
+    (250.0, 800.0),
+    (800.0, 2_500.0),
+    (2_500.0, 8_000.0),
+    (8_000.0, 16_000.0),
+];
+const MAX_TRACKED_ATTACK_ONSETS: usize = 64;
+const OVERTONE_RATIO_COUNT: usize = 9; // f/f0 = 2..=10
+
+/// Per-component breakdown of the v3 perceptual calibration objective.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ObjectiveBreakdown {
     /// 24-band ERB active-frame MAE (dB).
@@ -33,6 +44,12 @@ pub struct ObjectiveBreakdown {
     /// Presence/air spectral flatness (2.5–16 kHz) + inter-harmonic noise floor + HNR match penalty.
     #[serde(default)]
     pub texture_hnr_penalty: f64,
+    /// Aligned `0..60 ms` onset attack-window HF/percussive transient MAE + deficit penalty (dB).
+    #[serde(default)]
+    pub attack_transient_mae_db: f64,
+    /// Aligned `0..60 ms` `f/f0` overtone-ratio (`2..=10`) partial chime MAE + deficit penalty (dB).
+    #[serde(default)]
+    pub overtone_chime_mae_db: f64,
     /// Weighted sum minimized by [`super::physical_calibrator::PhysicalCalibrator`].
     pub total_loss: f64,
 }
@@ -55,8 +72,20 @@ pub(crate) struct TargetFeatures {
     plan_2k: Radix2Fft,
     win_2k: Vec<f64>,
     we_2k: f64,
+    plan_512: Radix2Fft,
+    win_512: Vec<f64>,
+    we_512: f64,
     plan_8k: Radix2Fft,
     win_8k: Vec<f64>,
+    attack_onsets_s: Vec<f64>,
+    attack_six_band_bins: [Vec<usize>; 6],
+    attack_hf_bins: Vec<usize>,
+    target_attack_bands_db: [f64; 6],
+    target_attack_band_active: [bool; 6],
+    target_attack_hf_contrast_db: Option<f64>,
+    pitched_onsets: Vec<(f64, f64)>,
+    target_overtone_rel_db: [f64; OVERTONE_RATIO_COUNT],
+    target_overtone_active: [bool; OVERTONE_RATIO_COUNT],
     plan_ac: Option<Radix2Fft>,
     hnr_n_fft: usize,
     hnr_decim: usize,
@@ -101,6 +130,8 @@ impl TargetFeatures {
         let norm = normalize_rms(&audio.mono);
         let plan_2k = Radix2Fft::new(2048);
         let (win_2k, we_2k) = periodic_hann(2048);
+        let plan_512 = Radix2Fft::new(512);
+        let (win_512, we_512) = periodic_hann(512);
         let plan_8k = Radix2Fft::new(8192);
         let win_8k = symmetric_hann(8192);
 
@@ -141,6 +172,48 @@ impl TargetFeatures {
         let dur_s = norm.len() as f64 / f64::from(sr.max(1));
         let (hi_stft_mask, lo_stft_mask, hi_env_mask, lo_env_mask, has_register_split) =
             build_register_masks(events, dur_s, sr, nf2k, env_target_db.len());
+
+        // Precompute aligned 0..60 ms attack-window spectral & f/f0 overtone target profiles
+        // so Stage-1 CMA-ES cannot fall into the L1 over-smoothing trap by muting chimes/plucks.
+        let (attack_onsets_s, pitched_onsets) = extract_attack_and_pitched_onsets(events, dur_s);
+        let attack_six_band_bins = six_band_bins_for_fft(512, sr);
+        let bin_hz_512 = f64::from(sr) / 512.0;
+        let nyq_hz_512 = 0.5 * f64::from(sr);
+        let attack_hf_bins: Vec<usize> = (0..257)
+            .filter(|&k| {
+                let hz = k as f64 * bin_hz_512;
+                hz >= 1_500.0 && hz <= 12_000.0_f64.min(nyq_hz_512)
+            })
+            .collect();
+        let (target_attack_bands_db, target_attack_hf_contrast_db) =
+            compute_attack_window_profile(
+                &norm,
+                sr,
+                &attack_onsets_s,
+                &plan_512,
+                &win_512,
+                we_512,
+                &attack_six_band_bins,
+                &attack_hf_bins,
+            );
+        let att_peak_db = target_attack_bands_db
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut target_attack_band_active = [false; 6];
+        if !attack_onsets_s.is_empty() && att_peak_db > -100.0 {
+            for b in 0..6 {
+                target_attack_band_active[b] =
+                    !attack_six_band_bins[b].is_empty() && target_attack_bands_db[b] > att_peak_db - 45.0;
+            }
+        }
+        let (target_overtone_rel_db, target_overtone_counts) =
+            compute_attack_overtone_profile(&norm, sr, &pitched_onsets, &plan_2k, &win_2k);
+        let mut target_overtone_active = [false; OVERTONE_RATIO_COUNT];
+        for r in 0..OVERTONE_RATIO_COUNT {
+            target_overtone_active[r] =
+                target_overtone_counts[r] >= 1 && target_overtone_rel_db[r] > -58.0;
+        }
 
         // Presence (2.5–8 kHz) and Air (8–16 kHz) spectral flatness + inter-harmonic contrast
         // directly from the cached 2048-pt STFT power spectrum.
@@ -208,8 +281,20 @@ impl TargetFeatures {
             plan_2k,
             win_2k,
             we_2k,
+            plan_512,
+            win_512,
+            we_512,
             plan_8k,
             win_8k,
+            attack_onsets_s,
+            attack_six_band_bins,
+            attack_hf_bins,
+            target_attack_bands_db,
+            target_attack_band_active,
+            target_attack_hf_contrast_db,
+            pitched_onsets,
+            target_overtone_rel_db,
+            target_overtone_active,
             plan_ac,
             hnr_n_fft,
             hnr_decim,
@@ -319,6 +404,8 @@ impl TargetFeatures {
         let dynamics_corr_penalty = self.dynamics_and_corr_penalty(&env_c_db, &env_c_lin);
         let register_balance_penalty = self.register_balance_loss(&frame_stft_mae, &env_c_db);
         let texture_hnr_penalty = self.texture_and_hnr_penalty(&p2k, nf2k, nb2k, &norm);
+        let attack_transient_mae_db = self.attack_transient_loss(&norm);
+        let overtone_chime_mae_db = self.overtone_chime_loss(&norm);
 
         // Scale texture/HNR matching alongside `weight_stft` so CMA-ES genuinely fits physical
         // horsehair-rosin / breath / wire broadband texture & HNR rather than sterile pure tones.
@@ -331,7 +418,9 @@ impl TargetFeatures {
             + cfg.weight_narrowband_comb * narrowband_comb_penalty
             + cfg.weight_dynamics_corr * dynamics_corr_penalty
             + cfg.weight_register_balance * register_balance_penalty
-            + weight_texture_hnr * texture_hnr_penalty;
+            + weight_texture_hnr * texture_hnr_penalty
+            + cfg.weight_attack_transient * attack_transient_mae_db
+            + cfg.weight_overtone_chime * overtone_chime_mae_db;
 
         ObjectiveBreakdown {
             erb_mae_db,
@@ -343,8 +432,86 @@ impl TargetFeatures {
             dynamics_corr_penalty,
             register_balance_penalty,
             texture_hnr_penalty,
+            attack_transient_mae_db,
+            overtone_chime_mae_db,
             total_loss,
         }
+    }
+
+    fn attack_transient_loss(&self, cand_norm: &[f64]) -> f64 {
+        if self.attack_onsets_s.is_empty() || !self.target_attack_band_active.iter().any(|&a| a) {
+            return 0.0;
+        }
+        let (cand_bands_db, cand_hf_contrast_db) = compute_attack_window_profile(
+            cand_norm,
+            self.sample_rate_hz,
+            &self.attack_onsets_s,
+            &self.plan_512,
+            &self.win_512,
+            self.we_512,
+            &self.attack_six_band_bins,
+            &self.attack_hf_bins,
+        );
+        // Emphasize Mid (0.8-2.5k), Presence (2.5-8k), and Air (8-16k) inside 0..60 ms so
+        // CMA-ES cannot improve global L1 average by killing mallet/pluck/stick transients.
+        const BAND_W: [f64; 6] = [0.6, 0.8, 1.0, 1.4, 1.6, 1.4];
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        let mut hf_deficit_hinge = 0.0_f64;
+        for b in 0..6 {
+            if !self.target_attack_band_active[b] {
+                continue;
+            }
+            let diff = cand_bands_db[b] - self.target_attack_bands_db[b];
+            num += BAND_W[b] * diff.abs();
+            den += BAND_W[b];
+            if b >= 3 && diff < -2.5 {
+                hf_deficit_hinge += 0.55 * (-diff - 2.5);
+            }
+        }
+        let band_mae = if den > 0.0 { num / den } else { 0.0 };
+        let contrast_pen = match (cand_hf_contrast_db, self.target_attack_hf_contrast_db) {
+            (Some(c), Some(t)) => 0.35 * (c - t).abs() + 0.30 * (t - c - 2.5).max(0.0),
+            _ => 0.0,
+        };
+        band_mae + hf_deficit_hinge + contrast_pen
+    }
+
+    fn overtone_chime_loss(&self, cand_norm: &[f64]) -> f64 {
+        if self.pitched_onsets.is_empty() || !self.target_overtone_active.iter().any(|&a| a) {
+            return 0.0;
+        }
+        let (cand_rel_db, cand_counts) = compute_attack_overtone_profile(
+            cand_norm,
+            self.sample_rate_hz,
+            &self.pitched_onsets,
+            &self.plan_2k,
+            &self.win_2k,
+        );
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        let mut deficit_hinge = 0.0_f64;
+        for r in 0..OVERTONE_RATIO_COUNT {
+            if !self.target_overtone_active[r] {
+                continue;
+            }
+            let t_db = self.target_overtone_rel_db[r];
+            let c_db = if cand_counts[r] >= 1 {
+                cand_rel_db[r]
+            } else {
+                -70.0
+            };
+            let diff = c_db - t_db;
+            // Emphasize audible overtone chimes (e.g. Marimba 4x/10x, Guitar/Violin upper harmonics).
+            let w = if t_db > -35.0 { 1.5 } else { 0.85 };
+            num += w * diff.abs();
+            den += w;
+            if t_db > -48.0 && diff < -3.0 {
+                deficit_hinge += 0.40 * (-diff - 3.0);
+            }
+        }
+        let mae = if den > 0.0 { num / den } else { 0.0 };
+        mae + deficit_hinge
     }
 
     fn texture_and_hnr_penalty(
@@ -836,6 +1003,255 @@ fn build_register_masks(
     let has_split = hi_stft.iter().filter(|&&b| b).count() >= 4
         && lo_stft.iter().filter(|&&b| b).count() >= 4;
     (hi_stft, lo_stft, hi_env, lo_env, has_split)
+}
+
+fn six_band_bins_for_fft(n_fft: usize, sr: u32) -> [Vec<usize>; 6] {
+    let bin_hz = f64::from(sr) / n_fft as f64;
+    let n_bins = n_fft / 2 + 1;
+    let nyq = 0.5 * f64::from(sr);
+    std::array::from_fn(|b| {
+        let (lo, hi) = ATTACK_SIX_BANDS_HZ[b];
+        let hi_c = hi.min(nyq);
+        (0..n_bins)
+            .filter(|&k| {
+                let hz = k as f64 * bin_hz;
+                hz >= lo && hz < hi_c
+            })
+            .collect()
+    })
+}
+
+fn extract_attack_and_pitched_onsets(
+    events: &[MidiEvent],
+    dur_s: f64,
+) -> (Vec<f64>, Vec<(f64, f64)>) {
+    let mut notes = extract_score_notes(events, dur_s);
+    if notes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    notes.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+
+    let mut distinct_onsets: Vec<f64> = Vec::new();
+    let mut pitched: Vec<(f64, f64)> = Vec::new();
+    for n in &notes {
+        if n.start_s < 0.0 || n.start_s >= dur_s {
+            continue;
+        }
+        if distinct_onsets
+            .last()
+            .is_none_or(|&prev| n.start_s - prev >= 0.025)
+        {
+            distinct_onsets.push(n.start_s);
+        }
+        if n.channel != 9 {
+            let f0 = midi_to_hz(n.note);
+            if f0.is_finite() && (27.5..=4_500.0).contains(&f0) {
+                pitched.push((n.start_s, f0));
+            }
+        }
+    }
+
+    let subsample = |v: &mut Vec<f64>| {
+        if v.len() > MAX_TRACKED_ATTACK_ONSETS {
+            let n = v.len();
+            let picked: Vec<f64> = (0..MAX_TRACKED_ATTACK_ONSETS)
+                .map(|i| v[(i * n) / MAX_TRACKED_ATTACK_ONSETS])
+                .collect();
+            *v = picked;
+        }
+    };
+    subsample(&mut distinct_onsets);
+    if pitched.len() > MAX_TRACKED_ATTACK_ONSETS {
+        let n = pitched.len();
+        pitched = (0..MAX_TRACKED_ATTACK_ONSETS)
+            .map(|i| pitched[(i * n) / MAX_TRACKED_ATTACK_ONSETS])
+            .collect();
+    }
+    (distinct_onsets, pitched)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_attack_window_profile(
+    mono: &[f64],
+    sr: u32,
+    onsets_s: &[f64],
+    plan_512: &Radix2Fft,
+    win_512: &[f64],
+    we_512: f64,
+    six_band_bins: &[Vec<usize>; 6],
+    hf_bins: &[usize],
+) -> ([f64; 6], Option<f64>) {
+    if onsets_s.is_empty() || mono.len() < 512 {
+        return ([-120.0; 6], None);
+    }
+    let sr_f = f64::from(sr.max(1));
+    let att_len = ((0.060 * sr_f).round() as usize).max(512);
+    let sus_off = (0.080 * sr_f).round() as usize;
+    let sus_len = ((0.140 * sr_f).round() as usize).max(512);
+
+    let mut band_sum = [0.0_f64; 6];
+    let mut band_frames = 0_usize;
+    let mut hf_contrasts: Vec<f64> = Vec::with_capacity(onsets_s.len());
+
+    for (idx, &t0) in onsets_s.iter().enumerate() {
+        let i0 = ((t0 * sr_f).round() as usize).min(mono.len());
+        let i1 = (i0 + att_len).min(mono.len());
+        if i1.saturating_sub(i0) < 256 {
+            continue;
+        }
+        let seg = &mono[i0..i1];
+        let (p_att, nf_att, nb_att) =
+            centered_stft_power_with_plan(plan_512, win_512, we_512, seg, 512, 128, seg.len());
+        let mut att_hf_sum = 0.0_f64;
+        for f in 0..nf_att {
+            let row = &p_att[f * nb_att..(f + 1) * nb_att];
+            for (b, idxs) in six_band_bins.iter().enumerate() {
+                band_sum[b] += idxs.iter().map(|&k| row[k]).sum::<f64>();
+            }
+            att_hf_sum += hf_bins.iter().map(|&k| row[k]).sum::<f64>();
+            band_frames += 1;
+        }
+        let att_hf_mean = att_hf_sum / nf_att.max(1) as f64;
+
+        // Compare 0..60 ms HF attack energy against 80..220 ms sustain (clipped before next onset).
+        let s0 = i0 + sus_off;
+        let next_i0 = onsets_s
+            .get(idx + 1)
+            .map_or(mono.len(), |&tn| (tn * sr_f).round() as usize);
+        let s1 = (s0 + sus_len).min(next_i0).min(mono.len());
+        if s1.saturating_sub(s0) >= 512 && !hf_bins.is_empty() {
+            let s_seg = &mono[s0..s1];
+            let (p_sus, nf_sus, nb_sus) = centered_stft_power_with_plan(
+                plan_512,
+                win_512,
+                we_512,
+                s_seg,
+                512,
+                256,
+                s_seg.len(),
+            );
+            let mut sus_hf_sum = 0.0_f64;
+            for f in 0..nf_sus {
+                let row = &p_sus[f * nb_sus..(f + 1) * nb_sus];
+                sus_hf_sum += hf_bins.iter().map(|&k| row[k]).sum::<f64>();
+            }
+            let sus_hf_mean = sus_hf_sum / nf_sus.max(1) as f64;
+            if att_hf_mean > 1e-10 || sus_hf_mean > 1e-10 {
+                let ratio_db = 10.0 * (att_hf_mean.max(POWER_FLOOR) / sus_hf_mean.max(POWER_FLOOR)).log10();
+                hf_contrasts.push(ratio_db.clamp(-30.0, 40.0));
+            }
+        }
+    }
+
+    let mut out_db = [-120.0_f64; 6];
+    if band_frames > 0 {
+        let inv = 1.0 / band_frames as f64;
+        for b in 0..6 {
+            out_db[b] = 10.0 * (band_sum[b] * inv).max(POWER_FLOOR).log10();
+        }
+    }
+    let med_contrast = if hf_contrasts.is_empty() {
+        None
+    } else {
+        hf_contrasts.sort_by(f64::total_cmp);
+        Some(hf_contrasts[hf_contrasts.len() / 2])
+    };
+    (out_db, med_contrast)
+}
+
+fn compute_attack_overtone_profile(
+    mono: &[f64],
+    sr: u32,
+    pitched_onsets: &[(f64, f64)],
+    plan_2k: &Radix2Fft,
+    win_2k: &[f64],
+) -> ([f64; OVERTONE_RATIO_COUNT], [usize; OVERTONE_RATIO_COUNT]) {
+    if pitched_onsets.is_empty() || mono.len() < 256 {
+        return ([-70.0; OVERTONE_RATIO_COUNT], [0; OVERTONE_RATIO_COUNT]);
+    }
+    let sr_f = f64::from(sr.max(1));
+    let bin_hz = sr_f / 2048.0;
+    let nyq_cap = 0.45 * sr_f;
+    let n_bins = 1025_usize;
+    let att_cap = ((0.060 * sr_f).round() as usize).clamp(256, 2048);
+
+    let mut per_ratio: [Vec<f64>; OVERTONE_RATIO_COUNT] =
+        std::array::from_fn(|_| Vec::with_capacity(pitched_onsets.len()));
+    let mut frame = vec![0.0_f64; 2048];
+    let mut re = vec![0.0_f64; 2048];
+    let mut im = vec![0.0_f64; 2048];
+    let mut spec = vec![0.0_f64; n_bins];
+    let mut bg_buf = Vec::with_capacity(128);
+
+    for &(t0, f0) in pitched_onsets {
+        let i0 = ((t0 * sr_f).round() as usize).min(mono.len());
+        let i1 = (i0 + att_cap).min(mono.len());
+        let seg_len = i1.saturating_sub(i0);
+        if seg_len < 256 {
+            continue;
+        }
+        frame.fill(0.0);
+        // Apply Hann window over the exact `seg_len` attack slice, zero-padded to 2048.
+        let denom = (seg_len.saturating_sub(1)).max(1) as f64;
+        if seg_len == 2048 {
+            for i in 0..2048 {
+                frame[i] = mono[i0 + i] * win_2k[i];
+            }
+        } else {
+            for i in 0..seg_len {
+                let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / denom).cos());
+                frame[i] = mono[i0 + i] * w;
+            }
+        }
+        plan_2k.real_power_spectrum_with_scratch(&frame, &mut re, &mut im, &mut spec);
+
+        let k1_lo = ((f0 * 0.94 / bin_hz).floor() as usize).clamp(1, n_bins - 1);
+        let k1_hi = ((f0 * 1.06 / bin_hz).ceil() as usize).clamp(k1_lo, n_bins - 1);
+        let mut p1 = 0.0_f64;
+        for &p in &spec[k1_lo..=k1_hi] {
+            p1 = p1.max(p);
+        }
+        if p1 <= 1e-12 {
+            continue;
+        }
+        // Verify genuine tonal fundamental peak (+6 dB above local [0.5*f0, 2.0*f0] median)
+        // so unpitched broadband drums do not inject spurious f/f0 measurements.
+        let bg_lo = ((f0 * 0.5 / bin_hz).floor() as usize).clamp(1, n_bins - 1);
+        let bg_hi = ((f0 * 2.0 / bin_hz).ceil() as usize).clamp(bg_lo, n_bins - 1);
+        bg_buf.clear();
+        bg_buf.extend_from_slice(&spec[bg_lo..=bg_hi]);
+        bg_buf.sort_by(f64::total_cmp);
+        let bg_med = bg_buf[bg_buf.len() / 2].max(1e-18);
+        if p1 < 4.0 * bg_med {
+            continue;
+        }
+
+        for (r_idx, ratio_vals) in per_ratio.iter_mut().enumerate() {
+            let fr = (r_idx + 2) as f64 * f0;
+            if fr >= nyq_cap {
+                continue;
+            }
+            let kr_lo = ((fr * 0.94 / bin_hz).floor() as usize).clamp(1, n_bins - 1);
+            let kr_hi = ((fr * 1.06 / bin_hz).ceil() as usize).clamp(kr_lo, n_bins - 1);
+            let mut pr = 0.0_f64;
+            for &p in &spec[kr_lo..=kr_hi] {
+                pr = pr.max(p);
+            }
+            let rel_db = (10.0 * (pr.max(1e-18) / p1).log10()).clamp(-70.0, 25.0);
+            ratio_vals.push(rel_db);
+        }
+    }
+
+    let mut medians = [-70.0_f64; OVERTONE_RATIO_COUNT];
+    let mut counts = [0_usize; OVERTONE_RATIO_COUNT];
+    for r in 0..OVERTONE_RATIO_COUNT {
+        counts[r] = per_ratio[r].len();
+        if !per_ratio[r].is_empty() {
+            per_ratio[r].sort_by(f64::total_cmp);
+            medians[r] = per_ratio[r][per_ratio[r].len() / 2];
+        }
+    }
+    (medians, counts)
 }
 
 /// Computes active-frame presence (`2.5–8 kHz`) and air (`8–16 kHz`) median & linear-mean

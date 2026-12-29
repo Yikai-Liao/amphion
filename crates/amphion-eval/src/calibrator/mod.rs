@@ -9,10 +9,12 @@ pub mod cma_es;
 mod objective;
 /// Universal lightweight `PhysicalCalibrator` over arbitrary dynamic `&[PhysicalParamBound]`.
 pub mod physical_calibrator;
+/// Automated optimizer provenance (SHA-256 dataset hashing, git revision, UTC ISO-8601 timestamps).
+pub mod provenance;
 
 pub use amphion_core::instruments::{
-    PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients, PassiveBodyBpttPreset,
-    PassiveBodyOperators,
+    CalibrationProvenance, PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttGradients,
+    PassiveBodyBpttPreset, PassiveBodyOperators,
 };
 pub use bptt_modal::{
     AdamOptimizer, BpttFdCheck, BpttFdReport, BpttGradients, ModalFdnBpttModel,
@@ -22,4 +24,8 @@ pub use cma_es::{CmaEs, CmaEsConfig, SplitMix64};
 pub use objective::{ObjectiveBreakdown, evaluate_objective_breakdown};
 pub use physical_calibrator::{
     CalibrationConfig, CalibrationResult, CalibrationTarget, PhysicalCalibrator,
+};
+pub use provenance::{
+    Sha256Hasher, build_calibration_provenance, hash_calibration_dataset_files, resolve_git_rev,
+    sha256_hex, utc_timestamp_iso8601_from_unix_secs, utc_timestamp_now_iso8601,
 };

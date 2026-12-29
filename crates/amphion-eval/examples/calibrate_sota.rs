@@ -19,7 +19,7 @@ use amphion_core::instruments::chordophones::{
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
 use amphion_core::instruments::chordophones::guitar::GuitarBody;
 use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
-use amphion_core::instruments::{CalibrationProvenance, Instrument, PhysicalCalibrationPreset};
+use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
 use amphion_core::phs::{
     FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
@@ -27,8 +27,8 @@ use amphion_eval::calibrator::bptt_modal::Stage2BpttWindow;
 use amphion_eval::{
     AudioBuffer, CalibrationConfig, CalibrationTarget, MidiEvent, MidiEventKind, ModalFdnBpttModel,
     PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrator,
-    Stage2BodyBpttCalibrator, Stage2BpttConfig, evaluate_objective_breakdown, load_wav,
-    parse_midi_events, render_instrument_events,
+    Stage2BodyBpttCalibrator, Stage2BpttConfig, build_calibration_provenance,
+    evaluate_objective_breakdown, load_wav, parse_midi_events, render_instrument_events,
 };
 use amphion_core::instruments::membranophones::{MembranophoneBpttBundle, SnareDrum, Timpani};
 use std::env;
@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 struct TargetSpec {
     name: &'static str,
+    canonical_slug: &'static str,
     bench_dir: &'static str,
     preset_path: &'static str,
     default_bptt_knots: usize,
@@ -48,6 +49,7 @@ struct TargetSpec {
 const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         name: "violin",
+        canonical_slug: "concert_violin",
         bench_dir: "benchmarks/chordophones/violin",
         preset_path: "data/presets/violin_calibrated.json",
         default_bptt_knots: 24,
@@ -57,6 +59,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "cello",
+        canonical_slug: "bowed_cello",
         bench_dir: "benchmarks/chordophones/bowed_cello",
         preset_path: "data/presets/cello_calibrated.json",
         default_bptt_knots: 24,
@@ -66,6 +69,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "erhu",
+        canonical_slug: "erhu",
         bench_dir: "benchmarks/chordophones/erhu",
         preset_path: "data/presets/erhu_calibrated.json",
         default_bptt_knots: 16,
@@ -75,6 +79,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "guitar",
+        canonical_slug: "classical_guitar",
         bench_dir: "benchmarks/chordophones/classical_guitar",
         preset_path: "data/presets/guitar_calibrated.json",
         default_bptt_knots: 24,
@@ -84,6 +89,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "snare",
+        canonical_slug: "snare_drum",
         bench_dir: "benchmarks/membranophones/snare_drum",
         preset_path: "data/presets/snare_calibrated.json",
         default_bptt_knots: 24,
@@ -93,6 +99,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "timpani",
+        canonical_slug: "timpani",
         bench_dir: "benchmarks/membranophones/timpani",
         preset_path: "data/presets/timpani_calibrated.json",
         default_bptt_knots: 16,
@@ -102,6 +109,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "marimba",
+        canonical_slug: "marimba",
         bench_dir: "benchmarks/idiophones/marimba",
         preset_path: "data/presets/marimba_calibrated.json",
         default_bptt_knots: 16,
@@ -111,6 +119,7 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "gong",
+        canonical_slug: "bronze_gong",
         bench_dir: "benchmarks/idiophones/bronze_gong",
         preset_path: "data/presets/gong_calibrated.json",
         default_bptt_knots: 24,
@@ -142,6 +151,7 @@ struct CliArgs {
     seed: u64,
     use_defaults: bool,
     repo_root: Option<PathBuf>,
+    bench_dir_override: Option<PathBuf>,
     init_preset: Option<PathBuf>,
     out_stage1: Option<PathBuf>,
     out_stage2: Option<PathBuf>,
@@ -176,7 +186,7 @@ fn default_safe_threads() -> usize {
 }
 
 fn usage() -> &'static str {
-    "Usage: calibrate_sota <instrument> [--repo-root PATH] [--stage1-only|--stage2-only|--both] \
+    "Usage: calibrate_sota <instrument> [--repo-root PATH] [--bench-dir PATH] [--stage1-only|--stage2-only|--both] \
      [--generations N] [--population N] [--polish N] [--sigma F] [--bptt-steps N] [--bptt-lr F] \
      [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
      [--bptt-start F] [--bptt-l2 F] \
@@ -215,6 +225,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut seed = 2026_1225_u64;
     let mut use_defaults = false;
     let mut repo_root = None;
+    let mut bench_dir_override = None;
     let mut init_preset = None;
     let mut out_stage1 = None;
     let mut out_stage2 = None;
@@ -329,6 +340,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--defaults" => use_defaults = true,
             "--repo-root" => repo_root = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--bench-dir" => bench_dir_override = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--init-preset" => init_preset = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--out" => out_stage1 = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--out-bptt" => out_stage2 = Some(PathBuf::from(next_val(&mut i, a)?)),
@@ -363,6 +375,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         seed,
         use_defaults,
         repo_root,
+        bench_dir_override,
         init_preset,
         out_stage1,
         out_stage2,
@@ -807,131 +820,6 @@ fn slice_audio(audio: &AudioBuffer, max_frames: usize) -> AudioBuffer {
     }
 }
 
-fn current_git_rev(repo_root: &Path) -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn current_utc_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let sec = rem % 60;
-    // Howard Hinnant's civil_from_days algorithm (Gregorian calendar).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (cross-platform, zero external deps).
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let data = fs::read(path)
-        .map_err(|e| format!("failed to read '{}' for sha256: {e}", path.display()))?;
-    Ok(sha256_bytes_hex(&data))
-}
-
-fn sha256_bytes_hex(input: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
-        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
-        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
-        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
-        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
-        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
-        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
-        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-    ];
-    let mut data = input.to_vec();
-    let bit_len = (data.len() as u64) * 8;
-    data.push(0x80);
-    while data.len() % 64 != 56 {
-        data.push(0);
-    }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    for chunk in data.chunks_exact(64) {
-        let mut w = [0_u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
-}
-
 fn run(cli: CliArgs) -> Result<(), String> {
     let spec = TARGETS
         .iter()
@@ -939,9 +827,15 @@ fn run(cli: CliArgs) -> Result<(), String> {
         .ok_or_else(|| format!("unknown instrument target '{}'", cli.target_name))?;
     let repo_root = resolve_repo_root(cli.repo_root.as_deref())?;
 
-    let bench_dir = repo_root.join(spec.bench_dir);
-    let master_full = load_wav(&bench_dir.join("master.wav"))?;
-    let events_full = parse_midi_events(&bench_dir.join("score.mid"))?;
+    let bench_dir = match cli.bench_dir_override {
+        Some(ref p) if p.is_absolute() => p.clone(),
+        Some(ref p) => repo_root.join(p),
+        None => repo_root.join(spec.bench_dir),
+    };
+    let master_wav_path = bench_dir.join("master.wav");
+    let score_mid_path = bench_dir.join("score.mid");
+    let master_full = load_wav(&master_wav_path)?;
+    let events_full = parse_midi_events(&score_mid_path)?;
     let sr = master_full.sample_rate_hz;
     let sr_f = f64::from(sr);
 
@@ -1026,31 +920,41 @@ fn run(cli: CliArgs) -> Result<(), String> {
             s1_cfg.max_threads
         );
         let mut res = cal.calibrate_boxed(
-            spec.name,
+            spec.canonical_slug,
             move || build_instrument(name, sr_f, warm.as_ref()).expect("build instrument"),
             &target,
         )?;
-        res.preset.calibration_provenance = Some(CalibrationProvenance {
-            optimizer: format!(
-                "cma_es_gen{}_pop{}_polish{}",
-                s1_cfg.generations, s1_cfg.population_size, s1_cfg.polish_rounds
-            ),
-            git_rev: current_git_rev(&repo_root),
-            dataset_sha256: sha256_file_hex(&bench_dir.join("master.wav"))?,
-            loss_before: res.initial_loss,
-            loss_after: res.final_loss,
-            evaluations: res.evaluations,
-            timestamp_utc: current_utc_rfc3339(),
-        });
+        let optimizer_desc = format!(
+            "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2})",
+            s1_cfg.generations,
+            s1_cfg.population_size,
+            s1_cfg.polish_rounds,
+            s1_cfg.initial_sigma,
+            s1_cfg.seed,
+            cli.max_seconds
+        );
+        let prov = build_calibration_provenance(
+            optimizer_desc,
+            &repo_root,
+            &master_wav_path,
+            &score_mid_path,
+            res.initial_loss,
+            res.final_loss,
+            res.evaluations,
+        )?;
         println!(
-            "[Stage-1 SI | {}] D={} params | loss {:.4} -> {:.4} ({} evals, {:.2}s)",
+            "[Stage-1 SI | {}] D={} params | loss {:.4} -> {:.4} ({} evals, {:.2}s) | git={} sha256={}.. utc={}",
             spec.name,
             res.preset.params.len(),
             res.initial_loss,
             res.final_loss,
             res.evaluations,
-            res.wall_time_s
+            res.wall_time_s,
+            prov.git_rev,
+            &prov.dataset_sha256[..12.min(prov.dataset_sha256.len())],
+            prov.timestamp_utc,
         );
+        res.preset.calibration_provenance = Some(prov);
         if let Some(ref out_path) = cli.out_stage1 {
             res.save_preset_json(out_path)?;
             println!("[Stage-1 SI | {}] saved {}", spec.name, out_path.display());
@@ -1058,12 +962,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
         active_preset = Some(res.preset);
     }
 
-    // Evaluate full v2 perceptual objective breakdown after Stage-1.
+    // Evaluate full v3 perceptual objective breakdown (including 0..60 ms attack & f/f0 overtone loss).
     let mut inst = build_instrument(spec.name, sr_f, active_preset.as_ref())?;
     let rendered = render_instrument_events(inst.as_mut(), &events, sr, master.len(), 128)?;
     let brk = evaluate_objective_breakdown(&master, &events, &rendered.mono, &s1_cfg);
     println!(
-        "[v2 Breakdown | {}] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
+        "[v3 Breakdown | {}] total={:.3} | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2} att={:.2} ovt={:.2}",
         spec.name,
         brk.total_loss,
         brk.erb_mae_db,
@@ -1075,6 +979,8 @@ fn run(cli: CliArgs) -> Result<(), String> {
         brk.dynamics_corr_penalty,
         brk.register_balance_penalty,
         brk.texture_hnr_penalty,
+        brk.attack_transient_mae_db,
+        brk.overtone_chime_mae_db,
     );
 
     if cli.run_stage2 {

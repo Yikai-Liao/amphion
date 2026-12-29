@@ -1111,3 +1111,185 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
         fd_mw.checks
     );
 }
+
+#[test]
+fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central_fd() {
+    use amphion_eval::{
+        CalibrationProvenance, sha256_hex, utc_timestamp_iso8601_from_unix_secs,
+    };
+
+    // 1. Verify FIPS 180-4 SHA-256 test vectors and UTC ISO-8601 formatting for provenance.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        utc_timestamp_iso8601_from_unix_secs(0),
+        "1970-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        utc_timestamp_iso8601_from_unix_secs(1_735_473_600),
+        "2024-12-29T12:00:00Z"
+    );
+    let prov = CalibrationProvenance {
+        optimizer: "calibrate_sota:cma_es".into(),
+        git_rev: "2c69f10".into(),
+        dataset_sha256: sha256_hex(b"master+midi"),
+        loss_before: 9.5,
+        loss_after: 4.1,
+        evaluations: 240,
+        timestamp_utc: utc_timestamp_iso8601_from_unix_secs(1_735_473_600),
+    };
+    let preset = PhysicalCalibrationPreset {
+        instrument: "marimba".into(),
+        params: vec![("bar.f2_ratio".into(), 4.0)],
+        calibration_provenance: Some(prov.clone()),
+    };
+    let encoded = serde_json::to_string_pretty(&preset).unwrap();
+    let decoded: PhysicalCalibrationPreset = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.calibration_provenance, Some(prov));
+
+    // 2. Synthesize a Marimba-like struck note with 15-40 ms 4x/10x rosewood chime vs muted chime.
+    //    Full-clip global averages barely move when a 25 ms overtone chime is killed, whereas
+    //    v3 attack_transient_mae_db + overtone_chime_mae_db must strongly penalize the muted chime!
+    let sr = 48_000_u32;
+    let sr_f = f64::from(sr);
+    let n = (1.2 * sr_f) as usize;
+    let events = vec![
+        MidiEvent {
+            seconds: 0.05,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note: 60, // C4 = 261.63 Hz -> 4x = 1046.5 Hz, 10x = 2616.3 Hz
+                velocity: 110,
+            },
+        },
+        MidiEvent {
+            seconds: 0.65,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note: 67, // G4 = 392.00 Hz -> 4x = 1568.0 Hz, 10x = 3920.0 Hz
+                velocity: 110,
+            },
+        },
+    ];
+    let synth_bar = |with_chime: bool| -> Vec<f64> {
+        let mut out = vec![0.0_f64; n];
+        for (start_s, f0) in [(0.05_f64, 261.625_565_f64), (0.65, 391.995_436)] {
+            let i0 = (start_s * sr_f).round() as usize;
+            for (i, slot) in out.iter_mut().enumerate().take(n).skip(i0) {
+                let dt = (i - i0) as f64 / sr_f;
+                let f1 = (-4.5 * dt).exp() * (TAU * f0 * dt).sin();
+                let chime = if with_chime {
+                    0.38 * (-42.0 * dt).exp() * (TAU * 4.0 * f0 * dt).sin()
+                        + 0.22 * (-75.0 * dt).exp() * (TAU * 10.0 * f0 * dt).sin()
+                } else {
+                    0.0
+                };
+                *slot += f1 + chime;
+            }
+        }
+        out
+    };
+
+    let target_mono = synth_bar(true);
+    let muted_mono = synth_bar(false);
+    let target_audio = AudioBuffer::from_mono(target_mono.clone(), sr);
+    let cfg = CalibrationConfig::default();
+
+    let self_b = evaluate_objective_breakdown(&target_audio, &events, &target_mono, &cfg);
+    assert!(
+        self_b.attack_transient_mae_db < 1e-8 && self_b.overtone_chime_mae_db < 1e-8,
+        "self v3 attack/overtone losses must be zero: {self_b:?}"
+    );
+    let muted_b = evaluate_objective_breakdown(&target_audio, &events, &muted_mono, &cfg);
+    assert!(
+        muted_b.attack_transient_mae_db > 6.0,
+        "v3 attack_transient_mae_db failed to catch muted 15-40 ms chime: {muted_b:?}"
+    );
+    assert!(
+        muted_b.overtone_chime_mae_db > 10.0,
+        "v3 overtone_chime_mae_db failed to catch muted 4x/10x partials: {muted_b:?}"
+    );
+
+    // 3. Stage-2 BPTT with explicit weight_attack_transient > 0 must pass central-FD < 1e-5!
+    let nm = 16_usize;
+    let frames = 512_usize;
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: (0..nm)
+                .map(|k| 260.0 * (8_000.0_f64 / 260.0).powf(k as f64 / (nm - 1) as f64))
+                .collect(),
+            sigma_s_inv: (0..nm).map(|k| 8.0 + 3.0 * k as f64).collect(),
+            inv_mass: vec![1.0; nm],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        sr_f,
+    )
+    .unwrap();
+    let bw_v: Vec<f64> = (0..nm).map(|k| 0.30 / (1.0 + 0.05 * k as f64)).collect();
+    let bw_h: Vec<f64> = (0..nm).map(|k| 0.15 / (1.0 + 0.08 * k as f64)).collect();
+    let rad_l: Vec<f64> = (0..nm)
+        .map(|k| if k % 2 == 0 { 0.40 } else { -0.35 })
+        .collect();
+    let rad_r: Vec<f64> = rad_l.clone();
+    let modal_rad = rad_l.clone();
+    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
+        &bank, nm, &bw_v, &bw_h, &rad_l, &rad_r, None,
+    )
+    .unwrap();
+    let model = ModalFdnBpttModel::new(bank, nm, sr_f, bw_v, bw_h, modal_rad, None, Vec::new())
+        .unwrap();
+    let preset_s2 = PassiveBodyBpttPreset::identity(
+        "marimba_att",
+        &baseline,
+        8,
+        4,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    let drive_v: Vec<f64> = (0..frames)
+        .map(|t| {
+            if (32..96).contains(&t) {
+                (-0.08 * (t - 32) as f64).exp() * (0.45 * t as f64).sin()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let drive_h = vec![0.0_f64; frames];
+    let target_s2: Vec<f64> = (0..frames)
+        .map(|t| {
+            if t >= 32 {
+                let dt = (t - 32) as f64 / sr_f;
+                (-6.0 * dt).exp() * (TAU * 520.0 * dt).sin()
+                    + 0.4 * (-55.0 * dt).exp() * (TAU * 2_080.0 * dt).sin()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let cal_s2 = Stage2BodyBpttCalibrator::new(
+        model,
+        baseline,
+        Stage2BpttConfig {
+            fft_sizes: vec![128, 256],
+            weight_attack_transient: 0.75,
+            ..Stage2BpttConfig::default()
+        },
+    )
+    .unwrap();
+    let fd_att = cal_s2
+        .verify_preset_central_fd(&preset_s2, &drive_v, &drive_h, &target_s2, 1e-5, 1e-5)
+        .unwrap();
+    assert!(
+        fd_att.passed,
+        "Stage-2 BPTT attack-transient central-FD failed (max_rel_err={:.3e}): {:?}",
+        fd_att.max_rel_err, fd_att.checks
+    );
+}

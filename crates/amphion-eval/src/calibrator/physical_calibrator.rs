@@ -85,6 +85,12 @@ pub struct CalibrationConfig {
     /// Weight on upper-third vs lower-two-thirds pitch-register balance penalty (`audit_instrument.py` v2).
     #[serde(default = "default_weight_register_balance")]
     pub weight_register_balance: f64,
+    /// Weight on aligned `0..60 ms` onset attack-window HF/percussive transient loss (`audit_instrument.py` v3).
+    #[serde(default = "default_weight_attack_transient")]
+    pub weight_attack_transient: f64,
+    /// Weight on aligned `0..60 ms` `f/f0` overtone-ratio (`2..=10`) partial chime loss (`audit_instrument.py` v3).
+    #[serde(default = "default_weight_overtone_chime")]
+    pub weight_overtone_chime: f64,
 }
 
 const fn default_weight_worst_1s_stft() -> f64 {
@@ -98,6 +104,12 @@ const fn default_weight_dynamics_corr() -> f64 {
 }
 const fn default_weight_register_balance() -> f64 {
     0.40
+}
+const fn default_weight_attack_transient() -> f64 {
+    0.70
+}
+const fn default_weight_overtone_chime() -> f64 {
+    0.55
 }
 
 impl Default for CalibrationConfig {
@@ -119,6 +131,8 @@ impl Default for CalibrationConfig {
             weight_narrowband_comb: default_weight_narrowband_comb(),
             weight_dynamics_corr: default_weight_dynamics_corr(),
             weight_register_balance: default_weight_register_balance(),
+            weight_attack_transient: default_weight_attack_transient(),
+            weight_overtone_chime: default_weight_overtone_chime(),
         }
     }
 }

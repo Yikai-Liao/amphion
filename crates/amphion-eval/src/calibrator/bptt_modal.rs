@@ -919,17 +919,20 @@ pub fn mr_stft_envelope_loss_and_grad(
         sample_rate_hz,
         fft_sizes,
         weight_envelope,
+        0.0,
         normalize_rms,
         40.0,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mr_stft_envelope_loss_and_grad_band(
     pred: &[f64],
     target: &[f64],
     sample_rate_hz: f64,
     fft_sizes: &[usize],
     weight_envelope: f64,
+    weight_attack_transient: f64,
     normalize_rms: bool,
     f_min_hz: f64,
 ) -> (f64, Vec<f64>) {
@@ -1084,6 +1087,119 @@ fn mr_stft_envelope_loss_and_grad_band(
         }
     }
 
+    // Target-onset-weighted short-window (0..60 ms) HF transient STFT loss:
+    // weights depend strictly on `target` (constant w.r.t. `pred`), keeping reverse-mode
+    // BPTT gradients 100% exact while preventing Stage-2 from muting 15-40 ms attack chimes/plucks.
+    if weight_attack_transient > 0.0 && n >= 256 {
+        let sz = 256_usize;
+        let hop = 64_usize;
+        let plan = Radix2Fft::new(sz);
+        let (win, _) = periodic_hann(sz);
+        let n_bins = sz / 2 + 1;
+        let n_frames = (n - sz) / hop + 1;
+        let sr_eff = sample_rate_hz.max(1.0);
+        let f_lo = 500.0_f64.max(f_min_hz);
+        let f_hi = (0.38 * sr_eff).min(14_000.0);
+
+        let mut hf_bins = Vec::new();
+        for k in 0..n_bins {
+            let f_hz = (k as f64) * sr_eff / (sz as f64);
+            if f_hz >= f_lo && f_hz <= f_hi {
+                hf_bins.push(k);
+            }
+        }
+        if !hf_bins.is_empty() && n_frames >= 2 {
+            let mut t_re = vec![0.0_f64; sz];
+            let mut t_im = vec![0.0_f64; sz];
+            let mut t_pow_all = vec![0.0_f64; n_frames * n_bins];
+            let mut frame_log_e = vec![0.0_f64; n_frames];
+            for (f, log_e_slot) in frame_log_e.iter_mut().enumerate() {
+                let start = f * hop;
+                for i in 0..sz {
+                    t_re[i] = t_norm[start + i] * win[i];
+                    t_im[i] = 0.0;
+                }
+                plan.complex_fft_in_place(&mut t_re, &mut t_im);
+                let mut e_hf = 0.0_f64;
+                let row_off = f * n_bins;
+                for k in 0..n_bins {
+                    let pt = t_re[k] * t_re[k] + t_im[k] * t_im[k];
+                    t_pow_all[row_off + k] = pt;
+                }
+                for &k in &hf_bins {
+                    e_hf += t_pow_all[row_off + k];
+                }
+                *log_e_slot = (e_hf + eps_pow).ln();
+            }
+
+            // Causal 60 ms forward onset envelope derived solely from target positive energy rise.
+            let hop_s = hop as f64 / sr_eff;
+            let decay_frames = ((0.060 / hop_s).round() as usize).clamp(4, 96);
+            let tau_frames = (0.025 / hop_s).max(1.0);
+            let mut onset_imp = vec![0.0_f64; n_frames];
+            onset_imp[0] = (frame_log_e[0] - (-12.0)).max(0.0);
+            for f in 1..n_frames {
+                onset_imp[f] = (frame_log_e[f] - frame_log_e[f - 1]).max(0.0);
+            }
+            let mut w_att = vec![0.0_f64; n_frames];
+            for f in 0..n_frames {
+                let imp = onset_imp[f];
+                if imp <= 0.0 {
+                    continue;
+                }
+                let end_d = (f + decay_frames).min(n_frames);
+                for (df, slot) in w_att[f..end_d].iter_mut().enumerate() {
+                    *slot += imp * (-(df as f64) / tau_frames).exp();
+                }
+            }
+            let w_sum: f64 = w_att.iter().sum();
+            if w_sum > 1e-9 {
+                let inv_scale = weight_attack_transient / (w_sum * hf_bins.len() as f64);
+                let mut p_re = vec![0.0_f64; sz];
+                let mut p_im = vec![0.0_f64; sz];
+                let mut g_re = vec![0.0_f64; sz];
+                let mut g_im = vec![0.0_f64; sz];
+                for (f, &w_raw) in w_att.iter().enumerate() {
+                    let wf = w_raw * inv_scale;
+                    if wf <= 0.0 {
+                        continue;
+                    }
+                    let start = f * hop;
+                    for i in 0..sz {
+                        p_re[i] = p_norm[start + i] * win[i];
+                        p_im[i] = 0.0;
+                    }
+                    plan.complex_fft_in_place(&mut p_re, &mut p_im);
+                    g_re.fill(0.0);
+                    g_im.fill(0.0);
+                    let row_off = f * n_bins;
+                    for &k in &hf_bins {
+                        let pp = p_re[k] * p_re[k] + p_im[k] * p_im[k];
+                        let pt = t_pow_all[row_off + k];
+                        let diff = (pp + eps_pow).ln() - (pt + eps_pow).ln();
+                        loss += 0.5 * wf * diff * diff;
+                        let d_pp = wf * diff / (pp + eps_pow);
+                        let gr = 2.0 * d_pp * p_re[k];
+                        let gi = 2.0 * d_pp * p_im[k];
+                        if k == 0 || k == sz / 2 {
+                            g_re[k] = gr;
+                            g_im[k] = 0.0;
+                        } else {
+                            g_re[k] = 0.5 * gr;
+                            g_im[k] = -0.5 * gi;
+                            g_re[sz - k] = 0.5 * gr;
+                            g_im[sz - k] = 0.5 * gi;
+                        }
+                    }
+                    plan.complex_fft_in_place(&mut g_re, &mut g_im);
+                    for i in 0..sz {
+                        grad_norm[start + i] += win[i] * g_re[i];
+                    }
+                }
+            }
+        }
+    }
+
     let grad = if normalize_rms {
         let dot_mean = grad_norm
             .iter()
@@ -1121,10 +1237,17 @@ pub struct Stage2BpttConfig {
     pub fft_sizes: Vec<usize>,
     /// Weight on differentiable 10 ms RMS log-energy envelope loss (default `0.5`).
     pub weight_envelope: f64,
+    /// Weight on differentiable `0..60 ms` target-onset-weighted HF transient STFT loss (default `0.35`).
+    #[serde(default = "default_bptt_weight_attack_transient")]
+    pub weight_attack_transient: f64,
     /// Smoothly RMS-normalize candidate and target before spectral/envelope loss (default `true`).
     pub normalize_rms: bool,
     /// Symmetric clamp on latent Stage-2 coordinates during Adam updates (default `6.0`).
     pub latent_bound: f64,
+}
+
+const fn default_bptt_weight_attack_transient() -> f64 {
+    0.35
 }
 
 impl Default for Stage2BpttConfig {
@@ -1137,6 +1260,7 @@ impl Default for Stage2BpttConfig {
             l2_reg: 1e-4,
             fft_sizes: vec![256, 512, 1024],
             weight_envelope: 0.5,
+            weight_attack_transient: default_bptt_weight_attack_transient(),
             normalize_rms: true,
             latent_bound: 6.0,
         }
@@ -1266,6 +1390,7 @@ impl Stage2BodyBpttCalibrator {
         let sr = self.model.sample_rate_hz;
         let fft_sizes = &self.config.fft_sizes;
         let w_env = self.config.weight_envelope;
+        let w_att = self.config.weight_attack_transient;
         let norm_rms = self.config.normalize_rms;
         let f_min_loss = preset.bounds.f_min_hz.clamp(40.0, 400.0);
         let flat = preset.to_flat_vec();
@@ -1311,6 +1436,7 @@ impl Stage2BodyBpttCalibrator {
                     sr,
                     fft_sizes,
                     w_env,
+                    w_att,
                     false,
                     f_min_loss,
                 );
@@ -1351,7 +1477,7 @@ impl Stage2BodyBpttCalibrator {
                     win.aux_rad,
                     |y| {
                         mr_stft_envelope_loss_and_grad_band(
-                            y, win.target, sr, fft_sizes, w_env, norm_rms, f_min_loss,
+                            y, win.target, sr, fft_sizes, w_env, w_att, norm_rms, f_min_loss,
                         )
                     },
                 )
