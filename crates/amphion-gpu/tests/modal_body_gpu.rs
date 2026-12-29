@@ -916,7 +916,7 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
 
             // Verify dry macro (`body_mic_distance = 0.0`) exports zero FDN coupling & wet rad to GPU.
             violin.set_macros(&MacroParams {
-                body_mic_distance: 0.0,
+                room_mix: 0.0,
                 ..MacroParams::default()
             });
             let dry_tbl = violin.gpu_body_tables();

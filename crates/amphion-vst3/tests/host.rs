@@ -41,6 +41,7 @@ fn parameter_count_and_metadata_match_core() {
         assert_eq!(id, metadata.slug);
         assert_eq!(group, metadata.group);
     }
+    assert_eq!(map[10].0, "body.room_mix");
     assert_eq!(map[12].0, "instrument.archetype");
     assert_eq!(AmphionPlugin::NAME, "Amphion");
     assert_eq!(AmphionPlugin::MIDI_INPUT, MidiConfig::MidiCCs);

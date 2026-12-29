@@ -626,7 +626,7 @@ fn realtime_zero_allocation_contract() {
         exciter_hardness: 0.78,
         resonator_brightness: 0.72,
         resonator_decay_time: 0.62,
-        body_mic_distance: 0.65,
+        room_mix: 0.65,
         perf_damping_pedal: 0.85,
         ..MacroParams::default()
     };
@@ -670,7 +670,7 @@ fn identity_macros_and_multi_sample_rate_invariance() {
     p_mod.set_macros(&MacroParams {
         exciter_hardness: 0.90,
         resonator_brightness: 0.85,
-        body_mic_distance: 0.80,
+        room_mix: 0.80,
         ..MacroParams::default()
     });
     p_mod.note_on_midi(48, 95);

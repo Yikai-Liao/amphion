@@ -171,7 +171,7 @@ impl ClassicalGuitar {
         let decay = 1.0 / (0.60 + 0.80 * m.resonator_decay_time);
         let bridge = 0.50 + 1.00 * m.body_coupling;
         let size = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 0.40 + 1.20 * m.body_mic_distance;
+        let mic_wet = 0.40 + 1.20 * m.room_mix;
         (hardness, beta_off, inharm, decay, bridge, size, mic_wet)
     }
 

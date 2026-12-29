@@ -189,7 +189,7 @@ impl SnareDrum {
             bright_shift,
             hard_scale,
             pitch_ratio,
-            self.macros.body_mic_distance,
+            self.macros.room_mix,
             self.bptt_preset.as_ref(),
         )?;
         if self.lossless_audit {

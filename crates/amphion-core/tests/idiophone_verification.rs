@@ -208,7 +208,7 @@ fn idiophones_realtime_zero_allocation_contract() {
         resonator_brightness: 0.68,
         resonator_decay_time: 0.62,
         body_nonlinearity: 0.80,
-        body_mic_distance: 0.60,
+        room_mix: 0.60,
         ..MacroParams::default()
     };
 

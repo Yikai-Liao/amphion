@@ -101,7 +101,7 @@ fn fnv1a_matches_reference_vectors_and_host_ids_are_frozen() {
         0x61bb_8b9a,
         0x9f41_2790,
         0x1c6d_bec7,
-        0x3241_a896,
+        0xdf0b_2ba3,
         0xe4e4_d97d,
     ];
     for (metadata, expected) in PARAM_METADATA.iter().zip(expected) {

@@ -151,8 +151,8 @@ impl Marimba {
             }
         }
 
-        let wet = 0.08 + 0.42 * self.macros.body_mic_distance;
-        let dry = 1.0 - 0.12 * self.macros.body_mic_distance;
+        let wet = 0.08 + 0.42 * self.macros.room_mix;
+        let dry = 1.0 - 0.12 * self.macros.room_mix;
         (dry * out_l + wet * fdn_l, dry * out_r + wet * fdn_r)
     }
 }

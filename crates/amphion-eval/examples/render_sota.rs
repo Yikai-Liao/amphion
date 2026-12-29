@@ -208,7 +208,7 @@ fn render_one(
     )?;
     if dry_only {
         inst.set_macros(&MacroParams {
-            body_mic_distance: 0.0,
+            room_mix: 0.0,
             ..MacroParams::default()
         });
     }

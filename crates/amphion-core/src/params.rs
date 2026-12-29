@@ -21,6 +21,16 @@ pub const fn param_id(slug: &str) -> u32 {
 /// Stable host ID of the instrument-family selector.
 pub const ARCHETYPE_PARAM_ID: u32 = param_id("instrument.archetype");
 
+/// Stable host ID of the explicit room-FDN wet mix macro (`"body.room_mix"`).
+pub const ROOM_MIX_PARAM_ID: u32 = param_id("body.room_mix");
+
+/// Default close-mic studio presence value for `body.room_mix` in `[0.0, 1.0]`.
+///
+/// - `0.0`: strict true-dry zero-FDN decoupling (`sin_port == 0`, `(wet_l, wet_r) == (0.0, 0.0)`)
+/// - `0.5`: nominal calibrated close-mic studio presence (default)
+/// - `1.0`: full concert-room perspective
+pub const DEFAULT_ROOM_MIX: f64 = 0.5;
+
 /// Host-facing description of one normalized physical control.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParamMetadata {
@@ -45,10 +55,10 @@ impl ParamMetadata {
     }
 }
 
-/// Twelve controls in MacroParams serialization order.
+/// Twelve normalized controls in [`MacroParams`] serialization order.
 ///
-/// Slugs and their hashes are a persistent host ABI. Direction hints describe
-/// intended acoustic effects rather than numerical derivative magnitudes.
+/// Slugs and their FNV-1a hashes define the host parameter ABI across VST3, CLAP,
+/// CLI, and Web WASM targets. Index `10` is `"body.room_mix"` (`default = 0.5`).
 pub const PARAM_METADATA: [ParamMetadata; 12] = [
     ParamMetadata {
         slug: "exciter.hardness",
@@ -131,12 +141,12 @@ pub const PARAM_METADATA: [ParamMetadata; 12] = [
         jacobian_hint: "Increasing nonlinearity raises amplitude-dependent saturation.",
     },
     ParamMetadata {
-        slug: "body.mic_distance",
-        title: "Microphone Distance",
+        slug: "body.room_mix",
+        title: "Room Mix",
         unit: "normalized",
         group: "Body",
-        default_value: 0.5,
-        jacobian_hint: "Increasing distance lowers radiation level and dipole contrast.",
+        default_value: DEFAULT_ROOM_MIX,
+        jacobian_hint: "0.0 enforces strict true-dry zero-FDN decoupling; 0.5 sets calibrated close-mic studio presence; 1.0 gives full room perspective.",
     },
     ParamMetadata {
         slug: "perf.damping_pedal",
@@ -171,8 +181,10 @@ pub struct MacroParams {
     pub body_size: f64,
     /// Nonlinear response control.
     pub body_nonlinearity: f64,
-    /// Microphone distance control.
-    pub body_mic_distance: f64,
+    /// Explicit room-FDN wet mix (`PARAM_METADATA[10]`, `"body.room_mix"`) in `[0.0, 1.0]`:
+    /// `0.0` = strict true-dry zero-FDN decoupling, `0.5` = calibrated close-mic studio
+    /// presence (default), `1.0` = full room perspective.
+    pub room_mix: f64,
     /// Damper pedal from released at zero to depressed at one.
     pub perf_damping_pedal: f64,
 }
@@ -215,7 +227,7 @@ impl MacroParams {
             self.body_coupling,
             self.body_size,
             self.body_nonlinearity,
-            self.body_mic_distance,
+            self.room_mix,
             self.perf_damping_pedal,
         ]
     }
@@ -245,7 +257,7 @@ impl MacroParams {
             body_coupling: values[7],
             body_size: values[8],
             body_nonlinearity: values[9],
-            body_mic_distance: values[10],
+            room_mix: values[10],
             perf_damping_pedal: values[11],
         }
     }

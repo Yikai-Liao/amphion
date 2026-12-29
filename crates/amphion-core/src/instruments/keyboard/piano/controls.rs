@@ -157,8 +157,8 @@ impl ConcertPiano {
             bridge_upper_scale: (1.2 * d(p.body_coupling)).exp2(),
             upper_rad_scale: (1.6 * d(p.resonator_brightness)).exp2(),
             stereo_width: 1.0 + 1.4 * d(p.resonator_detune_stereo),
-            fdn_wet_scale: (1.6 * d(p.body_mic_distance)).exp2(),
-            direct_dry_scale: (-0.6 * d(p.body_mic_distance)).exp2(),
+            fdn_wet_scale: (1.6 * d(p.room_mix)).exp2(),
+            direct_dry_scale: (-0.6 * d(p.room_mix)).exp2(),
             symp_scale: (1.2 * d(p.body_coupling)).exp2(),
         };
         let body_ratio = (-0.4 * d(p.body_size)).exp2();
