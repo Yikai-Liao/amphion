@@ -15,10 +15,11 @@
 #![deny(missing_docs)]
 
 pub mod airy_fvk;
-pub mod coprocessor;
 pub mod cpu_reference;
 mod legacy_bridge;
 pub mod modal_body;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod scheduler;
 pub mod staging;
 
 pub use airy_fvk::{
@@ -27,12 +28,17 @@ pub use airy_fvk::{
     amphion_airy_fvk_shell_kernel,
 };
 pub use amphion_core::{GpuReadbackFrame, GpuUploadFrame};
-pub use coprocessor::{CoProcessorMode, CoProcessorStats, CubeClBodyCoProcessor};
 pub use cpu_reference::{AiryFvkCpuRef, ModalBodyCpuRef};
 pub use legacy_bridge::{GpuBodyCoProcessor, GpuDirectBodySolver};
 pub use modal_body::{
-    FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables,
-    amphion_modal_body_fdn_kernel, reduce_workgroups_stereo_kernel,
+    ACTIVE_INST_INDEX_MASK, ACTIVE_INST_RESET_FLAG, FdnMixerKind, MODAL_WORKGROUP_THREADS,
+    ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables, amphion_modal_body_fdn_kernel,
+    apply_unitary_mixer_f64, reduce_workgroups_stereo_kernel, reset_modal_body_state_kernel,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use scheduler::{
+    AiryBucketKey, BucketKind, GpuSlotHandle, ModalBucketKey, SchedulerConfig, SchedulerStats,
+    SharedGpuScheduler, SlotExchangeStats,
 };
 pub use staging::{GpuStagingRing, STAGING_RING_SLOTS, StagingRingConfig, StagingSlot};
 
@@ -41,7 +47,7 @@ use cubecl::ir::{ElemType, FloatKind, features::TypeUsage};
 use cubecl::prelude::*;
 
 /// Native or fallback GPU backend family selected by [`GpuRuntime`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuBackendKind {
     /// First-class native NVIDIA CUDA (LLVM NVPTX or NVRTC).
     Cuda,
@@ -54,7 +60,7 @@ pub enum GpuBackendKind {
 }
 
 /// Floating-point precision executed by CubeCL compute kernels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GpuPrecision {
     /// Real-time default: cancellation-free `f32` (maximum throughput & occupancy on consumer GPUs).
     #[default]

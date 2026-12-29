@@ -2,17 +2,32 @@
 //!
 //! # Design & Information Hiding
 //! - **Hides**: Cancellation-free Cayley rotation (`q_rot = q0 + (dm1*q0 + sn*p0)`),
-//!   coalesced split-SoA register-fused modal stepping, compile-time FDN mixer
-//!   specialization (`Fwht64`, `Fwht16`, `GivensDiffGfdn8`), on-GPU final stereo
-//!   reduction (`<= 3 KiB` PCIe per 128f `f32` block in port-only mode), and dual
-//!   `f32`/`f64` precision dispatch across CUDA, Vulkan SPIR-V, Metal, and WebGPU.
-//! - **Contract**: Serves both `ConcertPiano` and all general instrument bodies via
-//!   one generic `<F: Float>` kernel with zero hand-written shaders.
+//!   multi-instance heterogeneous batching along `CUBE_POS_Y` (`inst = active_inst_map[batch_pos]`
+//!   with in-kernel per-instance reset bit 31), strict **8-storage-buffer WebGPU baseline
+//!   packing** (`<= 8` bindings/stage, `2.25 KiB` workgroup shared memory `<< 32 KiB`),
+//!   optional 3rd longitudinal bridge drive port (`has_port3`), passive in-kernel 1-pole
+//!   FDN HF absorption (`fdn_lp_state`, `fdn_lp_alpha`), live smooth passive per-block
+//!   `room_mix` ramping with true-dry FDN flush, compile-time FDN mixer specialization
+//!   (`Fwht64`, `Fwht16`, `GivensDiffGfdn8`), on-GPU final stereo reduction (`<= 3 KiB`
+//!   PCIe per 128f `f32` 2-port instance), and dual `f32`/`f64` precision dispatch across
+//!   CUDA, Vulkan SPIR-V, Metal MSL, and WebGPU WGSL.
+//! - **Contract**: Serves `ConcertPiano` and all heterogeneous batched modal bodies via
+//!   one generic `<F: Float>` kernel with zero hand-written shaders and zero `std::thread`
+//!   coupling (`wasm32` + WebGPU ready).
 //! - **Failure**: Construction validates precision & tables before GPU allocation.
 
 pub use super::engine::ModalBodyGpuEngine;
-pub use super::spec::{FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables};
+pub use super::spec::{
+    FdnMixerKind, MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables,
+    apply_unitary_mixer_f64,
+};
 use cubecl::prelude::*;
+
+/// Bit flag on `active_inst_map[batch_pos]` requesting in-kernel reset of `inst` before stepping.
+pub const ACTIVE_INST_RESET_FLAG: u32 = 0x8000_0000;
+
+/// Mask extracting the persistent instance slot index from `active_inst_map[batch_pos]`.
+pub const ACTIVE_INST_INDEX_MASK: u32 = 0x7FFF_FFFF;
 
 #[cube]
 fn apply_fdn_mixer<F: Float>(
@@ -100,22 +115,29 @@ fn reduce_stereo_256<F: Float>(sh_pl: &mut Shared<[F]>, sh_pr: &mut Shared<[F]>,
 mod generated {
     use super::*;
 
-    /// Generalized pure-Rust CubeCL modal body + unitary FDN kernel (`<F: Float>`, cancellation-free Cayley).
+    /// Generalized pure-Rust CubeCL multi-instance modal body + unitary FDN kernel
+    /// (`<F: Float>`, strictly **8 storage buffer bindings** for universal WebGPU baseline
+    /// compliance, cancellation-free Cayley, heterogeneous batching along `CUBE_POS_Y`).
     #[allow(clippy::too_many_arguments)]
     #[cube(launch)]
     pub fn amphion_modal_body_fdn_kernel<F: Float>(
-        upper_q: &mut Tensor<F>,
-        upper_p: &mut Tensor<F>,
-        upper_params: &Tensor<F>,
-        core_rad: &Tensor<F>,
-        fdn_buf: &mut Tensor<F>,
-        fdn_lens: &Tensor<u32>,
-        fdn_ptrs: &mut Tensor<u32>,
-        fdn_params: &Tensor<F>,
-        core_q: &Tensor<F>,
-        core_v: &Tensor<F>,
+        // Binding 0: [cap * 2 * um] -> per-instance [q[um], p[um]]
+        upper_state: &mut Tensor<F>,
+        // Binding 1: [cap * (upper_planes*um + (5*fc+3) + 4*cm)] -> per-instance tables
+        body_params: &Tensor<F>,
+        // Binding 2: [cap * fc * fstride | cap * fc] -> [fdn_buf | fdn_lp_state]
+        fdn_state: &mut Tensor<F>,
+        // Binding 3: [cap * fc | cap * fc | cap] -> [fdn_ptrs | fdn_lens | active_inst_map]
+        fdn_u32: &mut Tensor<u32>,
+        // Binding 4: [cap * frames * drive_stride] -> compact batch drive
         drive: &Tensor<F>,
+        // Binding 5: [cap * 2] -> compact batch [room_mix_start, room_mix_end]
+        room_mix: &Tensor<F>,
+        // Binding 6: [cap * frames * 2 * cm] -> compact batch [core_q, core_v] ([1] if cm == 0)
+        core_qv: &Tensor<F>,
+        // Binding 7: [cap * wgs_per_inst * frames * 2] -> compact batch stereo partial sums
         wg_audio_lr: &mut Tensor<F>,
+        capacity: u32,
         #[comptime] upper_modes: u32,
         #[comptime] core_modes: u32,
         #[comptime] fdn_channels: u32,
@@ -123,27 +145,53 @@ mod generated {
         #[comptime] mixer_kind: u32,
         #[comptime] frames: u32,
         #[comptime] lossless: bool,
+        #[comptime] has_port3: bool,
     ) {
         let tid = UNIT_POS_X as usize;
-        let wg_global = CUBE_POS_X as usize;
+        let wg_local = CUBE_POS_X as usize;
+        let batch_pos = CUBE_POS_Y as usize;
+        let cap = capacity as usize;
         let um = upper_modes as usize;
         let cm = core_modes as usize;
         let fc = fdn_channels as usize;
         let fstride = fdn_stride as usize;
+        let f_len = frames as usize;
         let wgs_per_inst = comptime!((upper_modes + core_modes).div_ceil(256u32) as usize);
-        let inst = wg_global / wgs_per_inst;
-        let wg_local = wg_global % wgs_per_inst;
+        let wg_global = batch_pos * wgs_per_inst + wg_local;
+
+        // Compact `batch_pos` addresses drive/room_mix/output buffers; persistent `inst`
+        // addresses per-instance tables & state in VRAM (bit 31 requests in-kernel reset).
+        let active_map_off = 2usize * cap * fc;
+        let raw_entry = fdn_u32[active_map_off + batch_pos];
+        let inst = (raw_entry & 0x7FFF_FFFFu32) as usize;
+        let do_reset = (raw_entry & 0x8000_0000u32) != 0u32;
+
         let mode_id = wg_local * 256usize + tid;
         let is_upper = mode_id < um;
         let is_core = !is_upper && (mode_id < (um + cm));
         let is_fdn = comptime!(fdn_channels > 0u32) && (wg_local == 0usize) && (tid < fc);
 
-        let inst_u_off = inst * um;
+        let upper_planes = comptime!(if has_port3 { 8usize } else { 7usize });
+        let drive_stride = comptime!(if has_port3 { 5usize } else { 4usize });
+        let per_inst_params = upper_planes * um + (5usize * fc + 3usize) + 4usize * cm;
+
+        let inst_u_off = inst * (2usize * um);
+        let inst_bp_off = inst * per_inst_params;
+        let inst_fp_off = inst_bp_off + upper_planes * um;
+        let inst_cr_off = inst_fp_off + (5usize * fc + 3usize);
         let inst_fdn_off = inst * (fc * fstride);
+        let inst_lp_off = cap * (fc * fstride) + inst * fc;
         let inst_fptr_off = inst * fc;
-        let wg_out_base = (wg_global * (frames as usize)) * 2usize;
+        let inst_flen_off = cap * fc + inst * fc;
+
+        let batch_drv_base = batch_pos * f_len * drive_stride;
+        let batch_core_base = batch_pos * f_len * (2usize * cm);
+        let wg_out_base = (wg_global * f_len) * 2usize;
         let zero = F::new(0.0_f32);
         let one = F::new(1.0_f32);
+        let lp_bypass_thresh = F::new(0.999_999_f32);
+        let rm_dry_thresh = F::new(1e-6_f32);
+        let rm_inv_frames = one / F::cast_from(frames);
 
         let mut q_reg = zero;
         let mut p_reg = zero;
@@ -152,20 +200,26 @@ mod generated {
         let mut dc_reg = one;
         let mut bwv_reg = zero;
         let mut bwh_reg = zero;
+        let mut bwl_reg = zero;
         let mut rl_reg = zero;
         let mut rr_reg = zero;
         if comptime!(upper_modes > 0u32) && is_upper {
-            q_reg = upper_q[inst_u_off + mode_id];
-            p_reg = upper_p[inst_u_off + mode_id];
-            dm1_reg = upper_params[mode_id];
-            sn_reg = upper_params[um + mode_id];
-            if !lossless {
-                dc_reg = upper_params[2usize * um + mode_id];
+            if !do_reset {
+                q_reg = upper_state[inst_u_off + mode_id];
+                p_reg = upper_state[inst_u_off + um + mode_id];
             }
-            bwv_reg = upper_params[3usize * um + mode_id];
-            bwh_reg = upper_params[4usize * um + mode_id];
-            rl_reg = upper_params[5usize * um + mode_id];
-            rr_reg = upper_params[6usize * um + mode_id];
+            dm1_reg = body_params[inst_bp_off + mode_id];
+            sn_reg = body_params[inst_bp_off + um + mode_id];
+            if !lossless {
+                dc_reg = body_params[inst_bp_off + 2usize * um + mode_id];
+            }
+            bwv_reg = body_params[inst_bp_off + 3usize * um + mode_id];
+            bwh_reg = body_params[inst_bp_off + 4usize * um + mode_id];
+            rl_reg = body_params[inst_bp_off + 5usize * um + mode_id];
+            rr_reg = body_params[inst_bp_off + 6usize * um + mode_id];
+            if comptime!(has_port3) {
+                bwl_reg = body_params[inst_bp_off + 7usize * um + mode_id];
+            }
         }
 
         let mut clv_reg = zero;
@@ -174,10 +228,10 @@ mod generated {
         let mut crd_reg = zero;
         if comptime!(core_modes > 0u32) && is_core {
             let c_idx = mode_id - um;
-            clv_reg = core_rad[c_idx];
-            cld_reg = core_rad[cm + c_idx];
-            crv_reg = core_rad[2usize * cm + c_idx];
-            crd_reg = core_rad[3usize * cm + c_idx];
+            clv_reg = body_params[inst_cr_off + c_idx];
+            cld_reg = body_params[inst_cr_off + cm + c_idx];
+            crv_reg = body_params[inst_cr_off + 2usize * cm + c_idx];
+            crd_reg = body_params[inst_cr_off + 3usize * cm + c_idx];
         }
 
         let mut loc_fptr = 0u32;
@@ -189,19 +243,35 @@ mod generated {
         let mut loc_frad_r = zero;
         let mut couple_cos = one;
         let mut couple_sin = zero;
+        let mut loc_lp_alpha = one;
+        let mut loc_lp_state = zero;
+        let mut rm_start = one;
+        let mut rm_end = one;
         if comptime!(fdn_channels > 0u32) && is_fdn {
-            loc_fptr = fdn_ptrs[inst_fptr_off + tid];
-            loc_flen = fdn_lens[tid];
-            loc_fcos = fdn_params[tid];
-            loc_fsin = fdn_params[fc + tid];
-            if !lossless {
-                loc_fgain = fdn_params[2usize * fc + tid];
+            loc_flen = fdn_u32[inst_flen_off + tid];
+            if do_reset {
+                let ch_base = inst_fdn_off + tid * fstride;
+                for i in 0..fstride {
+                    fdn_state[ch_base + i] = zero;
+                }
+            } else {
+                loc_fptr = fdn_u32[inst_fptr_off + tid];
+                loc_lp_state = fdn_state[inst_lp_off + tid];
             }
-            loc_frad_l = fdn_params[3usize * fc + tid];
-            loc_frad_r = fdn_params[4usize * fc + tid];
-            couple_cos = fdn_params[5usize * fc];
-            couple_sin = fdn_params[5usize * fc + 1usize];
+            loc_fcos = body_params[inst_fp_off + tid];
+            loc_fsin = body_params[inst_fp_off + fc + tid];
+            if !lossless {
+                loc_fgain = body_params[inst_fp_off + 2usize * fc + tid];
+                loc_lp_alpha = body_params[inst_fp_off + 5usize * fc + 2usize];
+                rm_start = room_mix[batch_pos * 2usize];
+                rm_end = room_mix[batch_pos * 2usize + 1usize];
+            }
+            loc_frad_l = body_params[inst_fp_off + 3usize * fc + tid];
+            loc_frad_r = body_params[inst_fp_off + 4usize * fc + tid];
+            couple_cos = body_params[inst_fp_off + 5usize * fc];
+            couple_sin = body_params[inst_fp_off + 5usize * fc + 1usize];
         }
+        let rm_is_unity = (rm_start == one) && (rm_end == one);
 
         let sh_fdn_len = comptime!(if fdn_channels > 0u32 {
             fdn_channels as usize
@@ -214,7 +284,7 @@ mod generated {
 
         for f in 0..frames {
             let fi = f as usize;
-            let drv_base = fi * 4usize;
+            let drv_base = batch_drv_base + fi * drive_stride;
             if comptime!(upper_modes > 0u32) && is_upper {
                 let q0 = q_reg;
                 let p0 = p_reg;
@@ -226,9 +296,13 @@ mod generated {
                     p_reg = p_rot;
                 } else {
                     q_reg = dc_reg * q_rot;
-                    p_reg = dc_reg * p_rot
+                    let mut p_next = dc_reg * p_rot
                         + drive[drv_base] * bwv_reg
                         + drive[drv_base + 1usize] * bwh_reg;
+                    if comptime!(has_port3) {
+                        p_next += drive[drv_base + 4usize] * bwl_reg;
+                    }
+                    p_reg = p_next;
                 }
             }
 
@@ -237,7 +311,17 @@ mod generated {
             if comptime!(fdn_channels > 0u32) {
                 if tid < fc {
                     if wg_local == 0usize {
-                        sh_wmix[tid] = fdn_buf[inst_fdn_off + tid * fstride + (loc_fptr as usize)];
+                        let mut sample =
+                            fdn_state[inst_fdn_off + tid * fstride + (loc_fptr as usize)];
+                        #[allow(clippy::collapsible_if)]
+                        if !lossless {
+                            if loc_lp_alpha < lp_bypass_thresh {
+                                loc_lp_state =
+                                    loc_lp_state + loc_lp_alpha * (sample - loc_lp_state);
+                                sample = loc_lp_state;
+                            }
+                        }
+                        sh_wmix[tid] = sample;
                     } else {
                         sh_wmix[tid] = zero;
                     }
@@ -253,15 +337,36 @@ mod generated {
                 );
                 if is_fdn {
                     let vb = p_reg;
-                    p_reg = loc_fcos * vb + loc_fsin * wm;
-                    fdn_buf[inst_fdn_off + tid * fstride + (loc_fptr as usize)] =
-                        loc_fgain * (loc_fcos * wm - loc_fsin * vb);
+                    if lossless || rm_is_unity {
+                        p_reg = loc_fcos * vb + loc_fsin * wm;
+                        fdn_state[inst_fdn_off + tid * fstride + (loc_fptr as usize)] =
+                            loc_fgain * (loc_fcos * wm - loc_fsin * vb);
+                        fdn_pl = wm * loc_frad_l;
+                        fdn_pr = wm * loc_frad_r;
+                    } else {
+                        let frac = F::cast_from(f + 1u32) * rm_inv_frames;
+                        let mix = rm_start + (rm_end - rm_start) * frac;
+                        if mix <= rm_dry_thresh {
+                            // True dry bypass: decouple Givens port and flush delay/LP state so
+                            // re-enabling room_mix later never bursts stale trapped tail energy.
+                            fdn_state[inst_fdn_off + tid * fstride + (loc_fptr as usize)] = zero;
+                            loc_lp_state = zero;
+                            fdn_pl = zero;
+                            fdn_pr = zero;
+                        } else {
+                            let eff_sin = loc_fsin * mix;
+                            let eff_cos = F::sqrt(F::max(one - eff_sin * eff_sin, zero));
+                            p_reg = eff_cos * vb + eff_sin * wm;
+                            fdn_state[inst_fdn_off + tid * fstride + (loc_fptr as usize)] =
+                                loc_fgain * (eff_cos * wm - eff_sin * vb);
+                            fdn_pl = wm * loc_frad_l * mix;
+                            fdn_pr = wm * loc_frad_r * mix;
+                        }
+                    }
                     loc_fptr += 1u32;
                     if loc_fptr >= loc_flen {
                         loc_fptr = 0u32;
                     }
-                    fdn_pl = wm * loc_frad_l;
-                    fdn_pr = wm * loc_frad_r;
                 }
             }
 
@@ -277,8 +382,9 @@ mod generated {
                     }
                 } else if comptime!(core_modes > 0u32) && is_core {
                     let c_idx = mode_id - um;
-                    let qb = core_q[fi * cm + c_idx];
-                    let vb = core_v[fi * cm + c_idx];
+                    let core_base = batch_core_base + fi * (2usize * cm);
+                    let qb = core_qv[core_base + c_idx];
+                    let vb = core_qv[core_base + cm + c_idx];
                     my_pl = vb * clv_reg + qb * cld_reg;
                     my_pr = vb * crv_reg + qb * crd_reg;
                 }
@@ -298,11 +404,23 @@ mod generated {
         }
 
         if comptime!(upper_modes > 0u32) && is_upper {
-            upper_q[inst_u_off + mode_id] = q_reg;
-            upper_p[inst_u_off + mode_id] = p_reg;
+            upper_state[inst_u_off + mode_id] = q_reg;
+            upper_state[inst_u_off + um + mode_id] = p_reg;
         }
         if comptime!(fdn_channels > 0u32) && is_fdn {
-            fdn_ptrs[inst_fptr_off + tid] = loc_fptr;
+            if !lossless && (rm_end <= rm_dry_thresh) {
+                // Ensure the entire FDN delay line and LP state are completely flushed whenever
+                // room_mix reaches true dry (0.0) so re-enabling room_mix later never emits
+                // trapped stale tail energy even after a single dry block.
+                let ch_base = inst_fdn_off + tid * fstride;
+                let flen_usize = loc_flen as usize;
+                for i in 0..flen_usize {
+                    fdn_state[ch_base + i] = zero;
+                }
+                loc_lp_state = zero;
+            }
+            fdn_u32[inst_fptr_off + tid] = loc_fptr;
+            fdn_state[inst_lp_off + tid] = loc_lp_state;
         }
     }
 
@@ -315,12 +433,12 @@ mod generated {
         #[comptime] frames: u32,
     ) {
         let tid = UNIT_POS_X as usize;
-        let inst = CUBE_POS_X as usize;
+        let batch_pos = CUBE_POS_X as usize;
         let f_len = frames as usize;
         let wpi = wgs_per_inst as usize;
         let stride = CUBE_DIM_X as usize;
-        let wg_base = inst * wpi;
-        let out_base = inst * f_len * 2usize;
+        let wg_base = batch_pos * wpi;
+        let out_base = batch_pos * f_len * 2usize;
         let mut fi = tid;
         while fi < f_len {
             let mut pl = F::new(0.0_f32);
@@ -335,9 +453,60 @@ mod generated {
             fi += stride;
         }
     }
+
+    /// On-GPU zeroing of persistent modal + FDN + LP state for `inst_start..(inst_start + CUBE_COUNT_X)`
+    /// using only 3 storage buffer bindings, zero host allocations, and zero PCIe upload.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch)]
+    pub fn reset_modal_body_state_kernel<F: Float>(
+        upper_state: &mut Tensor<F>,
+        fdn_state: &mut Tensor<F>,
+        fdn_u32: &mut Tensor<u32>,
+        capacity: u32,
+        inst_start: u32,
+        #[comptime] upper_modes: u32,
+        #[comptime] fdn_channels: u32,
+        #[comptime] fdn_stride: u32,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let stride = CUBE_DIM_X as usize;
+        let cap = capacity as usize;
+        let inst = (inst_start as usize) + (CUBE_POS_X as usize);
+        let um = upper_modes as usize;
+        let fc = fdn_channels as usize;
+        let fstride = fdn_stride as usize;
+        let zero = F::new(0.0_f32);
+
+        if comptime!(upper_modes > 0u32) {
+            let base = inst * (2usize * um);
+            let mut m = tid;
+            while m < um {
+                upper_state[base + m] = zero;
+                upper_state[base + um + m] = zero;
+                m += stride;
+            }
+        }
+        if comptime!(fdn_channels > 0u32) {
+            let fptr_base = inst * fc;
+            let lp_base = cap * (fc * fstride) + inst * fc;
+            if tid < fc {
+                fdn_u32[fptr_base + tid] = 0u32;
+                fdn_state[lp_base + tid] = zero;
+            }
+            let fdn_total = fc * fstride;
+            let fdn_base = inst * fdn_total;
+            let mut idx = tid;
+            while idx < fdn_total {
+                fdn_state[fdn_base + idx] = zero;
+                idx += stride;
+            }
+        }
+    }
 }
 
-/// Generalized pure-Rust CubeCL modal body + unitary FDN compute kernel.
+/// Generalized pure-Rust CubeCL multi-instance modal body + unitary FDN compute kernel.
 pub use generated::amphion_modal_body_fdn_kernel;
 /// On-GPU workgroup-to-stereo final reduction kernel minimizing PCIe readback bandwidth.
 pub use generated::reduce_workgroups_stereo_kernel;
+/// On-GPU zero-alloc persistent modal + FDN state reset kernel.
+pub use generated::reset_modal_body_state_kernel;

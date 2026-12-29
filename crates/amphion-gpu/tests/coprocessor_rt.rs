@@ -1,5 +1,6 @@
-//! Real-time `assert_no_alloc`, lazy CPU shadow fallback, double-buffered pipelining,
-//! and backward-compatible `BodyCoProcessor` bridge verification on RTX 2080 Ti.
+//! Real-time `assert_no_alloc`, wait-free [`SharedGpuScheduler`] pipelining, passive miss
+//! decay-hold + recovery crossfade, and backward-compatible `legacy_bridge` verification on
+//! RTX 2080 Ti.
 
 #![forbid(unsafe_code)]
 
@@ -7,8 +8,8 @@ use amphion_core::{
     AmphionSynth, Archetype, BodyCoProcessor, NullProbe, PatchState, SimdBodySolver,
 };
 use amphion_gpu::{
-    CoProcessorMode, CubeClBodyCoProcessor, FdnMixerKind, GpuBodyCoProcessor, GpuDirectBodySolver,
-    GpuRuntime, ModalBodyConfig, ModalBodyCpuRef, ModalBodyTables,
+    FdnMixerKind, GpuBodyCoProcessor, GpuDirectBodySolver, GpuRuntime, ModalBodyConfig,
+    ModalBodyCpuRef, ModalBodyGpuEngine, ModalBodyTables, SharedGpuScheduler,
 };
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::f64::consts::TAU;
@@ -58,7 +59,7 @@ fn make_test_body_tables(modes: usize, mixer: FdnMixerKind) -> ModalBodyTables {
 }
 
 #[test]
-fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
+fn modal_body_sync_and_shared_scheduler_pipelined_zero_alloc() {
     let runtime = match GpuRuntime::auto_hardware() {
         Ok(rt) => rt,
         Err(e) if e.starts_with("no adapter:") => {
@@ -71,27 +72,10 @@ fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
     let cfg = ModalBodyConfig::general_body(1_024, FdnMixerKind::Fwht16, 128, false);
     let tables = make_test_body_tables(1_024, FdnMixerKind::Fwht16);
 
-    // 1. SyncOffline vs CPU f64 parity
-    let mut sync_cp = CubeClBodyCoProcessor::new(
-        Some(runtime.clone()),
-        cfg,
-        tables.clone(),
-        CoProcessorMode::SyncOffline,
-    )
-    .expect("sync coproc");
+    // 1. Synchronous ModalBodyGpuEngine vs offline ModalBodyCpuRef f64 parity
+    let mut sync_gpu =
+        ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("sync modal engine");
     let mut cpu_ref = ModalBodyCpuRef::new(cfg, tables.clone()).expect("cpu ref");
-
-    // 2. AsyncRealtime (bounded wait) with zero audio-thread allocations & zero redundant CPU runs
-    let mut async_cp = CubeClBodyCoProcessor::new(
-        Some(runtime.clone()),
-        cfg,
-        tables.clone(),
-        CoProcessorMode::AsyncRealtime {
-            deadline_ns: 2_200_000,
-        },
-    )
-    .expect("async coproc");
-    assert!(async_cp.gpu_available());
 
     let mut drive = [0.0_f32; 128 * 4];
     for f in 0..128 {
@@ -99,33 +83,14 @@ fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
         drive[f * 4 + 1] = ((f as f32) * 0.13).cos() * 0.25;
     }
 
-    // Warmup first dispatch outside strict timing (first-time shader JIT compilation)
-    let (mut warm_l, mut warm_r) = ([0.0_f32; 128], [0.0_f32; 128]);
-    let _ = async_cp.process_block(&[], &[], &drive, &mut warm_l, &mut warm_r);
-    thread::sleep(Duration::from_millis(20));
-    async_cp.reset();
-    let shadow_before_loop = async_cp.cpu_shadow_runs();
-
-    let mut gpu_hits = 0usize;
     let mut max_rms = 0.0_f64;
-    for blk in 0..40 {
-        let mut sl = [0.0_f32; 128];
-        let mut sr = [0.0_f32; 128];
-        let mut al = [0.0_f32; 128];
-        let mut ar = [0.0_f32; 128];
-        let mut cl = [0.0_f32; 128];
-        let mut cr = [0.0_f32; 128];
-
-        let st_sync = sync_cp.process_block(&[], &[], &drive, &mut sl, &mut sr);
-        assert!(st_sync.used_gpu);
-        assert_eq!(st_sync.total_cpu_shadow_runs, 0);
+    for _ in 0..40 {
+        let (mut sl, mut sr) = ([0.0_f32; 128], [0.0_f32; 128]);
+        let (mut cl, mut cr) = ([0.0_f32; 128], [0.0_f32; 128]);
+        sync_gpu
+            .process_block(&[], &[], &drive, &mut sl, &mut sr)
+            .expect("sync process_block");
         cpu_ref.process_block(128, &[], &[], &drive, &mut cl, &mut cr);
-
-        let st_async =
-            assert_no_alloc(|| async_cp.process_block(&[], &[], &drive, &mut al, &mut ar));
-        if st_async.used_gpu {
-            gpu_hits += 1;
-        }
         let rms = sl
             .iter()
             .zip(&cl)
@@ -134,39 +99,15 @@ fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
             .sum::<f64>()
             / 256.0;
         max_rms = max_rms.max(rms.sqrt());
-        if blk == 0 {
-            assert!(al.iter().chain(&ar).all(|v| v.is_finite()));
-        }
     }
-    let shadow_during_loop = async_cp.cpu_shadow_runs() - shadow_before_loop;
-    println!(
-        "[CubeClBodyCoProcessor AsyncRealtime] gpu_hits={gpu_hits}/40, cpu_shadow_runs_during_loop={shadow_during_loop}, sync_vs_cpu_rms={max_rms:.3e}, gpu_dispatches={}",
-        async_cp.gpu_dispatches()
-    );
     assert!(max_rms < 1e-4, "Sync GPU vs CPU drift {max_rms}");
-    assert!(gpu_hits >= 36, "expected >= 36/40 GPU hits, got {gpu_hits}");
-    assert_eq!(
-        shadow_during_loop as usize,
-        40 - gpu_hits,
-        "lazy CPU shadow should run ONLY on missed deadlines"
-    );
 
-    // 3. PipelinedAsync (1-block double-buffered non-blocking pop -> sub-0.1ms audio-thread p99.9!)
-    let mut pipe_cp = CubeClBodyCoProcessor::new(
-        Some(runtime.clone()),
-        cfg,
-        tables.clone(),
-        CoProcessorMode::PipelinedAsync,
-    )
-    .expect("pipelined coproc");
-    // Prime worker JIT pipeline before timing steady-state callbacks
-    for _ in 0..2 {
-        let (mut wl, mut wr) = ([0.0_f32; 128], [0.0_f32; 128]);
-        let _ = pipe_cp.process_block(&[], &[], &drive, &mut wl, &mut wr);
-        thread::sleep(Duration::from_millis(5));
-    }
-    pipe_cp.reset();
-    let pipe_shadow_before = pipe_cp.cpu_shadow_runs();
+    // 2. Real-time wait-free SharedGpuScheduler / GpuSlotHandle (zero CPU mirror, assert_no_alloc)
+    let sched = SharedGpuScheduler::for_runtime_or_global(Some(runtime)).expect("shared scheduler");
+    let mut slot = sched
+        .register_modal_slot(cfg, tables)
+        .expect("register modal slot");
+    assert!(slot.worker_alive());
 
     let mut gpu_hit_waits_ns = Vec::with_capacity(60);
     let mut all_waits_ns = Vec::with_capacity(60);
@@ -174,24 +115,24 @@ fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
     for blk in 0..60 {
         let mut pl = [0.0_f32; 128];
         let mut pr = [0.0_f32; 128];
-        let st = assert_no_alloc(|| pipe_cp.process_block(&[], &[], &drive, &mut pl, &mut pr));
+        let st = assert_no_alloc(|| slot.exchange_block_pipelined(&drive, &mut pl, &mut pr));
         if blk > 0 {
-            all_waits_ns.push(st.audio_wait_ns);
+            all_waits_ns.push(st.audio_overhead_ns);
             if st.used_gpu {
                 pipe_hits += 1;
-                gpu_hit_waits_ns.push(st.audio_wait_ns);
+                gpu_hit_waits_ns.push(st.audio_overhead_ns);
             }
         }
-        // Simulate real 48 kHz 128-frame DAW callback interval (2.667 ms) between blocks!
+        // Simulate real 48 kHz 128-frame DAW callback interval (2.667 ms) between blocks.
         thread::sleep(Duration::from_micros(2_600));
     }
     gpu_hit_waits_ns.sort_unstable();
     all_waits_ns.sort_unstable();
     let p999_gpu_ms = (gpu_hit_waits_ns[(gpu_hit_waits_ns.len() * 999) / 1000] as f64) / 1e6;
     let max_all_ms = (*all_waits_ns.last().unwrap_or(&0) as f64) / 1e6;
-    let pipe_shadow_runs = pipe_cp.cpu_shadow_runs() - pipe_shadow_before;
     println!(
-        "[CubeClBodyCoProcessor PipelinedAsync] gpu_hits={pipe_hits}/59, gpu_hit_p99.9={p999_gpu_ms:.4} ms, max_all={max_all_ms:.4} ms, shadow_runs={pipe_shadow_runs}"
+        "[SharedGpuScheduler GpuSlotHandle] sync_vs_cpu_rms={max_rms:.3e}, gpu_hits={pipe_hits}/59, audio_p99.9={p999_gpu_ms:.4} ms, max_all={max_all_ms:.4} ms, dispatches={}",
+        slot.gpu_dispatches()
     );
     assert!(
         pipe_hits >= 55,
@@ -203,23 +144,29 @@ fn cubecl_coprocessor_sync_async_pipelined_and_lazy_shadow_zero_alloc() {
     );
     assert!(
         max_all_ms < 2.6667,
-        "pipelined worst-case block (incl. lazy shadow) {max_all_ms} ms >= 2.667 ms DAW budget"
+        "pipelined worst-case block {max_all_ms} ms >= 2.667 ms DAW budget"
     );
 
-    // 4. Forced deadline miss (deadline_ns = 0) invokes lazy CPU shadow without heap allocation!
-    let mut miss_cp = CubeClBodyCoProcessor::new(
-        Some(runtime),
-        cfg,
-        tables,
-        CoProcessorMode::AsyncRealtime { deadline_ns: 0 },
-    )
-    .expect("forced miss coproc");
+    // 3. Deterministic miss decay-hold + recovery crossfade under assert_no_alloc (zero CPU shadow!)
     let (mut ml, mut mr) = ([0.0_f32; 128], [0.0_f32; 128]);
-    let st_miss = assert_no_alloc(|| miss_cp.process_block(&[], &[], &drive, &mut ml, &mut mr));
-    assert!(!st_miss.used_gpu);
-    assert!(st_miss.deadline_missed);
-    assert_eq!(st_miss.total_cpu_shadow_runs, 1);
-    assert!(ml.iter().chain(&mr).all(|v| v.is_finite()));
+    let misses_before = slot.deadline_misses();
+    let mut saw_miss = false;
+    for _ in 0..8 {
+        let st = assert_no_alloc(|| slot.exchange_block_pipelined(&drive, &mut ml, &mut mr));
+        if st.deadline_missed {
+            saw_miss = true;
+            assert!(!st.used_gpu);
+            assert!(st.deadline_misses > misses_before);
+            assert!(ml.iter().chain(&mr).all(|v| v.is_finite()));
+            break;
+        }
+    }
+    assert!(saw_miss, "rapid back-to-back calls should trigger miss decay-hold");
+    thread::sleep(Duration::from_millis(5));
+    let (mut rl, mut rr) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let st_rec = assert_no_alloc(|| slot.exchange_block_pipelined(&drive, &mut rl, &mut rr));
+    assert!(st_rec.used_gpu && !st_rec.deadline_missed);
+    assert!(rl.iter().chain(&rr).all(|v| v.is_finite()));
 }
 
 #[test]
