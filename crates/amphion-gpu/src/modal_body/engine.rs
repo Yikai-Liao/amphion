@@ -22,12 +22,40 @@ use crate::staging::{
     write_tensor_subrange_u32,
 };
 use crate::{GpuPrecision, GpuRuntime};
+#[cfg(not(target_arch = "wasm32"))]
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use cubecl::server::Handle;
 use cubecl::std::tensor::TensorHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+
+struct BlockTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl BlockTimer {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ns(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}
 
 /// Persistent GPU engine owning heterogeneous multi-instance modal/FDN state and a
 /// double-buffered [`GpuStagingRing`] (`<= 8` storage bindings, `wasm32`-clean).
@@ -560,7 +588,7 @@ impl ModalBodyGpuEngine {
             self.staging.pack_core_qv_for_slot(0, core_q, core_v);
         }
         self.sync_active_inst_map(&[0])?;
-        let t0 = Instant::now();
+        let t0 = BlockTimer::start();
         let slot_idx = self.staging.active_slot_index();
         self.staging.upload_slot_direct_drive(
             self.runtime.client(),
@@ -572,7 +600,7 @@ impl ModalBodyGpuEngine {
         self.staging
             .readback_reduced_slot_prefix(self.runtime.client(), slot_idx, 1)?;
         self.staging.advance_slot();
-        let dur_ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let dur_ns = t0.elapsed_ns();
         self.staging.copy_instance_stereo(0, frames, out_l, out_r);
         Ok(dur_ns)
     }
@@ -613,7 +641,7 @@ impl ModalBodyGpuEngine {
         }
         let id_map = self.identity_inst_map.clone();
         self.sync_active_inst_map(&id_map)?;
-        let t0 = Instant::now();
+        let t0 = BlockTimer::start();
         let slot_idx = self.staging.active_slot_index();
         self.staging.upload_slot_direct_drive(
             self.runtime.client(),
@@ -625,7 +653,7 @@ impl ModalBodyGpuEngine {
         self.staging
             .readback_reduced_slot_prefix(self.runtime.client(), slot_idx, inst)?;
         self.staging.advance_slot();
-        let dur_ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let dur_ns = t0.elapsed_ns();
         self.staging.copy_batch_stereo(inst, frames, out_l, out_r);
         Ok(dur_ns)
     }
@@ -634,6 +662,7 @@ impl ModalBodyGpuEngine {
     /// prefix, launches the batched kernel + reduction, and returns the prefix-trimmed readback
     /// [`Handle`] so [`crate::SharedGpuScheduler`] can combine ALL active slabs across ALL
     /// buckets into ONE single `client.read(handles)` fence!
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn upload_and_launch_staged_active(
         &mut self,
         active_inst_entries: &[u32],
@@ -654,6 +683,7 @@ impl ModalBodyGpuEngine {
 
     /// Pipelined multi-slab helper (Phase 3): unpacks raw readback [`Bytes`] from a combined
     /// `client.read(handles)` into `self.staging.host_stereo_out`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn unpack_staged_readback(
         &mut self,
         bytes: &Bytes,
@@ -668,13 +698,13 @@ impl ModalBodyGpuEngine {
     pub fn benchmark_preloaded_step(&mut self) -> Result<u64, String> {
         let id_map = self.identity_inst_map.clone();
         self.sync_active_inst_map(&id_map)?;
-        let t0 = Instant::now();
+        let t0 = BlockTimer::start();
         let slot_idx = self.staging.active_slot_index();
         self.launch_slot(slot_idx);
         self.staging
             .readback_reduced_slot(self.runtime.client(), slot_idx)?;
         self.staging.advance_slot();
-        Ok(t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64)
+        Ok(t0.elapsed_ns())
     }
 
     /// Reads persistent GPU state and returns total stored Hamiltonian energy (J) for instance 0.

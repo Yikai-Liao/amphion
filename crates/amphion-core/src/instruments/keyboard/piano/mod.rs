@@ -87,9 +87,12 @@ impl ConcertPiano {
         canonical: CanonicalDiscreteSpec,
     ) -> Result<Self, &'static str> {
         validate_sr(sample_rate_hz)?;
+        #[cfg(not(target_arch = "wasm32"))]
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(1);
+        #[cfg(target_arch = "wasm32")]
+        let n_threads = 1_usize;
         let spec = canonical.decode_physical_spec(Some(n_threads))?;
         let base_si_spec = load_yamaha_c5_si_spec().unwrap_or_else(|_| spec.clone());
         let sb = SoundboardModel::solve(&spec, sample_rate_hz)?;

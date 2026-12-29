@@ -27,7 +27,9 @@ use assembly::{
 };
 use radiation::{compute_patch_sinc_rayleigh, compute_ref_mobility, verify_eigen_quality};
 use std::f64::consts::{PI, SQRT_2};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 const MAX_FDN_SR: f64 = 192_000.0;
@@ -335,6 +337,7 @@ fn solve_internal(
     if !sr.is_finite() || sr <= 0.0 {
         return Err("sample rate must be finite and positive");
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let n_modes = cfg.n_modes();
     let n_threads = cfg.solver.worker_threads.max(1);
@@ -362,7 +365,10 @@ fn solve_internal(
         / n_modes as f64)
         .sqrt()
         .max(1.0e-4);
+    #[cfg(not(target_arch = "wasm32"))]
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms = 0.0_f64;
     let diag = with_diag.then(|| {
         let (max_res, max_ortho) = verify_eigen_quality(&raw_freqs, &xi_cols, &k_mat, &m_mat);
         SoundboardEigenDiagnostics {
@@ -455,6 +461,7 @@ fn solve_generalized_eigen(
     let l_inv = eigen::invert_lower_triangular(n_modes, &l_chol)?;
     let mut temp_lk = vec![0.0_f64; n_modes * n_modes];
     let chunk = n_modes.div_ceil(n_threads);
+    #[cfg(not(target_arch = "wasm32"))]
     thread::scope(|s| {
         for (cid, slice) in temp_lk.chunks_mut(chunk * n_modes).enumerate() {
             let (r0, li) = (cid * chunk, &l_inv);
@@ -470,7 +477,16 @@ fn solve_generalized_eigen(
             });
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    for (i, out_row) in temp_lk.chunks_exact_mut(n_modes).enumerate() {
+        for (j, cell) in out_row.iter_mut().enumerate() {
+            *cell = (0..=i)
+                .map(|k| l_inv[i * n_modes + k] * k_mat[k * n_modes + j])
+                .sum();
+        }
+    }
     let mut k_tilde = vec![0.0_f64; n_modes * n_modes];
+    #[cfg(not(target_arch = "wasm32"))]
     thread::scope(|s| {
         for (cid, slice) in k_tilde.chunks_mut(chunk * n_modes).enumerate() {
             let (r0, tlk, li) = (cid * chunk, &temp_lk, &l_inv);
@@ -486,6 +502,17 @@ fn solve_generalized_eigen(
             });
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = chunk;
+        for (i, out_row) in k_tilde.chunks_exact_mut(n_modes).enumerate() {
+            for (j, cell) in out_row.iter_mut().take(i + 1).enumerate() {
+                *cell = (0..=j)
+                    .map(|k| temp_lk[i * n_modes + k] * l_inv[j * n_modes + k])
+                    .sum();
+            }
+        }
+    }
     for a in 0..n_modes {
         for b in 0..a {
             k_tilde[b * n_modes + a] = k_tilde[a * n_modes + b];

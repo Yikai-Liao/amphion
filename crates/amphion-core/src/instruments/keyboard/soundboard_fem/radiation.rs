@@ -4,6 +4,7 @@ use super::SoundboardFemConfig;
 use super::assembly::KAPPA_MINDLIN;
 use crate::math::geometry::eval_smooth_rim_y;
 use std::f64::consts::{PI, SQRT_2};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
 struct RadCol {
@@ -36,6 +37,7 @@ pub(crate) fn compute_patch_sinc_rayleigh(
     let c_rt = (KAPPA_MINDLIN * cfg.panel.shear_rt_pa / cfg.panel.density_kg_m3).sqrt();
     let sub_ratio = (1.0 - c_rt / cfg.radiation.air_sound_speed_m_s).max(0.05);
     let chunk = n_modes.div_ceil(n_threads);
+    #[cfg(not(target_arch = "wasm32"))]
     let results: Vec<[f64; 4]> = thread::scope(|s| {
         (0..n_threads)
             .filter_map(|cid| {
@@ -66,6 +68,25 @@ pub(crate) fn compute_patch_sinc_rayleigh(
             .flat_map(|h| h.join().expect("rayleigh thread panicked"))
             .collect()
     });
+    #[cfg(target_arch = "wasm32")]
+    let results: Vec<[f64; 4]> = {
+        let _ = chunk;
+        (0..n_modes)
+            .map(|si| {
+                let oi = perm[si];
+                eval_mode_rayleigh(
+                    cfg,
+                    sr,
+                    raw_freqs[oi],
+                    &xi_cols[oi * n_modes..(oi + 1) * n_modes],
+                    &rows,
+                    ds_elem,
+                    max_cell,
+                    sub_ratio,
+                )
+            })
+            .collect()
+    };
     let (mut lv, mut ld, mut rv, mut rd) = (
         vec![0.0; n_modes].into_boxed_slice(),
         vec![0.0; n_modes].into_boxed_slice(),

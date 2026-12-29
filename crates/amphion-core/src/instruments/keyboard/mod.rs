@@ -49,7 +49,9 @@ pub use upper_body::{
 };
 pub use voice::KeyboardMacroMods;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 const EMBEDDED_YAMAHA_C5_CANONICAL_JSON: &str =
@@ -68,12 +70,14 @@ pub fn load_yamaha_c5_si_spec() -> Result<PianoPhysicalSpec, &'static str> {
 }
 
 /// Loads a [`CanonicalDiscreteSpec`] JSON file from disk.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_canonical_spec_from_path(path: &Path) -> Result<CanonicalDiscreteSpec, &'static str> {
     let txt = fs::read_to_string(path).map_err(|_| "failed to read canonical piano spec file")?;
     CanonicalDiscreteSpec::from_json_str(&txt)
 }
 
 /// Loads a [`PianoPhysicalSpec`] JSON file from disk.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_si_spec_from_path(
     path: &Path,
     override_threads: Option<usize>,

@@ -3,6 +3,7 @@
 use super::SoundboardFemConfig;
 use crate::math::geometry::eval_smooth_rim_y;
 use std::f64::consts::{PI, SQRT_2};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
 pub(crate) const KAPPA_MINDLIN: f64 = 5.0 / 6.0;
@@ -177,6 +178,7 @@ pub(crate) fn assemble_panel_matrices(
     let nqx = cfg.solver.quad_nx.max(24);
     let chunks = n_threads.min(nqx);
     let rows_per = nqx.div_ceil(chunks);
+    #[cfg(not(target_arch = "wasm32"))]
     let partials: Vec<_> = thread::scope(|s| {
         (0..chunks)
             .map(|cid| {
@@ -188,6 +190,13 @@ pub(crate) fn assemble_panel_matrices(
             .map(|h| h.join().expect("panel FEM thread panicked"))
             .collect()
     });
+    #[cfg(target_arch = "wasm32")]
+    let partials: Vec<_> = (0..chunks)
+        .map(|cid| {
+            let (ix0, ix1) = (cid * rows_per, ((cid + 1) * rows_per).min(nqx));
+            assemble_panel_chunk(cfg, rot_r, ix0, ix1, nqx)
+        })
+        .collect();
     let (mut k, mut kl, mut m, mut vol) = (
         vec![0.0; n_modes * n_modes],
         vec![0.0; n_modes * n_modes],

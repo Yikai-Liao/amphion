@@ -16,7 +16,12 @@ webgpu = ["cubecl/webgpu"]
 [dependencies]
 amphion-core = { path = "../amphion-core" }
 cubecl = { version = "0.11.4", default-features = false, features = ["std", "stdlib"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rtrb = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 assert_no_alloc = { version = "1.1", default-features = false }

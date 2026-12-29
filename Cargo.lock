@@ -127,6 +127,7 @@ dependencies = [
  "amphion-core",
  "assert_no_alloc",
  "cubecl",
+ "getrandom 0.4.4",
  "rtrb",
  "serde",
  "serde_json",
