@@ -1,131 +1,62 @@
-//! Counts actual heap operations on the calling audio thread.
+//! Real-time zero-heap-allocation (`assert_no_alloc`) verification across all 10 Layer-3 instruments.
 
-use amphion_core::{
-    AmphionSynth, Archetype, BodyBlockStats, BodyCoProcessor, MacroParams, NullProbe,
-    PARAM_METADATA, PatchState, SimdBodySolver,
-};
+#![forbid(unsafe_code)]
+
+use amphion_core::MacroParams;
+use amphion_core::instruments::InstrumentId;
+
 #[global_allocator]
 static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
-fn without_heap_operations(action: impl FnOnce()) {
-    assert_no_alloc::assert_no_alloc(action);
-}
-
-fn patch() -> PatchState {
-    PatchState {
-        archetype: Archetype::ConcertPiano,
-        params: MacroParams::default(),
+fn playable_note(id: InstrumentId) -> u8 {
+    match id {
+        InstrumentId::ConcertPiano | InstrumentId::Harpsichord | InstrumentId::Marimba => 60,
+        InstrumentId::ConcertViolin | InstrumentId::Erhu => 64,
+        InstrumentId::BowedCello | InstrumentId::ClassicalGuitar | InstrumentId::Timpani => 48,
+        InstrumentId::SnareDrum => 38,
+        InstrumentId::BronzeGong => 45,
     }
 }
 
 #[test]
-fn standalone_lifecycle_and_full_polyphony_never_touch_the_heap() {
-    // Control-thread construction boxes internal solver arrays (<= 256 B stack frame).
-    assert!(std::mem::size_of::<AmphionSynth>() <= 256);
-    let mut synth = AmphionSynth::new(48_000.0, 256, patch()).unwrap();
-    without_heap_operations(|| {
-        let mut left = [0.0; 256];
-        let mut right = [0.0; 256];
-        for note in 24..100 {
-            synth.note_on(note, 0.8);
-        }
-        for block in 0..16 {
-            synth.process_block(&mut left, &mut right, &mut NullProbe);
-            synth.note_off(24 + block);
-        }
-        for metadata in PARAM_METADATA {
-            assert!(synth.set_macro_param(metadata.param_id(), 0.7));
-        }
-        synth.set_patch(patch());
-        synth.set_sample_rate(96_000.0).unwrap();
-        synth.set_pitch_bend(0.8);
-        synth.control_change(64, 127);
-        synth.control_change(123, 0);
-        synth.process_block(&mut left, &mut right, &mut NullProbe);
-        synth.control_change(120, 0);
-        synth.reset();
-    });
-}
+fn all_registered_instruments_never_allocate_on_audio_thread() {
+    let default_macros = MacroParams::default();
+    let dry_macros = MacroParams {
+        room_mix: 0.0,
+        exciter_hardness: 0.72,
+        resonator_brightness: 0.68,
+        ..default_macros
+    };
+    let mut left = [0.0_f32; 128];
+    let mut right = [0.0_f32; 128];
 
-#[test]
-fn builtin_body_processing_never_touch_the_heap() {
-    let mut body = SimdBodySolver::default();
-    without_heap_operations(|| {
-        body.prepare(48_000.0, 256, &patch()).unwrap();
-        for _ in 0..32 {
-            body.process_block(&[0.25; 256], &mut [0.0; 256], &mut [0.0; 256]);
-        }
-        body.reset();
-    });
-}
-
-struct IntermittentBody {
-    miss: bool,
-}
-
-impl BodyCoProcessor for IntermittentBody {
-    fn prepare(&mut self, _: f64, _: usize, _: &PatchState) -> Result<(), &'static str> {
-        Ok(())
-    }
-
-    fn reset(&mut self) {
-        self.miss = false;
-    }
-
-    fn process_block(&mut self, _: &[f32], left: &mut [f32], right: &mut [f32]) -> BodyBlockStats {
-        left.fill(0.0);
-        right.fill(0.0);
-        self.miss = !self.miss;
-        BodyBlockStats {
-            used_gpu: true,
-            deadline_missed: self.miss,
-            ..BodyBlockStats::default()
-        }
-    }
-}
-
-#[test]
-fn accelerator_installation_rendering_fallback_and_removal_do_not_touch_the_heap() {
-    let mut synth = AmphionSynth::new(48_000.0, 256, patch()).unwrap();
-    // Box allocation and final destruction belong to the control thread.
-    let processor: Box<dyn BodyCoProcessor> = Box::new(IntermittentBody { miss: false });
-    let mut removed = None;
-    without_heap_operations(|| {
-        assert!(synth.set_body_coprocessor(Some(processor)).is_none());
-        synth.note_on(60, 0.8);
-        for _ in 0..16 {
-            synth.process_block(&mut [0.0; 256], &mut [0.0; 256], &mut NullProbe);
-        }
-        synth.set_sample_rate(44_100.0).unwrap();
-        synth.set_patch(patch());
-        synth.set_macro_param(PARAM_METADATA[0].param_id(), 0.7);
-        synth.reset();
-        removed = synth.set_body_coprocessor(None);
-    });
-    assert!(removed.is_some());
-}
-
-#[test]
-fn circular_plate_geometry_and_hammer_launch_are_allocation_free_on_note_on() {
-    for archetype in [
-        Archetype::ConcertPiano,
-        Archetype::BronzeGong,
-        Archetype::SnareMembrane,
-    ] {
-        let mut synth = AmphionSynth::new(
-            48_000.0,
-            256,
-            PatchState {
-                archetype,
-                params: MacroParams::default(),
-            },
-        )
-        .unwrap();
-        without_heap_operations(|| {
-            for _ in 0..16 {
-                synth.note_on(48, 0.8);
-                synth.process_block(&mut [0.0; 256], &mut [0.0; 256], &mut NullProbe);
+    for &id in InstrumentId::all() {
+        let mut inst = id
+            .create(48_000.0)
+            .unwrap_or_else(|e| panic!("failed creating {}: {e}", id.slug()));
+        let note = playable_note(id);
+        assert_no_alloc::assert_no_alloc(|| {
+            inst.set_macros(&default_macros);
+            inst.set_expression(0.9);
+            inst.set_pedal(0.5);
+            inst.set_pitch_bend(0.25);
+            inst.note_on(note, 0.82);
+            for _ in 0..8 {
+                inst.process_block(&mut left, &mut right);
             }
+            inst.set_macros(&dry_macros);
+            inst.note_off(note);
+            for _ in 0..4 {
+                inst.process_block(&mut left, &mut right);
+            }
+            inst.set_macros(&default_macros);
+            inst.reset();
+            inst.process_block(&mut left, &mut right);
         });
+        assert!(
+            left.iter().chain(&right).all(|s| s.is_finite()),
+            "{} produced non-finite samples under assert_no_alloc",
+            id.slug()
+        );
     }
 }

@@ -18,8 +18,8 @@ pub const fn param_id(slug: &str) -> u32 {
     hash
 }
 
-/// Stable host ID of the instrument-family selector.
-pub const ARCHETYPE_PARAM_ID: u32 = param_id("instrument.archetype");
+/// Stable host ID of the instrument selector (`"instrument.id"`).
+pub const INSTRUMENT_PARAM_ID: u32 = param_id("instrument.id");
 
 /// Stable host ID of the explicit room-FDN wet mix macro (`"body.room_mix"`).
 pub const ROOM_MIX_PARAM_ID: u32 = param_id("body.room_mix");
@@ -232,7 +232,8 @@ impl MacroParams {
         ]
     }
 
-    pub(crate) fn set(&mut self, id: u32, value: f64) -> bool {
+    /// Sets a normalized macro parameter by its FNV-1a [`param_id`], returning false if unknown.
+    pub fn set_by_id(&mut self, id: u32, value: f64) -> bool {
         let Some(index) = PARAM_METADATA
             .iter()
             .position(|entry| entry.param_id() == id)

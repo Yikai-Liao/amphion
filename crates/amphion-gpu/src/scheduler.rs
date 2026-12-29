@@ -8,7 +8,7 @@
 //!   - Homogeneous fixed-size slab pools keyed by [`BucketKind`] ([`ModalBucketKey`] for
 //!     linear modal+FDN bodies plus a clean [`BucketKind::AiryFvk`] extensibility seam for
 //!     post-`gong` multi-instance nonlinear FvK shells). Fixed-size slabs (`8` slots for
-//!     64-channel FDN, `16` slots for compact bodies) never reallocate or copy live state,
+//!     64-channel FDN, `32` slots for compact bodies) never reallocate or copy live state,
 //!     avoiding GPU memory churn and preserving live audio continuity.
 //!   - Off-worker cold slab creation + 1-block shader JIT warmup on the registering caller's
 //!     thread so adding a new instrument track mid-session never stalls live tracks on the
@@ -171,7 +171,7 @@ pub struct SchedulerConfig {
     /// coalesce sibling recently-active tracks into ONE batched GPU wave. Launches immediately
     /// with `0 ns` wait once all recently-active slots have submitted. Default: `250_000` ns.
     pub coalesce_window_ns: u64,
-    /// Fixed slab capacity override (`0` = default `8` for `fdn_channels >= 64`, `16` otherwise).
+    /// Fixed slab capacity override (`0` = default `8` for `fdn_channels >= 64`, `32` otherwise).
     pub slab_capacity_override: usize,
 }
 
@@ -585,6 +585,7 @@ impl SharedGpuScheduler {
             epoch: 0,
             min_valid_epoch: 1,
             last_submitted_epoch: 0,
+            expected_rx_epoch: 0,
             pipeline_primed: false,
             reset_pending: false,
             in_miss_recovery: false,
@@ -655,6 +656,7 @@ pub struct GpuSlotHandle {
     epoch: u64,
     min_valid_epoch: u64,
     last_submitted_epoch: u64,
+    expected_rx_epoch: u64,
     pipeline_primed: bool,
     reset_pending: bool,
     in_miss_recovery: bool,
@@ -743,8 +745,131 @@ impl GpuSlotHandle {
         self.last_out_r = 0.0;
         self.epoch = self.epoch.wrapping_add(1);
         self.min_valid_epoch = self.epoch.wrapping_add(1);
+        self.expected_rx_epoch = self.epoch;
         while let Ok(stale) = self.done_rx.pop() {
             let _ = self.free_done_tx.push(stale);
+        }
+    }
+
+    /// **100% wait-free, lock-free, allocation-free, panic-free** submission of one exact
+    /// `frames`-length port-only drive block (`[frames * drive_stride]`) to the shared GPU
+    /// scheduler without popping output yet.
+    ///
+    /// Pairs with [`Self::receive_block_pipelined`] inside fixed-quantum DAW ring-framers so
+    /// variable sub-blocks (`1..N` frames, MIDI splits, sample-accurate automation) preserve
+    /// exact constant 1-block (`128`-sample) latency with zero double-priming.
+    pub fn submit_block_pipelined(&mut self, drive_block: &[f32]) -> bool {
+        if self.core_modes > 0 || drive_block.len() < self.frames * self.drive_stride {
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        let cur_epoch = self.epoch;
+        let submitted = self.try_submit(cur_epoch, &[], &[], drive_block);
+        if submitted {
+            self.pipeline_primed = true;
+            self.last_submitted_epoch = cur_epoch;
+        }
+        submitted
+    }
+
+    /// Returns true if at least one completed GPU block is queued for lock-free readback.
+    #[inline]
+    pub fn has_completed_block(&self) -> bool {
+        !self.done_rx.is_empty()
+    }
+
+    /// **100% wait-free, lock-free, allocation-free, panic-free** readback of the next FIFO
+    /// completed GPU block previously submitted via [`Self::submit_block_pipelined`].
+    ///
+    /// Returns passive exponential decay-hold on a rare deadline miss and applies a 32-sample
+    /// raised-cosine passive crossfade on the first recovered GPU block.
+    pub fn receive_block_pipelined(
+        &mut self,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) -> SlotExchangeStats {
+        let frames = self.frames;
+        if out_l.len() < frames || out_r.len() < frames {
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+            self.deadline_misses += 1;
+            self.in_miss_recovery = true;
+            return SlotExchangeStats {
+                used_gpu: false,
+                deadline_missed: true,
+                gpu_batch_duration_ns: 0,
+                batch_size: 0,
+                audio_overhead_ns: 0,
+                deadline_misses: self.deadline_misses,
+            };
+        }
+
+        let t0 = Instant::now();
+        self.expected_rx_epoch = self.expected_rx_epoch.wrapping_add(1);
+        let target = self.expected_rx_epoch;
+        let mut best_done: Option<SlotCompletion> = None;
+
+        while let Ok(done) = self.done_rx.pop() {
+            if done.epoch < self.min_valid_epoch {
+                let _ = self.free_done_tx.push(done);
+                continue;
+            }
+            let exact = done.epoch == target;
+            if done.epoch <= target {
+                if let Some(prev) = best_done.replace(done) {
+                    let _ = self.free_done_tx.push(prev);
+                }
+            } else {
+                // Keep ahead-of-expected completion if target already slipped, advancing lockstep.
+                self.expected_rx_epoch = done.epoch;
+                if let Some(prev) = best_done.replace(done) {
+                    let _ = self.free_done_tx.push(prev);
+                }
+                break;
+            }
+            if exact {
+                break;
+            }
+        }
+
+        if let Some(done) = best_done {
+            let gpu_ns = done.gpu_batch_duration_ns;
+            let batch_size = done.batch_size;
+            if self.in_miss_recovery {
+                self.apply_recovery_crossfade(
+                    &done.out_l[..frames],
+                    &done.out_r[..frames],
+                    &mut out_l[..frames],
+                    &mut out_r[..frames],
+                );
+                self.in_miss_recovery = false;
+            } else {
+                out_l[..frames].copy_from_slice(&done.out_l[..frames]);
+                out_r[..frames].copy_from_slice(&done.out_r[..frames]);
+            }
+            self.last_out_l = out_l[frames - 1];
+            self.last_out_r = out_r[frames - 1];
+            let _ = self.free_done_tx.push(done);
+            return SlotExchangeStats {
+                used_gpu: true,
+                deadline_missed: false,
+                gpu_batch_duration_ns: gpu_ns,
+                batch_size,
+                audio_overhead_ns: t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                deadline_misses: self.deadline_misses,
+            };
+        }
+
+        self.apply_passive_decay_hold(&mut out_l[..frames], &mut out_r[..frames]);
+        self.in_miss_recovery = true;
+        self.deadline_misses += 1;
+        SlotExchangeStats {
+            used_gpu: false,
+            deadline_missed: true,
+            gpu_batch_duration_ns: 0,
+            batch_size: 0,
+            audio_overhead_ns: t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            deadline_misses: self.deadline_misses,
         }
     }
 
@@ -1053,6 +1178,17 @@ impl ModalSlab {
         (recently_active, ready)
     }
 
+    fn recycle_scratch_jobs(&mut self) {
+        for (inst_idx, job) in self.scratch_jobs.drain(..) {
+            if job.reset {
+                self.slot_needs_reset[inst_idx] = true;
+            }
+            if let Some(slot) = self.slots[inst_idx].as_mut() {
+                let _ = slot.free_job_tx.push(job);
+            }
+        }
+    }
+
     /// Phase 1+2: collects at most ONE FIFO job per ready slot (preserving transient impulses),
     /// uploads ONLY the active prefix, launches the batched kernel, and returns its readback handle.
     fn prepare_and_launch_wave(&mut self, wave_seq: u64) -> Result<Option<(usize, Handle)>, String> {
@@ -1100,11 +1236,20 @@ impl ModalSlab {
             return Ok(None);
         }
 
-        self.engine.set_room_mix_ramps(&self.scratch_ramps)?;
-        let (count, handle) = self
+        if let Err(err) = self.engine.set_room_mix_ramps(&self.scratch_ramps) {
+            self.recycle_scratch_jobs();
+            return Err(err);
+        }
+        match self
             .engine
-            .upload_and_launch_staged_active(&self.scratch_entries)?;
-        Ok(Some((count, handle)))
+            .upload_and_launch_staged_active(&self.scratch_entries)
+        {
+            Ok((count, handle)) => Ok(Some((count, handle))),
+            Err(err) => {
+                self.recycle_scratch_jobs();
+                Err(err)
+            }
+        }
     }
 
     /// Phase 3: unpacks raw readback bytes from the combined `client.read(handles)` wave and

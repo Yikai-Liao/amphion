@@ -28,7 +28,7 @@
 
 use crate::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin, Erhu};
 use crate::instruments::idiophones::{BronzeGong, BronzeGongParams, Marimba, MarimbaParams};
-use crate::instruments::keyboard::ConcertPiano;
+use crate::instruments::keyboard::{ConcertPiano, Harpsichord};
 use crate::instruments::membranophones::{SnareDrum, Timpani};
 use crate::instruments::{Instrument, PhysicalCalibrationPreset};
 use crate::params::DEFAULT_ROOM_MIX;
@@ -39,7 +39,7 @@ use std::fmt;
 /// Physical acoustic family grouping for registered Amphion instruments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InstrumentFamily {
-    /// Struck or plucked stringed keyboards (`ConcertPiano`, future `Harpsichord`).
+    /// Struck or plucked stringed keyboards (`ConcertPiano`, `Harpsichord`).
     Keyboard,
     /// Bowed and plucked stringed chordophones (`ConcertViolin`, `BowedCello`, `Erhu`, `ClassicalGuitar`).
     Chordophone,
@@ -98,6 +98,8 @@ impl DefaultPresetSpec {
 pub enum InstrumentId {
     /// 88-key Concert Grand Piano (Yamaha C5 multiphysics FEM + 3,536-mode upper body).
     ConcertPiano,
+    /// 61-key French Baroque Concert Harpsichord (`8'`/`8'+4'` brass/iron wire + 256-mode FEM).
+    Harpsichord,
     /// 4-string Stradivarius Concert Violin (2026 thermal rosin + arched spruce/maple corpus).
     ConcertViolin,
     /// 4-string Bowed Concert Cello.
@@ -137,8 +139,9 @@ pub struct InstrumentDescriptor {
     pub default_room_mix: f64,
 }
 
-const ALL_INSTRUMENTS: [InstrumentId; 9] = [
+const ALL_INSTRUMENTS: [InstrumentId; 10] = [
     InstrumentId::ConcertPiano,
+    InstrumentId::Harpsichord,
     InstrumentId::ConcertViolin,
     InstrumentId::BowedCello,
     InstrumentId::Erhu,
@@ -149,7 +152,7 @@ const ALL_INSTRUMENTS: [InstrumentId; 9] = [
     InstrumentId::BronzeGong,
 ];
 
-const DESCRIPTORS: [InstrumentDescriptor; 9] = [
+const DESCRIPTORS: [InstrumentDescriptor; 10] = [
     InstrumentDescriptor {
         id: InstrumentId::ConcertPiano,
         slug: "concert_piano",
@@ -159,6 +162,16 @@ const DESCRIPTORS: [InstrumentDescriptor; 9] = [
         default_preset: DefaultPresetSpec::CanonicalPiano(
             "data/presets/piano_yamaha_c5_canonical.json",
         ),
+        default_bptt_relpath: None,
+        default_room_mix: DEFAULT_ROOM_MIX,
+    },
+    InstrumentDescriptor {
+        id: InstrumentId::Harpsichord,
+        slug: "harpsichord",
+        display_name: "Harpsichord",
+        family: InstrumentFamily::Keyboard,
+        workload_class: WorkloadClass::CpuSimdNative,
+        default_preset: DefaultPresetSpec::None,
         default_bptt_relpath: None,
         default_room_mix: DEFAULT_ROOM_MIX,
     },
@@ -256,14 +269,15 @@ impl InstrumentId {
     pub const fn descriptor(self) -> &'static InstrumentDescriptor {
         match self {
             Self::ConcertPiano => &DESCRIPTORS[0],
-            Self::ConcertViolin => &DESCRIPTORS[1],
-            Self::BowedCello => &DESCRIPTORS[2],
-            Self::Erhu => &DESCRIPTORS[3],
-            Self::ClassicalGuitar => &DESCRIPTORS[4],
-            Self::SnareDrum => &DESCRIPTORS[5],
-            Self::Timpani => &DESCRIPTORS[6],
-            Self::Marimba => &DESCRIPTORS[7],
-            Self::BronzeGong => &DESCRIPTORS[8],
+            Self::Harpsichord => &DESCRIPTORS[1],
+            Self::ConcertViolin => &DESCRIPTORS[2],
+            Self::BowedCello => &DESCRIPTORS[3],
+            Self::Erhu => &DESCRIPTORS[4],
+            Self::ClassicalGuitar => &DESCRIPTORS[5],
+            Self::SnareDrum => &DESCRIPTORS[6],
+            Self::Timpani => &DESCRIPTORS[7],
+            Self::Marimba => &DESCRIPTORS[8],
+            Self::BronzeGong => &DESCRIPTORS[9],
         }
     }
 
@@ -292,6 +306,7 @@ impl InstrumentId {
         }
         match self {
             Self::ConcertPiano => Ok(Box::new(ConcertPiano::new(sample_rate_hz)?)),
+            Self::Harpsichord => Ok(Box::new(Harpsichord::new(sample_rate_hz)?)),
             Self::ConcertViolin => Ok(Box::new(ConcertViolin::new(sample_rate_hz)?)),
             Self::BowedCello => Ok(Box::new(BowedCello::new(sample_rate_hz)?)),
             Self::Erhu => Ok(Box::new(Erhu::new(sample_rate_hz)?)),

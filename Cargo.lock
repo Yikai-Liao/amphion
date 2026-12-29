@@ -140,6 +140,7 @@ dependencies = [
  "amphion-gpu",
  "assert_no_alloc",
  "nih_plug",
+ "rtrb",
 ]
 
 [[package]]

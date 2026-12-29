@@ -17,7 +17,7 @@ use super::upper_body::UpperBodyStage;
 use super::voice::{KeyVoice, PianoMacroMods};
 use super::{load_yamaha_c5_canonical_spec, load_yamaha_c5_si_spec};
 use crate::MacroParams;
-use crate::instruments::{BodyGpuSpec, Instrument, PhysicalParamBound};
+use crate::instruments::{BodyGpuSpec, Instrument, ModalBodyTableExport, PhysicalParamBound};
 use crate::phs::{
     EnergyLedger, FdnMixerKind, ModalBank, PassiveSubsystem, PrimitiveUsageCounters, UnitaryFdnBank,
 };
@@ -184,6 +184,46 @@ impl ConcertPiano {
         }
     }
 
+    /// Steps one core frame and computes the 560-mode CPU SIMD core Rayleigh radiation,
+    /// returning the 4-float port-only GPU drive `[fv, fh, core_l, core_r]` (`<= 3 KiB` PCIe
+    /// per 128-frame block in `SharedGpuScheduler`, skipping CPU upper-body compute completely).
+    pub fn step_core_frame_port_only_for_gpu(&mut self) -> [f32; 4] {
+        let core_fdn_lr = self.step_coupled_core_frame();
+        let (c_l, c_r) = self
+            .upper_body
+            .core_radiation(&self.core_board.q, &self.core_board.p);
+        let mods = &self.macro_mods;
+        [
+            (self.last_net_fv * mods.bridge_upper_scale) as f32,
+            (self.last_net_fh * mods.bridge_upper_scale) as f32,
+            (c_l * mods.direct_dry_scale + core_fdn_lr[0]) as f32,
+            (c_r * mods.direct_dry_scale + core_fdn_lr[1]) as f32,
+        ]
+    }
+
+    /// Applies stereo width, expression gain, `pa_to_fullscale`, and DC blocking to one stereo
+    /// acoustic-pressure frame returned from the port-only GPU upper-body + FDN engine.
+    #[inline]
+    pub fn finalize_gpu_frame(&mut self, gpu_l: f64, gpu_r: f64) -> [f32; 2] {
+        let (pl, pr) = if (self.macro_mods.stereo_width - 1.0).abs() <= 1e-12 {
+            (gpu_l, gpu_r)
+        } else {
+            let mid = 0.5 * (gpu_l + gpu_r);
+            let side = 0.5 * (gpu_l - gpu_r) * self.macro_mods.stereo_width;
+            (mid + side, mid - side)
+        };
+        let y = self.apply_dc_and_scale(pl, pr);
+        [y[0] as f32, y[1] as f32]
+    }
+
+    /// Returns the normalized `[0.0, 1.0]` live GPU upper-FDN `room_mix` target synchronized
+    /// with `ConcertPiano`'s active `body.room_mix` macro (`0.0` = true dry flush, `0.5` default
+    /// macro -> `1.0` calibrated studio presence).
+    #[inline]
+    pub fn gpu_room_mix(&self) -> f32 {
+        self.room_mix.clamp(0.0, 1.0) as f32
+    }
+
     /// Returns live 560-mode core soundboard displacements and velocities `(q[..560], v[..560])`.
     pub fn core_board_states(&self) -> (&[f64], &[f64]) {
         (
@@ -316,7 +356,6 @@ impl ConcertPiano {
         }
         self.step_sympathetic_harp();
         let (fdn_l, fdn_r) = if self.room_mix <= 1e-12 {
-            let _ = self.core_fdn.step_free();
             (0.0, 0.0)
         } else {
             let ((rl, rr), _) = self
@@ -478,6 +517,16 @@ impl Instrument for ConcertPiano {
             uses_airy_fvk_kernel: false,
             airy_modes: 0,
         })
+    }
+
+    fn export_gpu_modal_tables(&self) -> Option<ModalBodyTableExport> {
+        ModalBodyTableExport::from_piano_vibro_operators(
+            &self.canonical.ops_f64,
+            self.sample_rate_hz,
+            1.0,
+            false,
+        )
+        .ok()
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

@@ -9,11 +9,11 @@
 
 use amphion_core::instruments::chordophones::ConcertViolin;
 use amphion_core::instruments::keyboard::{
-    CanonicalDiscreteSpec, FDN_CHANNELS, SB_MODES, SR_HOST, UPPER_GPU_MODES,
+    CanonicalDiscreteSpec, ConcertPiano, FDN_CHANNELS, SB_MODES, SR_HOST, UPPER_GPU_MODES,
     build_full_4096_tables, load_yamaha_c5_canonical_spec,
 };
 use amphion_core::instruments::{
-    DefaultPresetSpec, InstrumentFamily, InstrumentId, ModalBodyCouplingSlices,
+    DefaultPresetSpec, Instrument, InstrumentFamily, InstrumentId, ModalBodyCouplingSlices,
     ModalBodyTableExport, PhysicalCalibrationPreset, PresetError, WorkloadClass, apply_preset,
     parse_and_apply_preset, parse_preset_json, validate_physical_param_bounds,
 };
@@ -22,8 +22,8 @@ use amphion_core::phs::{
     FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
 use amphion_core::{
-    ARCHETYPE_PARAM_ID, DEFAULT_ROOM_MIX, MacroParams, PARAM_METADATA, ROOM_MIX_PARAM_ID, param_id,
-    patch_json_schema,
+    DEFAULT_ROOM_MIX, INSTRUMENT_PARAM_ID, MacroParams, PARAM_METADATA, ROOM_MIX_PARAM_ID,
+    macro_params_json_schema, param_id,
 };
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -52,7 +52,7 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 #[test]
 fn registry_descriptors_are_unique_bijective_and_paths_exist() {
     let all = InstrumentId::all();
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 10);
 
     let root = workspace_root();
     let mut slugs = BTreeSet::new();
@@ -93,12 +93,20 @@ fn registry_descriptors_are_unique_bijective_and_paths_exist() {
         assert_eq!(InstrumentId::from_slug(non_canonical), None);
     }
 
-    // Typed DefaultPresetSpec separates Piano CanonicalDiscreteSpec from PhysicalCalibrationPreset.
+    // Typed DefaultPresetSpec separates Piano CanonicalDiscreteSpec, Harpsichord pure SI defaults,
+    // and PhysicalCalibrationPreset assets.
     assert!(matches!(
         InstrumentId::ConcertPiano.descriptor().default_preset,
         DefaultPresetSpec::CanonicalPiano(_)
     ));
-    for &id in all.iter().filter(|&&id| id != InstrumentId::ConcertPiano) {
+    assert_eq!(
+        InstrumentId::Harpsichord.descriptor().default_preset,
+        DefaultPresetSpec::None
+    );
+    for &id in all
+        .iter()
+        .filter(|&&id| id != InstrumentId::ConcertPiano && id != InstrumentId::Harpsichord)
+    {
         assert!(
             matches!(id.descriptor().default_preset, DefaultPresetSpec::Physical(_)),
             "{} must declare DefaultPresetSpec::Physical",
@@ -116,6 +124,7 @@ fn registry_descriptors_are_unique_bijective_and_paths_exist() {
         WorkloadClass::GpuAutonomousShell
     );
     for id in [
+        InstrumentId::Harpsichord,
         InstrumentId::ConcertViolin,
         InstrumentId::BowedCello,
         InstrumentId::Erhu,
@@ -134,6 +143,10 @@ fn registry_descriptors_are_unique_bijective_and_paths_exist() {
 
     assert_eq!(
         InstrumentId::ConcertPiano.descriptor().family,
+        InstrumentFamily::Keyboard
+    );
+    assert_eq!(
+        InstrumentId::Harpsichord.descriptor().family,
         InstrumentFamily::Keyboard
     );
     assert_eq!(
@@ -157,6 +170,7 @@ fn registry_create_validates_sr_bounds_and_spec_defaults() {
     }
 
     let strictly_aligned_today = [
+        InstrumentId::Harpsichord,
         InstrumentId::ConcertViolin,
         InstrumentId::BowedCello,
         InstrumentId::ClassicalGuitar,
@@ -420,7 +434,7 @@ fn room_mix_replaces_mic_distance_at_index_10_with_clean_12_param_surface() {
     assert_eq!(ROOM_MIX_PARAM_ID, param_id("body.room_mix"));
 
     let mut ids: Vec<u32> = PARAM_METADATA.iter().map(|m| m.param_id()).collect();
-    ids.push(ARCHETYPE_PARAM_ID);
+    ids.push(INSTRUMENT_PARAM_ID);
     let total = ids.len();
     ids.sort_unstable();
     ids.dedup();
@@ -456,16 +470,54 @@ fn room_mix_replaces_mic_distance_at_index_10_with_clean_12_param_surface() {
         1.0
     );
 
-    // JSON serialization uses canonical `"room_mix"` matching `patch_json_schema()`.
+    // JSON serialization uses canonical `"room_mix"` matching `macro_params_json_schema()`.
     let json = serde_json::to_string(&defaults).unwrap();
     assert!(json.contains("\"room_mix\":0.5"));
     assert!(!json.contains("body_mic_distance"));
     let roundtrip: MacroParams = serde_json::from_str(&json).unwrap();
     assert_eq!(roundtrip, defaults);
 
-    let schema = patch_json_schema();
+    let schema = macro_params_json_schema();
     assert!(schema["properties"]["params"]["properties"]["room_mix"].is_object());
     assert!(schema["properties"]["params"]["properties"]["body_mic_distance"].is_null());
+}
+
+#[test]
+fn concert_piano_exports_live_sr_gpu_modal_tables_and_cpu_native_returns_none() {
+    let mut piano = ConcertPiano::new(SR_HOST).unwrap();
+    for &sr in &[44_100.0_f64, 48_000.0, 96_000.0] {
+        piano.prepare(sr, 128).unwrap();
+        let export = piano
+            .export_gpu_modal_tables()
+            .expect("ConcertPiano must export live-SR ModalBodyTableExport");
+        export.validate().unwrap();
+        assert_eq!(export.sample_rate_hz, sr);
+        assert_eq!(export.upper_modes, UPPER_GPU_MODES);
+        assert_eq!(export.core_modes, 0);
+        assert_eq!(export.fdn_channels, FDN_CHANNELS);
+        assert_eq!(export.fdn_mixer, FdnMixerKind::Fwht64);
+        assert_eq!(export.fdn_lp_alpha, 1.0_f32);
+        if sr >= 96_000.0 {
+            assert_eq!(export.required_fdn_stride(), 8192);
+        } else {
+            assert_eq!(export.required_fdn_stride(), 4096);
+        }
+    }
+
+    // All CpuSimdNative instruments have no GPU modal table export shadow.
+    for &id in InstrumentId::all() {
+        if id.descriptor().workload_class == WorkloadClass::CpuSimdNative {
+            let inst = id.create(SR_HOST).unwrap();
+            assert!(
+                inst.export_gpu_modal_tables().is_none(),
+                "{} is CpuSimdNative and must not export GPU tables",
+                id.slug()
+            );
+            if id == InstrumentId::Harpsichord {
+                assert!(inst.body_gpu_spec().is_none());
+            }
+        }
+    }
 }
 
 // ============================================================================

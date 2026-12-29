@@ -16,7 +16,6 @@
 
 pub mod airy_fvk;
 pub mod cpu_reference;
-mod legacy_bridge;
 pub mod modal_body;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod scheduler;
@@ -27,9 +26,7 @@ pub use airy_fvk::{
     AiryShellDiagnostics, AiryShellTables, CompiledAiryTables, MAX_AIRY_MODES,
     amphion_airy_fvk_shell_kernel,
 };
-pub use amphion_core::{GpuReadbackFrame, GpuUploadFrame};
 pub use cpu_reference::{AiryFvkCpuRef, ModalBodyCpuRef};
-pub use legacy_bridge::{GpuBodyCoProcessor, GpuDirectBodySolver};
 pub use modal_body::{
     ACTIVE_INST_INDEX_MASK, ACTIVE_INST_RESET_FLAG, FdnMixerKind, MODAL_WORKGROUP_THREADS,
     ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables, amphion_modal_body_fdn_kernel,

@@ -1,25 +1,69 @@
 #![forbid(unsafe_code)]
 
-use amphion_core::{MAX_BLOCK_FRAMES, PARAM_METADATA};
-use amphion_vst3::{AmphionPlugin, BundlePlatform, package_bundle};
+use amphion_core::instruments::InstrumentId;
+use amphion_core::{DEFAULT_ROOM_MIX, PARAM_METADATA};
+use amphion_vst3::{AmphionPlugin, BundlePlatform, GPU_BLOCK_FRAMES, package_bundle};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use nih_plug::prelude::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
-struct Host;
-impl InitContext<AmphionPlugin> for Host {
+/// Serializes live GPU hardware tests inside this binary so concurrent test threads never
+/// contend on Vulkan shader JIT compilation during RT deadline verification.
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct RecordingHost {
+    latency: AtomicU32,
+    latency_calls: AtomicUsize,
+}
+
+impl RecordingHost {
+    fn new() -> Self {
+        Self {
+            latency: AtomicU32::new(0),
+            latency_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl InitContext<AmphionPlugin> for RecordingHost {
     fn plugin_api(&self) -> PluginApi {
-        PluginApi::Clap
+        PluginApi::Vst3
     }
     fn execute(&self, _: ()) {}
+    fn set_latency_samples(&self, samples: u32) {
+        self.latency.store(samples, Ordering::SeqCst);
+        self.latency_calls.fetch_add(1, Ordering::SeqCst);
+    }
+    fn set_current_voice_capacity(&self, _: u32) {}
+}
+
+struct EmptyProcessContext;
+impl ProcessContext<AmphionPlugin> for EmptyProcessContext {
+    fn plugin_api(&self) -> PluginApi {
+        PluginApi::Vst3
+    }
+    fn execute_background(&self, _: ()) {}
+    fn execute_gui(&self, _: ()) {}
+    fn transport(&self) -> &Transport {
+        unreachable!("transport is unused in empty-buffer guard test")
+    }
+    fn next_event(&mut self) -> Option<PluginNoteEvent<AmphionPlugin>> {
+        None
+    }
+    fn send_event(&mut self, _: PluginNoteEvent<AmphionPlugin>) {}
     fn set_latency_samples(&self, _: u32) {}
     fn set_current_voice_capacity(&self, _: u32) {}
 }
 
-fn initialize(plugin: &mut AmphionPlugin, sample_rate_hz: f64) -> bool {
-    plugin.initialize(
+fn initialize(plugin: &mut AmphionPlugin, sample_rate_hz: f64) -> (bool, RecordingHost) {
+    let mut host = RecordingHost::new();
+    let ok = plugin.initialize(
         &AmphionPlugin::AUDIO_IO_LAYOUTS[0],
         &BufferConfig {
             sample_rate: sample_rate_hz as f32,
@@ -27,13 +71,14 @@ fn initialize(plugin: &mut AmphionPlugin, sample_rate_hz: f64) -> bool {
             max_buffer_size: 128,
             process_mode: ProcessMode::Realtime,
         },
-        &mut Host,
-    )
+        &mut host,
+    );
+    (ok, host)
 }
 
 #[test]
 fn parameter_count_and_metadata_match_core() {
-    let plugin = AmphionPlugin::default();
+    let mut plugin = AmphionPlugin::default();
     let params = plugin.params();
     let map = params.param_map();
     assert_eq!(map.len(), 13);
@@ -42,9 +87,10 @@ fn parameter_count_and_metadata_match_core() {
         assert_eq!(group, metadata.group);
     }
     assert_eq!(map[10].0, "body.room_mix");
-    assert_eq!(map[12].0, "instrument.archetype");
+    assert_eq!(map[12].0, "instrument.id");
     assert_eq!(AmphionPlugin::NAME, "Amphion");
     assert_eq!(AmphionPlugin::MIDI_INPUT, MidiConfig::MidiCCs);
+    const { assert!(AmphionPlugin::SAMPLE_ACCURATE_AUTOMATION) };
     assert_eq!(AmphionPlugin::AUDIO_IO_LAYOUTS[0].main_input_channels, None);
     assert_eq!(
         AmphionPlugin::AUDIO_IO_LAYOUTS[0]
@@ -55,82 +101,160 @@ fn parameter_count_and_metadata_match_core() {
     );
     assert!(!AmphionPlugin::CLAP_ID.is_empty());
     assert_eq!(AmphionPlugin::VST3_CLASS_ID.len(), 16);
+
+    // Every registered InstrumentId is selectable via the host EnumParam without allocating.
+    assert_no_alloc(|| {
+        for &id in InstrumentId::all() {
+            plugin.set_instrument(id);
+            assert_eq!(plugin.selected_instrument(), id);
+        }
+        plugin.set_room_mix(0.0);
+        plugin.set_room_mix(DEFAULT_ROOM_MIX);
+    });
 }
 
 #[test]
 fn arbitrary_sample_rates_render_timed_notes_without_allocating() {
-    let mut plugin = AmphionPlugin::default();
-    for rate in [48_000.0, 47_952.0] {
-        assert!(initialize(&mut plugin, rate));
-        assert_no_alloc(|| plugin.reset());
-        let mut left = [f32::NAN; 128];
-        let mut right = [f32::NAN; 128];
-        let mut events = [
-            NoteEvent::NoteOn {
-                timing: 16,
-                voice_id: None,
-                channel: 0,
-                note: 60,
-                velocity: 0.8,
-            },
-            NoteEvent::PolyPressure {
-                timing: 48,
-                voice_id: None,
-                channel: 0,
-                note: 60,
-                pressure: 0.7,
-            },
-            NoteEvent::MidiCC {
-                timing: 64,
-                channel: 0,
-                cc: 64,
-                value: 1.0,
-            },
-            NoteEvent::MidiPitchBend {
-                timing: 80,
-                channel: 0,
-                value: 0.6,
-            },
-            NoteEvent::NoteOff {
-                timing: 96,
-                voice_id: None,
-                channel: 0,
-                note: 60,
-                velocity: 0.0,
-            },
-        ]
-        .into_iter();
-        let status = assert_no_alloc(|| plugin.render(&mut left, &mut right, || events.next()));
-        assert_eq!(status, ProcessStatus::KeepAlive);
-        assert!(left[..16].iter().chain(&right[..16]).all(|&x| x == 0.0));
-        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
-        assert!(left.iter().chain(&right).any(|&x| x.abs() > 0.0));
-        for _ in 0..8 {
-            assert_no_alloc(|| plugin.render(&mut left, &mut right, || None));
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let has_gpu = amphion_gpu::SharedGpuScheduler::global().is_ok();
+    for gpu_enabled in [false, true] {
+        let mut plugin = AmphionPlugin::default();
+        plugin.set_gpu_enabled(gpu_enabled);
+        for rate in [48_000.0, 47_952.0, 96_000.0] {
+            let (ok, host) = initialize(&mut plugin, rate);
+            assert!(ok, "initialize failed at {rate} Hz (gpu={gpu_enabled})");
+            let expected_latency = if gpu_enabled && has_gpu {
+                GPU_BLOCK_FRAMES as u32
+            } else {
+                0
+            };
+            assert_eq!(host.latency.load(Ordering::SeqCst), expected_latency);
+            assert_eq!(plugin.latency_samples(), expected_latency);
+            assert_eq!(host.latency_calls.load(Ordering::SeqCst), 1);
+
+            assert_no_alloc(|| plugin.reset());
+            let mut left = [f32::NAN; 128];
+            let mut right = [f32::NAN; 128];
+            let mut events = [
+                NoteEvent::NoteOn {
+                    timing: 16,
+                    voice_id: None,
+                    channel: 0,
+                    note: 60,
+                    velocity: 0.85,
+                },
+                NoteEvent::PolyPressure {
+                    timing: 48,
+                    voice_id: None,
+                    channel: 0,
+                    note: 60,
+                    pressure: 0.8,
+                },
+                NoteEvent::MidiCC {
+                    timing: 64,
+                    channel: 0,
+                    cc: 64,
+                    value: 1.0,
+                },
+                NoteEvent::MidiPitchBend {
+                    timing: 80,
+                    channel: 0,
+                    value: 0.6,
+                },
+                NoteEvent::NoteOff {
+                    timing: 96,
+                    voice_id: None,
+                    channel: 0,
+                    note: 60,
+                    velocity: 0.0,
+                },
+            ]
+            .into_iter();
+            let status = assert_no_alloc(|| plugin.render(&mut left, &mut right, || events.next()));
+            assert_eq!(status, ProcessStatus::KeepAlive);
             assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+
+            if expected_latency == 0 {
+                assert!(left[..16].iter().chain(&right[..16]).all(|&x| x == 0.0));
+                assert!(left.iter().chain(&right).any(|&x| x.abs() > 0.0));
+            } else {
+                // Constant 128-sample declared latency: block 0 is exact silence lead-in,
+                // block 1 starts with exact 16 zeros before the NoteOn at timing=16!
+                assert!(left.iter().chain(&right).all(|&x| x == 0.0));
+                thread::sleep(Duration::from_millis(8));
+                let status2 = assert_no_alloc(|| plugin.render(&mut left, &mut right, || None));
+                assert_eq!(status2, ProcessStatus::KeepAlive);
+                assert!(
+                    left[..16].iter().chain(&right[..16]).all(|&x| x == 0.0),
+                    "rate={rate}: expected 16 leading zeros before timing=16 NoteOn"
+                );
+                assert!(
+                    left[16..].iter().chain(&right[16..]).any(|&x| x.abs() > 0.0),
+                    "rate={rate}: block 1 silent (gpu_blocks={}, cpu_blocks={}, misses={})",
+                    plugin.gpu_blocks_used(),
+                    plugin.cpu_blocks_used(),
+                    plugin.deadline_misses()
+                );
+            }
+
+            for _ in 0..6 {
+                if expected_latency > 0 {
+                    thread::sleep(Duration::from_micros(2_600));
+                }
+                assert_no_alloc(|| plugin.render(&mut left, &mut right, || None));
+                assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+            }
         }
     }
 }
 
 #[test]
-fn invalid_rates_are_rejected_and_large_buffers_are_chunked() {
+fn invalid_rates_are_rejected_and_variable_and_empty_buffers_never_panic() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut plugin = AmphionPlugin::default();
     for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(!initialize(&mut plugin, rate));
+        let (ok, _) = initialize(&mut plugin, rate);
+        assert!(!ok);
     }
-    assert!(initialize(&mut plugin, 47_952.0));
-    let mut left = vec![f32::NAN; MAX_BLOCK_FRAMES + 17];
-    let mut right = left.clone();
-    let mut events = Some(NoteEvent::NoteOn {
-        timing: 0,
-        voice_id: None,
-        channel: 0,
-        note: 60,
-        velocity: 0.8,
-    });
-    assert_no_alloc(|| plugin.render(&mut left, &mut right, || events.take()));
-    assert!(left.iter().chain(&right).all(|x| x.is_finite()));
-    assert!(left.iter().chain(&right).any(|&x| x != 0.0));
+    let (ok, _) = initialize(&mut plugin, 48_000.0);
+    assert!(ok);
+
+    // Empty nih-plug Buffer (0 channels / 0 samples) must never panic in Plugin::process().
+    let mut empty_buf = Buffer::default();
+    let mut aux = AuxiliaryBuffers {
+        inputs: &mut [],
+        outputs: &mut [],
+    };
+    let mut ctx = EmptyProcessContext;
+    let st = assert_no_alloc(|| plugin.process(&mut empty_buf, &mut aux, &mut ctx));
+    assert_eq!(st, ProcessStatus::KeepAlive);
+
+    // Variable sub-block lengths (including 0, 1, 7, 31, 64, 128, 256, 273) never panic or alloc.
+    let mut sent_note = false;
+    let mut any_audible = false;
+    for len in [0usize, 1, 7, 31, 64, 128, 256, 273, 128, 128] {
+        let mut left = vec![f32::NAN; len];
+        let mut right = vec![f32::NAN; len];
+        let mut ev = if !sent_note && len > 0 {
+            sent_note = true;
+            Some(NoteEvent::NoteOn {
+                timing: 0,
+                voice_id: None,
+                channel: 0,
+                note: 60,
+                velocity: 0.85,
+            })
+        } else {
+            None
+        };
+        assert_no_alloc(|| plugin.render(&mut left, &mut right, || ev.take()));
+        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+        if left.iter().chain(&right).any(|&x| x.abs() > 1e-5) {
+            any_audible = true;
+        }
+        thread::sleep(Duration::from_micros(2_600));
+    }
+    assert!(any_audible, "variable-block render produced silence");
 }
 
 #[test]
@@ -170,61 +294,160 @@ fn bundle_packager_writes_platform_layouts() {
 }
 
 #[test]
-fn vst3_plugin_executes_gpu_coprocessor_with_zero_alloc_and_controlled_disable_parity() {
-    let has_gpu = amphion_gpu::GpuDirectBodySolver::new().is_ok();
+fn vst3_plugin_executes_shared_gpu_scheduler_with_zero_alloc_and_cpu_disable_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let has_gpu = amphion_gpu::SharedGpuScheduler::global().is_ok();
 
     let mut gpu_plugin = AmphionPlugin::default();
     let mut cpu_plugin = AmphionPlugin::default();
     cpu_plugin.set_gpu_enabled(false);
 
-    assert!(initialize(&mut gpu_plugin, 48_000.0));
-    assert!(initialize(&mut cpu_plugin, 48_000.0));
+    let (ok_g, _) = initialize(&mut gpu_plugin, 48_000.0);
+    let (ok_c, _) = initialize(&mut cpu_plugin, 48_000.0);
+    assert!(ok_g && ok_c);
 
-    let mut max_rms = 0.0f64;
-    for block in 0..24 {
-        let mut gl = [0.0f32; 256];
-        let mut gr = [0.0f32; 256];
-        let mut cl = [0.0f32; 256];
-        let mut cr = [0.0f32; 256];
+    let n_blocks = 28usize;
+    let mut gpu_all_l = Vec::with_capacity(n_blocks * GPU_BLOCK_FRAMES);
+    let mut gpu_all_r = Vec::with_capacity(n_blocks * GPU_BLOCK_FRAMES);
+    let mut cpu_all_l = Vec::with_capacity(n_blocks * GPU_BLOCK_FRAMES);
+    let mut cpu_all_r = Vec::with_capacity(n_blocks * GPU_BLOCK_FRAMES);
+
+    for block in 0..n_blocks {
+        let mut gl = [0.0_f32; GPU_BLOCK_FRAMES];
+        let mut gr = [0.0_f32; GPU_BLOCK_FRAMES];
+        let mut cl = [0.0_f32; GPU_BLOCK_FRAMES];
+        let mut cr = [0.0_f32; GPU_BLOCK_FRAMES];
         let mut g_ev = (block == 0).then_some(NoteEvent::NoteOn {
             timing: 0,
             voice_id: None,
             channel: 0,
             note: 60,
-            velocity: 0.8,
+            velocity: 0.85,
         });
         let mut c_ev = (block == 0).then_some(NoteEvent::NoteOn {
             timing: 0,
             voice_id: None,
             channel: 0,
             note: 60,
-            velocity: 0.8,
+            velocity: 0.85,
         });
         assert_no_alloc(|| gpu_plugin.render(&mut gl, &mut gr, || g_ev.take()));
         assert_no_alloc(|| cpu_plugin.render(&mut cl, &mut cr, || c_ev.take()));
-        let rms = (gl
-            .iter()
-            .zip(&cl)
-            .chain(gr.iter().zip(&cr))
-            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
-            .sum::<f64>()
-            / 512.0)
-            .sqrt();
-        max_rms = max_rms.max(rms);
+        gpu_all_l.extend_from_slice(&gl);
+        gpu_all_r.extend_from_slice(&gr);
+        cpu_all_l.extend_from_slice(&cl);
+        cpu_all_r.extend_from_slice(&cr);
+        if has_gpu {
+            thread::sleep(Duration::from_micros(2_600));
+        }
     }
+
+    let lat = gpu_plugin.latency_samples() as usize;
+    let cmp_len = cpu_all_l.len().saturating_sub(lat);
+    let parity_rms = (gpu_all_l[lat..lat + cmp_len]
+        .iter()
+        .zip(&cpu_all_l[..cmp_len])
+        .chain(gpu_all_r[lat..lat + cmp_len].iter().zip(&cpu_all_r[..cmp_len]))
+        .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+        .sum::<f64>()
+        / (2 * cmp_len) as f64)
+        .sqrt();
+
     println!(
-        "VST3 GPU blocks={} CPU blocks={} disabled_gpu={} parity_rms={max_rms:.6e}",
+        "VST3 SharedGpuScheduler: latency={lat}, gpu_blocks={}, cpu_blocks={}, misses={}, disabled_gpu={}, parity_rms={parity_rms:.6e}",
         gpu_plugin.gpu_blocks_used(),
         gpu_plugin.cpu_blocks_used(),
+        gpu_plugin.deadline_misses(),
         cpu_plugin.gpu_blocks_used()
     );
     assert_eq!(cpu_plugin.gpu_blocks_used(), 0);
-    assert!(max_rms < 1e-4, "VST3 GPU vs CPU parity drift {max_rms}");
+    assert_eq!(cpu_plugin.latency_samples(), 0);
+    assert!(
+        parity_rms < 1e-4,
+        "VST3 GPU vs CPU latency-aligned parity drift {parity_rms}"
+    );
     if has_gpu {
+        assert_eq!(lat, GPU_BLOCK_FRAMES);
         assert!(
-            gpu_plugin.gpu_blocks_used() >= 20,
-            "VST3 expected >= 20/24 GPU blocks, got {}",
+            gpu_plugin.gpu_blocks_used() >= (n_blocks - 3) as u64,
+            "VST3 expected >= {} GPU blocks, got {}",
+            n_blocks - 3,
             gpu_plugin.gpu_blocks_used()
         );
     }
+}
+
+#[test]
+fn off_audio_thread_instrument_switch_keeps_constant_latency_and_zero_alloc() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut plugin = AmphionPlugin::with_instrument(InstrumentId::ConcertPiano);
+    let (ok, host) = initialize(&mut plugin, 48_000.0);
+    assert!(ok);
+    let initial_latency = plugin.latency_samples();
+    assert_eq!(host.latency.load(Ordering::SeqCst), initial_latency);
+    assert_eq!(host.latency_calls.load(Ordering::SeqCst), 1);
+
+    let sequence = [
+        (InstrumentId::ConcertViolin, 64u8),
+        (InstrumentId::Harpsichord, 60u8),
+        (InstrumentId::SnareDrum, 38u8),
+        (InstrumentId::ConcertPiano, 60u8),
+    ];
+
+    let mut left = [0.0_f32; GPU_BLOCK_FRAMES];
+    let mut right = [0.0_f32; GPU_BLOCK_FRAMES];
+
+    for (target_id, note) in sequence {
+        assert_no_alloc(|| plugin.set_instrument(target_id));
+
+        // Audio thread keeps rendering strictly under assert_no_alloc while background worker
+        // builds the new instrument and reaps the old engine/GPU slot off the audio thread!
+        let mut switched = false;
+        for _ in 0..200 {
+            assert_no_alloc(|| plugin.render(&mut left, &mut right, || None));
+            assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+            if plugin.active_instrument() == Some(target_id) {
+                switched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            switched,
+            "off-audio-thread switch to {} did not complete in time",
+            target_id.slug()
+        );
+        assert_eq!(
+            plugin.latency_samples(),
+            initial_latency,
+            "latency must stay constant across instrument switch to {}",
+            target_id.slug()
+        );
+
+        // Verify the newly swapped instrument produces finite audible stereo under assert_no_alloc.
+        let mut note_ev = Some(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note,
+            velocity: 0.85,
+        });
+        let mut peak = 0.0_f32;
+        for _ in 0..8 {
+            assert_no_alloc(|| plugin.render(&mut left, &mut right, || note_ev.take()));
+            for &s in left.iter().chain(&right) {
+                assert!(s.is_finite());
+                peak = peak.max(s.abs());
+            }
+            thread::sleep(Duration::from_micros(2_600));
+        }
+        assert!(
+            peak > 1e-4,
+            "switched instrument {} produced silence (peak={peak})",
+            target_id.slug()
+        );
+    }
+
+    // Host latency callback was called ONCE at initialize() — never during switches.
+    assert_eq!(host.latency_calls.load(Ordering::SeqCst), 1);
 }
