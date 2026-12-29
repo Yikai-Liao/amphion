@@ -1,4 +1,8 @@
 //! Physical SI parameter definitions, passive bounds, and 6-string classical nylon specs.
+//!
+//! All calibratable parameters are strictly grounded in SI physical units (meters, Newtons,
+//! seconds, kilograms, hertz, radians) with zero dimensionless curve exponents or static EQ
+//! proxies.
 
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
@@ -6,7 +10,7 @@ use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 pub const NUM_GUITAR_STRINGS: usize = 6;
 
 /// Number of calibratable SI physical parameters for [`super::ClassicalGuitar`].
-pub const GUITAR_PARAM_COUNT: usize = 24;
+pub const GUITAR_PARAM_COUNT: usize = 30;
 
 /// Open classical guitar string SI specification (concert Pro-Arte nylon + silver-wound bass).
 #[derive(Clone, Copy, Debug)]
@@ -93,110 +97,146 @@ pub const GUITAR_STRING_SPECS: [GuitarStringSpec; NUM_GUITAR_STRINGS] = [
     },
 ];
 
-/// Strictly passive SI parameter bounds for lightweight calibration of [`super::ClassicalGuitar`].
+/// Strictly passive SI parameter bounds for calibration of [`super::ClassicalGuitar`].
+///
+/// Ranges follow Torres / Christensen & Vistisen (1980) / Pavlidou & Richardson (1995) /
+/// Woodhouse (2004) SI concert classical guitar measurements and close-mic studio presence
+/// (`room.fdn_rt60_s <= 0.45 s`, `room.fdn_wet <= 0.14`).
 pub const GUITAR_PARAM_BOUNDS: [PhysicalParamBound; GUITAR_PARAM_COUNT] = [
     PhysicalParamBound {
-        name: "pluck.position_beta",
-        unit: "ratio",
-        min: 0.09,
-        max: 0.30,
-        default_value: 0.175,
+        name: "pluck.distance_m",
+        unit: "m",
+        min: 0.130,
+        max: 0.285,
+        default_value: 0.210,
         log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "pluck.vel_shift_m",
+        unit: "m",
+        min: 0.000,
+        max: 0.045,
+        default_value: 0.014,
+        log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "pluck.flesh_width_m",
+        unit: "m",
+        min: 0.0025,
+        max: 0.0160,
+        default_value: 0.0058,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.nail_width_m",
+        unit: "m",
+        min: 0.0008,
+        max: 0.0065,
+        default_value: 0.0022,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.force_min_n",
+        unit: "N",
+        min: 0.06,
+        max: 0.25,
+        default_value: 0.12,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.force_max_n",
+        unit: "N",
+        min: 2.20,
+        max: 9.00,
+        default_value: 5.20,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "pluck.stiffness_k",
         unit: "N/m",
-        min: 600.0,
-        max: 12_000.0,
-        default_value: 3_600.0,
+        min: 400.0,
+        max: 4_500.0,
+        default_value: 1_500.0,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "pluck.damping_c",
         unit: "N*s/m",
-        min: 0.006,
-        max: 0.30,
-        default_value: 0.040,
-        log_scale: true,
-    },
-    PhysicalParamBound {
-        name: "pluck.slip_max_n",
-        unit: "N",
-        min: 0.45,
-        max: 6.50,
-        default_value: 2.40,
-        log_scale: true,
-    },
-    PhysicalParamBound {
-        name: "pluck.vel_gamma",
-        unit: "ratio",
-        min: 0.70,
-        max: 2.40,
-        default_value: 1.25,
-        log_scale: false,
-    },
-    PhysicalParamBound {
-        name: "pluck.nail_click",
-        unit: "ratio",
-        min: 0.0,
+        min: 0.02,
         max: 0.35,
-        default_value: 0.02,
-        log_scale: false,
+        default_value: 0.09,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.release_time_s",
+        unit: "s",
+        min: 0.0008,
+        max: 0.0065,
+        default_value: 0.0020,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "pluck.angle_apoyando",
         unit: "rad",
         min: 0.15,
-        max: 1.20,
-        default_value: 0.46,
+        max: 1.25,
+        default_value: 0.85,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "pluck.angle_tirando",
         unit: "rad",
-        min: 0.25,
-        max: 1.35,
-        default_value: 0.78,
+        min: 0.15,
+        max: 1.25,
+        default_value: 0.35,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "string.damping_scale",
         unit: "ratio",
-        min: 0.45,
+        min: 0.60,
         max: 3.50,
-        default_value: 1.55,
+        default_value: 2.20,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "string.hf_loss_scale",
         unit: "ratio",
-        min: 0.12,
-        max: 3.50,
-        default_value: 0.55,
+        min: 0.25,
+        max: 4.50,
+        default_value: 1.65,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "string.release_mute_s_inv",
+        unit: "1/s",
+        min: 0.5,
+        max: 45.0,
+        default_value: 28.0,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "string.pol_detune",
         unit: "ratio",
-        min: 0.0002,
-        max: 0.0050,
-        default_value: 0.0008,
+        min: 0.0001,
+        max: 0.0012,
+        default_value: 0.00035,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "string.sav_alpha_scale",
         unit: "ratio",
         min: 0.05,
-        max: 3.50,
-        default_value: 0.45,
+        max: 1.00,
+        default_value: 0.35,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "fret.clearance_mm",
         unit: "mm",
-        min: 1.50,
-        max: 4.50,
-        default_value: 2.50,
+        min: 2.40,
+        max: 5.00,
+        default_value: 3.20,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -208,83 +248,99 @@ pub const GUITAR_PARAM_BOUNDS: [PhysicalParamBound; GUITAR_PARAM_COUNT] = [
         log_scale: true,
     },
     PhysicalParamBound {
-        name: "bridge.coupling_kappa",
-        unit: "N*s/m",
-        min: 4.0,
-        max: 80.0,
-        default_value: 20.0,
+        name: "bridge.lever_ratio",
+        unit: "ratio",
+        min: 0.35,
+        max: 1.35,
+        default_value: 0.90,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "body.a0_freq_hz",
         unit: "Hz",
-        min: 82.0,
-        max: 118.0,
-        default_value: 97.5,
+        min: 92.0,
+        max: 108.0,
+        default_value: 101.0,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "body.t1_freq_hz",
         unit: "Hz",
-        min: 170.0,
-        max: 225.0,
-        default_value: 196.0,
+        min: 185.0,
+        max: 238.0,
+        default_value: 212.0,
         log_scale: false,
     },
     PhysicalParamBound {
         name: "body.back_freq_hz",
         unit: "Hz",
-        min: 205.0,
-        max: 290.0,
-        default_value: 244.0,
+        min: 220.0,
+        max: 300.0,
+        default_value: 256.0,
         log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "body.top_mass_kg",
+        unit: "kg",
+        min: 0.095,
+        max: 0.220,
+        default_value: 0.115,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "body.damping_scale",
         unit: "ratio",
-        min: 0.35,
+        min: 0.65,
         max: 2.60,
-        default_value: 0.95,
-        log_scale: true,
-    },
-    PhysicalParamBound {
-        name: "body.mid_sculpt",
-        unit: "ratio",
-        min: 0.40,
-        max: 3.20,
-        default_value: 1.65,
-        log_scale: true,
-    },
-    PhysicalParamBound {
-        name: "body.spruce_sheen",
-        unit: "ratio",
-        min: 0.12,
-        max: 4.00,
         default_value: 1.35,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "body.plate_radius_m",
+        unit: "m",
+        min: 0.120,
+        max: 0.240,
+        default_value: 0.175,
+        log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "body.mic_distance_m",
+        unit: "m",
+        min: 0.25,
+        max: 1.50,
+        default_value: 0.55,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "body.hf_rolloff_hz",
+        unit: "Hz",
+        min: 2_000.0,
+        max: 12_000.0,
+        default_value: 7_500.0,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "cavity.rad_mix",
         unit: "ratio",
-        min: 0.10,
-        max: 4.00,
-        default_value: 0.72,
+        min: 0.25,
+        max: 1.80,
+        default_value: 1.05,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "room.fdn_rt60_s",
         unit: "s",
-        min: 0.18,
-        max: 0.90,
-        default_value: 0.42,
+        min: 0.12,
+        max: 0.45,
+        default_value: 0.24,
         log_scale: true,
     },
     PhysicalParamBound {
         name: "room.fdn_wet",
         unit: "ratio",
-        min: 0.02,
-        max: 0.24,
-        default_value: 0.12,
+        min: 0.005,
+        max: 0.140,
+        default_value: 0.045,
         log_scale: false,
     },
 ];
@@ -292,26 +348,34 @@ pub const GUITAR_PARAM_BOUNDS: [PhysicalParamBound; GUITAR_PARAM_COUNT] = [
 /// Calibratable physical SI parameters for [`super::ClassicalGuitar`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuitarPhysicalParams {
-    /// Nominal relative pluck distance from saddle `beta`.
-    pub pluck_position_beta: f64,
+    /// Physical right-hand plucking distance from the bone saddle (`m`).
+    pub pluck_distance_m: f64,
+    /// Velocity-coupled right-hand bridge-ward shift at fortissimo vs pianissimo (`m`).
+    pub pluck_vel_shift_m: f64,
+    /// Fingertip flesh pad contact patch radius (`m`).
+    pub pluck_flesh_width_m: f64,
+    /// Fingernail release-ramp contact width (`m`).
+    pub pluck_nail_width_m: f64,
+    /// Pianissimo static pluck release force (`N`).
+    pub pluck_force_min_n: f64,
+    /// Fortissimo static pluck release force (`N`).
+    pub pluck_force_max_n: f64,
     /// Viscoelastic fingertip+nail compliance stiffness (`N / m`).
     pub pluck_stiffness_k: f64,
     /// Fingertip flesh damping (`N * s / m`).
     pub pluck_damping_c: f64,
-    /// Fortissimo tangential slip-release force threshold (`N`).
-    pub pluck_slip_max_n: f64,
-    /// Velocity-to-pluck-force dynamic response exponent.
-    pub pluck_vel_gamma: f64,
-    /// Physical nail-release spruce transient intensity.
-    pub pluck_nail_click: f64,
+    /// Fingertip-to-nail slip release ramp duration (`s`).
+    pub pluck_release_time_s: f64,
     /// Thumb/bass *apoyando* pluck angle relative to top-plate normal (`rad`).
     pub pluck_angle_apoyando: f64,
     /// Finger/treble *tirando* pluck angle relative to top-plate normal (`rad`).
     pub pluck_angle_tirando: f64,
-    /// Global nylon string damping scale.
+    /// Global nylon/wound string air & support damping scale.
     pub string_damping_scale: f64,
     /// Internal viscoelastic high-frequency nylon loss scale.
     pub string_hf_loss_scale: f64,
+    /// Finger-lift / right-hand planting passive contact damping rate (`s^-1`).
+    pub string_release_mute_s_inv: f64,
     /// Vertical-to-horizontal bridge termination detuning ratio.
     pub string_pol_detune: f64,
     /// Kirchhoff-Carrier quartic stretching stiffness scale.
@@ -320,25 +384,29 @@ pub struct GuitarPhysicalParams {
     pub fret_clearance_mm: f64,
     /// Unilateral fret contact stiffness (`N / m`).
     pub fret_stiffness_k: f64,
-    /// Bidirectional saddle-to-top-plate Dirac coupling (`N * s / m`).
-    pub bridge_coupling_kappa: f64,
-    /// Helmholtz soundhole resonance target `A_0` (`Hz`).
+    /// Saddle-to-top-plate mechanical lever ratio for monolithic Schur bridge coupling.
+    pub bridge_lever_ratio: f64,
+    /// Coupled Helmholtz soundhole resonance target `A_0` (`Hz`).
     pub body_a0_freq_hz: f64,
     /// Spruce top-plate fundamental monopole `T(1,1)` frequency (`Hz`).
     pub body_t1_freq_hz: f64,
     /// Rosewood back-plate fundamental `B(1,1)` frequency (`Hz`).
     pub body_back_freq_hz: f64,
+    /// Effective modal mass of the fan-braced spruce top plate (`kg`).
+    pub body_top_mass_kg: f64,
     /// Spruce/rosewood body modal damping scale.
     pub body_damping_scale: f64,
-    /// Mid-band (`500..1000 Hz`) spruce dipole radiation balance.
-    pub body_mid_sculpt: f64,
-    /// Upper spruce plate (`1.6..11 kHz`) treble radiation weight.
-    pub body_spruce_sheen: f64,
-    /// Soundhole Helmholtz monopole radiation mix.
+    /// Effective lower-bout acoustic radiator radius (`m`) for 3D Rayleigh radiation.
+    pub body_plate_radius_m: f64,
+    /// Finite close-mic observation distance (`m`) for 3D Rayleigh radiation.
+    pub body_mic_distance_m: f64,
+    /// Spruce plate bending-wave viscoelastic HF radiation cutoff (`Hz`).
+    pub body_hf_rolloff_hz: f64,
+    /// Soundhole Helmholtz monopole volume-velocity radiation mix.
     pub cavity_rad_mix: f64,
-    /// Concert-room unitary FDN RT60 (`s`).
+    /// Close-mic studio unitary FDN RT60 (`s`).
     pub room_fdn_rt60_s: f64,
-    /// Concert-room stereo FDN wet mix.
+    /// Close-mic studio stereo FDN wet radiation weight.
     pub room_fdn_wet: f64,
 }
 
@@ -359,58 +427,72 @@ impl GuitarPhysicalParams {
             return Err("guitar calibration parameter vector length mismatch");
         }
         let s = |i: usize| GUITAR_PARAM_BOUNDS[i].sanitize(theta[i]);
+        let force_min = s(4);
+        let force_max = s(5).max(force_min * 1.5);
         Ok(Self {
-            pluck_position_beta: s(0),
-            pluck_stiffness_k: s(1),
-            pluck_damping_c: s(2),
-            pluck_slip_max_n: s(3),
-            pluck_vel_gamma: s(4),
-            pluck_nail_click: s(5),
-            pluck_angle_apoyando: s(6),
-            pluck_angle_tirando: s(7),
-            string_damping_scale: s(8),
-            string_hf_loss_scale: s(9),
-            string_pol_detune: s(10),
-            string_sav_alpha_scale: s(11),
-            fret_clearance_mm: s(12),
-            fret_stiffness_k: s(13),
-            bridge_coupling_kappa: s(14),
-            body_a0_freq_hz: s(15),
-            body_t1_freq_hz: s(16),
-            body_back_freq_hz: s(17),
-            body_damping_scale: s(18),
-            body_mid_sculpt: s(19),
-            body_spruce_sheen: s(20),
-            cavity_rad_mix: s(21),
-            room_fdn_rt60_s: s(22),
-            room_fdn_wet: s(23),
+            pluck_distance_m: s(0),
+            pluck_vel_shift_m: s(1),
+            pluck_flesh_width_m: s(2),
+            pluck_nail_width_m: s(3),
+            pluck_force_min_n: force_min,
+            pluck_force_max_n: force_max,
+            pluck_stiffness_k: s(6),
+            pluck_damping_c: s(7),
+            pluck_release_time_s: s(8),
+            pluck_angle_apoyando: s(9),
+            pluck_angle_tirando: s(10),
+            string_damping_scale: s(11),
+            string_hf_loss_scale: s(12),
+            string_release_mute_s_inv: s(13),
+            string_pol_detune: s(14),
+            string_sav_alpha_scale: s(15),
+            fret_clearance_mm: s(16),
+            fret_stiffness_k: s(17),
+            bridge_lever_ratio: s(18),
+            body_a0_freq_hz: s(19),
+            body_t1_freq_hz: s(20),
+            body_back_freq_hz: s(21),
+            body_top_mass_kg: s(22),
+            body_damping_scale: s(23),
+            body_plate_radius_m: s(24),
+            body_mic_distance_m: s(25),
+            body_hf_rolloff_hz: s(26),
+            cavity_rad_mix: s(27),
+            room_fdn_rt60_s: s(28),
+            room_fdn_wet: s(29),
         })
     }
 
     /// Exports current SI parameters into `out` (`out.len() >= GUITAR_PARAM_COUNT`).
     pub fn write_slice(&self, out: &mut [f64]) {
         let vals = [
-            self.pluck_position_beta,
+            self.pluck_distance_m,
+            self.pluck_vel_shift_m,
+            self.pluck_flesh_width_m,
+            self.pluck_nail_width_m,
+            self.pluck_force_min_n,
+            self.pluck_force_max_n,
             self.pluck_stiffness_k,
             self.pluck_damping_c,
-            self.pluck_slip_max_n,
-            self.pluck_vel_gamma,
-            self.pluck_nail_click,
+            self.pluck_release_time_s,
             self.pluck_angle_apoyando,
             self.pluck_angle_tirando,
             self.string_damping_scale,
             self.string_hf_loss_scale,
+            self.string_release_mute_s_inv,
             self.string_pol_detune,
             self.string_sav_alpha_scale,
             self.fret_clearance_mm,
             self.fret_stiffness_k,
-            self.bridge_coupling_kappa,
+            self.bridge_lever_ratio,
             self.body_a0_freq_hz,
             self.body_t1_freq_hz,
             self.body_back_freq_hz,
+            self.body_top_mass_kg,
             self.body_damping_scale,
-            self.body_mid_sculpt,
-            self.body_spruce_sheen,
+            self.body_plate_radius_m,
+            self.body_mic_distance_m,
+            self.body_hf_rolloff_hz,
             self.cavity_rad_mix,
             self.room_fdn_rt60_s,
             self.room_fdn_wet,

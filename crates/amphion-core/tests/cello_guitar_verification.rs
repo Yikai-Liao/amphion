@@ -7,7 +7,7 @@ use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::{
     BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar,
 };
-use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
+use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_core::phs::FdnMixerKind;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::path::PathBuf;
@@ -80,11 +80,21 @@ fn assert_lossless_conservation(
 
     let mut l = vec![0.0_f32; 128];
     let mut r = vec![0.0_f32; 128];
-    if is_self_sustained || inst.energy_ledger().total_j() <= 1e-18 {
+    if is_self_sustained {
         inst.set_expression(0.8);
         inst.process_block(&mut l, &mut r);
         inst.set_expression(0.0);
         inst.note_off(note);
+    } else if inst.energy_ledger().linear_j <= 1e-15 {
+        // Live real-time pluck exciter: advance through the compliant draw & release phase
+        // until external finger work drops strictly to zero before auditing lossless decay.
+        for _ in 0..8 {
+            inst.process_block(&mut l, &mut r);
+            let led = inst.energy_ledger();
+            if led.linear_j > 1e-12 && led.external_work_j.abs() <= 1e-18 {
+                break;
+            }
+        }
     }
     let e0 = inst.energy_ledger().total_j();
     assert!(e0.is_finite() && e0 > 1e-18, "initial lossless energy too small: {e0:.3e}");
@@ -185,24 +195,73 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
     let mut guitar = ClassicalGuitar::new(SR_48K).expect("build ClassicalGuitar");
     assert_lossless_conservation(&mut guitar, 59, 0.78, false);
 
-    // Unforced passive free decay must strictly dissipate energy at every block.
+    // Live real-time pluck draw + unforced passive free decay must obey exact analytical power
+    // balance (`E_after - E_before + dissipated_j - external_work_j == 0`) at EVERY block
+    // (zero back-solving), and strictly dissipate energy once released (`external_work_j == 0`).
     guitar.reset();
     guitar.note_on(52, 0.82);
     let mut l = vec![0.0_f32; 128];
     let mut r = vec![0.0_f32; 128];
     let mut prev_e = guitar.energy_ledger().total_j();
-    assert!(prev_e > 1e-9);
-    for blk in 0..48 {
+    let mut saw_live_work = false;
+    let mut free_decay_blocks = 0_usize;
+    for blk in 0..56 {
+        let was_engaged = guitar.any_pluck_engaged();
         guitar.process_block(&mut l, &mut r);
         assert!(l.iter().chain(&r).all(|v| v.is_finite()));
         let led = guitar.energy_ledger();
         let e = led.total_j();
+        if led.external_work_j > 1e-9 {
+            saw_live_work = true;
+        }
+        assert!(led.dissipated_j >= 0.0, "negative dissipation: {}", led.dissipated_j);
+        let residual = (e - prev_e + led.dissipated_j - led.external_work_j).abs();
+        let tol = 1e-5 * prev_e.max(e).max(led.external_work_j.abs()).max(1e-12);
         assert!(
-            e <= prev_e + 1e-9 * prev_e.max(1e-12),
-            "guitar passive energy grew at block {blk}: {prev_e:.6e} -> {e:.6e}"
+            residual <= tol,
+            "guitar Gate-G3 analytical power balance violated at block {blk}: resid={residual:.3e}, tol={tol:.3e} (dE={:.3e}, diss={:.3e}, ext={:.3e})",
+            e - prev_e,
+            led.dissipated_j,
+            led.external_work_j
         );
+        if !was_engaged && !guitar.any_pluck_engaged() {
+            assert_eq!(led.external_work_j, 0.0, "nonzero work during free decay at block {blk}");
+            assert!(
+                e <= prev_e + 1e-9 * prev_e.max(1e-12),
+                "guitar passive energy grew at block {blk}: {prev_e:.6e} -> {e:.6e}"
+            );
+            free_decay_blocks += 1;
+        }
         prev_e = e;
     }
+    assert!(saw_live_work, "live PluckExciter never performed real-time finger work");
+    assert!(free_decay_blocks >= 40, "pluck stayed engaged too long: free={free_decay_blocks}");
+    assert!(prev_e > 1e-9, "post-pluck energy too small");
+
+    // Verify true dry `room_mix == 0.0` decoupling: zero FDN energy & zero GPU wet port.
+    guitar.reset();
+    guitar.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    guitar.note_on(59, 0.85);
+    for _ in 0..16 {
+        guitar.process_block(&mut l, &mut r);
+    }
+    assert!(
+        guitar.energy_ledger().wave_j <= 1e-18,
+        "guitar dry mode leaked FDN energy: {:.3e}",
+        guitar.energy_ledger().wave_j
+    );
+    let dry_tbl = guitar.gpu_body_tables();
+    for ch in 0..dry_tbl.fdn_channels {
+        let base = ch * 5;
+        assert_eq!(dry_tbl.fdn_params_f32[base], 1.0);
+        assert_eq!(dry_tbl.fdn_params_f32[base + 1], 0.0);
+        assert_eq!(dry_tbl.fdn_params_f32[base + 3], 0.0);
+        assert_eq!(dry_tbl.fdn_params_f32[base + 4], 0.0);
+    }
+    guitar.set_macros(&MacroParams::default());
 
     // Monotonic pluck dynamics + 3-voice Asturias polyphony (E3 + B3 + C4).
     let measure_pluck = |vel: f64| -> f64 {
@@ -221,8 +280,45 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
     guitar.note_on(52, 0.85);
     guitar.note_on(59, 0.55);
     guitar.note_on(60, 0.78);
-    guitar.process_block(&mut l, &mut r);
-    assert!(rms_stereo(&l, &r) > 1e-3);
+    let mut poly_rms = 0.0_f64;
+    for _ in 0..8 {
+        guitar.process_block(&mut l, &mut r);
+        poly_rms = poly_rms.max(rms_stereo(&l, &r));
+    }
+    assert!(poly_rms > 1e-3, "3-voice polyphony too quiet: {poly_rms:.3e}");
+
+    // Verify active unilateral fret-buzz collision preserves analytical Gate-G3 passivity
+    // (tight low-action clearance + fortissimo E2 bass pluck exercising Hunt-Crossley contact).
+    let mut buzz_params = *guitar.physical_params();
+    buzz_params.fret_clearance_mm = 0.85;
+    buzz_params.pluck_force_max_n = 8.5;
+    let mut buzz_g = ClassicalGuitar::with_params(SR_48K, buzz_params).expect("buzz guitar");
+    buzz_g.note_on(40, 1.0);
+    let mut prev_eb = buzz_g.energy_ledger().total_j();
+    let mut peak_eb = 0.0_f64;
+    for blk in 0..40 {
+        let was_engaged = buzz_g.any_pluck_engaged();
+        buzz_g.process_block(&mut l, &mut r);
+        let led = buzz_g.energy_ledger();
+        let e = led.total_j();
+        peak_eb = peak_eb.max(e);
+        assert!(led.dissipated_j >= 0.0);
+        let residual = (e - prev_eb + led.dissipated_j - led.external_work_j).abs();
+        let tol = 1e-5 * prev_eb.max(e).max(led.external_work_j.abs()).max(1e-12);
+        assert!(
+            residual <= tol,
+            "guitar fret-buzz analytical Gate-G3 balance violated at block {blk}: resid={residual:.3e} > tol={tol:.3e}"
+        );
+        if !was_engaged && !buzz_g.any_pluck_engaged() {
+            assert_eq!(led.external_work_j, 0.0);
+            assert!(
+                e <= prev_eb + 1e-8 * prev_eb.max(1e-12),
+                "guitar fret-buzz energy grew at block {blk}: {prev_eb:.6e} -> {e:.6e}"
+            );
+        }
+        prev_eb = e;
+    }
+    assert!(peak_eb > 1e-4, "fortissimo bass pluck energy too small: {peak_eb:.3e}");
 
     let usage = guitar.primitive_usage();
     assert!(usage.modal_bank_steps > 0);
@@ -337,16 +433,33 @@ fn cello_and_guitar_zero_alloc_multi_sr_macro_identity_and_presets() {
             inst.process_block(&mut l, &mut r);
             assert!(l.iter().chain(&r).all(|v| v.is_finite()));
         } else {
-            let mut inst =
-                ClassicalGuitar::from_preset(SR_48K, &preset).expect("guitar from_preset");
+            let bptt_path = preset_path("guitar_bptt.json");
+            let bptt_preset: Option<PassiveBodyBpttPreset> = std::fs::read_to_string(&bptt_path)
+                .ok()
+                .map(|t| serde_json::from_str(&t).expect("parse guitar_bptt.json"));
+            if let Some(ref bp) = bptt_preset {
+                bp.validate().expect("guitar_bptt.json passive validation");
+            }
+            let mut inst = ClassicalGuitar::from_presets(SR_48K, &preset, bptt_preset.as_ref())
+                .expect("guitar from_presets");
             for (name, val) in &preset.params {
                 if let Some(bound) = inst.physical_param_specs().iter().find(|b| b.name == name) {
                     assert!(bound.is_valid(*val), "guitar preset {name}={val} outside passive bounds");
                 }
             }
-            inst.note_on(59, 0.78);
-            inst.process_block(&mut l, &mut r);
-            assert!(l.iter().chain(&r).all(|v| v.is_finite()) && rms_stereo(&l, &r) > 1e-4);
+            // Verify zero-allocation real-time execution even with Stage-2 BPTT overlay active.
+            let mut max_rms = 0.0_f64;
+            assert_no_alloc(|| {
+                inst.note_on(59, 0.78);
+                inst.set_macros(&MacroParams::default());
+                for _ in 0..6 {
+                    inst.process_block(&mut l, &mut r);
+                    max_rms = max_rms.max(rms_stereo(&l, &r));
+                }
+                inst.note_off(59);
+                inst.process_block(&mut l, &mut r);
+            });
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()) && max_rms > 1e-4);
         }
     }
 }

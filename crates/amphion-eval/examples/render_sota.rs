@@ -51,7 +51,7 @@ const TARGETS: &[TargetSpec] = &[
         bench_dir: "benchmarks/chordophones/classical_guitar",
         out_wav: "renders/amphion_guitar_sota.wav",
         preset_path: "data/presets/guitar_calibrated.json",
-        bptt_preset_path: None,
+        bptt_preset_path: Some("data/presets/guitar_bptt.json"),
     },
     TargetSpec {
         name: "snare",
@@ -114,7 +114,18 @@ fn build_instrument(
             return Ok(Box::new(c));
         }
         "erhu" => Box::new(Erhu::new(sr)?),
-        "guitar" => Box::new(ClassicalGuitar::new(sr)?),
+        "guitar" => {
+            let g = if let Some(p) = preset {
+                ClassicalGuitar::from_presets(sr, p, bptt)?
+            } else {
+                let mut g = ClassicalGuitar::new(sr)?;
+                if let Some(bp) = bptt {
+                    g.apply_body_bptt_preset(bp)?;
+                }
+                g
+            };
+            return Ok(Box::new(g));
+        }
         "snare" => {
             let mut s = SnareDrum::new(sr)?;
             if let Some(p) = preset {

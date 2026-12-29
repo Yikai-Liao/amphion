@@ -16,7 +16,9 @@
 //!   [`Self::fdn_lp_alpha`] and folded via exact magnitude response `|H_lp(e^{j w_k dt})|`
 //!   into each FDN channel's passive feedback gain.
 
-use crate::phs::{FdnMixerKind, ModalBank, ModalDiscretization, UnitaryFdnBank};
+use crate::phs::{
+    FdnMixerKind, ModalBank, ModalDiscretization, SubspaceFdnCoupler, UnitaryFdnBank,
+};
 use std::f64::consts::TAU;
 
 /// Interleaved modal-body and unitary FDN parameter tables for CubeCL GPU execution.
@@ -220,6 +222,40 @@ impl ChordophoneGpuBodyTables {
             fdn_lp_alpha: lp_alpha as f32,
         }
     }
+
+    /// Exports GPU modal-body + unitary FDN tables directly from a [`SubspaceFdnCoupler`],
+    /// folding live `room_mix` into exported FDN radiation weights so pure-dry (`room_mix == 0`)
+    /// exports exact zero FDN wave-port coupling and zero wet radiation to `amphion-gpu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_modal_and_subspace_fdn(
+        bank: &ModalBank,
+        bridge_v: &[f64],
+        bridge_h: &[f64],
+        rad_l: &[f64],
+        rad_r: &[f64],
+        room: &SubspaceFdnCoupler,
+        fdn_modes: &[usize],
+        target_upper_modes: usize,
+        sample_rate_hz: f64,
+    ) -> Self {
+        let mut tbl = Self::from_modal_and_fdn(
+            bank,
+            bridge_v,
+            bridge_h,
+            rad_l,
+            rad_r,
+            room.fdn(),
+            fdn_modes,
+            target_upper_modes,
+            sample_rate_hz,
+        );
+        let mix = room.room_mix() as f32;
+        for ch in 0..tbl.fdn_channels {
+            tbl.fdn_params_f32[ch * 5 + 3] *= mix;
+            tbl.fdn_params_f32[ch * 5 + 4] *= mix;
+        }
+        tbl
+    }
 }
 
 /// Exact passive magnitude response `|H_lp(e^{j w})|` of 1-pole LP `y[n] = (1-a)*y[n-1] + a*x[n]`.
@@ -408,6 +444,64 @@ mod tests {
         for ch in 1..16 {
             assert_eq!(tbl.fdn_params_f32[ch * 5], 1.0);
             assert_eq!(tbl.fdn_params_f32[ch * 5 + 1], 0.0);
+        }
+    }
+
+    #[test]
+    fn from_modal_and_subspace_fdn_scales_wet_and_zeroes_dry_room_mix() {
+        let sr = 48_000.0_f64;
+        let n = 64_usize;
+        let freqs: Vec<f64> = (0..n).map(|k| 190.0 + 180.0 * k as f64).collect();
+        let bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: freqs,
+                sigma_s_inv: vec![12.0; n],
+                inv_mass: vec![1.0; n],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sr,
+        )
+        .unwrap();
+        let bv = vec![0.35; n];
+        let bh = vec![0.12; n];
+        let rl = vec![0.40; n];
+        let rr = vec![0.38; n];
+        let delays: Vec<f64> = (0..16).map(|c| (211 + 29 * c) as f64 / sr).collect();
+        let fdn =
+            UnitaryFdnBank::new(FdnMixerKind::Fwht16, &delays, &[0.24; 16], 3_800.0, sr, 96_000.0)
+                .unwrap();
+        let mut room = SubspaceFdnCoupler::partitioned_zero_mean(
+            fdn,
+            0..n,
+            bank.padded_len,
+            0.03,
+            1.0,
+            sr,
+        )
+        .unwrap();
+        room.set_radiation_weights(&[0.25; 16], &[-0.25; 16]);
+        let fdn_modes: [usize; 16] = core::array::from_fn(|c| c * 3);
+
+        room.set_room_mix(1.0);
+        let wet = ChordophoneGpuBodyTables::from_modal_and_subspace_fdn(
+            &bank, &bv, &bh, &rl, &rr, &room, &fdn_modes, 256, sr,
+        );
+        for ch in 0..16 {
+            assert!(wet.fdn_params_f32[ch * 5 + 1].abs() > 1e-4);
+            assert!((wet.fdn_params_f32[ch * 5 + 3] - 0.25).abs() < 1e-5);
+            assert!((wet.fdn_params_f32[ch * 5 + 4] + 0.25).abs() < 1e-5);
+        }
+
+        room.set_room_mix(0.0);
+        let dry = ChordophoneGpuBodyTables::from_modal_and_subspace_fdn(
+            &bank, &bv, &bh, &rl, &rr, &room, &fdn_modes, 256, sr,
+        );
+        for ch in 0..16 {
+            assert_eq!(dry.fdn_params_f32[ch * 5], 1.0);
+            assert_eq!(dry.fdn_params_f32[ch * 5 + 1], 0.0);
+            assert_eq!(dry.fdn_params_f32[ch * 5 + 3], 0.0);
+            assert_eq!(dry.fdn_params_f32[ch * 5 + 4], 0.0);
         }
     }
 }

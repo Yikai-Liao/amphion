@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::ConcertViolin;
+use amphion_core::instruments::chordophones::{ClassicalGuitar, ConcertViolin};
 use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_gpu::{
     FdnMixerKind, GpuDevicePreference, GpuPrecision, GpuRuntime, ModalBodyConfig, ModalBodyCpuRef,
@@ -912,7 +912,7 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
                 "ConcertViolin ({rt_label}/{label}) real-time pipelined p999 latency {rt_p999:.4} ms >= 2.6667 ms"
             );
 
-            // Verify dry macro (`body_mic_distance = 0.0`) exports zero FDN coupling & wet rad to GPU.
+            // Verify dry macro (`room_mix = 0.0`) exports zero FDN coupling & wet rad to GPU.
             violin.set_macros(&MacroParams {
                 room_mix: 0.0,
                 ..MacroParams::default()
@@ -925,6 +925,153 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
                 assert_eq!(dry_tbl.fdn_params_f32[base + 3], 0.0);
                 assert_eq!(dry_tbl.fdn_params_f32[base + 4], 0.0);
             }
+        }
+    }
+}
+
+#[test]
+fn classical_guitar_gate_g5_gpu_parity_pcie_and_lossless() {
+    let runtime = match GpuRuntime::auto_hardware() {
+        Ok(rt) => rt,
+        Err(e) if e.starts_with("no adapter:") => {
+            println!("SKIP GPU: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let info = runtime.adapter_info().clone();
+
+    let si_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/guitar_calibrated.json");
+    let bptt_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/presets/guitar_bptt.json");
+    let si_preset: PhysicalCalibrationPreset = serde_json::from_str(
+        &std::fs::read_to_string(&si_path).expect("read guitar_calibrated.json"),
+    )
+    .expect("parse guitar_calibrated.json");
+    let bptt_preset: Option<PassiveBodyBpttPreset> = std::fs::read_to_string(&bptt_path)
+        .ok()
+        .map(|txt| serde_json::from_str(&txt).expect("parse guitar_bptt.json"));
+
+    let cases: [(&str, ClassicalGuitar); 2] = [
+        (
+            "defaults",
+            ClassicalGuitar::new(SR_HZ).expect("build ClassicalGuitar"),
+        ),
+        (
+            if bptt_preset.is_some() {
+                "calibrated+bptt"
+            } else {
+                "calibrated"
+            },
+            ClassicalGuitar::from_presets(SR_HZ, &si_preset, bptt_preset.as_ref())
+                .expect("build calibrated ClassicalGuitar"),
+        ),
+    ];
+
+    let total_frames = 9_600_usize;
+    let (_, _, drive) = synthesize_drive_and_core(total_frames, 0);
+
+    for (label, mut guitar) in cases {
+        let chord_tbl = guitar.gpu_body_tables();
+        let (cfg, tables) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, false)
+            .expect("guitar GPU tables");
+
+        let mut gpu = ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("guitar GPU");
+        let (up_b, rd_b) = gpu.pcie_bytes_per_block();
+        assert!(
+            up_b + rd_b <= 3_072,
+            "ClassicalGuitar ({label}) PCIe traffic {up_b}+{rd_b} B exceeded 3 KiB"
+        );
+
+        let mut cpu = ModalBodyCpuRef::new(cfg, tables.clone()).expect("guitar CPU ref");
+        let (mut cpu_l, mut cpu_r) = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
+        let (mut gpu_l, mut gpu_r) = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
+        for blk in 0..(total_frames / 128) {
+            let f0 = blk * 128;
+            let drv = &drive[(f0 * 4)..((f0 + 128) * 4)];
+            cpu.process_block(
+                128,
+                &[],
+                &[],
+                drv,
+                &mut cpu_l[f0..f0 + 128],
+                &mut cpu_r[f0..f0 + 128],
+            );
+            gpu.process_block(
+                &[],
+                &[],
+                drv,
+                &mut gpu_l[f0..f0 + 128],
+                &mut gpu_r[f0..f0 + 128],
+            )
+            .expect("guitar GPU block");
+        }
+        let (rel_db, mae_db, max_db) = measure_parity_16band(&cpu_l, &cpu_r, &gpu_l, &gpu_r);
+        assert!(
+            rel_db < -70.0 && mae_db < 0.05 && max_db < 0.05,
+            "ClassicalGuitar ({label}) GPU parity out of Gate-G5 bounds: rel_rms={rel_db:.2} dB, MAE={mae_db:.5} dB, max={max_db:.5} dB"
+        );
+
+        // 12,800-step lossless Hamiltonian conservation on live ClassicalGuitar GPU tables.
+        let (cfg_ll, _) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, true)
+            .expect("guitar lossless");
+        let gpu_ll = ModalBodyGpuEngine::new(runtime.clone(), cfg_ll, &tables).expect("guitar ll");
+        let mut p_seed = vec![0.0_f32; chord_tbl.upper_modes];
+        for (m, slot) in p_seed.iter_mut().take(128).enumerate() {
+            *slot = (0.15 / (1.0 + 0.04 * m as f64)) as f32;
+        }
+        let (fc, fs) = (cfg_ll.fdn_channels as usize, cfg_ll.fdn_stride as usize);
+        gpu_ll
+            .seed_state(
+                &vec![0.0_f32; chord_tbl.upper_modes],
+                &p_seed,
+                &vec![0.0_f32; fc * fs],
+                &vec![0_u32; fc],
+            )
+            .expect("seed guitar ll");
+        let e0 = gpu_ll.measure_energy_j().expect("e0");
+        for _ in 0..100 {
+            gpu_ll.launch_slot(0);
+        }
+        let e1 = gpu_ll.measure_energy_j().expect("e1");
+        let drift = (e1 - e0).abs() / e0.max(1e-15);
+        assert!(
+            drift < 1e-4,
+            "ClassicalGuitar ({label}) f32 lossless drift {drift:.3e} >= 1e-4"
+        );
+
+        // 128-frame real-time dispatch latency (< 2.6667 ms p99 budget at 48 kHz, matching ConcertViolin/ConcertPiano).
+        for _ in 0..25 {
+            gpu.benchmark_preloaded_step().expect("guitar warmup");
+        }
+        let mut lat_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            lat_ns.push(gpu.benchmark_preloaded_step().expect("guitar bench"));
+        }
+        let (mean_ms, p50_ms, p99_ms, p999_ms, max_ms) = summarize_ms(lat_ns);
+        println!(
+            "[ClassicalGuitar Gate-G5 {label} 512m+Fwht16 ({})] PCIe={}B | parity={rel_db:.2} dB (MAE={mae_db:.5}, max={max_db:.5} dB) | lossless={drift:.3e} | lat mean={mean_ms:.3} p50={p50_ms:.3} p99={p99_ms:.3} p999={p999_ms:.3} max={max_ms:.3} ms",
+            info.backend,
+            up_b + rd_b
+        );
+        assert!(
+            p99_ms < 2.6667,
+            "ClassicalGuitar ({label}) GPU p99 latency {p99_ms:.3} ms >= 2.6667 ms"
+        );
+
+        // Verify dry macro (`room_mix = 0.0`) exports zero FDN coupling & wet rad to GPU.
+        guitar.set_macros(&MacroParams {
+            room_mix: 0.0,
+            ..MacroParams::default()
+        });
+        let dry_tbl = guitar.gpu_body_tables();
+        for ch in 0..dry_tbl.fdn_channels {
+            let base = ch * 5;
+            assert_eq!(dry_tbl.fdn_params_f32[base], 1.0);
+            assert_eq!(dry_tbl.fdn_params_f32[base + 1], 0.0);
+            assert_eq!(dry_tbl.fdn_params_f32[base + 3], 0.0);
+            assert_eq!(dry_tbl.fdn_params_f32[base + 4], 0.0);
         }
     }
 }
