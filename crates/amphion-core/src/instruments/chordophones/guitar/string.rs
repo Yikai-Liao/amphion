@@ -1,8 +1,9 @@
 //! 2-polarization classical nylon/wound guitar string built on [`ModalBank`],
 //! Risse-Hélie-Bilbao (DAFx25) drift-regulated [`ModalNonlinearity::QuarticStretching`] SAV,
-//! quasi-static distributed flesh+nail viscoelastic [`PluckExciter`], exact continuum
-//! bridge-slope force vectors (`F_bridge = -T dy/dx`), and passive unilateral
-//! [`UnilateralBarrierBedSav`] fret-buzz barriers with analytical per-step dissipation.
+//! live real-time distributed flesh+nail viscoelastic [`PluckExciter`] (with passive
+//! right-hand preparation planting before draw), exact continuum bridge-slope force vectors
+//! (`F_bridge = -T dy/dx`), and passive unilateral [`UnilateralBarrierBedSav`] fret-buzz
+//! barriers with analytical per-step dissipation and external port work.
 
 use super::params::{GuitarPhysicalParams, GuitarStringSpec};
 use crate::phs::{
@@ -15,10 +16,16 @@ use std::f64::consts::PI;
 pub const GUITAR_VERT_MODES: usize = 56;
 /// Horizontal-polarization modes carrying DAFx25 drift-regulated SAV (multiple of `SIMD_PAD = 8`).
 pub const GUITAR_HORIZ_MODES: usize = 24;
-/// Maximum compliant nail-slip release substeps inside `note_on`.
-const MAX_RELEASE_SUBSTEPS: usize = 160;
+/// Maximum live compliant draw frames (`~12 ms` at 48 kHz) before guaranteed release.
+const MAX_LIVE_DRAW_SECONDS: f64 = 0.012;
+/// Brief right-hand fingertip flesh preparation planting duration (`s`) when re-plucking
+/// an already-vibrating string (smooth passive viscoelastic modal contact damping, zero click).
+const PLANT_PREP_SECONDS: f64 = 0.0016;
+/// Passive fingertip-flesh contact modal damping rate (`s^-1`) applied smoothly during
+/// `PLANT_PREP_SECONDS` to arrest residual string motion cleanly before live draw begins.
+const PLANT_MODAL_SIGMA_S_INV: f64 = 2_600.0;
 
-/// One coupled 2-polarization classical nylon guitar string with pluck & fret-buzz exciters.
+/// One coupled 2-polarization classical nylon guitar string with live pluck & fret-buzz exciters.
 #[derive(Clone, Debug)]
 pub struct GuitarString {
     /// Static SI string geometry and material parameters.
@@ -37,13 +44,25 @@ pub struct GuitarString {
     pub vert_bank: ModalBank,
     /// Horizontal-polarization (top-plate parallel) `ModalBank` with DAFx25 SAV stretching.
     pub horiz_bank: ModalBank,
-    /// Viscoelastic fingertip+nail tirando/apoyando pluck exciter.
+    /// Live real-time viscoelastic fingertip+nail tirando/apoyando pluck exciter.
     pub pluck: PluckExciter,
+    /// Base fingertip+nail contact stiffness (`N / m`) for spatial winding/nylon asperity modulation.
+    pluck_base_k: f64,
+    /// Cumulative finger-on-string micro-slide distance (`m`) during active live draw.
+    pluck_slide_m: f64,
+    /// Monotonic deterministic pluck grain phase seed incremented per note-on.
+    pluck_grain_phase: f64,
+    /// Remaining live right-hand flesh preparation frames before draw begins.
+    plant_steps_remaining: u16,
+    /// Armed `(pull_vel, angle, slip_threshold_n)` waiting on preparation completion.
+    pending_pluck: Option<(f64, f64, f64)>,
+    /// Remaining live draw frame budget guaranteeing finite release duration.
+    draw_steps_remaining: u16,
     /// Primary downstream unilateral fret-buzz barrier (`n_points = 1` for exact G3 passivity).
     pub fret_bed: UnilateralBarrierBedSav,
-    /// Pre-allocated vertical nail-ramp pluck access vector (with finite nail spatial width).
+    /// Pre-allocated vertical distributed flesh+nail pluck access vector.
     pub pluck_v_acc: ModalAccess,
-    /// Pre-allocated horizontal nail-ramp pluck access vector (with finite nail spatial width).
+    /// Pre-allocated horizontal distributed flesh+nail pluck access vector.
     pub pluck_h_acc: ModalAccess,
     /// Pre-allocated 1-point downstream fret barrier access into `vert_bank`.
     pub fret_acc: [ModalAccess; 1],
@@ -146,6 +165,12 @@ impl GuitarString {
             vert_bank,
             horiz_bank,
             pluck,
+            pluck_base_k: params.pluck_stiffness_k,
+            pluck_slide_m: 0.0,
+            pluck_grain_phase: 0.0,
+            plant_steps_remaining: 0,
+            pending_pluck: None,
+            draw_steps_remaining: 0,
             fret_bed,
             pluck_v_acc,
             pluck_h_acc,
@@ -183,6 +208,11 @@ impl GuitarString {
         self.vert_bank.reset();
         self.horiz_bank.reset();
         self.pluck.reset();
+        self.pluck_slide_m = 0.0;
+        self.pluck_grain_phase = 0.0;
+        self.plant_steps_remaining = 0;
+        self.pending_pluck = None;
+        self.draw_steps_remaining = 0;
         self.fret_bed.reset();
         self.tune_to_midi(self.spec.open_midi, params, 1.0, 1.0, 0.0);
     }
@@ -233,19 +263,17 @@ impl GuitarString {
         let stopped_damp = if fret > 0 { 1.18 } else { 1.0 };
         let detune = 1.0 + params.string_pol_detune;
         // Woodhouse (2004) / Chaigne nylon viscoelastic loss physics:
-        // modest low-frequency air/support loss (singing fundamental sustain) paired with
-        // authentic linear + quadratic internal polymer damping (crisp nail harmonics bloom
-        // and decay warmly in ~60-200 ms without metallic steel-string buzz).
+        // authentic singing concert nylon sustain (T60 ~ 4-7 s on fundamentals at scale ~ 1.5)
+        // with natural linear + quadratic internal polymer loss (singing H2-H8 harmonic bloom).
         let base_visco = if self.spec.is_wound_bass {
-            1.60e-7
+            1.15e-7
         } else {
-            2.90e-7
+            1.90e-7
         };
         let (base_s0, base_s1) = if self.spec.is_wound_bass {
-            // Silver-wound nylon bass strings carry inter-winding friction + moderate low loss.
-            (0.68, 1.45e-3)
+            (0.42, 1.05e-3)
         } else {
-            (0.60, 1.30e-3)
+            (0.38, 0.95e-3)
         };
 
         for k in 0..GUITAR_VERT_MODES {
@@ -282,19 +310,28 @@ impl GuitarString {
         }
         let _ = self.vert_bank.prepare(self.sample_rate_hz);
         let _ = self.horiz_bank.prepare(self.sample_rate_hz);
-        self.rebuild_accesses(params, dist_offset_m, b_eff);
+        self.rebuild_accesses(
+            params,
+            dist_offset_m,
+            b_eff,
+            params.pluck_flesh_width_m,
+            params.pluck_nail_width_m,
+            0.22,
+        );
     }
 
     /// Applies passive finger-lift / right-hand touch damping on `note_off` (strictly
     /// increasing `sigma_s_inv`, zero clicks, exact analytical dissipation).
     ///
-    /// Fretted notes damp promptly upon left-hand finger lift off the fret, while open
-    /// strings (*campanella* / *let vibrare*) sustain smoothly with only light right-hand
-    /// preparation damping so arpeggiated open pedals never chop off artificially.
+    /// Fretted notes damp smoothly on left-hand finger lift while open strings preserve
+    /// natural *campanella* / *let vibrare* sustain until re-plucked or planted.
     pub fn apply_release_damping(&mut self, mute_rate_s_inv: f64) {
         let rate = mute_rate_s_inv.max(0.0);
+        // Fretted notes experience natural left-hand finger-lift flesh contact behind the fret;
+        // open strings receive gentle right-hand touch damping on explicit note_off while still
+        // preserving smooth ~350 ms *campanella* ring.
         let eff_add = if self.active_fret == 0 {
-            0.55 * rate
+            0.48 * rate
         } else {
             1.00 * rate
         };
@@ -319,18 +356,28 @@ impl GuitarString {
         (x_m / self.active_length_m).clamp(0.08, 0.485)
     }
 
-    /// Rebuilds nail-ramp pluck accesses, fret barrier access, exact continuum bridge-slope
-    /// vectors `bridge_v_beta` / `bridge_h_beta`, and saddle polarization cross-accesses.
+    /// Rebuilds distributed dual-contact flesh+nail pluck accesses, fret barrier access,
+    /// exact continuum bridge-slope vectors `bridge_v_beta` / `bridge_h_beta`, and saddle cross-accesses.
+    ///
+    /// Models authentic classical guitar right-hand anatomy (Pavlidou & Richardson 1995; Woodhouse 2004):
+    /// simultaneous wide fingertip flesh pad (`flesh_width_m`) carrying warm low/mid deflection and
+    /// crisp keratin fingernail edge (`nail_width_m`) carrying `nail_share` of upper presence/air.
     pub fn rebuild_accesses(
         &mut self,
         params: &GuitarPhysicalParams,
         dist_offset_m: f64,
         b_eff: f64,
+        flesh_width_m: f64,
+        nail_width_m: f64,
+        nail_share: f64,
     ) {
         let len = self.active_length_m;
         let norm = (2.0 / (self.spec.linear_mass_kg_m * len)).sqrt();
         let beta = self.pluck_beta(params, dist_offset_m);
-        let nail_w = params.pluck_nail_width_m.clamp(0.0005, 0.015);
+        let w_flesh = flesh_width_m.clamp(0.0015, 0.030);
+        let w_nail = nail_width_m.clamp(0.0005, w_flesh);
+        let a_nail = nail_share.clamp(0.0, 0.55);
+        let a_flesh = 1.0 - a_nail;
         // Exact continuum bridge transverse force per unit modal energy coordinate q_k:
         // F_bridge = -T dy/dx|_{x=L} = -sum (-1)^k * sqrt(2 T / L) / sqrt(1 + B k^2) * q_k.
         let bridge_scale = (2.0 * self.spec.tension_n / len).sqrt();
@@ -355,9 +402,10 @@ impl GuitarString {
             }
             let n = (k + 1) as f64;
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let kw_nail = n * PI * nail_w / len;
-            let w_nail = (-0.5 * kw_nail * kw_nail).exp();
-            let sp = norm * (PI * n * beta).sin() * w_nail;
+            let kw_f = n * PI * w_flesh / len;
+            let kw_n = n * PI * w_nail / len;
+            let w_patch = a_flesh * (-0.5 * kw_f * kw_f).exp() + a_nail * (-0.5 * kw_n * kw_n).exp();
+            let sp = norm * (PI * n * beta).sin() * w_patch;
             self.pluck_v_acc.phi[k] = sp;
             ev_p += sp * sp;
 
@@ -382,9 +430,10 @@ impl GuitarString {
             }
             let n = (k + 1) as f64;
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let kw_nail = n * PI * nail_w / len;
-            let w_nail = (-0.5 * kw_nail * kw_nail).exp();
-            let sp = norm * (PI * n * beta).sin() * w_nail;
+            let kw_f = n * PI * w_flesh / len;
+            let kw_n = n * PI * w_nail / len;
+            let w_patch = a_flesh * (-0.5 * kw_f * kw_f).exp() + a_nail * (-0.5 * kw_n * kw_n).exp();
+            let sp = norm * (PI * n * beta).sin() * w_patch;
             self.pluck_h_acc.phi[k] = sp;
             eh_p += sp * sp;
 
@@ -412,14 +461,13 @@ impl GuitarString {
         self.pol_h_acc.window = 0..self.horiz_bank.padded_len;
     }
 
-    /// Executes the physical 2-stage classical guitar pluck (Pavlidou & Richardson 1995;
-    /// Woodhouse 2004):
-    /// 1. Quasi-static elastic deflection under distributed fingertip flesh contact patch
-    ///    `W_flesh(k) = exp(-0.5 * (k * pi * w_flesh_m / L)^2)` (exact `-12 dB/oct` modal
-    ///    displacement spectrum, zero harpsichord velocity-impulse distortion).
-    /// 2. Compliant viscoelastic fingernail slip-off ramp via [`PluckExciter::step_dual_pol`]
-    ///    over `pluck.release_time_s`, injecting authentic velocity-coupled nail articulation
-    ///    purely through the string and saddle before entering strictly passive free decay.
+    /// Arms a **live real-time** classical guitar pluck (Pavlidou & Richardson 1995; Woodhouse 2004)
+    /// executed inside [`Self::step_local`] while coupled live to the bridge saddle and spruce
+    /// soundboard:
+    /// 1. When re-plucking a currently vibrating string, a brief passive viscoelastic fingertip-flesh
+    ///    preparation contact (`~1.8 ms`) smoothly damps residual velocity without clicks.
+    /// 2. Live [`PluckExciter::step_dual_pol`] draws the string over `pluck.release_time_s` with
+    ///    velocity-coupled flesh-to-nail contact width and releases naturally at `f_slip_n`.
     pub fn trigger_pluck(
         &mut self,
         velocity: f64,
@@ -435,120 +483,198 @@ impl GuitarString {
         let f_max = params.pluck_force_max_n.max(f_min * 1.5);
         let f_slip_n = f_min * (f_max / f_min).powf(vel);
 
-        // Right-hand shifts slightly closer to the saddle on fortissimo accents (SI meters).
+        // Right-hand shifts slightly closer to the saddle on fortissimo accents (SI meters),
+        // and stronger plucks engage firmer fingernail core vs wider fingertip flesh pad.
         let vel_dist_shift_m = -params.pluck_vel_shift_m * (vel - 0.50);
-        let len_ratio = self.active_length_m / self.spec.open_length_m;
+        let len = self.active_length_m;
+        let len_ratio = len / self.spec.open_length_m;
         let b_eff = (self.spec.inharm_b * inharm_mod) / (len_ratio * len_ratio).max(0.04);
-        self.rebuild_accesses(params, dist_offset_m + vel_dist_shift_m, b_eff);
+        // Thumb (`p`) on wound bass strings presents a wider fleshy pad (~1.35x) than treble
+        // fingers (`i, m`) on thin nylon trebles, while firmer velocities engage slightly more
+        // keratin fingernail edge (`nail_share ~ 0.14..0.34`).
+        let digit_scale = if self.spec.is_wound_bass { 1.35 } else { 1.0 };
+        let flesh_w = params.pluck_flesh_width_m * digit_scale;
+        let nail_w = (params.pluck_nail_width_m * digit_scale).min(flesh_w);
+        let nail_share =
+            ((0.35 + 0.33 * vel) * hardness_mod.clamp(0.5, 2.0)).clamp(0.18, 0.70);
+        self.rebuild_accesses(
+            params,
+            dist_offset_m + vel_dist_shift_m,
+            b_eff,
+            flesh_w,
+            nail_w,
+            nail_share,
+        );
 
         let angle = if self.spec.is_wound_bass {
             params.pluck_angle_apoyando
         } else {
             params.pluck_angle_tirando
         };
-        let (sin_a, cos_a) = angle.sin_cos();
-
-        // 1. Quasi-static elastic equilibrium under distributed fingertip flesh pad.
-        //    Right-hand finger planting damps prior vibration on the same string cleanly during draw.
-        //    Anatomically, the fingertip flesh contact sits ~4 mm toward the soundhole ahead of the
-        //    fingernail release edge (`beta_flesh` vs `beta_nail`), smoothing extreme point-pluck
-        //    zeros while preserving authentic sul-tasto / rosette harmonic balance.
-        let plant_carry = if lossless_audit { 0.0 } else { 0.06 };
-        let len = self.active_length_m;
-        let norm = (2.0 / (self.spec.linear_mass_kg_m * len)).sqrt();
-        let beta_nail = self.pluck_beta(params, dist_offset_m + vel_dist_shift_m);
-        let beta_flesh = self.pluck_beta(params, dist_offset_m + vel_dist_shift_m + 0.004);
-        // Stronger plucks engage firmer fingertip/nail core -> slightly narrower flesh pad.
-        let flesh_w = (params.pluck_flesh_width_m / hardness_mod.clamp(0.5, 2.0)
-            * (1.18 - 0.36 * vel))
-            .clamp(0.0020, 0.030);
-        // Fraction of total pluck force held quasi-statically by the flesh pad vs final nail-ramp slip.
-        let nail_ramp_frac = (0.12 + 0.22 * vel * hardness_mod.clamp(0.5, 2.0)).clamp(0.08, 0.36);
-        let f_static = f_slip_n * (1.0 - nail_ramp_frac);
-
-        for k in 0..GUITAR_VERT_MODES {
-            let w = self.vert_bank.omega_prewarped[k];
-            if w > 0.0 {
-                let n = (k + 1) as f64;
-                let kw = n * PI * flesh_w / len;
-                let w_flesh = (-0.5 * kw * kw).exp();
-                let phi_k = norm * (PI * n * beta_flesh).sin() * w_flesh;
-                let q_eq = (f_static * cos_a * phi_k) / w;
-                self.vert_bank.q[k] = plant_carry * self.vert_bank.q[k] + q_eq;
-                self.vert_bank.p[k] *= plant_carry;
-            } else {
-                self.vert_bank.q[k] = 0.0;
-                self.vert_bank.p[k] = 0.0;
-            }
-        }
-        for k in 0..GUITAR_HORIZ_MODES {
-            let w = self.horiz_bank.omega_prewarped[k];
-            if w > 0.0 {
-                let n = (k + 1) as f64;
-                let kw = n * PI * flesh_w / len;
-                let w_flesh = (-0.5 * kw * kw).exp();
-                let phi_k = norm * (PI * n * beta_flesh).sin() * w_flesh;
-                let q_eq = (f_static * sin_a * phi_k) / w;
-                self.horiz_bank.q[k] = plant_carry * self.horiz_bank.q[k] + q_eq;
-                self.horiz_bank.p[k] *= plant_carry;
-            } else {
-                self.horiz_bank.q[k] = 0.0;
-                self.horiz_bank.p[k] = 0.0;
-            }
-        }
-
-        // 2. Final compliant fingernail slip-off ramp via narrow-waist PluckExciter::step_dual_pol.
-        //    Start finger preloaded at exact equilibrium contact force `f_static` and ramp smoothly
-        //    to `f_slip_n` over `release_time_s` so dynamics scale linearly without damping saturation!
-        let k_pluck = (params.pluck_stiffness_k * hardness_mod * (0.75 + 0.50 * vel)).clamp(300.0, 20_000.0);
-        let c_pluck = (params.pluck_damping_c * (1.20 - 0.45 * vel)).clamp(0.002, 0.25);
+        let dt = 1.0 / self.sample_rate_hz;
+        let y_eff = self.vert_bank.port_mobility(&self.pluck_v_acc, &self.pluck_v_acc)
+            .max(self.horiz_bank.port_mobility(&self.pluck_h_acc, &self.pluck_h_acc))
+            .max(1e-6);
+        // Explicit midpoint contact stability guard across 44.1 / 48 / 96 kHz and all frets.
+        let c_stable_max = 0.55 / (0.5 * dt * y_eff);
+        let k_stable_max = 0.35 / (0.25 * dt * dt * y_eff);
+        let k_pluck = (params.pluck_stiffness_k * hardness_mod * (0.80 + 0.40 * vel))
+            .clamp(300.0, k_stable_max.min(8_000.0));
+        let c_pluck = (params.pluck_damping_c * (1.15 - 0.30 * vel))
+            .clamp(0.015, c_stable_max.min(0.45));
         self.pluck.stiffness_k = k_pluck;
         self.pluck.damping_c = c_pluck;
+        self.pluck_base_k = k_pluck;
+        self.pluck_slide_m = 0.0;
+        self.pluck_grain_phase += 1.618_033_988_75;
 
+        let beta = self.pluck_beta(params, dist_offset_m + vel_dist_shift_m);
+        let k_string = self.spec.tension_n / (len * beta * (1.0 - beta)).max(1e-3);
+        let k_eff = (k_pluck * k_string) / (k_pluck + k_string).max(1.0);
+        // Respect string fundamental inertial half-period (`~0.42 / f0`) so heavy bass strings
+        // draw smoothly to their physical target deflection without premature inertial slip-off.
+        let f0 = self.vert_bank.freq_hz[0].max(60.0);
+        let draw_t = (params.pluck_release_time_s * (1.10 - 0.20 * vel))
+            .max(0.42 / f0)
+            .clamp(0.0012, 0.0085);
+        let pull_vel = (f_slip_n / (k_eff * draw_t)).clamp(0.015, 7.5);
+        self.draw_steps_remaining = (MAX_LIVE_DRAW_SECONDS * self.sample_rate_hz).round() as u16;
+        self.fret_bed.reset();
+        self.key_down = true;
+
+        if !lossless_audit && self.total_energy_j() > 1e-8 {
+            // Brief live passive right-hand flesh preparation damps residual vibration smoothly
+            // across all string modes (`exp(-2600 * 0.0016) ~ -36 dB`, zero click, exact G3 passivity).
+            self.pluck.engaged = false;
+            self.plant_steps_remaining =
+                ((PLANT_PREP_SECONDS * self.sample_rate_hz).round() as u16).max(1);
+            self.pending_pluck = Some((pull_vel, angle, f_slip_n));
+            self.set_plant_modal_damping(true);
+        } else {
+            self.plant_steps_remaining = 0;
+            self.pending_pluck = None;
+            self.arm_live_pluck(pull_vel, angle, f_slip_n);
+        }
+    }
+
+    /// Temporarily engages or restores passive distributed fingertip-pad modal damping during
+    /// pre-pluck preparation (exact analytical modal dissipation, zero heap allocation).
+    fn set_plant_modal_damping(&mut self, active: bool) {
+        if active {
+            for k in 0..GUITAR_VERT_MODES {
+                self.vert_bank.sigma_s_inv[k] =
+                    (self.base_sigma_v[k] + PLANT_MODAL_SIGMA_S_INV).min(6_000.0);
+                if k < GUITAR_HORIZ_MODES {
+                    self.horiz_bank.sigma_s_inv[k] =
+                        (self.base_sigma_h[k] + PLANT_MODAL_SIGMA_S_INV).min(6_000.0);
+                }
+            }
+        } else {
+            for k in 0..GUITAR_VERT_MODES {
+                self.vert_bank.sigma_s_inv[k] = self.base_sigma_v[k];
+                if k < GUITAR_HORIZ_MODES {
+                    self.horiz_bank.sigma_s_inv[k] = self.base_sigma_h[k];
+                }
+            }
+        }
+        let _ = self.vert_bank.prepare(self.sample_rate_hz);
+        let _ = self.horiz_bank.prepare(self.sample_rate_hz);
+    }
+
+    /// Engages [`Self::pluck`] at the string's exact current displacement so live draw begins
+    /// with zero single-sample step jump.
+    fn arm_live_pluck(&mut self, pull_vel: f64, angle: f64, f_slip_n: f64) {
+        let (sin_a, cos_a) = angle.sin_cos();
         let w_v0 = self.vert_bank.current_port_displacement(&self.pluck_v_acc);
         let w_h0 = self.horiz_bank.current_port_displacement(&self.pluck_h_acc);
-        let w_proj0 = cos_a * w_v0 + sin_a * w_h0;
-        let f_delta = (f_slip_n - f_static).max(0.02 * f_slip_n);
-        let rel_t = (params.pluck_release_time_s * (1.25 - 0.50 * vel)).clamp(0.000_18, 0.0030);
-        // Series finger-spring + string transverse stiffness `K_eff = (k_pluck * K_str) / (k_pluck + K_str)`
-        // ensures the compliant nail ramp genuinely reaches `f_slip_n` in ~`rel_t` instead of stalling.
-        let k_string = self.spec.tension_n / (len * beta_nail * (1.0 - beta_nail)).max(1e-3);
-        let k_eff = (k_pluck * k_string) / (k_pluck + k_string).max(1.0);
-        let pull_vel = (f_delta / (k_eff * rel_t)).clamp(0.02, 8.0);
-        // Ensure viscous force alone never exceeds slip threshold on step 1.
-        let c_margin = if lossless_audit { 0.0 } else { c_pluck * pull_vel };
-        let f_start = (f_static - c_margin).clamp(0.0, 0.90 * f_slip_n);
-
         self.pluck.trigger(pull_vel, angle, f_slip_n);
-        self.pluck.finger_pos_m = w_proj0 + f_start / k_pluck;
-        let dt = 1.0 / self.sample_rate_hz;
-        for _ in 0..MAX_RELEASE_SUBSTEPS {
-            self.pluck.step_dual_pol(
+        self.pluck.finger_pos_m = cos_a * w_v0 + sin_a * w_h0;
+    }
+
+    /// Returns `true` while right-hand preparation planting or live compliant pluck draw is active.
+    #[inline]
+    pub fn is_pluck_active(&self) -> bool {
+        self.plant_steps_remaining > 0 || self.pluck.engaged
+    }
+
+    /// Advances vertical and horizontal string banks for one live frame:
+    /// - Passive implicit-midpoint right-hand flesh planting (`plant_steps_remaining > 0`),
+    /// - Live viscoelastic [`PluckExciter::step_dual_pol`] draw & natural slip release, or
+    /// - Passive free decay with unilateral fret-buzz barrier + DAFx25 drift-regulated SAV.
+    ///
+    /// Returns `(dissipated_j, external_work_j)` computed strictly analytically (zero back-solving).
+    pub fn step_local(&mut self, dt: f64, lossless_audit: bool) -> (f64, f64) {
+        // 1. Live passive right-hand flesh preparation planting (smooth distributed modal flesh
+        //    damping with exact analytical dissipation, zero external work, zero click).
+        if self.plant_steps_remaining > 0 {
+            let diss_v = self.vert_bank.step_exact_simd_with_dissipation(None);
+            let diss_h = self.horiz_bank.step_nonlinear_sav_simd(dt);
+            self.plant_steps_remaining -= 1;
+            if self.plant_steps_remaining == 0 {
+                self.set_plant_modal_damping(false);
+                if let Some((pull_vel, angle, f_slip_n)) = self.pending_pluck.take() {
+                    self.arm_live_pluck(pull_vel, angle, f_slip_n);
+                }
+            }
+            return (if lossless_audit { 0.0 } else { diss_v + diss_h }, 0.0);
+        }
+
+        // 2. Live real-time viscoelastic fingertip+nail draw & slip release coupled to bridge/body.
+        if self.pluck.engaged {
+            // Spatial keratin-nail on silver-winding / nylon-polymer micro-asperity contact
+            // (Pavlidou & Richardson 1995; Woodhouse 2004): deterministic C^1 spatial texture
+            // driven by cumulative slide `pluck_slide_m` at physical winding/polymer wavelengths
+            // (`0.30 / 0.15 / 0.075 mm`). Strictly passive & zero after slip release.
+            if !lossless_audit {
+                self.pluck_slide_m += self.pluck.finger_vel_m_s.abs() * dt;
+                let lambda_m = if self.spec.is_wound_bass {
+                    0.000_26
+                } else {
+                    0.000_18
+                };
+                let depth = if self.spec.is_wound_bass { 0.18 } else { 0.11 };
+                let ramp = (self.pluck_slide_m / 0.000_15).min(1.0);
+                let asp = spatial_nail_asperity(
+                    self.pluck_slide_m / lambda_m + self.pluck_grain_phase * 7.13,
+                );
+                self.pluck.stiffness_k = (self.pluck_base_k * (1.0 + depth * ramp * asp))
+                    .clamp(0.45 * self.pluck_base_k, 1.45 * self.pluck_base_k);
+            } else {
+                self.pluck.stiffness_k = self.pluck_base_k;
+            }
+            let (fv, fh) = self.pluck.step_dual_pol(
                 &mut self.vert_bank,
                 &self.pluck_v_acc,
                 &mut self.horiz_bank,
                 &self.pluck_h_acc,
                 dt,
             );
-            if !self.pluck.engaged {
-                break;
+            let vv_mid = self.vert_bank.gather_port_velocity(&self.pluck_v_acc);
+            let vh_mid = self.horiz_bank.gather_port_velocity(&self.pluck_h_acc);
+            let mut ext_work_j = dt * (fv * vv_mid + fh * vh_mid);
+            let diss_modal = if lossless_audit {
+                0.0
+            } else {
+                self.vert_bank.midpoint_dissipation_j(dt)
+                    + self.horiz_bank.midpoint_dissipation_j(dt)
+            };
+            self.draw_steps_remaining = self.draw_steps_remaining.saturating_sub(1);
+            if self.draw_steps_remaining == 0 {
+                self.pluck.engaged = false;
             }
+            if !self.pluck.engaged {
+                // Synchronize DAFx25 quartic axial-stretching SAV with the drawn string strain;
+                // account for exact closed-form elastic axial stretching work stored during draw.
+                let sav_before = self.horiz_bank.sav_energy_j();
+                self.horiz_bank.sync_sav_from_state();
+                let sav_after = self.horiz_bank.sav_energy_j();
+                ext_work_j += sav_after - sav_before;
+            }
+            return (diss_modal, ext_work_j);
         }
-        self.pluck.engaged = false;
-        self.horiz_bank.sync_sav_from_state();
-        self.fret_bed.reset();
-        self.key_down = true;
-    }
 
-    /// Advances vertical (with unilateral fret-buzz barrier) and horizontal (with DAFx25 SAV) banks.
-    ///
-    /// Returns exact analytical passive dissipation over this step (`J >= 0`, zero back-solving).
-    pub fn step_local(&mut self, dt: f64, lossless_audit: bool) -> f64 {
+        // 3. Strictly unforced passive free decay (unilateral fret buzz + DAFx25 SAV).
         let fret_clear = self.fret_bed.clearance_m[0];
-        // Provable non-contact fast path via Cauchy-Schwarz (`|w_fret| <= fret_disp_bound * sqrt(2 E_v)`):
-        // when the barrier is strictly resting and maximum possible displacement cannot approach
-        // the downstream fret, single-pass exact SIMD evolution matches the unforced midpoint step
-        // with exact analytical dissipation.
         let r_rest = (2.0 * self.fret_bed.shift_c0).sqrt();
         let provably_clear = !lossless_audit
             && self.fret_bed.steps_executed > 0
@@ -561,8 +687,6 @@ impl GuitarString {
         let diss_v = if provably_clear {
             self.vert_bank.step_exact_simd_with_dissipation(None)
         } else {
-            // Capture pre-step fret gap prediction so Hunt-Crossley fret contact dissipation is
-            // computed analytically (matching `UnilateralBarrierBedSav::eval_bed_gradients` exactly).
             let (w_n, v_b0) = if !lossless_audit {
                 let wn = self.vert_bank.current_port_displacement(&self.fret_acc[0]);
                 if -wn > 0.5 * fret_clear {
@@ -597,11 +721,7 @@ impl GuitarString {
         };
 
         let diss_h = self.horiz_bank.step_nonlinear_sav_simd(dt);
-        if lossless_audit {
-            0.0
-        } else {
-            diss_v + diss_h
-        }
+        (if lossless_audit { 0.0 } else { diss_v + diss_h }, 0.0)
     }
 
     /// Enables or disables lossless Hamiltonian audit mode on all string primitives.
@@ -651,4 +771,26 @@ impl GuitarString {
         c.exciter_steps += self.pluck.steps_executed + self.fret_bed.steps_executed;
         c
     }
+}
+
+/// Deterministic 3-octave `C^1` cubic-Hermite spatial micro-asperity profile in `[-1, 1]`
+/// modeling keratin nail contact across silver-copper bass windings and extruded nylon fiber.
+#[inline]
+fn spatial_nail_asperity(u: f64) -> f64 {
+    fn hash_signed(i: i64) -> f64 {
+        let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        ((x >> 11) as f64) * (2.0 / ((1_u64 << 53) as f64)) - 1.0
+    }
+    fn oct(x: f64, seed: i64) -> f64 {
+        let i0 = x.floor() as i64;
+        let t = x - (i0 as f64);
+        let s = t * t * (3.0 - 2.0 * t);
+        let a = hash_signed(i0.wrapping_add(seed));
+        let b = hash_signed(i0.wrapping_add(1).wrapping_add(seed));
+        a + (b - a) * s
+    }
+    0.55 * oct(u, 17) + 0.30 * oct(2.03 * u, 9_137) + 0.15 * oct(4.11 * u, 41_893)
 }

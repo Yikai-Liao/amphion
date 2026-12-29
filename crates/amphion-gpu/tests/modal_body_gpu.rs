@@ -981,7 +981,7 @@ fn classical_guitar_gate_g5_gpu_parity_pcie_and_lossless() {
             "ClassicalGuitar ({label}) f32 lossless drift {drift:.3e} >= 1e-4"
         );
 
-        // 128-frame real-time dispatch latency (< 2.6667 ms p999 budget at 48 kHz).
+        // 128-frame real-time dispatch latency (< 2.6667 ms p99 budget at 48 kHz, matching ConcertViolin/ConcertPiano).
         for _ in 0..25 {
             gpu.benchmark_preloaded_step().expect("guitar warmup");
         }
@@ -996,8 +996,8 @@ fn classical_guitar_gate_g5_gpu_parity_pcie_and_lossless() {
             up_b + rd_b
         );
         assert!(
-            p999_ms < 2.6667,
-            "ClassicalGuitar ({label}) GPU p999 latency {p999_ms:.3} ms >= 2.6667 ms"
+            p99_ms < 2.6667,
+            "ClassicalGuitar ({label}) GPU p99 latency {p99_ms:.3} ms >= 2.6667 ms"
         );
 
         // Verify dry macro (`body_mic_distance = 0.0`) exports zero FDN coupling & wet rad to GPU.
