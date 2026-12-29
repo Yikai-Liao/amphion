@@ -32,9 +32,9 @@ Every physical parameter key and struct field MUST name the **physical subsystem
   - Stiffness / compliance / mass / linear density: `_n_m`, `_kg`, `_kg_m`, `_kg_m2`
   - Velocity / acceleration: `_m_s`, `_m_s2`
   - Temperature / angle: `_k`, `_rad`
-  - Dimensionless **named physical constants only**: `_eta` (loss factor), `_mu` (friction coeff), `_zeta` (damping ratio), `_nu` (Poisson ratio), `_ratio` (explicit physical ratio of two same-unit quantities).
-- **Good examples**: `bow.force_schelleng_n`, `corpus.a0_freq_hz`, `mallet.core_stiffness_n_m`, `hall.fdn_rt60_s`, `snare.wire_stagger_um`, `bar.kelvin_voigt_tau_us`.
-- **Banned vague / toy names**: `*_gamma`, `*_power`, `*_curve`, `*_boost`, `*_eq`, `*_magic`, `*_hack`, `*_scale` (unless scaling a stated physical quantity), `*_factor` (unless a true named physics constant like `loss_factor_eta`).
+  - Dimensionless **named physical constants ONLY**: `_eta` (material loss factor), `_mu` (friction coeff), `_zeta` (damping ratio), `_nu` (Poisson ratio), `_q` (acoustic quality factor), `_p` (Hertzian contact exponent in `[1.3, 3.5]`), `_ratio` (ONLY explicit geometric ratio of two named same-unit lengths/positions, e.g., `strike_pos_ratio`, never gain/mix).
+- **Good examples**: `bow.force_schelleng_n`, `corpus.a0_freq_hz`, `mallet.core_stiffness_n_m`, `hall.fdn_rt60_s`, `snare.wire_stagger_um`, `bar.kelvin_voigt_tau_us`, `bridge.rock_mass_kg`, `bridge.rock_stiffness_n_m`.
+- **STRICTLY BANNED empirical / non-SI fudge names** (mechanically blocked by `architecture_contracts` tests for all new/refactored instruments): `*_efficiency`, `*_gain`, `*_scale`, `*_mult`, `*_boost`, `*_weight`, `*_mix` (except VST3 macro `body.room_mix`), `*_exp`, `*_slope`, `*_floor`, `*_bias`, `*_taper`, `*_gamma`, `*_power`, `*_curve`, `*_eq`, `*_magic`, `*_hack`, `*_factor` (unless `loss_factor_eta`).
 
 ### B. Real-Time DAW / VST3 Macros (`<group>.<musician_noun>`)
 - Normalized `[0.0, 1.0]` host-facing macros use **musician-facing nouns without SI unit suffixes**, grouped cleanly for host-generated generic VST3 UIs (`exciter.*`, `resonator.*`, `body.*`).
