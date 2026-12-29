@@ -21,11 +21,12 @@ use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
 use crate::instruments::{BodyGpuSpec, Instrument, PhysicalParamBound};
 use crate::math::simd::dot_f64;
 use crate::phs::{
-    ElastoPlasticBowRibbon, EnergyLedger, FdnMixerKind, HelmholtzCavityPort, LossyBore1D,
-    ModalNonlinearity, PassiveSubsystem, PrimitiveUsageCounters, UnitaryFdnBank,
+    ElastoPlasticBowRibbon, EnergyLedger, HelmholtzCavityPort, LossyBore1D, ModalNonlinearity,
+    PassiveSubsystem, PrimitiveUsageCounters, UnitaryFdnBank,
 };
 use bridge::ErhuBridgeSolver;
 use fearless_simd::Level;
+use std::f64::consts::FRAC_PI_4;
 use geometry::{
     BuiltPythonSkin, BuiltString, build_cavity_tube, build_helmholtz_cavity, build_python_skin,
     build_room_fdn, build_string, update_string_bow_accesses_stopped,
@@ -184,6 +185,26 @@ impl Erhu {
         )
     }
 
+    /// Returns the live stored energy (J) inside the room FDN (excludes internal `cavity_tube`).
+    #[inline]
+    pub fn room_fdn_energy_j(&self) -> f64 {
+        self.room_fdn.hamiltonian_energy_j()
+    }
+
+    fn apply_room_fdn_angles(&mut self) {
+        let angle = if self.macros.room_mix <= 1e-6 {
+            0.0
+        } else {
+            ((0.018 + 0.065 * self.spec.room_fdn_mix)
+                * (2.0 * self.macros.room_mix).clamp(0.0, 2.0)
+                * (48_000.0 / self.sample_rate_hz).sqrt())
+            .clamp(0.0, FRAC_PI_4)
+        };
+        for ch in 0..ERHU_FDN_CHANNELS {
+            self.room_fdn.set_port_angle(ch, angle);
+        }
+    }
+
     /// Rebuilds physics tables in-place after updating `self.spec` (called by `apply_physical_params`).
     fn rebuild_physics_from_spec(&mut self) -> Result<(), &'static str> {
         let sr = self.sample_rate_hz;
@@ -198,6 +219,7 @@ impl Erhu {
         self.cavity = build_helmholtz_cavity(&self.spec);
         self.cavity_tube = build_cavity_tube(&self.spec, core_sr)?;
         self.room_fdn = build_room_fdn(&self.spec, sr)?;
+        self.apply_room_fdn_angles();
         self.bow = build_bow(&self.spec);
         self.applied_pitch_ratios = [1.0, 1.0];
         self.rest_damped = false;
@@ -307,6 +329,9 @@ impl Erhu {
 
     /// Exact O(16) conservative 2-way Givens exchange between `python_skin` and `room_fdn`.
     fn step_skin_fdn_coupled(&mut self, lossless: bool) -> (f64, f64, f64) {
+        if self.macros.room_mix <= 1e-6 {
+            return (0.0, 0.0, 0.0);
+        }
         let mut idx_old = [0_usize; ERHU_FDN_CHANNELS];
         let mut e_before = 0.0_f64;
         if !lossless {
@@ -376,7 +401,11 @@ impl Erhu {
         let dry = p_mon
             + self.spec.rad_dipole_weight * p_dip
             + self.spec.rad_window_weight * (0.040 * p_window);
-        let wet = self.spec.room_fdn_mix * (0.4 + 1.2 * self.macros.room_mix);
+        let wet = if self.macros.room_mix <= 1e-6 {
+            0.0
+        } else {
+            self.spec.room_fdn_mix * (2.0 * self.macros.room_mix)
+        };
         let left = self.output_gain * (dry + wet * 4.5 * fdn_l);
         let right = self.output_gain * (dry + wet * 4.5 * fdn_r);
         (left, right)
@@ -421,11 +450,7 @@ impl Instrument for Erhu {
         self.cavity.prepare(core_sr)?;
         self.cavity_tube.prepare(core_sr)?;
         self.room_fdn.prepare(sample_rate_hz)?;
-        let base_angle =
-            (0.018 + 0.065 * self.spec.room_fdn_mix) * (48_000.0 / sample_rate_hz).sqrt();
-        for ch in 0..ERHU_FDN_CHANNELS {
-            self.room_fdn.set_port_angle(ch, base_angle);
-        }
+        self.apply_room_fdn_angles();
         self.gesture.prepare(sample_rate_hz);
         self.refresh_all_caches();
         Ok(())
@@ -484,7 +509,13 @@ impl Instrument for Erhu {
         if !params.is_valid() {
             return;
         }
+        let was_dry = self.macros.room_mix <= 1e-6;
+        let now_dry = params.room_mix <= 1e-6;
         self.macros = *params;
+        if was_dry != now_dry {
+            self.room_fdn.reset();
+        }
+        self.apply_room_fdn_angles();
         // Modulate felt-pad damping & Berger alpha strictly inside passive bounds (identity at 0.5).
         let bright_scale = 2.0_f64.powf((0.5 - params.resonator_brightness) * 1.6);
         self.bridge.pad_damp_perp = (self.spec.felt_pad_damp_ns_m * bright_scale).max(0.2);
@@ -573,13 +604,7 @@ impl Instrument for Erhu {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(BodyGpuSpec {
-            core_modes: 0,
-            upper_modes: 256,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        })
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

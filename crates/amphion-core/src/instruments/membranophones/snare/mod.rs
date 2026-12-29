@@ -10,14 +10,14 @@ mod step;
 
 pub use spec::{SNARE_PARAM_COUNT, SNARE_PARAM_SPECS, SnarePhysicalParams};
 
-use assembly::{BATTER_MODES, STRIKE_SLOTS, SnareAssembly, WIRE_COIL_MODES};
+use assembly::{STRIKE_SLOTS, SnareAssembly};
 use builders::build_snare_bptt_bundle;
 use crate::MacroParams;
 use crate::instruments::membranophones::chassis::MembranophoneBpttBundle;
 use crate::instruments::{
     BodyGpuSpec, Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset, PhysicalParamBound,
 };
-use crate::phs::{EnergyLedger, FdnMixerKind, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use step::{SnareStepScratch, compute_snare_energy_ledger, step_snare_frame};
@@ -338,13 +338,7 @@ impl Instrument for SnareDrum {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(BodyGpuSpec {
-            core_modes: BATTER_MODES as u32,
-            upper_modes: WIRE_COIL_MODES as u32,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        })
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

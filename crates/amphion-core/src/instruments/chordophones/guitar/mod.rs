@@ -565,7 +565,7 @@ impl Instrument for ClassicalGuitar {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(GuitarBody::gpu_spec())
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

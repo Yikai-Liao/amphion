@@ -570,7 +570,7 @@ impl Instrument for BowedStringInstrument {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(BowedCorpus::gpu_spec())
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

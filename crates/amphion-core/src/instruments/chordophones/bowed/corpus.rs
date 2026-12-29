@@ -5,7 +5,7 @@
 
 use super::params::{BowedFamilyProfile, BowedPhysicalParams, LOW_CORPUS_MODES, LowModeAnchor};
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
-use crate::instruments::{BodyGpuSpec, PassiveBodyBaseline, PassiveBodyBpttPreset};
+use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::phs::{
     DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
     ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, SubspaceFdnCoupler,
@@ -660,17 +660,6 @@ impl BowedCorpus {
             tbl.fdn_params_f32[ch * 5 + 4] *= mix;
         }
         tbl
-    }
-
-    /// CubeCL GPU body coprocessor layout specification for Gate G5.
-    pub fn gpu_spec() -> BodyGpuSpec {
-        BodyGpuSpec {
-            core_modes: CORPUS_MODES as u32,
-            upper_modes: 512,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        }
     }
 }
 

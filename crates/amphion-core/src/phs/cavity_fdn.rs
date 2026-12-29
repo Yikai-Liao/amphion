@@ -648,7 +648,11 @@ impl SubspaceFdnCoupler {
     #[inline]
     pub fn set_room_mix(&mut self, room_mix: f64) {
         if room_mix.is_finite() {
-            self.room_mix = room_mix.clamp(0.0, 2.0);
+            let clamped = room_mix.clamp(0.0, 2.0);
+            if clamped <= 1e-6 && self.room_mix > 1e-6 {
+                self.fdn.reset();
+            }
+            self.room_mix = clamped;
             self.apply_effective_port_angles();
         }
     }
@@ -827,10 +831,9 @@ impl SubspaceFdnCoupler {
             self.reorthonormalize_with_slices(&omega_slices[..nb]);
         }
 
-        // True dry decoupling: zero port exchange, zero wet output, exact passive decay of FDN.
-        if self.room_mix <= 1e-12 {
-            let (_, diss) = self.fdn.step_free_with_dissipation();
-            return ((0.0, 0.0), diss);
+        // True dry decoupling: zero port exchange, zero wet output, skipped FDN compute.
+        if self.room_mix <= 1e-6 {
+            return ((0.0, 0.0), 0.0);
         }
 
         let mut port_p = [0.0_f64; MAX_FDN_CHANNELS];
@@ -1083,7 +1086,7 @@ impl SubspaceFdnCoupler {
 
     fn apply_effective_port_angles(&mut self) {
         let sr_scale = (48_000.0 / self.sample_rate_hz).sqrt();
-        let dry = self.room_mix <= 1e-12;
+        let dry = self.room_mix <= 1e-6;
         let mix_scale = self.room_mix.clamp(0.0, 1.5);
         for ch in 0..self.channels {
             let phi = if dry || !self.channel_active[ch] {

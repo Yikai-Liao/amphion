@@ -373,6 +373,7 @@ impl TimpaniPhysicalParams {
         PhysicalCalibrationPreset {
             instrument: "timpani".to_string(),
             params,
+            calibration_provenance: None,
         }
     }
 }

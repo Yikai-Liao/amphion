@@ -15,9 +15,9 @@ use crate::MacroParams;
 use crate::instruments::{
     BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
 };
-use crate::phs::{EnergyLedger, FdnMixerKind, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 use hall::TimpaniHallFdn;
-use kettle::{CopperKettle, KETTLE_MODES};
+use kettle::CopperKettle;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
@@ -308,13 +308,7 @@ impl Instrument for Timpani {
     }
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        Some(BodyGpuSpec {
-            core_modes: (KETTLE_MODES * NUM_KETTLES) as u32,
-            upper_modes: 256,
-            mixer_kind: FdnMixerKind::Fwht16,
-            uses_airy_fvk_kernel: false,
-            airy_modes: 0,
-        })
+        None
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

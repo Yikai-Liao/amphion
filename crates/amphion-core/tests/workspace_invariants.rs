@@ -3,7 +3,8 @@
 //! and benchmark provenance hygiene.
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::{InstrumentId, WorkloadClass};
+use amphion_core::instruments::chordophones::Erhu;
+use amphion_core::instruments::{Instrument, InstrumentId, WorkloadClass};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -309,18 +310,96 @@ fn naming_hygiene_bans_dumping_ground_modules_and_backdoor_smell_apis() {
 
 #[test]
 fn physical_param_specs_enforce_format_units_and_ban_toy_hack_names() {
-    let banned_substrings = [
-        "expression_gamma",
-        "_power",
+    let always_banned = ["_eq", "_magic", "_hack"];
+    let ratcheted_non_si_tokens = [
+        "_efficiency",
+        "_gain",
+        "_scale",
+        "_mult",
         "_boost",
-        "_eq",
-        "_magic",
-        "_hack",
+        "_weight",
+        "_mix",
+        "_exp",
+        "_slope",
+        "_floor",
+        "_bias",
+        "_taper",
+        "_gamma",
+        "_curve",
+        "_power",
     ];
-    // Pre-existing serialized preset key grandfathered strictly as debt of size 1;
-    // zero new `*_curve` parameters may be introduced.
-    let grandfathered_curve_keys = ["mallet.velocity_curve"];
+    // Frozen grandfathered legacy debt across the 10 existing instruments (56 exact pairs).
+    // SHRINK-ONLY: remove entries as physical substructures replace them; NEVER add new entries.
+    const GRANDFATHERED_NON_SI: &[(&str, &str)] = &[
+        // concert_piano (1)
+        ("concert_piano", "stage1.room_fdn_wet_mix"),
+        // harpsichord (6)
+        ("harpsichord", "choir4.level_scale"),
+        ("harpsichord", "string.damping_scale"),
+        ("harpsichord", "string.hf_loss_scale"),
+        ("harpsichord", "string.sav_scale"),
+        ("harpsichord", "bridge.coupling_scale"),
+        ("harpsichord", "room.fdn_wet_mix"),
+        // concert_violin (7)
+        ("concert_violin", "string.damping_scale"),
+        ("concert_violin", "string.hf_loss_scale"),
+        ("concert_violin", "string.sav_alpha_scale"),
+        ("concert_violin", "corpus.bridge_hill_gain"),
+        ("concert_violin", "corpus.upper_sheen_gain"),
+        ("concert_violin", "corpus.damping_scale"),
+        ("concert_violin", "cavity.rad_mix"),
+        // bowed_cello (7)
+        ("bowed_cello", "string.damping_scale"),
+        ("bowed_cello", "string.hf_loss_scale"),
+        ("bowed_cello", "string.sav_alpha_scale"),
+        ("bowed_cello", "corpus.bridge_hill_gain"),
+        ("bowed_cello", "corpus.upper_sheen_gain"),
+        ("bowed_cello", "corpus.damping_scale"),
+        ("bowed_cello", "cavity.rad_mix"),
+        // erhu (4)
+        ("erhu", "radiation.dipole_weight"),
+        ("erhu", "radiation.window_weight"),
+        ("erhu", "room.fdn_mix"),
+        ("erhu", "bow.vel_scale"),
+        // classical_guitar (5)
+        ("classical_guitar", "string.damping_scale"),
+        ("classical_guitar", "string.hf_loss_scale"),
+        ("classical_guitar", "string.sav_alpha_scale"),
+        ("classical_guitar", "body.damping_scale"),
+        ("classical_guitar", "cavity.rad_mix"),
+        // snare_drum (7)
+        ("snare_drum", "batter.sigma_freq_exp"),
+        ("snare_drum", "batter.mono_damp_mult"),
+        ("snare_drum", "batter.berger_scale"),
+        ("snare_drum", "shell.wall_rad_gain"),
+        ("snare_drum", "cavity.coupling_scale"),
+        ("snare_drum", "snare.coil_rad_gain"),
+        ("snare_drum", "hall.fdn_mix"),
+        // timpani (7)
+        ("timpani", "membrane.air_mass_exp"),
+        ("timpani", "membrane.sigma_freq_exp"),
+        ("timpani", "membrane.mono_damp_mult"),
+        ("timpani", "membrane.berger_scale"),
+        ("timpani", "kettle.cavity_stiff_scale"),
+        ("timpani", "radiation.cavity_mix"),
+        ("timpani", "hall.fdn_mix"),
+        // marimba (6)
+        ("marimba", "bar.f2_rad_efficiency"),
+        ("marimba", "bar.f3_rad_efficiency"),
+        ("marimba", "mallet.yarn_exponent_p"),
+        ("marimba", "mallet.core_exponent_p"),
+        ("marimba", "tube.mouth_rad_efficiency"),
+        ("marimba", "room.fdn_wet_gain"),
+        // bronze_gong (6)
+        ("bronze_gong", "shell.damp_exponent"),
+        ("bronze_gong", "airy.gamma_scale"),
+        ("bronze_gong", "airy.freq_exponent"),
+        ("bronze_gong", "airy.shell_curv_scale"),
+        ("bronze_gong", "mallet.velocity_curve"),
+        ("bronze_gong", "rad.rolloff_exp"),
+    ];
 
+    let mut seen_debt = BTreeSet::new();
     for &id in InstrumentId::all() {
         let inst = id.create(48_000.0).expect("create instrument");
         for spec in inst.physical_param_specs() {
@@ -340,20 +419,108 @@ fn physical_param_specs_enforce_format_units_and_ban_toy_hack_names() {
                 id.slug(),
                 spec.name
             );
-            for bad in banned_substrings {
+            for bad in always_banned {
                 assert!(
                     !spec.name.contains(bad),
-                    "{}: param '{}' uses banned toy/hack token '{bad}'",
+                    "{}: param '{}' uses banned hack token '{bad}'",
                     id.slug(),
                     spec.name
                 );
             }
-            if spec.name.contains("_curve") {
+            if let Some(tok) = ratcheted_non_si_tokens
+                .iter()
+                .find(|&&t| spec.name.contains(t))
+            {
+                let pair = (id.slug(), spec.name);
                 assert!(
-                    grandfathered_curve_keys.contains(&spec.name),
-                    "{}: new '_curve' parameter '{}' is forbidden; use SI physical parameters",
+                    GRANDFATHERED_NON_SI.contains(&pair),
+                    "{}: NEW non-SI parameter '{}' (banned token '{tok}') is forbidden; model physical SI quantity instead",
                     id.slug(),
                     spec.name
+                );
+                seen_debt.insert(pair);
+            }
+        }
+    }
+    assert_eq!(
+        seen_debt.len(),
+        GRANDFATHERED_NON_SI.len(),
+        "remove retired entries from GRANDFATHERED_NON_SI"
+    );
+}
+
+#[test]
+fn instruments_forbid_sibling_concrete_cross_imports() {
+    let root = workspace_root();
+    let inst_root = root.join("crates/amphion-core/src/instruments");
+    let concrete_instruments: &[(&str, &str)] = &[
+        ("keyboard", "piano"),
+        ("keyboard", "harpsichord"),
+        ("chordophones", "violin"),
+        ("chordophones", "cello"),
+        ("chordophones", "erhu"),
+        ("chordophones", "guitar"),
+        ("membranophones", "snare"),
+        ("membranophones", "timpani"),
+        ("idiophones", "marimba"),
+        ("idiophones", "gong"),
+    ];
+
+    let mut files = Vec::new();
+    collect_files(&inst_root, &[], &mut files);
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&inst_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Registry, GPU exporter, and family re-export `mod.rs` files legitimately wire concrete types.
+        if matches!(
+            rel.as_str(),
+            "mod.rs"
+                | "registry.rs"
+                | "gpu_export.rs"
+                | "keyboard/mod.rs"
+                | "chordophones/mod.rs"
+                | "membranophones/mod.rs"
+                | "idiophones/mod.rs"
+        ) {
+            continue;
+        }
+        let txt = fs::read_to_string(&path).expect("read instrument rs");
+        for (idx, line) in txt.lines().enumerate() {
+            let code = strip_line_comments(line).trim();
+            if !code.starts_with("use ") && !code.starts_with("pub use ") {
+                continue;
+            }
+            for &(fam, name) in concrete_instruments {
+                let own_prefix = format!("{fam}/{name}/");
+                if rel.starts_with(&own_prefix) {
+                    continue;
+                }
+                let contains_module_path = |hay: &str, pat: &str| {
+                    hay.match_indices(pat).any(|(start, _)| {
+                        let rest = &hay[start + pat.len()..];
+                        !rest
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                };
+                let abs_pat = format!("instruments::{fam}::{name}");
+                let rel_pat = format!("super::{name}");
+                let rel2_pat = format!("super::super::{name}");
+                let hit = contains_module_path(code, &abs_pat)
+                    || (rel.starts_with(&format!("{fam}/"))
+                        && (contains_module_path(code, &rel_pat)
+                            || contains_module_path(code, &rel2_pat)));
+                assert!(
+                    !hit,
+                    "forbidden sibling concrete instrument cross-import ({fam}::{name}) at instruments/{rel}:{}: `{code}`",
+                    idx + 1
                 );
             }
         }
@@ -437,11 +604,82 @@ fn energy_ledger_never_back_solves_external_work_and_true_dry_decouples_fdn() {
         // Single-fastest-backend invariant: CpuSimdNative must never advertise a GPU modal mirror.
         if id.descriptor().workload_class == WorkloadClass::CpuSimdNative {
             assert!(
+                inst.body_gpu_spec().is_none(),
+                "{}: CpuSimdNative must return body_gpu_spec() == None",
+                id.slug()
+            );
+            assert!(
                 inst.export_gpu_modal_tables().is_none(),
                 "{}: CpuSimdNative must not export duplicate GPU modal tables",
                 id.slug()
             );
         }
+    }
+
+    // 3. Wet (0.65) -> Dry (0.0) transition must flush FDN wave_j <= 1e-15 on every instrument
+    //    (and Erhu's dedicated room_fdn_energy_j() <= 1e-15 while internal cavity_tube stays in wave_j).
+    let wet = MacroParams {
+        room_mix: 0.65,
+        ..MacroParams::default()
+    };
+    for &id in InstrumentId::all() {
+        let mut inst = id.create(48_000.0).expect("create instrument");
+        inst.set_macros(&wet);
+        let note = match id {
+            InstrumentId::SnareDrum => 38,
+            InstrumentId::BronzeGong => 45,
+            InstrumentId::BowedCello | InstrumentId::ClassicalGuitar | InstrumentId::Timpani => 48,
+            _ => 60,
+        };
+        inst.note_on(note, 0.8);
+        for _ in 0..8 {
+            inst.process_block(&mut left, &mut right);
+        }
+        let wet_wave_j = inst.energy_ledger().wave_j;
+        assert!(
+            wet_wave_j > 0.0 && wet_wave_j.is_finite(),
+            "{}: expected non-zero finite wave_j in wet mode (0.65), got {wet_wave_j}",
+            id.slug()
+        );
+        inst.set_macros(&dry);
+        for _ in 0..4 {
+            inst.process_block(&mut left, &mut right);
+            let led = inst.energy_ledger();
+            assert!(
+                led.total_j().is_finite() && led.wave_j >= 0.0,
+                "{}: invalid EnergyLedger after wet->dry flush: {led:?}",
+                id.slug()
+            );
+            if id != InstrumentId::Erhu {
+                assert!(
+                    led.wave_j <= 1e-15,
+                    "{}: wet (0.65) -> dry (0.0) failed to flush FDN wave_j = {}",
+                    id.slug(),
+                    led.wave_j
+                );
+            }
+        }
+    }
+
+    // Verify Erhu specifically flushes room_fdn energy <= 1e-15 and decouples output on wet -> dry.
+    let mut erhu = Erhu::new(48_000.0).expect("create erhu");
+    erhu.set_macros(&wet);
+    erhu.note_on(60, 0.8);
+    for _ in 0..8 {
+        erhu.process_block(&mut left, &mut right);
+    }
+    assert!(
+        erhu.room_fdn_energy_j() > 0.0 && erhu.room_fdn_energy_j().is_finite(),
+        "erhu: expected non-zero room_fdn_energy_j in wet mode"
+    );
+    erhu.set_macros(&dry);
+    for _ in 0..4 {
+        erhu.process_block(&mut left, &mut right);
+        assert!(
+            erhu.room_fdn_energy_j() <= 1e-15,
+            "erhu: wet (0.65) -> dry (0.0) failed to flush room_fdn_energy_j = {}",
+            erhu.room_fdn_energy_j()
+        );
     }
 }
 
