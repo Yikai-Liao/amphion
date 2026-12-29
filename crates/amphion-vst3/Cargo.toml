@@ -9,6 +9,7 @@ rust-version.workspace = true
 amphion-core = { path = "../amphion-core" }
 amphion-gpu = { path = "../amphion-gpu" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", default-features = false, features = ["vst3"] }
+rtrb = "0.4"
 
 [dev-dependencies]
 assert_no_alloc = { version = "1.1", default-features = false }

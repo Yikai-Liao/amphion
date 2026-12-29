@@ -1,20 +1,18 @@
 use super::*;
+
 #[test]
-fn schema_includes_parameter_jacobian_hints() {
-    assert_eq!(patch_json_schema()["type"], "object");
-    assert!(
-        !amphion_core::canonical_patch_json(&PatchState {
-            archetype: Archetype::ConcertPiano,
-            params: MacroParams::default()
-        })
-        .unwrap()
-        .is_empty()
-    );
+fn schema_includes_all_instruments_and_12_macro_parameters() {
+    let schema = macro_params_json_schema();
+    assert_eq!(schema["type"], "object");
+    let slugs = schema["properties"]["instrument"]["enum"]
+        .as_array()
+        .expect("instrument enum");
+    assert_eq!(slugs.len(), InstrumentId::all().len());
     assert_eq!(PARAM_METADATA.len(), 12);
 }
 
 #[test]
-fn clap_preserves_render_flags_and_defaults() {
+fn clap_preserves_render_flags_and_supports_all_registered_instruments() {
     for command in ["render", "render-midi"] {
         let cli = Cli::try_parse_from([
             "amphion",
@@ -35,13 +33,32 @@ fn clap_preserves_render_flags_and_defaults() {
         assert_eq!(args.tail_seconds, 2.0);
         assert_eq!(args.target_lufs, -18.0);
         assert_eq!(args.backend, "auto");
-        assert!(args.archetype.is_none());
+        assert!(args.instrument.is_none());
     }
+
+    for id in InstrumentId::all() {
+        let cli = Cli::try_parse_from([
+            "amphion",
+            "render",
+            "--midi",
+            "score.mid",
+            "--out",
+            "audio.wav",
+            "--instrument",
+            id.slug(),
+        ])
+        .unwrap();
+        let Command::Render(args) = cli.command else {
+            panic!("expected render");
+        };
+        assert_eq!(parse_cli_instrument(args.instrument.as_deref()), *id);
+    }
+
     for extra in [
         "--unknown",
         "--sample-rate=0",
         "--backend=invalid",
-        "--archetype=invalid",
+        "--instrument=invalid",
     ] {
         assert!(
             Cli::try_parse_from([

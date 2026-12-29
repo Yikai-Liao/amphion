@@ -51,15 +51,30 @@ impl ConcertPiano {
 
     /// Sets explicit close-mic room mix (`0.0` = true dry decoupling with zero FDN echo leak).
     pub fn set_room_mix(&mut self, room_mix: f64) {
+        self.set_room_mix_inner(room_mix, true);
+    }
+
+    fn set_room_mix_inner(&mut self, room_mix: f64, update_cpu_upper: bool) {
         if !room_mix.is_finite() {
             return;
         }
         let clamped = room_mix.clamp(0.0, 2.0);
         if (clamped - self.room_mix).abs() > 1e-12 {
             self.room_mix = clamped;
+            if clamped <= 1e-12 {
+                for c in 0..self.core_fdn.channels {
+                    let start = self.core_fdn.offsets[c];
+                    let len = self.core_fdn.lens[c];
+                    self.core_fdn.buf[start..start + len].fill(0.0);
+                    self.core_fdn.ptrs[c] = 0;
+                    self.core_fdn.lp_state[c] = 0.0;
+                }
+            }
             self.apply_core_fdn_port_angles();
         }
-        self.upper_body.set_room_mix(clamped);
+        if update_cpu_upper {
+            self.upper_body.set_room_mix(clamped);
+        }
     }
 
     pub(super) fn apply_core_fdn_port_angles(&mut self) {
@@ -138,7 +153,17 @@ impl ConcertPiano {
         }
     }
 
+    /// Applies sanitized [`MacroParams`] for GPU-split execution (updates core board, strings,
+    /// core FDN, and `gpu_room_mix()` without touching unused CPU upper-body tables or FDN).
+    pub fn set_macros_gpu_split(&mut self, params: &MacroParams) {
+        self.apply_macro_controls_inner(params, false);
+    }
+
     pub(super) fn apply_macro_controls(&mut self, params: &MacroParams) {
+        self.apply_macro_controls_inner(params, true);
+    }
+
+    fn apply_macro_controls_inner(&mut self, params: &MacroParams, update_cpu_upper: bool) {
         let p = params.sanitized();
         self.macros = p;
         let d = |v: f64| v - 0.5;
@@ -150,7 +175,7 @@ impl ConcertPiano {
         } else {
             (1.6 * d(p.room_mix)).exp2()
         };
-        self.set_room_mix(room_mix);
+        self.set_room_mix_inner(room_mix, update_cpu_upper);
         self.macro_mods = PianoMacroMods {
             felt_stiff_scale: (2.0 * d(p.exciter_hardness)).exp2(),
             felt_c2_scale: (-1.5 * d(p.exciter_hardness)).exp2(),
@@ -165,7 +190,9 @@ impl ConcertPiano {
         };
         let body_ratio = (-0.4 * d(p.body_size)).exp2();
         self.core_board.set_pitch_ratio(body_ratio);
-        self.upper_body.upper_bank.set_pitch_ratio(body_ratio);
+        if update_cpu_upper {
+            self.upper_body.upper_bank.set_pitch_ratio(body_ratio);
+        }
         if (p.resonator_decay_time - self.last_decay_macro).abs() > 1e-12 {
             self.last_decay_macro = p.resonator_decay_time;
             let decay_scale = (-1.6 * d(p.resonator_decay_time)).exp2();
@@ -173,8 +200,10 @@ impl ConcertPiano {
                 self.core_board.sigma_s_inv[k] = s0 * decay_scale;
             }
             let _ = self.core_board.prepare(self.sample_rate_hz);
-            self.upper_body
-                .apply_decay_scale(decay_scale, self.sample_rate_hz);
+            if update_cpu_upper {
+                self.upper_body
+                    .apply_decay_scale(decay_scale, self.sample_rate_hz);
+            }
             for (v, sc) in self.voices.iter_mut().zip(self.scales.iter()) {
                 v.apply_decay_scale(sc, decay_scale, self.sample_rate_hz);
             }

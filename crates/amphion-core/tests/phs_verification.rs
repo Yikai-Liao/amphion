@@ -13,7 +13,7 @@
 //! - **Zero-Alloc RT Contract (`assert_no_alloc`)** on every primitive's step function.
 //! - **Gate G9 Primitive Usage Counters**, `math/` eigen/geometry/SIMD accuracy, and boxed `< 256 B` stack size.
 
-use amphion_core::AmphionSynth;
+use amphion_core::instruments::{Instrument, InstrumentId};
 use amphion_core::math::{eigen, geometry, pad_to_simd, simd};
 use amphion_core::phs::{
     DiracJunction, ElastoPlasticBowRibbon, FdnMixerKind, HammerAction2Dof, HelmholtzCavityPort,
@@ -70,9 +70,12 @@ fn excite_bank(bank: &mut ModalBank, amp: f64) {
 }
 
 #[test]
-fn amphion_synth_stack_size_is_boxed_below_256_bytes() {
-    let sz = std::mem::size_of::<AmphionSynth>();
-    assert!(sz <= 256, "AmphionSynth stack size {sz} exceeds 256 B");
+fn instrument_trait_object_is_thin_and_registry_populated() {
+    assert_eq!(
+        std::mem::size_of::<Box<dyn Instrument>>(),
+        2 * std::mem::size_of::<usize>()
+    );
+    assert!(InstrumentId::all().len() >= 10);
 }
 
 #[test]

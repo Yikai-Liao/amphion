@@ -14,12 +14,15 @@
 
 use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::{ClassicalGuitar, ConcertViolin};
-use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
+use amphion_core::instruments::keyboard::load_yamaha_c5_canonical_spec;
+use amphion_core::instruments::{
+    Instrument, ModalBodyTableExport, PassiveBodyBpttPreset, PhysicalCalibrationPreset,
+};
+use amphion_core::phs::ModalDiscretization;
 use amphion_gpu::{
     FdnMixerKind, GpuDevicePreference, GpuPrecision, GpuRuntime, ModalBodyConfig, ModalBodyCpuRef,
     ModalBodyGpuEngine, ModalBodyTables, SharedGpuScheduler,
 };
-use serde::Deserialize;
 use std::f64::consts::{PI, TAU};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -33,37 +36,13 @@ const NUM_BANDS: usize = 16;
 /// never contend on the same desktop RTX queue and flake latency budgets.
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Deserialize)]
-struct PianoSpecJson {
-    gpu_f32: PianoGpuF32Json,
-}
-
-#[derive(Deserialize)]
-struct PianoGpuF32Json {
-    upper_params: Vec<f32>,
-    core_rad: Vec<f32>,
-    fdn_lens: Vec<u32>,
-    fdn_params: Vec<f32>,
-}
-
 fn load_real_233b249_piano_tables() -> ModalBodyTables {
-    let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/presets/piano_yamaha_c5_canonical.json");
-    let text = std::fs::read_to_string(&spec_path)
-        .unwrap_or_else(|e| panic!("failed reading {}: {e}", spec_path.display()));
-    let parsed: PianoSpecJson = serde_json::from_str(&text).expect("parse piano spec json");
-    ModalBodyTables::from_interleaved_piano(
-        3_536,
-        560,
-        64,
-        &parsed.gpu_f32.upper_params,
-        &parsed.gpu_f32.core_rad,
-        &parsed.gpu_f32.fdn_lens,
-        &parsed.gpu_f32.fdn_params,
-        1.0,
-        0.0,
-    )
-    .expect("repack 233b249 piano tables into cancellation-free coalesced SoA")
+    let spec = load_yamaha_c5_canonical_spec().expect("load Yamaha C5 canonical spec");
+    let export = ModalBodyTableExport::from_piano_vibro_operators(&spec.ops_f64, SR_HZ, 1.0, true)
+        .expect("export 233b249 piano tables");
+    let (_, tables) = ModalBodyTables::from_export(&export, 128, false)
+        .expect("repack 233b249 piano export into cancellation-free coalesced SoA");
+    tables
 }
 
 fn build_general_body_tables(
@@ -784,8 +763,14 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
 
         for (label, mut violin) in cases {
             let chord_tbl = violin.gpu_body_tables();
-            let (cfg, tables) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, false)
-                .expect("violin GPU tables");
+            let export = ModalBodyTableExport::from_chordophone_tables(
+                &chord_tbl,
+                SR_HZ,
+                ModalDiscretization::PrewarpedCayley,
+            )
+            .expect("adapt violin GPU tables into ModalBodyTableExport");
+            let (cfg, tables) =
+                ModalBodyTables::from_export(&export, 128, false).expect("violin GPU tables");
 
             let mut gpu =
                 ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("violin GPU");
@@ -828,8 +813,8 @@ fn concert_violin_gate_g5_gpu_parity_pcie_and_lossless() {
             );
 
             // 12,800-step lossless Hamiltonian conservation on live ConcertViolin GPU tables.
-            let (cfg_ll, _) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, true)
-                .expect("violin lossless");
+            let cfg_ll =
+                ModalBodyConfig::from_export(&export, 128, true).expect("violin lossless");
             let gpu_ll =
                 ModalBodyGpuEngine::new(runtime.clone(), cfg_ll, &tables).expect("violin ll");
             let mut p_seed = vec![0.0_f32; chord_tbl.upper_modes];
@@ -974,8 +959,14 @@ fn classical_guitar_gate_g5_gpu_parity_pcie_and_lossless() {
 
     for (label, mut guitar) in cases {
         let chord_tbl = guitar.gpu_body_tables();
-        let (cfg, tables) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, false)
-            .expect("guitar GPU tables");
+        let export = ModalBodyTableExport::from_chordophone_tables(
+            &chord_tbl,
+            SR_HZ,
+            ModalDiscretization::PrewarpedCayley,
+        )
+        .expect("adapt guitar GPU tables into ModalBodyTableExport");
+        let (cfg, tables) =
+            ModalBodyTables::from_export(&export, 128, false).expect("guitar GPU tables");
 
         let mut gpu = ModalBodyGpuEngine::new(runtime.clone(), cfg, &tables).expect("guitar GPU");
         let (up_b, rd_b) = gpu.pcie_bytes_per_block();
@@ -1014,8 +1005,8 @@ fn classical_guitar_gate_g5_gpu_parity_pcie_and_lossless() {
         );
 
         // 12,800-step lossless Hamiltonian conservation on live ClassicalGuitar GPU tables.
-        let (cfg_ll, _) = ModalBodyTables::from_chordophone_tables(&chord_tbl, 128, true)
-            .expect("guitar lossless");
+        let cfg_ll =
+            ModalBodyConfig::from_export(&export, 128, true).expect("guitar lossless");
         let gpu_ll = ModalBodyGpuEngine::new(runtime.clone(), cfg_ll, &tables).expect("guitar ll");
         let mut p_seed = vec![0.0_f32; chord_tbl.upper_modes];
         for (m, slot) in p_seed.iter_mut().take(128).enumerate() {

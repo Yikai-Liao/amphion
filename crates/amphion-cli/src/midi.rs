@@ -1,6 +1,7 @@
-//! MIDI tempo conversion, synthesis scheduling, and WAV I/O.
+//! MIDI tempo conversion, sample-accurate synthesis scheduling, and 24-bit WAV I/O.
+
 use crate::Result;
-use amphion_core::{AmphionSynth, BlockTelemetryFrame, NullProbe};
+use crate::audio::{CLI_GPU_BLOCK_FRAMES, CliInstrument};
 use midly::{
     MetaMessage::Tempo,
     MidiMessage::*,
@@ -13,9 +14,11 @@ pub struct Event {
     pub seconds: f64,
     pub kind: Kind<'static>,
 }
+
 pub fn parse_file(path: &str) -> Result<Vec<Event>> {
     parse(&fs::read(path)?)
 }
+
 pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
     let smf = Smf::parse(data)?;
     let Timing::Metrical(ppq) = smf.header.timing else {
@@ -52,15 +55,16 @@ pub fn parse(data: &[u8]) -> Result<Vec<Event>> {
             seconds +=
                 (tick - previous) as f64 * f64::from(tempo) / 1_000_000.0 / f64::from(ppq.as_int());
             previous = tick;
-            if let Meta(Tempo(value)) = kind {
-                if value.as_int() > 0 {
-                    tempo = value.as_int();
-                }
+            if let Meta(Tempo(value)) = kind
+                && value.as_int() > 0
+            {
+                tempo = value.as_int();
             }
             Event { seconds, kind }
         })
         .collect())
 }
+
 fn route(channel: u8, note: u8, programs: &[Option<u8>; 16], any_program: bool) -> usize {
     if channel == 9 {
         return 3 - usize::from(matches!(note, 49 | 51 | 52 | 53 | 55 | 57 | 59));
@@ -75,20 +79,24 @@ fn route(channel: u8, note: u8, programs: &[Option<u8>; 16], any_program: bool) 
         _ => 0,
     }
 }
+
 #[derive(Default)]
 pub struct RenderStats {
-    pub frame: BlockTelemetryFrame,
     pub gpu_blocks_used: u64,
     pub deadline_misses: u64,
+    pub gpu_shader_ns: u64,
     pub shader_timed_blocks: u64,
+    pub total_hamiltonian_energy_j: f64,
+    pub primitive_steps: u64,
 }
+
 pub fn render(
     events: &[Event],
     left: &mut [f32],
     right: &mut [f32],
     rate: u32,
-    synths: &mut [AmphionSynth],
-) -> RenderStats {
+    instruments: &mut [CliInstrument],
+) -> Result<RenderStats> {
     let any_program = events.iter().any(|event| {
         matches!(
             event.kind,
@@ -98,77 +106,98 @@ pub fn render(
             }
         )
     });
-    let single = synths.len() == 1;
+    let single = instruments.len() == 1;
     let mut programs = [None; 16];
     let mut pending = events.iter().peekable();
     let mut stats = RenderStats::default();
-    let mut offset = 0;
-    while offset < left.len() {
-        while pending
-            .peek()
-            .is_some_and(|event| (event.seconds * f64::from(rate)) as usize <= offset)
-        {
-            if let Midi { channel, message } = pending.next().unwrap().kind {
-                let channel = channel.as_int();
-                if let ProgramChange { program } = message {
-                    programs[channel as usize] = Some(program.as_int());
-                }
-                for (index, synth) in synths.iter_mut().enumerate() {
-                    let selected = |note| route(channel, note, &programs, any_program) == index;
-                    match message {
-                        NoteOn { key, vel } if single || selected(key.as_int()) => {
-                            if vel.as_int() == 0 {
-                                synth.note_off(key.as_int());
-                            } else {
-                                synth.note_on(key.as_int(), f64::from(vel.as_int()) / 127.0);
+    let total_frames = left.len().min(right.len());
+
+    let mut block_start = 0usize;
+    while block_start < total_frames {
+        let block_end = (block_start + CLI_GPU_BLOCK_FRAMES).min(total_frames);
+        let mut cursor = block_start;
+        while cursor < block_end {
+            while pending
+                .peek()
+                .is_some_and(|event| (event.seconds * f64::from(rate)) as usize <= cursor)
+            {
+                if let Midi { channel, message } = pending.next().unwrap().kind {
+                    let channel = channel.as_int();
+                    if let ProgramChange { program } = message {
+                        programs[channel as usize] = Some(program.as_int());
+                    }
+                    for (index, inst) in instruments.iter_mut().enumerate() {
+                        let selected =
+                            |note| route(channel, note, &programs, any_program) == index;
+                        match message {
+                            NoteOn { key, vel } if single || selected(key.as_int()) => {
+                                if vel.as_int() == 0 {
+                                    inst.note_off(key.as_int());
+                                } else {
+                                    inst.note_on(key.as_int(), f64::from(vel.as_int()) / 127.0);
+                                }
                             }
+                            NoteOff { key, .. } if single || selected(key.as_int()) => {
+                                inst.note_off(key.as_int());
+                            }
+                            Controller { controller, value }
+                                if single || (0..128).any(selected) =>
+                            {
+                                inst.control_change(controller.as_int(), value.as_int());
+                            }
+                            PitchBend { bend } if single || (0..128).any(selected) => {
+                                inst.set_pitch_bend(bend.as_f64() * 2.0);
+                            }
+                            _ => {}
                         }
-                        NoteOff { key, .. } if single || selected(key.as_int()) => {
-                            synth.note_off(key.as_int())
-                        }
-                        Controller { controller, value } if single || (0..128).any(selected) => {
-                            synth.control_change(controller.as_int(), value.as_int())
-                        }
-                        PitchBend { bend } if single || (0..128).any(selected) => {
-                            synth.set_pitch_bend(bend.as_f64())
-                        }
-                        _ => {}
                     }
                 }
             }
-        }
-        let next = pending.peek().map_or(left.len(), |event| {
-            (event.seconds * f64::from(rate)) as usize
-        });
-        let end = (offset + 256).min(left.len()).min(next);
-        for synth in synths.iter_mut() {
-            let (mut l, mut r) = ([0.0; 256], [0.0; 256]);
-            let frame = synth.process_block(
-                &mut l[..end - offset],
-                &mut r[..end - offset],
-                &mut NullProbe,
-            );
-            for sample in offset..end {
-                left[sample] += l[sample - offset];
-                right[sample] += r[sample - offset];
+
+            let next = pending
+                .peek()
+                .map_or(block_end, |event| (event.seconds * f64::from(rate)) as usize)
+                .clamp(cursor, block_end);
+            if next > cursor {
+                for inst in instruments.iter_mut() {
+                    if inst.is_gpu_split() {
+                        for frame in cursor..next {
+                            inst.step_gpu_core_frame(frame - block_start);
+                        }
+                    } else {
+                        inst.render_cpu_span(&mut left[cursor..next], &mut right[cursor..next]);
+                    }
+                }
             }
-            stats.frame.active_modes = stats.frame.active_modes.saturating_add(frame.active_modes);
-            stats.frame.gpu_shader_ns = stats
-                .frame
-                .gpu_shader_ns
-                .saturating_add(frame.gpu_shader_ns);
-            stats.frame.body_energy_j += frame.body_energy_j;
-            stats.frame.kinetic_energy_j += frame.kinetic_energy_j;
-            stats.frame.linear_energy_j += frame.linear_energy_j;
-            stats.frame.nonlinear_energy_j += frame.nonlinear_energy_j;
-            stats.gpu_blocks_used += u64::from(frame.used_gpu);
-            stats.deadline_misses += u64::from(frame.deadline_missed);
-            stats.shader_timed_blocks += u64::from(frame.gpu_shader_ns > 0);
+            cursor = next;
         }
-        offset = end;
+
+        let valid = block_end - block_start;
+        for inst in instruments.iter_mut() {
+            if inst.is_gpu_split() {
+                let m = inst.flush_gpu_block(
+                    valid,
+                    &mut left[block_start..block_end],
+                    &mut right[block_start..block_end],
+                )?;
+                stats.gpu_blocks_used = stats.gpu_blocks_used.saturating_add(m.gpu_blocks);
+                stats.deadline_misses = stats.deadline_misses.saturating_add(m.deadline_misses);
+                stats.gpu_shader_ns = stats.gpu_shader_ns.saturating_add(m.gpu_shader_ns);
+                stats.shader_timed_blocks = stats
+                    .shader_timed_blocks
+                    .saturating_add(m.shader_timed_blocks);
+            }
+        }
+        block_start = block_end;
     }
-    stats
+
+    for inst in instruments.iter() {
+        stats.total_hamiltonian_energy_j += inst.total_hamiltonian_energy_j();
+        stats.primitive_steps = stats.primitive_steps.saturating_add(inst.primitive_steps());
+    }
+    Ok(stats)
 }
+
 pub fn write_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) -> Result<()> {
     let spec = hound::WavSpec {
         channels: 2,
@@ -184,6 +213,7 @@ pub fn write_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) -> Result<
     }
     Ok(writer.finalize()?)
 }
+
 #[cfg(test)]
 pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut reader = hound::WavReader::open(path)?;
@@ -221,6 +251,7 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     }
     Ok((mono, spec.sample_rate))
 }
+
 #[cfg(test)]
 #[path = "../tests/support/midi.rs"]
 mod tests;

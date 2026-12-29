@@ -707,6 +707,15 @@ impl UpperBodyStage {
             return;
         }
         self.room_mix = clamped;
+        if clamped <= 1e-12 {
+            for c in 0..self.upper_fdn.channels {
+                let start = self.upper_fdn.offsets[c];
+                let len = self.upper_fdn.lens[c];
+                self.upper_fdn.buf[start..start + len].fill(0.0);
+                self.upper_fdn.ptrs[c] = 0;
+                self.upper_fdn.lp_state[c] = 0.0;
+            }
+        }
         self.apply_port_angles();
         self.refresh_live_gpu_tables_fdn_only();
     }
@@ -800,6 +809,16 @@ impl UpperBodyStage {
         self.refresh_live_gpu_tables();
     }
 
+    /// Computes 560-mode core soundboard stereo Rayleigh radiation on CPU SIMD (`< 1 us`).
+    #[inline]
+    pub(crate) fn core_radiation(&self, core_q: &[f64], core_v: &[f64]) -> (f64, f64) {
+        let c_l = simd::dot_f64(self.simd_level, core_v, &self.core_rad_lv)
+            + simd::dot_f64(self.simd_level, core_q, &self.core_rad_ld);
+        let c_r = simd::dot_f64(self.simd_level, core_v, &self.core_rad_rv)
+            + simd::dot_f64(self.simd_level, core_q, &self.core_rad_rd);
+        (c_l, c_r)
+    }
+
     /// Advances 3,536 upper spruce modes + 64-ch FWHT FDN and sums stereo Rayleigh radiation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_frame(
@@ -820,7 +839,6 @@ impl UpperBodyStage {
             }
         }
         let (ufdn_l, ufdn_r) = if self.room_mix <= 1e-12 {
-            let _ = self.upper_fdn.step_free();
             (0.0, 0.0)
         } else {
             let (rl, rr) = self
@@ -833,10 +851,7 @@ impl UpperBodyStage {
             simd::dot_f64(self.simd_level, &self.upper_bank.p, &self.rad_l) * mods.upper_rad_scale;
         let u_r =
             simd::dot_f64(self.simd_level, &self.upper_bank.p, &self.rad_r) * mods.upper_rad_scale;
-        let c_l = simd::dot_f64(self.simd_level, core_v, &self.core_rad_lv)
-            + simd::dot_f64(self.simd_level, core_q, &self.core_rad_ld);
-        let c_r = simd::dot_f64(self.simd_level, core_v, &self.core_rad_rv)
-            + simd::dot_f64(self.simd_level, core_q, &self.core_rad_rd);
+        let (c_l, c_r) = self.core_radiation(core_q, core_v);
         let pl = (c_l + u_l) * mods.direct_dry_scale + (core_fdn_lr[0] + ufdn_l);
         let pr = (c_r + u_r) * mods.direct_dry_scale + (core_fdn_lr[1] + ufdn_r);
         if (mods.stereo_width - 1.0).abs() <= 1e-12 {

@@ -1,23 +1,25 @@
 //! Real-time `assert_no_alloc`, wait-free [`SharedGpuScheduler`] pipelining, passive miss
-//! decay-hold + recovery crossfade, and backward-compatible `legacy_bridge` verification on
-//! RTX 2080 Ti.
+//! decay-hold + recovery crossfade, and live-SR [`ConcertPiano`] [`ModalBodyTableExport`] ->
+//! [`ModalBodyTables::from_export`] verification on RTX 2080 Ti.
 
 #![forbid(unsafe_code)]
 
-use amphion_core::{
-    AmphionSynth, Archetype, BodyCoProcessor, NullProbe, PatchState, SimdBodySolver,
-};
+use amphion_core::instruments::Instrument;
+use amphion_core::instruments::keyboard::ConcertPiano;
 use amphion_gpu::{
-    FdnMixerKind, GpuBodyCoProcessor, GpuDirectBodySolver, GpuRuntime, ModalBodyConfig,
-    ModalBodyCpuRef, ModalBodyGpuEngine, ModalBodyTables, SharedGpuScheduler,
+    FdnMixerKind, GpuRuntime, ModalBodyConfig, ModalBodyCpuRef, ModalBodyGpuEngine,
+    ModalBodyTables, SharedGpuScheduler,
 };
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::f64::consts::TAU;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_test_body_tables(modes: usize, mixer: FdnMixerKind) -> ModalBodyTables {
     let fc = mixer.channels() as usize;
@@ -60,6 +62,7 @@ fn make_test_body_tables(modes: usize, mixer: FdnMixerKind) -> ModalBodyTables {
 
 #[test]
 fn modal_body_sync_and_shared_scheduler_pipelined_zero_alloc() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = match GpuRuntime::auto_hardware() {
         Ok(rt) => rt,
         Err(e) if e.starts_with("no adapter:") => {
@@ -161,7 +164,10 @@ fn modal_body_sync_and_shared_scheduler_pipelined_zero_alloc() {
             break;
         }
     }
-    assert!(saw_miss, "rapid back-to-back calls should trigger miss decay-hold");
+    assert!(
+        saw_miss,
+        "rapid back-to-back calls should trigger miss decay-hold"
+    );
     thread::sleep(Duration::from_millis(5));
     let (mut rl, mut rr) = ([0.0_f32; 128], [0.0_f32; 128]);
     let st_rec = assert_no_alloc(|| slot.exchange_block_pipelined(&drive, &mut rl, &mut rr));
@@ -170,102 +176,103 @@ fn modal_body_sync_and_shared_scheduler_pipelined_zero_alloc() {
 }
 
 #[test]
-fn backward_compat_bridge_cubecl_parity_and_zero_alloc_lazy_shadow() {
-    let mut gpu = match GpuDirectBodySolver::new() {
-        Ok(g) => g,
+fn concert_piano_live_sr_export_from_export_and_split_submit_receive_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = match GpuRuntime::auto_hardware() {
+        Ok(rt) => rt,
         Err(e) if e.starts_with("no adapter:") => {
             println!("SKIP GPU: {e}");
             return;
         }
         Err(e) => panic!("{e}"),
     };
-    println!(
-        "[Bridge CubeCL] Adapter: {} ({})",
-        gpu.adapter_info().name,
-        gpu.adapter_info().backend
-    );
+    let sched = SharedGpuScheduler::for_runtime_or_global(Some(runtime)).expect("shared scheduler");
 
-    for archetype in [
-        Archetype::ConcertPiano,
-        Archetype::BowedCello,
-        Archetype::BronzeGong,
-        Archetype::SnareMembrane,
-    ] {
-        for rate in [44_100.0, 47_952.0, 96_000.0] {
-            let patch = PatchState {
-                archetype,
-                params: Default::default(),
-            };
-            let mut simd = SimdBodySolver::default();
-            simd.prepare(rate, 256, &patch).unwrap();
-            gpu.prepare(rate, 256, &patch).unwrap();
-            gpu.reset();
+    let base_piano = ConcertPiano::new(48_000.0).expect("build ConcertPiano");
 
-            let mut impulse = [0.0_f32; 256];
-            impulse[0] = 1.0;
-            impulse[1] = -0.45;
-            for blk in 0..6 {
-                let drive = if blk == 0 { &impulse } else { &[0.0_f32; 256] };
-                let (mut cl, mut cr, mut gl, mut gr) = (
-                    [0.0_f32; 256],
-                    [0.0_f32; 256],
-                    [0.0_f32; 256],
-                    [0.0_f32; 256],
-                );
-                let _ = simd.process_block(drive, &mut cl, &mut cr);
-                let st = gpu.process_block(drive, &mut gl, &mut gr);
-                assert!(st.used_gpu && !st.deadline_missed && st.shader_duration_ns > 0);
-                let rms = (cl
+    // 1. Live-SR export at 44.1 / 48 / 96 kHz via ONE authoritative ModalBodyTables::from_export
+    //    (verifying dynamic fdn_stride = 8192 at 96 kHz and <= 3 KiB PCIe port-only mode!).
+    for &sr in &[44_100.0_f64, 48_000.0, 96_000.0] {
+        let mut piano = base_piano.clone_fresh();
+        piano.prepare(sr, 128).expect("prepare live sr");
+        let export = piano
+            .export_gpu_modal_tables()
+            .expect("ConcertPiano exports live-SR ModalBodyTableExport");
+        let (cfg, tables) = ModalBodyTables::from_export(&export, 128, false)
+            .expect("ModalBodyTables::from_export");
+        assert_eq!(cfg.upper_modes, 3_536);
+        assert_eq!(cfg.core_modes, 0);
+        assert_eq!(cfg.fdn_channels, 64);
+        if sr >= 96_000.0 {
+            assert_eq!(cfg.fdn_stride, 8_192);
+        } else {
+            assert_eq!(cfg.fdn_stride, 4_096);
+        }
+
+        let mut slot = sched
+            .register_modal_slot(cfg, tables)
+            .expect("register live-SR piano slot");
+        let mut cpu_piano = base_piano.clone_fresh();
+        cpu_piano.prepare(sr, 128).expect("prepare cpu ref");
+
+        piano.note_on(60, 0.85);
+        cpu_piano.note_on(60, 0.85);
+
+        // Verify split submit_block_pipelined / receive_block_pipelined zero-alloc 1-block lockstep
+        let mut drive = [0.0_f32; 128 * 4];
+        let mut gpu_l = [0.0_f32; 128];
+        let mut gpu_r = [0.0_f32; 128];
+        let mut cpu_l = [0.0_f32; 128];
+        let mut cpu_r = [0.0_f32; 128];
+        let mut hits = 0usize;
+        let mut max_rms = 0.0_f64;
+
+        for blk in 0..24 {
+            for f in 0..128 {
+                let d = assert_no_alloc(|| piano.step_core_frame_port_only_for_gpu());
+                drive[f * 4..f * 4 + 4].copy_from_slice(&d);
+            }
+            assert!(assert_no_alloc(|| slot.submit_block_pipelined(&drive)));
+            for _ in 0..200 {
+                if slot.has_completed_block() {
+                    break;
+                }
+                thread::sleep(Duration::from_micros(250));
+            }
+            let st = assert_no_alloc(|| slot.receive_block_pipelined(&mut gpu_l, &mut gpu_r));
+            assert!(st.used_gpu && !st.deadline_missed);
+            hits += 1;
+
+            for f in 0..128 {
+                let y = assert_no_alloc(|| {
+                    piano.finalize_gpu_frame(f64::from(gpu_l[f]), f64::from(gpu_r[f]))
+                });
+                gpu_l[f] = y[0];
+                gpu_r[f] = y[1];
+            }
+            cpu_piano.process_block(&mut cpu_l, &mut cpu_r);
+            assert!(gpu_l.iter().chain(&gpu_r).all(|v| v.is_finite()));
+
+            // At 48 kHz, GPU PrewarpedCayley matches CPU RationalCayley bit-accurately (< 1e-4 RMS).
+            if (sr - 48_000.0).abs() < 1.0 && blk > 0 {
+                let rms = (gpu_l
                     .iter()
-                    .zip(&gl)
-                    .chain(cr.iter().zip(&gr))
+                    .zip(&cpu_l)
+                    .chain(gpu_r.iter().zip(&cpu_r))
                     .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
                     .sum::<f64>()
-                    / 512.0)
+                    / 256.0)
                     .sqrt();
-                assert!(rms < 1e-4, "{archetype:?} {rate} Hz blk {blk} rms={rms}");
+                max_rms = max_rms.max(rms);
             }
         }
-    }
-
-    // Verify async bridge under AmphionSynth + assert_no_alloc + lazy shadow skip
-    let patch = PatchState {
-        archetype: Archetype::BowedCello,
-        params: Default::default(),
-    };
-    let mut cpu_synth = AmphionSynth::new(48_000.0, 256, patch.clone()).unwrap();
-    let mut gpu_synth = AmphionSynth::new(48_000.0, 256, patch).unwrap();
-    let coproc = GpuBodyCoProcessor::new();
-    assert!(coproc.worker_alive());
-    gpu_synth.set_body_coprocessor(Some(Box::new(coproc)));
-    cpu_synth.note_on(48, 0.85);
-    gpu_synth.note_on(48, 0.85);
-
-    let mut hits = 0usize;
-    let mut max_rms = 0.0_f64;
-    for _ in 0..40 {
-        let (mut cl, mut cr, mut gl, mut gr) = (
-            [0.0_f32; 256],
-            [0.0_f32; 256],
-            [0.0_f32; 256],
-            [0.0_f32; 256],
+        println!(
+            "[ConcertPiano from_export sr={sr:.0} Hz] stride={} hits={hits}/24 max_rms={max_rms:.3e}",
+            cfg.fdn_stride
         );
-        cpu_synth.process_block(&mut cl, &mut cr, &mut NullProbe);
-        let frame = assert_no_alloc(|| gpu_synth.process_block(&mut gl, &mut gr, &mut NullProbe));
-        if frame.used_gpu {
-            hits += 1;
+        assert_eq!(hits, 24);
+        if (sr - 48_000.0).abs() < 1.0 {
+            assert!(max_rms < 1e-4, "48 kHz Piano GPU vs CPU RMS drift {max_rms}");
         }
-        let rms = (cl
-            .iter()
-            .zip(&gl)
-            .chain(cr.iter().zip(&gr))
-            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
-            .sum::<f64>()
-            / 512.0)
-            .sqrt();
-        max_rms = max_rms.max(rms);
     }
-    println!("[Bridge GpuBodyCoProcessor] gpu_hits={hits}/40, max_rms={max_rms:.3e}");
-    assert!(max_rms < 1e-4, "async bridge parity drift {max_rms}");
-    assert!(hits >= 35, "expected >= 35/40 GPU hits, got {hits}");
 }

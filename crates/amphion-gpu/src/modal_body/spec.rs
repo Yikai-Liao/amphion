@@ -10,7 +10,7 @@
 //! - **Failure**: Validation returns `Err(&'static str)` before any GPU allocation.
 
 use crate::GpuPrecision;
-use amphion_core::instruments::chordophones::ChordophoneGpuBodyTables;
+use amphion_core::instruments::ModalBodyTableExport;
 use amphion_core::phs::FdnMixerKind as CoreFdnMixerKind;
 
 /// Fixed GPU workgroup thread count (8 NVIDIA warps / 4 AMD wavefronts).
@@ -128,6 +128,41 @@ impl ModalBodyConfig {
             lossless,
             precision: GpuPrecision::F32,
         }
+    }
+
+    /// Constructs a single-instance [`ModalBodyConfig`] directly from an authoritative
+    /// live-SR PostMixer [`ModalBodyTableExport`], dynamically sizing `fdn_stride` for
+    /// arbitrary sample rates (`44.1 / 48 / 96 / 192 kHz`).
+    pub fn from_export(
+        export: &ModalBodyTableExport,
+        frames: u32,
+        lossless: bool,
+    ) -> Result<Self, &'static str> {
+        export.validate()?;
+        let mixer_kind = match export.fdn_mixer {
+            CoreFdnMixerKind::Fwht64 => FdnMixerKind::Fwht64,
+            CoreFdnMixerKind::Fwht16 => FdnMixerKind::Fwht16,
+            CoreFdnMixerKind::GivensDiffGfdn8 { .. } => FdnMixerKind::GivensDiffGfdn8,
+        };
+        let fdn_channels = export.fdn_channels as u32;
+        let fdn_stride = if fdn_channels > 0 {
+            export.required_fdn_stride()
+        } else {
+            1
+        };
+        let cfg = Self {
+            upper_modes: export.upper_modes as u32,
+            core_modes: export.core_modes as u32,
+            fdn_channels,
+            fdn_stride,
+            mixer_kind,
+            frames,
+            instances: 1,
+            lossless,
+            precision: GpuPrecision::F32,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Computes the smallest power-of-two delay-line stride `>= max(fdn_lens)` and
@@ -363,127 +398,91 @@ impl ModalBodyTables {
         })
     }
 
-    /// Repacks interleaved `233b249` piano parameter arrays (`[cs, sn, dc, ...]`) into
-    /// coalesced cancellation-free SoA planes (`dm1 = -(sn^2)/(1+cs)`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_interleaved_piano(
-        upper_modes: usize,
-        core_modes: usize,
-        fdn_channels: usize,
-        upper_interleaved: &[f32],
-        core_interleaved: &[f32],
-        fdn_lens: &[u32],
-        fdn_interleaved: &[f32],
-        couple_cos: f64,
-        couple_sin: f64,
-    ) -> Result<Self, &'static str> {
-        if upper_interleaved.len() != upper_modes * 7
-            || core_interleaved.len() != core_modes * 4
-            || fdn_lens.len() != fdn_channels
-            || fdn_interleaved.len() != fdn_channels * 5
-        {
-            return Err("interleaved piano table slice lengths do not match counts");
-        }
-        let mut upper_params_soa = vec![0.0_f64; upper_modes * 7];
-        for m in 0..upper_modes {
-            let cs = f64::from(upper_interleaved[m * 7]);
-            let sn = f64::from(upper_interleaved[m * 7 + 1]);
-            // Project onto exact f64 SO(2) via half-angle tangent a = sn / (1 + cs):
-            // preserves f32 233b249 values within <=1 ULP while guaranteeing exact
-            // (1 + dm1)^2 + sn^2 == 1 to ~2e-16 for native f64 lossless verification!
-            let (dm1, sn_exact) = if 1.0 + cs > 1e-12 {
-                Self::cayley_dm1_sin(sn / (1.0 + cs))
+    /// Authoritative constructor converting a live-SR canonical **PostMixer**
+    /// [`ModalBodyTableExport`] into coalesced cancellation-free GPU SoA [`ModalBodyTables`]
+    /// and its matching [`ModalBodyConfig`].
+    ///
+    /// - Preserves full 24-bit low-frequency precision from `export.upper_dm1_f32` while
+    ///   projecting `(dm1, sn)` onto exact `f64` SO(2) (`(1 + dm1)^2 + sn^2 == 1` to `~2e-16`
+    ///   for native `f64` lossless audits).
+    /// - Preserves optional 3rd longitudinal drive port (`upper_bw_l_f32`), optional `core_rad_f32`,
+    ///   canonical **PostMixer** FDN radiation taps (zero redundant transform), dynamic
+    ///   `fdn_stride`, `GivensDiffGfdn8` Householder parameters, and scalar `fdn_lp_alpha`.
+    pub fn from_export(
+        export: &ModalBodyTableExport,
+        frames: u32,
+        lossless: bool,
+    ) -> Result<(ModalBodyConfig, Self), &'static str> {
+        let cfg = ModalBodyConfig::from_export(export, frames, lossless)?;
+        let (um, cm, fc) = (export.upper_modes, export.core_modes, export.fdn_channels);
+        let has_port3 = export.n_drive_ports == 3;
+        let planes = if has_port3 {
+            Self::UPPER_PLANES_3PORT
+        } else {
+            Self::UPPER_PLANES_2PORT
+        };
+
+        let mut upper_params_soa = vec![0.0_f64; um * planes];
+        for m in 0..um {
+            let base = m * 7;
+            let dm1_exp = f64::from(export.upper_dm1_f32[m]);
+            let sn = f64::from(export.upper_params_f32[base + 1]);
+            // Cancellation-free half-angle tangent `a = sn / (2 + dm1)` preserves full mantissa
+            // at sub-20 Hz while guaranteeing exact f64 SO(2) unitarity (`<= 1 ULP` in f32).
+            let two_plus_dm1 = 2.0 + dm1_exp;
+            let (dm1, sn_exact) = if two_plus_dm1 > 1e-12 {
+                Self::cayley_dm1_sin(sn / two_plus_dm1)
             } else {
+                let cs = 1.0 + dm1_exp;
                 let r = cs.hypot(sn).max(1e-15);
                 (cs / r - 1.0, sn / r)
             };
             upper_params_soa[m] = dm1;
-            upper_params_soa[upper_modes + m] = sn_exact;
+            upper_params_soa[um + m] = sn_exact;
             for plane in 2..7 {
-                upper_params_soa[plane * upper_modes + m] =
-                    f64::from(upper_interleaved[m * 7 + plane]);
+                upper_params_soa[plane * um + m] = f64::from(export.upper_params_f32[base + plane]);
+            }
+            if has_port3 {
+                upper_params_soa[7 * um + m] = f64::from(export.upper_bw_l_f32[m]);
             }
         }
-        let mut core_rad_soa = vec![0.0_f64; core_modes * 4];
-        for c in 0..core_modes {
-            for plane in 0..4 {
-                core_rad_soa[plane * core_modes + c] = f64::from(core_interleaved[c * 4 + plane]);
-            }
-        }
-        let mut fdn_params_soa = vec![0.0_f64; fdn_channels * 5 + 2];
-        for ch in 0..fdn_channels {
-            let fc = f64::from(fdn_interleaved[ch * 5]);
-            let fs = f64::from(fdn_interleaved[ch * 5 + 1]);
-            let inv_r = 1.0 / fc.hypot(fs).max(1e-15);
-            fdn_params_soa[ch] = fc * inv_r;
-            fdn_params_soa[fdn_channels + ch] = fs * inv_r;
-            for plane in 2..5 {
-                fdn_params_soa[plane * fdn_channels + ch] =
-                    f64::from(fdn_interleaved[ch * 5 + plane]);
-            }
-        }
-        fdn_params_soa[fdn_channels * 5] = couple_cos;
-        fdn_params_soa[fdn_channels * 5 + 1] = couple_sin;
-        Ok(Self {
-            upper_params_soa,
-            core_rad_soa,
-            fdn_lens: fdn_lens.to_vec(),
-            fdn_params_soa,
-        })
-    }
 
-    /// Repacks a chordophone's [`ChordophoneGpuBodyTables`] into coalesced cancellation-free
-    /// GPU SoA planes and matching [`ModalBodyConfig`].
-    ///
-    /// - Dynamically derives `fdn_stride` from `tbl.fdn_lens` (`>= default_stride`, power of 2).
-    /// - Converts `PreMixer` FDN radiation taps (`tbl.fdn_params_f32` planes 3 & 4) into the
-    ///   kernel's canonical `PostMixer` basis via the symmetric orthogonal involution `U = U^T`
-    ///   (handling `Fwht64`, `Fwht16`, and `GivensDiffGfdn8` uniformly).
-    /// - Keeps in-kernel `fdn_lp_alpha = 1.0` when adapting legacy `ChordophoneGpuBodyTables`
-    ///   because `from_modal_and_fdn` already pre-folded `|H_lp|` into `fgain` (preventing
-    ///   double `|H_lp|^2` HF attenuation).
-    pub fn from_chordophone_tables(
-        tbl: &ChordophoneGpuBodyTables,
-        frames: u32,
-        lossless: bool,
-    ) -> Result<(ModalBodyConfig, Self), &'static str> {
-        let (mixer, couple_cos, couple_sin) = match tbl.mixer_kind {
-            CoreFdnMixerKind::Fwht64 => (FdnMixerKind::Fwht64, 1.0, 0.0),
-            CoreFdnMixerKind::Fwht16 => (FdnMixerKind::Fwht16, 1.0, 0.0),
+        let mut core_rad_soa = vec![0.0_f64; cm * 4];
+        for c in 0..cm {
+            for plane in 0..4 {
+                core_rad_soa[plane * cm + c] = f64::from(export.core_rad_f32[c * 4 + plane]);
+            }
+        }
+
+        let (couple_cos, couple_sin) = match export.fdn_mixer {
+            CoreFdnMixerKind::Fwht64 | CoreFdnMixerKind::Fwht16 => (1.0, 0.0),
             CoreFdnMixerKind::GivensDiffGfdn8 {
                 couple_cos,
                 couple_sin,
-            } => (FdnMixerKind::GivensDiffGfdn8, couple_cos, couple_sin),
+            } => (couple_cos, couple_sin),
         };
-        let cfg = ModalBodyConfig::general_body(tbl.upper_modes as u32, mixer, frames, lossless)
-            .with_fdn_lens(&tbl.fdn_lens);
-        let mut tables = Self::from_interleaved_piano(
-            tbl.upper_modes,
-            0,
-            tbl.fdn_channels,
-            &tbl.upper_params_f32,
-            &[],
-            &tbl.fdn_lens,
-            &tbl.fdn_params_f32,
-            couple_cos,
-            couple_sin,
-        )?;
-        // Convert PreMixer radiation weights (r^T y) into canonical PostMixer basis ((U r)^T (U y)):
-        let fc = tbl.fdn_channels;
-        if fc > 0 {
-            apply_unitary_mixer_f64(
-                &mut tables.fdn_params_soa[3 * fc..4 * fc],
-                mixer,
-                couple_cos,
-                couple_sin,
-            );
-            apply_unitary_mixer_f64(
-                &mut tables.fdn_params_soa[4 * fc..5 * fc],
-                mixer,
-                couple_cos,
-                couple_sin,
-            );
+        let mut fdn_params_soa = vec![0.0_f64; fc * 5 + 3];
+        for ch in 0..fc {
+            let base = ch * 5;
+            let fcos = f64::from(export.fdn_params_f32[base]);
+            let fsin = f64::from(export.fdn_params_f32[base + 1]);
+            let inv_r = 1.0 / fcos.hypot(fsin).max(1e-15);
+            fdn_params_soa[ch] = fcos * inv_r;
+            fdn_params_soa[fc + ch] = fsin * inv_r;
+            for plane in 2..5 {
+                fdn_params_soa[plane * fc + ch] = f64::from(export.fdn_params_f32[base + plane]);
+            }
         }
+        fdn_params_soa[5 * fc] = couple_cos;
+        fdn_params_soa[5 * fc + 1] = couple_sin;
+        fdn_params_soa[5 * fc + 2] = f64::from(export.fdn_lp_alpha).clamp(1e-4, 1.0);
+
+        let tables = Self {
+            upper_params_soa,
+            core_rad_soa,
+            fdn_lens: export.fdn_lens.clone(),
+            fdn_params_soa,
+        };
         tables.validate(&cfg)?;
         Ok((cfg, tables))
     }
