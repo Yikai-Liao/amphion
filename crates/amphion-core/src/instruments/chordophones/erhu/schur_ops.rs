@@ -7,16 +7,15 @@ use super::geometry::BuiltString;
 use super::params::STRING_TRANS_MODES;
 use crate::phs::{ElastoPlasticBowRibbon, SchurPortWorkspace, exciter::MAX_RIBBON_POINTS};
 
-/// Monolithic Schur port count (`0..3` bow, `3..5` strings, `5..7` bridge, `7..10,11` skin, `10` cavity, `12` SAV).
-pub const ERHU_SCHUR_PORTS: usize = 13;
+/// Monolithic Schur port count (`0..3` bow, `3..5` strings, `5..7` bridge, `7..10,11` skin, `10` cavity, `12` SAV, `13` felt footprint, `14..=15` afterlengths).
+pub const ERHU_SCHUR_PORTS: usize = 16;
 
-/// Passive damping tuple `(R_b_perp, R_b_rock, R_pad_perp, R_pad_rock, R_helmholtz)`.
+/// Passive damping tuple `(R_b_perp, R_b_rock, R_felt_per_string, R_helmholtz)`.
 #[derive(Clone, Copy)]
 pub(super) struct StepDamping {
     pub rb_p: f64,
     pub rb_r: f64,
     pub rp_p: f64,
-    pub rp_r: f64,
     pub rh_eff: f64,
 }
 
@@ -119,7 +118,7 @@ pub(super) fn commit_bow_and_strings(
     lin: &BowLinearization,
     dt: f64,
     lossless: bool,
-) -> (f64, f64) {
+) -> (f64, f64, f64, f64) {
     let w = ws.w_sol;
     let lam = ws.lambda;
     let mut v_rel_mid = [0.0_f64; MAX_RIBBON_POINTS];
@@ -135,14 +134,18 @@ pub(super) fn commit_bow_and_strings(
         // Lifted horsehair out of string contact: do not integrate bristles in empty air.
         // In dissipative mode, relax any residual bristle deflection passively with exact energy ledger.
         if !lossless {
-            diss += bow.hamiltonian_energy_j();
-            bow.reset();
+            diss += bow.bristle_energy_j();
+            bow.reset_bristles();
         }
         bow.steps_executed += 1;
     } else {
         bow.commit_bristles(&v_rel_mid, &lin.gamma, dt);
         bow.steps_executed += 1;
-        let sigma2_eff = if lossless { 0.0 } else { bow.sigma_2 };
+        let sigma2_eff = if lossless {
+            0.0
+        } else {
+            bow.effective_sigma_2()
+        };
         for j in 0..3 {
             ext_work += dt * f_bow[j] * bow.bow_vel_m_s;
             let z_mid = 0.5 * (bow.z[j] + z_old[j]);
@@ -161,6 +164,18 @@ pub(super) fn commit_bow_and_strings(
             );
         }
     }
+    // Integrate along the same length of hair through lifted bows and reversals.
+    // The heat input is the work dissipated at loaded contacts alone.
+    let friction_heat = if bow.bow_force_n > 1e-12 { diss } else { 0. };
+    let mut v_hair = bow.bow_vel_m_s;
+    if bow.hair_compliant_enabled() {
+        let (z_h, r_h) = bow.hair_schur_parameters(dt);
+        v_hair = (r_h - f_bow.iter().sum::<f64>()) / z_h;
+        let (work, loss) = bow.commit_compliant_hair(v_hair, dt);
+        ext_work = work;
+        diss += loss;
+    }
+    let f_long = bow.advance_spatial_and_rosin_long(v_hair, &v_rel_mid, dt);
     for s in 0..2 {
         strings[s].bank.scatter_bridge_slope(
             &strings[s].bridge_beta[..STRING_TRANS_MODES],
@@ -168,8 +183,10 @@ pub(super) fn commit_bow_and_strings(
             lam[3 + s],
             dt,
         );
+        let st = &mut strings[s];
+        diss += st.finger.commit(&mut st.bank, beta_scales[s], dt);
         diss += strings[s].bank.midpoint_dissipation_j(dt);
         strings[s].bank.reflect_state_simd();
     }
-    (ext_work, diss)
+    (ext_work, diss, friction_heat, f_long)
 }

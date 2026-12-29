@@ -1,28 +1,34 @@
 //! First-principles modal & waveguide geometry builders for [`super::Erhu`].
 //!
 //! Constructs:
-//! - Stiff steel strings (`28` transverse + `4` torsional modes, 3-pt bow ribbon accesses,
+//! - Stiff steel strings (`36` transverse + `4` torsional modes, 3-pt bow ribbon accesses,
 //!   and exact bridge-slope `q_k` coupling weights `beta_k`).
-//! - Orthotropic regular-hexagon ($D_6$) python-skin membrane (`48` modes from
+//! - Orthotropic regular-hexagon ($D_6$) python-skin membrane (`80` modes from
 //!   Cureton & Kuttler 1999 / Jones 2017 eigenvalues split by lateral/longitudinal tension
 //!   orthotropy + Berger `QuarticStretching` SAV + monopole/rocking/area `ModalAccess`es).
-//! - Hexagonal hardwood soundbox cavity (`HelmholtzCavityPort` + `132 mm` `LossyBore1D`
+//! - Hexagonal hardwood soundbox cavity (12 mm `HelmholtzCavityPort` + 120 mm `LossyBore1D`
 //!   with rear carved sound-window `LevineSchwingerPort` + `Fwht16` `UnitaryFdnBank`).
 
+use super::afterlength::{PAD_FROM_BRIDGE_M, ROCK_LEVER_M};
 use super::params::{
     CAVITY_BORE_CELLS, ERHU_FDN_CHANNELS, ErhuPhysicalSpec, SKIN_MODES, STRING_TORS_MODES,
     STRING_TOTAL_MODES, STRING_TRANS_MODES,
 };
+use super::wood::{self, PanelMode};
 use crate::phs::{
     FdnMixerKind, HelmholtzCavityPort, LevineSchwingerPort, LossyBore1D, ModalAccess, ModalBank,
     ModalBankSpec, ModalDiscretization, ModalNonlinearity, UnitaryFdnBank,
 };
 use std::f64::consts::{PI, TAU};
 
-/// Hexagonal python-skin area `A_m = 93.53 cm^2` (Long & Chien 2022).
-pub const SKIN_AREA_M2: f64 = 9.353e-3;
-/// Effective hexagonal membrane inradius (`50.5 mm`) so air-loaded `(0,1)` lands at `~480..530 Hz`.
-pub const SKIN_EQ_RADIUS_M: f64 = 0.050_5;
+/// Equivalent radius of the 88 mm across-flats hexagon, rounded to the nearest few micrometres.
+pub const SKIN_EQ_RADIUS_M: f64 = 0.046_203;
+/// Distance from the centre of the hexagon to any one flat side.
+pub(super) const FLAT_M: f64 = 0.044;
+/// Clear vibrating face area in square metres.
+pub const SKIN_AREA_M2: f64 = 2.0 * 1.732_050_807_568_877_2 * FLAT_M * FLAT_M;
+/// First cell of the internal air column treated implicitly with the bridge.
+const FRONT_CELL_M: f64 = 0.012;
 /// Hexagonal python-skin surface mass density `rho_m * h_m` (`700 kg/m^3 * 0.485 mm`, Long & Chien 2022).
 pub const SKIN_SURF_DENSITY_KG_M2: f64 = 0.340;
 /// Hexagonal hardwood soundbox length `L_c = 132 mm` (Long & Chien 2022).
@@ -39,6 +45,7 @@ pub struct BuiltString {
     pub bow_accesses: [ModalAccess; 3],
     /// Open-string bridge-slope coupling weights `beta_k = (-1)^k * sqrt(2 T / L) / sqrt(1 + B k^2)`.
     pub bridge_beta: Box<[f64]>,
+    pub(super) finger: super::finger::Finger,
     /// Open-string characteristic transverse impedance `Z_0 = sqrt(T * mu)` (`N*s/m`).
     pub char_impedance: f64,
     /// Open-string fundamental frequency (Hz).
@@ -48,23 +55,27 @@ pub struct BuiltString {
 /// Built orthotropic hexagonal python-skin membrane with dual bridge accesses and radiation weights.
 #[derive(Clone, Debug)]
 pub struct BuiltPythonSkin {
-    /// 48-mode orthotropic $D_6$ python-skin `ModalBank` with Berger `QuarticStretching` SAV.
+    /// 80 membrane modes and 8 wall modes in the orthotropic $D_6$ python-skin `ModalBank` with Berger `QuarticStretching` SAV.
     pub bank: ModalBank,
     /// Monopole vertical bridge plunge spatial access `phi_perp`.
     pub plunge_access: ModalAccess,
     /// Off-center antisymmetric bridge rocking dipole access `phi_rock` (Matthews & Pan 2025).
     pub rock_access: ModalAccess,
+    /// Fore-aft rocking from tangential force along a string, orthogonal to the groove axis.
+    pub nod_access: ModalAccess,
     /// Cavity piston-area access `phi_area = integral(psi_k dA) / sqrt(m_k)`.
     pub area_access: ModalAccess,
-    /// Far-field Rayleigh monopole radiation weights per mode (velocity -> acoustic pressure).
+    /// Velocity of the separate felt footprint below the bridge.
+    pub pad_access: ModalAccess,
+    /// Legacy GPU monopole export. The CPU receiver integrates the moving surface directly.
     pub rad_monopole: Box<[f64]>,
-    /// Far-field baffled dipole radiation weights per mode (antisymmetric singing formant).
+    /// Legacy GPU dipole export, independent of the finite-distance CPU observer.
     pub rad_dipole: Box<[f64]>,
     /// Mode indices coupled conservatively to the 16-channel `Fwht16` FDN.
     pub fdn_coupled_modes: [usize; ERHU_FDN_CHANNELS],
 }
 
-/// Builds a dual-mechanism (28 transverse + 4 torsional) stiff steel Erhu string.
+/// Builds a dual-mechanism (36 transverse + 4 torsional) stiff steel Erhu string.
 pub fn build_string(
     open_hz: f64,
     tension_n: f64,
@@ -85,7 +96,7 @@ pub fn build_string(
 
     for k in 1..=STRING_TRANS_MODES {
         let kf = k as f64;
-        let fk = open_hz * kf * (1.0 + inharm_b * kf * kf).sqrt();
+        let fk = open_hz * kf * ((1.0 + inharm_b * kf * kf) / (1.0 + inharm_b)).sqrt();
         let f_khz = fk * 1e-3;
         let sig = spec.string_sigma0_s_inv + 0.35 * f_khz + spec.string_hf_loss * f_khz * f_khz;
         freq_hz.push(fk);
@@ -121,6 +132,7 @@ pub fn build_string(
     Ok(BuiltString {
         bank,
         bow_accesses,
+        finger: super::finger::Finger::new(spec, &bridge_beta),
         bridge_beta,
         char_impedance,
         open_hz,
@@ -159,7 +171,9 @@ pub fn update_string_bow_accesses_stopped(
     let inv_m_scale = ratio.sqrt();
     let max_stopped_hz = 20_500.0_f64;
     for (idx, acc) in accesses.iter_mut().enumerate() {
-        let xb = (beta_eff + offsets[idx]).clamp(0.03, 0.35);
+        // The slope transformer below uses the derivative at x=L, hence (-1)^k.
+        // beta is measured FROM the bridge. Evaluate both at the same end.
+        let xb = 1.0 - (beta_eff + offsets[idx]).clamp(0.03, 0.35);
         let mut eff = 0.0_f64;
         for k in 0..bank.padded_len {
             let raw = if k < STRING_TRANS_MODES {
@@ -200,8 +214,8 @@ pub fn build_string_bridge_beta(
 }
 
 /// Descriptor for one orthotropic hexagonal ($D_6$) membrane eigenmode.
-#[derive(Clone, Copy)]
-struct HexModeDesc {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HexModeDesc {
     n: usize,
     m: usize,
     is_sin: bool,
@@ -209,32 +223,150 @@ struct HexModeDesc {
     freq_hz: f64,
 }
 
-/// Approximate zeros of Bessel `J_n(x)` used with Jones (2017) hexagonal corner correction.
-fn bessel_zero_approx(n: usize, m: usize) -> f64 {
-    const TABLE: [[f64; 6]; 7] = [
-        [2.4048, 5.5201, 8.6537, 11.7915, 14.9309, 18.0711],
-        [3.8317, 7.0156, 10.1735, 13.3237, 16.4706, 19.6159],
-        [5.1356, 8.4172, 11.6198, 14.7960, 17.9598, 21.1170],
-        [6.3802, 9.7610, 13.0152, 16.2235, 19.4094, 22.5827],
-        [7.5883, 11.0647, 14.3725, 17.6160, 20.8269, 24.0190],
-        [8.7715, 12.3386, 15.7002, 18.9801, 22.2178, 25.4303],
-        [9.9361, 13.5893, 17.0038, 20.3208, 23.5861, 26.8202],
-    ];
-    if n < 7 && (1..=6).contains(&m) {
-        TABLE[n][m - 1]
-    } else {
-        (m as f64 + 0.5 * n as f64 - 0.25) * PI
+impl HexModeDesc {
+    pub(super) fn at(&self, u: f64, theta: f64) -> f64 {
+        let a = self.n as f64 * theta;
+        bessel_j(self.n, self.j_root * u) * if self.is_sin { a.sin() } else { a.cos() }
+    }
+    pub(super) fn axisymmetric(&self) -> bool {
+        self.n == 0
     }
 }
 
-/// Evaluates `J_n(x)` accurately via truncated series / Hankel asymptotic for modal shapes.
+pub(super) fn modal_fields(spec: &ErhuPhysicalSpec) -> Box<[HexModeDesc]> {
+    generate_hex_modes(spec).into_boxed_slice()
+}
+
+/// Positive roots of J_n, rounded to 11 decimal places (scipy.special.jn_zeros).
+/// A first-order asymptote is inaccurate for small m when n is large.
+fn bessel_zero_approx(n: usize, m: usize) -> f64 {
+    const TABLE: [[f64; 7]; 11] = [
+        [
+            2.40482555770,
+            5.52007811029,
+            8.65372791291,
+            11.79153443901,
+            14.93091770849,
+            18.07106396791,
+            21.21163662988,
+        ],
+        [
+            3.83170597021,
+            7.01558666982,
+            10.17346813506,
+            13.32369193631,
+            16.47063005088,
+            19.61585851047,
+            22.76008438059,
+        ],
+        [
+            5.13562230184,
+            8.41724414040,
+            11.61984117215,
+            14.79595178235,
+            17.95981949499,
+            21.11699705302,
+            24.27011231357,
+        ],
+        [
+            6.38016189592,
+            9.76102312998,
+            13.01520072170,
+            16.22346616032,
+            19.40941522644,
+            22.58272959310,
+            25.74816669929,
+        ],
+        [
+            7.58834243450,
+            11.06470948850,
+            14.37253667162,
+            17.61596604980,
+            20.82693295696,
+            24.01901952477,
+            27.19908776598,
+        ],
+        [
+            8.77148381596,
+            12.33860419747,
+            15.70017407971,
+            18.98013387518,
+            22.21779989656,
+            25.43034115422,
+            28.62661830729,
+        ],
+        [
+            9.93610952422,
+            13.58929017054,
+            17.00381966782,
+            20.32078921357,
+            23.58608443558,
+            26.82015198341,
+            30.03372238657,
+        ],
+        [
+            11.08637001925,
+            14.82126872701,
+            18.28758283248,
+            21.64154101985,
+            24.93492788767,
+            28.19118845948,
+            31.42279419227,
+        ],
+        [
+            12.22509226400,
+            16.03777419089,
+            19.55453643100,
+            22.94517313187,
+            26.26681464118,
+            29.54565967100,
+            32.79580003734,
+        ],
+        [
+            13.35430047744,
+            17.24122038249,
+            20.80704778926,
+            24.23388525775,
+            27.58374896357,
+            30.88537896770,
+            34.15437792386,
+        ],
+        [
+            14.47550068655,
+            18.43346366697,
+            22.04698536470,
+            25.50945055418,
+            28.88737506353,
+            32.21185619971,
+            35.49990920537,
+        ],
+    ];
+    TABLE[n][m - 1]
+}
+
+/// Series at low x, normalized downward recurrence for the higher membrane modes.
 fn bessel_j(n: usize, x: f64) -> f64 {
     if x < 1e-12 {
         return if n == 0 { 1.0 } else { 0.0 };
     }
-    if x > 14.0 {
-        let phase = x - 0.5 * n as f64 * PI - 0.25 * PI;
-        return (2.0 / (PI * x)).sqrt() * phase.cos();
+    if x > 10.0 {
+        // Miller recurrence, normalized using J_0 + 2 sum_{k>=1} J_{2k} = 1.
+        let mut hi = 0.0;
+        let mut v = 1.0;
+        let mut value = 0.0;
+        let mut norm = 0.;
+        for k in (1..=68).rev() {
+            if k == n {
+                value = v;
+            }
+            if k % 2 == 0 {
+                norm += 2.0 * v;
+            }
+            let lo = (2 * k) as f64 * v / x - hi;
+            hi = v;
+            v = lo;
+        }
+        return (if n == 0 { v } else { value }) / (v + norm);
     }
     let half_x = 0.5 * x;
     let mut fact = 1.0_f64;
@@ -319,7 +451,7 @@ fn generate_hex_modes(spec: &ErhuPhysicalSpec) -> Vec<HexModeDesc> {
     modes
 }
 
-/// Builds the 48-mode orthotropic hexagonal python-skin membrane with Berger SAV and dual accesses.
+/// Builds 80 membrane modes and 8 collective side-wall modes with separate bridge and felt accesses.
 pub fn build_python_skin(
     spec: &ErhuPhysicalSpec,
     sr_hz: f64,
@@ -348,12 +480,22 @@ pub fn build_python_skin(
         berger_gamma.push(lambda_k / mk);
     }
 
+    // Wall volume and face volume share the same pressure coordinate.
+    // Their work is included in the existing midpoint solve. Wall curvature
+    // must not stretch the skin through the membrane's Berger term.
+    for i in 0..wood::COUNT {
+        let panel = PanelMode::from_index(i, spec.panel_thickness_m);
+        freq_hz.push(panel.freq_hz);
+        inv_mass.push(1. / panel.mass_kg);
+        sigma_s_inv.push(0.5 * 0.047 * TAU * panel.freq_hz);
+        berger_gamma.push(0.);
+    }
     let nonlinear = Some(ModalNonlinearity::QuarticStretching {
         alpha: spec.skin_berger_alpha,
         shift_c0: 1.0e-3,
         drift_lambda: 0.0,
         gamma: berger_gamma.into_boxed_slice(),
-        g_scratch: vec![0.0_f64; SKIN_MODES].into_boxed_slice(),
+        g_scratch: vec![0.0_f64; SKIN_MODES + wood::COUNT].into_boxed_slice(),
         r_sav: (2.0e-3_f64).sqrt(),
     });
 
@@ -368,33 +510,25 @@ pub fn build_python_skin(
         sr_hz,
     )?;
 
-    let (plunge_access, rock_access, area_access, rad_monopole, rad_dipole) =
-        build_skin_accesses_and_radiation(&bank, &modes, spec);
-
-    // Couple 16 distributed skin modes across 450 Hz .. 4.5 kHz to Fwht16 soundbox/room FDN.
-    let fdn_coupled_modes = core::array::from_fn(|ch| (1 + ch * 2).min(SKIN_MODES - 1));
-
-    Ok(BuiltPythonSkin {
-        bank,
-        plunge_access,
-        rock_access,
-        area_access,
-        rad_monopole,
-        rad_dipole,
-        fdn_coupled_modes,
-    })
+    Ok(build_skin_accesses_and_radiation(bank, &modes, spec))
 }
 
 fn build_skin_accesses_and_radiation(
-    bank: &ModalBank,
+    bank: ModalBank,
     modes: &[HexModeDesc],
     spec: &ErhuPhysicalSpec,
-) -> (ModalAccess, ModalAccess, ModalAccess, Box<[f64]>, Box<[f64]>) {
+) -> BuiltPythonSkin {
     let r_rel = spec.bridge_offset_ratio.clamp(0.02, 0.45);
-    let theta_br = 0.35_f64;
+    // The grooves run across the strings. Keep their midpoint over the
+    // body centreline; raise the bridge towards the neck, not sideways.
+    // The felt footprint and the geometric bow stop use the same +y axis.
+    let theta_br = std::f64::consts::FRAC_PI_2;
     let mut raw_plunge = vec![0.0_f64; bank.padded_len];
     let mut raw_rock = vec![0.0_f64; bank.padded_len];
+    let mut raw_nod = vec![0.0_f64; bank.padded_len];
     let mut raw_area = vec![0.0_f64; bank.padded_len];
+    let mut raw_pad = vec![0.0_f64; bank.padded_len];
+    let felt = super::felt::Footprint::new(spec);
     let mut rad_monopole = vec![0.0_f64; bank.padded_len].into_boxed_slice();
     let mut rad_dipole = vec![0.0_f64; bank.padded_len].into_boxed_slice();
 
@@ -417,11 +551,47 @@ fn build_skin_accesses_and_radiation(
         let j_val = bessel_j(md.n, arg);
         let j_der = bessel_j_prime(md.n, arg) * (md.j_root / SKIN_EQ_RADIUS_M);
 
-        raw_plunge[k] = j_val * ang;
-        // Bridge rocking slope along radial/azimuthal bridge-foot axis (dimensionless scaled by lever).
-        let rock_slope = j_der * ang + (j_val / (r_rel * SKIN_EQ_RADIUS_M).max(1e-3)) * d_ang * 0.25;
-        raw_rock[k] = rock_slope * 0.012; // ~12 mm effective bridge-foot half-span
-
+        // Average the mode over the measured approximately circular 14 mm foot.
+        // The bridge rotates along the line between its string grooves.
+        let radius = spec.bridge_dimensions_m.map_or(ROCK_LEVER_M, |p| p[0]);
+        let a = radius * md.j_root / SKIN_EQ_RADIUS_M;
+        let contact_average = 2.0 * bessel_j(1, a) / a;
+        // Over a disk with constant pressure compliance, the contact tilt is
+        // <xu>/<x^2>. Differentiating the circular average 2 J1(a)/a gives
+        // the 8 J2(a)/a^2 multiplier of the spatial derivative at its centre.
+        let tilt_average = if spec.bridge_dimensions_m.is_some() {
+            8. * bessel_j(2, a) / (a * a)
+        } else {
+            contact_average
+        };
+        raw_plunge[k] = contact_average * j_val * ang;
+        let rock_slope = j_der * ang * theta_br.cos()
+            - (j_val / (r_rel * SKIN_EQ_RADIUS_M).max(1e-3)) * d_ang * theta_br.sin();
+        raw_rock[k] = tilt_average * rock_slope * ROCK_LEVER_M;
+        let along = j_der * ang * theta_br.sin()
+            + j_val * d_ang * theta_br.cos() / (r_rel * SKIN_EQ_RADIUS_M);
+        raw_nod[k] = tilt_average * along * ROCK_LEVER_M;
+        if let Some(patch) = felt.as_ref() {
+            raw_pad[k] = patch.project(|dx, below| {
+                let x = dx / SKIN_EQ_RADIUS_M;
+                let y = r_rel - below / SKIN_EQ_RADIUS_M;
+                let a = md.n as f64 * y.atan2(x);
+                let ang = if md.is_sin { a.sin() } else { a.cos() };
+                bessel_j(md.n, md.j_root * x.hypot(y)) * ang
+            });
+        } else {
+            // Project a separate footprint below the bridge. A nine-point quadrature
+            // averages the mode over an estimated 12 x 12 mm rectangular felt patch.
+            for (dx, wx) in [(-0.006, 1.0), (0.0, 4.0), (0.006, 1.0)] {
+                for (dy, wy) in [(-0.006, 1.0), (0.0, 4.0), (0.006, 1.0)] {
+                    let x = r_rel * theta_br.cos() + dx / SKIN_EQ_RADIUS_M;
+                    let y = r_rel * theta_br.sin() - (PAD_FROM_BRIDGE_M + dy) / SKIN_EQ_RADIUS_M;
+                    let a = md.n as f64 * y.atan2(x);
+                    let ang = if md.is_sin { a.sin() } else { a.cos() };
+                    raw_pad[k] += wx * wy * bessel_j(md.n, md.j_root * x.hypot(y)) * ang / 36.0;
+                }
+            }
+        }
         // Net piston volume integral over hexagonal aperture: exact for n=0, small orthotropic residual for n=2.
         let area_int = if md.n == 0 {
             2.0 * SKIN_AREA_M2 * bessel_j(1, md.j_root) / md.j_root
@@ -446,8 +616,7 @@ fn build_skin_accesses_and_radiation(
                 0.38 * (spec.skin_orthotropy - 1.0) * inv_sqrt_m * hf_comp.sqrt() / (md.m as f64);
         } else if md.n >= 4 && md.n % 2 == 0 {
             // Hexagonal orthotropy breaks circular cancellation for higher even modes above 3 kHz.
-            rad_monopole[k] =
-                0.34 * rad_eff * inv_sqrt_m * (hf_comp / (md.j_root * 0.24).max(1.0));
+            rad_monopole[k] = 0.34 * rad_eff * inv_sqrt_m * (hf_comp / (md.j_root * 0.24).max(1.0));
         }
         if md.n >= 1 {
             let multipole_int = bessel_j_prime(md.n, md.j_root).abs() / md.j_root;
@@ -464,47 +633,50 @@ fn build_skin_accesses_and_radiation(
         }
     }
 
-    (
-        ModalAccess::from_shapes(&raw_plunge, bank),
-        ModalAccess::from_shapes(&raw_rock, bank),
-        ModalAccess::from_shapes(&raw_area, bank),
+    for i in 0..wood::COUNT {
+        let k = SKIN_MODES + i;
+        let wall = PanelMode::from_index(i, spec.panel_thickness_m);
+        raw_area[k] = wall.area_m2;
+        rad_monopole[k] = (wall.area_m2 / SKIN_AREA_M2) * bank.inv_mass[k].sqrt();
+    }
+    // Route a subset of skin modes to the late room field.
+    let fdn_coupled_modes = core::array::from_fn(|ch| (ch + ch * ch / 11).min(SKIN_MODES - 1));
+    BuiltPythonSkin {
+        plunge_access: ModalAccess::from_shapes(&raw_plunge, &bank),
+        rock_access: ModalAccess::from_shapes(&raw_rock, &bank),
+        nod_access: ModalAccess::from_shapes(&raw_nod, &bank),
+        area_access: ModalAccess::from_shapes(&raw_area, &bank),
+        pad_access: ModalAccess::from_shapes(&raw_pad, &bank),
         rad_monopole,
         rad_dipole,
-    )
+        fdn_coupled_modes,
+        bank,
+    }
 }
 
 /// Builds the coupled hexagonal soundbox Helmholtz air-cavity port (`400-550 Hz` breathing).
 pub fn build_helmholtz_cavity(spec: &ErhuPhysicalSpec) -> HelmholtzCavityPort {
-    let open_area = (SKIN_AREA_M2 * spec.window_open_frac.clamp(0.18, 0.80)).max(1.0e-3);
-    let r_win = (open_area / PI).sqrt();
-    // Carved rear sound-window lattice thickness + inner/outer acoustic end correction,
-    // with higher porous/viscous lattice damping suppressing sub-fundamental 200 Hz anti-phase boom.
-    let l_eff = 0.018 + 1.55 * r_win;
-    let r_neck = 6.5e3 / spec.window_open_frac.clamp(0.20, 0.80);
-    HelmholtzCavityPort::from_geometry(spec.cavity_volume_m3, open_area, l_eff, r_neck)
+    // Do not count the entire air volume a second time in parallel with the bore.
+    // First-cell compliance and flow inertia in series with the remaining length.
+    let a = spec.cavity_volume_m3 / SOUNDBOX_LENGTH_M;
+    HelmholtzCavityPort::from_geometry(a * FRONT_CELL_M, a, FRONT_CELL_M, 1050.)
 }
 
-/// Builds the `132 mm` hexagonal hardwood soundbox tube (`LossyBore1D` + rear sound-window).
-pub fn build_cavity_tube(
-    spec: &ErhuPhysicalSpec,
-    sr_hz: f64,
-) -> Result<LossyBore1D, &'static str> {
-    let r_front = SKIN_EQ_RADIUS_M;
+/// Builds the last 120 mm of the hexagonal hardwood soundbox (`LossyBore1D` + rear sound-window).
+pub fn build_cavity_tube(spec: &ErhuPhysicalSpec, sr_hz: f64) -> Result<LossyBore1D, &'static str> {
+    let r_front = (spec.cavity_volume_m3 / (SOUNDBOX_LENGTH_M * PI)).sqrt();
     let r_win = r_front * spec.window_open_frac.clamp(0.20, 0.80).sqrt();
     let mut radii = vec![r_front; CAVITY_BORE_CELLS + 1];
     // Slight internal hexagonal flare-back taper into the carved rear sound-window lattice.
     radii[CAVITY_BORE_CELLS - 1] = 0.5 * (r_front + r_win);
     radii[CAVITY_BORE_CELLS] = r_win;
-    let mut bore = LossyBore1D::new(SOUNDBOX_LENGTH_M, &radii, Vec::new(), sr_hz)?;
+    let mut bore = LossyBore1D::new(SOUNDBOX_LENGTH_M - FRONT_CELL_M, &radii, Vec::new(), sr_hz)?;
     bore.rad_end = LevineSchwingerPort::unflanged(r_win);
     Ok(bore)
 }
 
 /// Builds the 16-channel orthogonal `Fwht16` FDN for wooden soundbox micro-reflections & studio room.
-pub fn build_room_fdn(
-    spec: &ErhuPhysicalSpec,
-    sr_hz: f64,
-) -> Result<UnitaryFdnBank, &'static str> {
+pub fn build_room_fdn(spec: &ErhuPhysicalSpec, sr_hz: f64) -> Result<UnitaryFdnBank, &'static str> {
     // Prime-length intimate concert room & wooden resonator reflections (3.8 ms .. 26.5 ms).
     const DELAY_MS: [f64; ERHU_FDN_CHANNELS] = [
         3.83, 4.61, 5.47, 6.41, 7.51, 8.77, 10.13, 11.63, 13.27, 14.99, 16.93, 18.79, 20.87, 22.97,
@@ -512,7 +684,7 @@ pub fn build_room_fdn(
     ];
     let delays: Vec<f64> = DELAY_MS.iter().map(|&ms| ms * 1e-3).collect();
     let rt60s: Vec<f64> = (0..ERHU_FDN_CHANNELS)
-        .map(|ch| 0.12 - 0.002 * ch as f64)
+        .map(|ch| 0.31 - 0.004 * ch as f64)
         .collect();
     let mut fdn = UnitaryFdnBank::new(
         FdnMixerKind::Fwht16,
