@@ -1,8 +1,8 @@
 //! Pedal mechanics, macro mapping, and 166-dim physical calibration vector controls for [`ConcertPiano`].
 
 use super::super::piano_spec::{
-    CALIB_DIM, CanonicalDiscreteSpec, HIGH_DIM, NUISANCE_DIM, NUM_KEYS, PianoPhysicalSpec,
-    SB_MODES, STAGE1_DIM, SYMP_OSC, apply_stage1_to_spec, build_vibro_operators,
+    CALIB_DIM, CanonicalDiscreteSpec, FDN_CHANNELS, HIGH_DIM, NUISANCE_DIM, NUM_KEYS,
+    PianoPhysicalSpec, SB_MODES, SR_HOST, STAGE1_DIM, apply_stage1_to_spec, build_vibro_operators,
 };
 use super::super::soundboard_fem::SoundboardModel;
 use super::super::string_scale::build_keyboard_scale;
@@ -11,8 +11,7 @@ use super::super::voice::{KeyVoice, PianoMacroMods};
 use super::ConcertPiano;
 use crate::MacroParams;
 use crate::instruments::Instrument;
-use crate::phs::{DiracJunction, PassiveSubsystem, PrimitiveUsageCounters};
-use std::f64::consts::PI;
+use crate::phs::{PassiveSubsystem, PrimitiveUsageCounters};
 
 impl ConcertPiano {
     /// Returns a fast fresh clone with zeroed dynamic state without re-solving the 560-mode FEM.
@@ -25,60 +24,55 @@ impl ConcertPiano {
 
     /// Applies the piano's `pa_to_fullscale` gain and 1st-order DC blocker to stereo acoustic pressure.
     pub fn apply_dc_and_scale(&mut self, pl: f64, pr: f64) -> [f64; 2] {
-        let r_hp = (-2.0 * PI * self.spec.radiation.dc_blocker_hz * self.dt).exp();
-        let pa_scale = self.spec.radiation.pa_to_fullscale * self.expression;
-        let raw = [pl * pa_scale, pr * pa_scale];
-        let mut out = [0.0; 2];
-        for ch in 0..2 {
-            let y = raw[ch] - self.hp_in[ch] + r_hp * self.hp_out[ch];
-            self.hp_in[ch] = raw[ch];
-            self.hp_out[ch] = y;
-            out[ch] = y;
-        }
-        out
+        self.dc_blocker.process(
+            pl,
+            pr,
+            self.spec.radiation.pa_to_fullscale * self.expression,
+            self.spec.radiation.dc_blocker_hz,
+            self.dt,
+        )
     }
 
     pub(super) fn step_sympathetic_harp(&mut self) {
-        let dt = self.dt;
-        let symp_scale = self.macro_mods.symp_scale;
-        self.symp_harp.bank.step_exact_simd(None);
-        for oi in 0..SYMP_OSC {
-            let ki = self.symp_harp.key[oi];
-            let sc = &self.scales[ki];
-            let v_symp0 = self.symp_harp.bank.p[oi];
-            let lift = ((self.voices[ki].damper_gap_m + 0.0001) / 0.0014).clamp(0.0, 1.0);
-            let base = if oi % 4 == 3 {
-                self.symp_harp.open_gain[oi]
+        let (scales, voices) = (&self.scales, &self.voices);
+        let board_all_active = self.core_board.omega_prewarped[SB_MODES - 1] > 0.0;
+        self.symp_harp.step_coupled(
+            &mut self.core_board,
+            board_all_active,
+            false,
+            |ki| &scales[ki].sb_coupling,
+            |ki| ((voices[ki].damper_gap_m + 0.0001) / 0.0014).clamp(0.0, 1.0),
+            self.symp_lift,
+            self.macro_mods.symp_scale,
+            self.dt,
+            &mut self.dirac_counters,
+        );
+    }
+
+    /// Sets explicit close-mic room mix (`0.0` = true dry decoupling with zero FDN echo leak).
+    pub fn set_room_mix(&mut self, room_mix: f64) {
+        if !room_mix.is_finite() {
+            return;
+        }
+        let clamped = room_mix.clamp(0.0, 2.0);
+        if (clamped - self.room_mix).abs() > 1e-12 {
+            self.room_mix = clamped;
+            self.apply_core_fdn_port_angles();
+        }
+        self.upper_body.set_room_mix(clamped);
+    }
+
+    pub(super) fn apply_core_fdn_port_angles(&mut self) {
+        let dry = self.room_mix <= 1e-12;
+        let sr_scale = (SR_HOST / self.sample_rate_hz).sqrt();
+        let scale = self.room_mix.clamp(0.0, 1.5) * sr_scale;
+        for c in 0..FDN_CHANNELS {
+            let phi = if dry {
+                0.0
             } else {
-                self.symp_harp.damped_gain[oi]
+                (self.core_fdn_base_angles[c] * scale).clamp(0.0, std::f64::consts::FRAC_PI_4)
             };
-            let kappa = (base + (self.symp_harp.pedal_gain[oi] - base) * lift.max(self.symp_lift))
-                * symp_scale;
-            let b_symp = self.symp_harp.sb_inv_mass[oi];
-            if kappa <= 0.0 || b_symp <= 1.0e-16 {
-                continue;
-            }
-            let (m0, m1) = (self.symp_harp.m0[oi], self.symp_harp.m1[oi]);
-            let vb: f64 = sc.sb_coupling[m0..m1]
-                .iter()
-                .zip(&self.core_board.p[m0..m1])
-                .map(|(a, b)| a * b)
-                .sum();
-            let (react_n, vb_mid) = DiracJunction::cayley_2way_counted(
-                &mut self.dirac_counters,
-                kappa * kappa,
-                b_symp,
-                kappa * v_symp0,
-                vb,
-                dt,
-            );
-            self.symp_harp.bank.p[oi] = v_symp0 - dt * kappa * vb_mid;
-            for (p_b, &c) in self.core_board.p[m0..m1]
-                .iter_mut()
-                .zip(&sc.sb_coupling[m0..m1])
-            {
-                *p_b += dt * c * react_n;
-            }
+            self.core_fdn.set_port_angle(c, phi);
         }
     }
 
@@ -148,6 +142,15 @@ impl ConcertPiano {
         let p = params.sanitized();
         self.macros = p;
         let d = |v: f64| v - 0.5;
+        // Single authoritative room_mix scaling (zero double-scaling across core + upper FDN).
+        let room_mix = if p.body_mic_distance <= 1e-6 {
+            0.0
+        } else if p.body_mic_distance < 0.5 {
+            2.0 * p.body_mic_distance
+        } else {
+            (1.6 * d(p.body_mic_distance)).exp2()
+        };
+        self.set_room_mix(room_mix);
         self.macro_mods = PianoMacroMods {
             felt_stiff_scale: (2.0 * d(p.exciter_hardness)).exp2(),
             felt_c2_scale: (-1.5 * d(p.exciter_hardness)).exp2(),
@@ -157,7 +160,6 @@ impl ConcertPiano {
             bridge_upper_scale: (1.2 * d(p.body_coupling)).exp2(),
             upper_rad_scale: (1.6 * d(p.resonator_brightness)).exp2(),
             stereo_width: 1.0 + 1.4 * d(p.resonator_detune_stereo),
-            fdn_wet_scale: (1.6 * d(p.body_mic_distance)).exp2(),
             direct_dry_scale: (-0.6 * d(p.body_mic_distance)).exp2(),
             symp_scale: (1.2 * d(p.body_coupling)).exp2(),
         };
@@ -222,11 +224,11 @@ impl ConcertPiano {
             self.rebuild_stage1_core(s1)?;
         }
         let ops = build_vibro_operators(
-            &self.soundboard.freqs_hz,
-            &self.soundboard.base_rad_lv,
-            &self.soundboard.base_rad_ld,
-            &self.soundboard.base_rad_rv,
-            &self.soundboard.base_rad_rd,
+            self.soundboard.freqs_hz.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+            self.soundboard.base_rad_lv.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+            self.soundboard.base_rad_ld.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+            self.soundboard.base_rad_rv.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+            self.soundboard.base_rad_rd.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
             s2,
         );
         self.upper_body = UpperBodyStage::from_operators(&ops, self.sample_rate_hz)?;
@@ -245,10 +247,10 @@ impl ConcertPiano {
         self.base_core_sigma = self.core_board.sigma_s_inv[..SB_MODES]
             .to_vec()
             .into_boxed_slice();
-        let (fdn, modes) = self
+        let (fdn, modes, angles) = self
             .soundboard
-            .build_core_fdn(&self.spec, self.sample_rate_hz)?;
-        (self.core_fdn, self.core_fdn_modes) = (fdn, modes);
+            .build_core_fdn_with_angles(&self.spec.radiation, self.sample_rate_hz)?;
+        (self.core_fdn, self.core_fdn_modes, self.core_fdn_base_angles) = (fdn, modes, angles);
         let (scales_vec, harp) =
             build_keyboard_scale(&self.spec, &self.soundboard, self.sample_rate_hz)?;
         self.scales = scales_vec.into_boxed_slice();
@@ -268,11 +270,11 @@ pub(super) fn build_uncalibrated_canonical(
 ) -> Result<CanonicalDiscreteSpec, &'static str> {
     let zero_theta = [0.0_f64; HIGH_DIM];
     let ops = build_vibro_operators(
-        &sb.freqs_hz,
-        &sb.base_rad_lv,
-        &sb.base_rad_ld,
-        &sb.base_rad_rv,
-        &sb.base_rad_rd,
+        sb.freqs_hz.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+        sb.base_rad_lv.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+        sb.base_rad_ld.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+        sb.base_rad_rv.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
+        sb.base_rad_rd.as_ref().try_into().map_err(|_| "expected 560 core modes")?,
         &zero_theta,
     );
     let (_, gpu_f32) = build_full_4096_tables(&ops);

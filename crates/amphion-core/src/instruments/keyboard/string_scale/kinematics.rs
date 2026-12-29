@@ -2,7 +2,7 @@
 
 use super::super::piano_spec::{ACTION_SAMPLES, LONG_MODES, MAX_PARTIALS, PianoPhysicalSpec};
 use super::super::soundboard_fem::bridge_coord;
-use super::{HammerShankStepMatrix, KeyScale};
+use super::{HammerShankStepMatrix, KeyScale, PluckedChoirSpec};
 use crate::phs::exciter::CROWN_QUAD_PTS;
 use std::f64::consts::PI;
 
@@ -474,6 +474,74 @@ pub fn build_hammer_shank_matrix(
         c_us: sub_dt * aug[2][5],
         c_vs: sub_dt * aug[3][5],
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_plucked_choir_partials(
+    spec: &PluckedChoirSpec,
+    mu_kg_m: f64,
+    m_single_kg: f64,
+    inharm_b: f64,
+    max_part_freq_hz: f64,
+    sr: f64,
+    part_freqs_hz: &mut [f64; MAX_PARTIALS],
+    part_omega0: &mut [f64; MAX_PARTIALS],
+    part_sigma: &mut [f64; MAX_PARTIALS],
+    bridge_phi_norm: &mut [f64; MAX_PARTIALS],
+    bridge_inv_m_cum: &mut [f64; MAX_PARTIALS + 1],
+    damper_vel_norm: &mut [[f64; MAX_PARTIALS]; 3],
+    damper_inv_m_cum: &mut [f64; MAX_PARTIALS + 1],
+    mut slope_k_opt: Option<&mut [f64; MAX_PARTIALS]>,
+    n_partials_out: &mut usize,
+) {
+    let ell_b = (spec.bridge_term_frac * spec.length_m).clamp(0.0005, 0.0065);
+    let z_char = (spec.tension_n * mu_kg_m).sqrt() * spec.bridge_coupling_scale;
+    let max_pf = (0.43 * sr).min(max_part_freq_hz);
+    let inv_sqrt_m = 1.0 / m_single_kg.sqrt();
+    // 3-point Gauss-Legendre distributed broadcloth flag offsets across `damper_pad_width_m`.
+    let half_w_ratio = (0.5 * spec.damper_pad_width_m / spec.length_m).clamp(0.003, 0.06);
+    let gl_offsets = [-0.774_596_669_241_483 * half_w_ratio, 0.0, 0.774_596_669_241_483 * half_w_ratio];
+    let sub_w_m = spec.damper_pad_width_m / 3.0;
+    let mut n_partials = 0usize;
+    bridge_inv_m_cum[0] = 0.0;
+    damper_inv_m_cum[0] = 0.0;
+    for k_idx in 0..MAX_PARTIALS {
+        let k = (k_idx + 1) as f64;
+        let fk = k * spec.f0_hz * (1.0 + inharm_b * k * k).sqrt();
+        if fk >= max_pf {
+            break;
+        }
+        let wk = 2.0 * PI * fk;
+        part_freqs_hz[k_idx] = fk;
+        part_omega0[k_idx] = wk;
+
+        let arg_d = (k * PI * sub_w_m / (2.0 * spec.length_m)).min(2.6);
+        let sinc_d = sinc_safe(arg_d);
+        let mut phi_d_sq_sum = 0.0_f64;
+        for (q, &off) in gl_offsets.iter().enumerate() {
+            let xq = (spec.damper_pos_ratio + off).clamp(0.02, 0.94);
+            let phi_q = (k * PI * xq).sin() * sinc_d;
+            damper_vel_norm[q][k_idx] = phi_q * inv_sqrt_m;
+            phi_d_sq_sum += phi_q * phi_q;
+        }
+        damper_inv_m_cum[k_idx + 1] = damper_inv_m_cum[k_idx] + (phi_d_sq_sum / 3.0) / m_single_kg;
+
+        let sign_b = if k_idx % 2 == 0 { 1.0 } else { -1.0 };
+        let g_bk = sign_b * z_char * sinc_safe(k * PI * ell_b / spec.length_m)
+            / (1.0 + inharm_b * k * k).sqrt();
+        bridge_phi_norm[k_idx] = g_bk * inv_sqrt_m;
+        bridge_inv_m_cum[k_idx + 1] = bridge_inv_m_cum[k_idx] + (g_bk * g_bk) / m_single_kg;
+
+        part_sigma[k_idx] = spec.air_loss_s_inv
+            + 0.5 * spec.thermoelastic_eta * wk
+            + 0.5 * spec.bending_visco_tau_s * (inharm_b * k * k) * wk * wk
+            + spec.bridge_pin_shear_1khz_s * (fk / 1000.0).powf(1.85);
+        if let Some(ref mut sk) = slope_k_opt {
+            sk[k_idx] = (k * PI) / spec.length_m;
+        }
+        n_partials += 1;
+    }
+    *n_partials_out = n_partials;
 }
 
 #[inline]

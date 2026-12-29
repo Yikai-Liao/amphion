@@ -6,6 +6,7 @@
 
 mod controls;
 
+use super::chassis::DcBlockerStereo;
 use super::piano_spec::{
     CanonicalDiscreteSpec, FDN_CHANNELS, GpuVibroTablesF32, NUM_KEYS, PianoPhysicalSpec, SB_MODES,
     UPPER_GPU_MODES, calibration_param_bounds,
@@ -49,6 +50,8 @@ pub struct ConcertPiano {
     symp_harp: SympatheticHarp,
     core_fdn: UnitaryFdnBank,
     core_fdn_modes: [usize; FDN_CHANNELS],
+    core_fdn_base_angles: [f64; FDN_CHANNELS],
+    room_mix: f64,
     upper_body: UpperBodyStage,
     scales: Box<[KeyScale]>,
     voices: Box<[KeyVoice]>,
@@ -66,8 +69,7 @@ pub struct ConcertPiano {
     dirac_counters: PrimitiveUsageCounters,
     param_specs: Box<[PhysicalParamBound]>,
     ext_core_force: Box<[f64]>,
-    hp_in: [f64; 2],
-    hp_out: [f64; 2],
+    dc_blocker: DcBlockerStereo,
     last_net_fv: f64,
     last_net_fh: f64,
 }
@@ -116,7 +118,8 @@ impl ConcertPiano {
         let base_core_sigma = core_board.sigma_s_inv[..SB_MODES]
             .to_vec()
             .into_boxed_slice();
-        let (core_fdn, core_fdn_modes) = soundboard.build_core_fdn(&spec, sr)?;
+        let (core_fdn, core_fdn_modes, core_fdn_base_angles) =
+            soundboard.build_core_fdn_with_angles(&spec.radiation, sr)?;
         let (scales_vec, symp_harp) = build_keyboard_scale(&spec, &soundboard, sr)?;
         let mut voices_vec = Vec::with_capacity(NUM_KEYS);
         for (ki, sc) in scales_vec.iter().enumerate() {
@@ -136,6 +139,8 @@ impl ConcertPiano {
             symp_harp,
             core_fdn,
             core_fdn_modes,
+            core_fdn_base_angles,
+            room_mix: 1.0,
             upper_body,
             scales: scales_vec.into_boxed_slice(),
             voices: voices_vec.into_boxed_slice(),
@@ -153,8 +158,7 @@ impl ConcertPiano {
             dirac_counters: PrimitiveUsageCounters::default(),
             param_specs: calibration_param_bounds(),
             ext_core_force: vec![0.0_f64; SB_MODES].into_boxed_slice(),
-            hp_in: [0.0; 2],
-            hp_out: [0.0; 2],
+            dc_blocker: DcBlockerStereo::default(),
             last_net_fv: 0.0,
             last_net_fh: 0.0,
         })
@@ -267,7 +271,7 @@ impl ConcertPiano {
                 net_fv += 0.25 * fa;
                 v.action_age += 1;
                 any_action = true;
-                for (dst, &c) in self.ext_core_force.iter_mut().zip(&sc.sb_coupling) {
+                for (dst, &c) in self.ext_core_force.iter_mut().zip(sc.sb_coupling.iter()) {
                     *dst += fa * c;
                 }
             }
@@ -311,9 +315,15 @@ impl ConcertPiano {
             net_fh += fh;
         }
         self.step_sympathetic_harp();
-        let (fdn_l, fdn_r) = self
-            .core_fdn
-            .step_coupled_modal(&mut self.core_board.p, &self.core_fdn_modes);
+        let (fdn_l, fdn_r) = if self.room_mix <= 1e-12 {
+            let _ = self.core_fdn.step_free();
+            (0.0, 0.0)
+        } else {
+            let ((rl, rr), _) = self
+                .core_fdn
+                .step_coupled_modal_bank(&mut self.core_board, &self.core_fdn_modes);
+            (rl * self.room_mix, rr * self.room_mix)
+        };
         self.last_net_fv = net_fv;
         self.last_net_fh = net_fh;
         [fdn_l, fdn_r]
@@ -330,8 +340,9 @@ impl Instrument for ConcertPiano {
         self.sample_rate_hz = sample_rate_hz;
         self.dt = 1.0 / sample_rate_hz;
         self.core_board.prepare(sample_rate_hz)?;
-        self.symp_harp.bank.prepare(sample_rate_hz)?;
+        self.symp_harp.prepare(sample_rate_hz)?;
         self.core_fdn.prepare(sample_rate_hz)?;
+        self.apply_core_fdn_port_angles();
         self.upper_body.prepare(sample_rate_hz)?;
         for (ki, (sc, v)) in self
             .scales
@@ -358,8 +369,7 @@ impl Instrument for ConcertPiano {
         self.symp_lift = 0.0;
         self.una_corda = 0.0;
         self.sostenuto = 0.0;
-        self.hp_in = [0.0; 2];
-        self.hp_out = [0.0; 2];
+        self.dc_blocker.reset();
         self.last_net_fv = 0.0;
         self.last_net_fh = 0.0;
     }
@@ -399,7 +409,7 @@ impl Instrument for ConcertPiano {
 
     fn set_expression(&mut self, value: f64) {
         if value.is_finite() {
-            self.expression = value.clamp(0.0, 2.0);
+            self.expression = value.clamp(0.0, 1.0);
         }
     }
 
