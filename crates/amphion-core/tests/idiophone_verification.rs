@@ -449,6 +449,13 @@ fn marimba_exact_gate_g3_analytical_energy_balance() {
         total_diss > 0.1 * e0,
         "expected substantial genuine dissipation, got {total_diss:.3e} vs e0={e0:.3e}"
     );
+    // After 100 ms (well past mallet rebound), passive downward-first r-SAV relaxation must
+    // drain residual unloading SAV potential down to baseline C_0 = 1e-12 J (never frozen).
+    let end_nl = marimba.energy_ledger().nonlinear_j;
+    assert!(
+        end_nl <= 1.01e-12,
+        "residual frozen mallet r-SAV potential after rebound: nonlinear_j={end_nl:.3e} J > 1.01e-12 J"
+    );
 }
 
 #[test]

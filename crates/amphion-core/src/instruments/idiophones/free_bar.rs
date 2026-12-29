@@ -50,7 +50,7 @@ pub const FREE_BAR_MALLET_SHIFT_C0: f64 = 1.0e-12;
 pub const FREE_BAR_LAUNCH_GAP_M: f64 = 2.0e-5;
 
 /// First four Euler-Bernoulli free-free beam eigenvalues `beta_n * L`.
-const FREE_FREE_BETAS: [f64; 4] = [
+pub const FREE_FREE_BETAS: [f64; 4] = [
     4.730_040_744_862_704,
     7.853_204_624_095_838,
     10.995_607_838_001_671,
@@ -556,12 +556,41 @@ impl<const M: usize> FreeBarVoice<M> {
         }
     }
 
+    /// Passively relaxes any residual post-separation `r_sav` unloading drift downward toward
+    /// `r_0 = sqrt(2 * C_0)` (POMA-2025 downward-first r-SAV relaxation), returning the exact
+    /// analytical dissipated energy `0.5 * (r_old^2 - r_new^2) >= 0.0` (strictly `0.0` in
+    /// lossless audit mode).
+    #[inline]
+    fn relax_separated_mallet_sav(&mut self, dt: f64) -> f64 {
+        if self.lossless_audit {
+            return 0.0;
+        }
+        let r0 = (2.0 * self.mallet.shift_c0).sqrt();
+        let r_old = self.mallet.r_sav;
+        if r_old.abs() <= r0 + 1e-15 {
+            return 0.0;
+        }
+        const SAV_RELAX_TAU_S: f64 = 5.0e-4;
+        let alpha = (-dt / SAV_RELAX_TAU_S).exp();
+        let excess = r_old.abs() - r0;
+        let r_new_mag = if excess * alpha < 1e-14 {
+            r0
+        } else {
+            r0 + excess * alpha
+        };
+        let r_new = r_new_mag.copysign(r_old);
+        self.mallet.r_sav = r_new;
+        (0.5 * (r_old * r_old - r_new * r_new)).max(0.0)
+    }
+
     fn step_coupled_physics(&mut self, dt: f64) -> (f64, f64, f64) {
         let h = 0.5 * dt;
         let near_bar =
             self.mallet.active && (self.mallet.pos_m > -0.02 || self.mallet.vel_m_s > 0.0);
         if !near_bar {
-            return self.step_tube_only(dt);
+            let sav_diss = self.relax_separated_mallet_sav(dt);
+            let (p_c, u_h, diss) = self.step_tube_only(dt);
+            return (p_c, u_h, diss + sav_diss);
         }
 
         let w_m_n = self.bar.current_port_displacement(&self.mallet_access);
@@ -572,10 +601,12 @@ impl<const M: usize> FreeBarVoice<M> {
 
         if delta_pred <= 0.0 {
             self.mallet.pos_m += dt * self.mallet.vel_m_s;
+            let sav_diss = self.relax_separated_mallet_sav(dt);
             if self.mallet.pos_m <= -0.02 && self.mallet.vel_m_s <= 0.0 {
                 self.mallet.active = false;
             }
-            return self.step_tube_only(dt);
+            let (p_c, u_h, diss) = self.step_tube_only(dt);
+            return (p_c, u_h, diss + sav_diss);
         }
 
         self.step_simultaneous_mallet_and_tube(dt, delta_pred, v_m0, w_t_n)
@@ -656,7 +687,9 @@ impl<const M: usize> FreeBarVoice<M> {
             ) || f_m < 0.0)
         {
             self.mallet.pos_m += dt * self.mallet.vel_m_s;
-            return self.step_tube_only(dt);
+            let sav_diss = self.relax_separated_mallet_sav(dt);
+            let (p_c, u_h, diss) = self.step_tube_only(dt);
+            return (p_c, u_h, diss + sav_diss);
         }
 
         self.mallet.steps_executed += 1;

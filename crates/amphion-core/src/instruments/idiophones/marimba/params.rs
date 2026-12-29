@@ -51,7 +51,7 @@ pub struct MarimbaParams {
     pub core_exponent_p: f64,
     /// Inner core Hunt-Crossley viscoelastic damping `eta_inner` (`s / m`).
     pub core_damping_eta: f64,
-    /// Physical `pp` striking velocity at `vel -> 0` (`m / s`, GM2 quadratic kinematics).
+    /// Physical `pp` striking velocity at `vel -> 0` (`m / s`, Weber-Fechner dB-linear kinematics).
     pub mallet_v_min_m_s: f64,
     /// Physical `ff` concert striking velocity at `vel = 1.0` (`m / s`, Dahl 2004).
     pub mallet_v_max_m_s: f64,
@@ -80,32 +80,32 @@ impl Default for MarimbaParams {
         Self {
             f2_ratio: 4.000,
             f3_ratio: 10.00,
-            sigma_0_s_inv: 2.15,
-            loss_factor_eta: 0.0026,
-            kelvin_voigt_tau_us: 0.30,
-            strike_offset_ratio: 0.031,
-            f2_rad_efficiency: 0.56,
-            f3_rad_efficiency: 0.27,
-            wood_knock_coupling: 2.35,
-            wood_knock_sigma_s_inv: 300.0,
+            sigma_0_s_inv: 0.73,
+            loss_factor_eta: 0.0054,
+            kelvin_voigt_tau_us: 0.28,
+            strike_offset_ratio: 0.034,
+            f2_rad_efficiency: 0.67,
+            f3_rad_efficiency: 0.08,
+            wood_knock_coupling: 1.30,
+            wood_knock_sigma_s_inv: 240.0,
             mallet_mass_kg: 0.036,
-            yarn_stiffness_k: 1.45e6,
-            yarn_exponent_p: 1.26,
-            yarn_damping_eta: 0.040,
-            core_stiffness_k: 1.00e10,
-            core_exponent_p: 2.55,
-            core_damping_eta: 0.030,
-            mallet_v_min_m_s: 0.015,
+            yarn_stiffness_k: 1.13e6,
+            yarn_exponent_p: 1.20,
+            yarn_damping_eta: 0.032,
+            core_stiffness_k: 3.9e9,
+            core_exponent_p: 2.75,
+            core_damping_eta: 0.022,
+            mallet_v_min_m_s: 0.084,
             mallet_v_max_m_s: 3.15,
             mallet_contact_radius_m: 0.015,
-            tube_q_ref: 22.0,
+            tube_q_ref: 25.0,
             tube_aperture_coupling: 0.24,
-            tube_mouth_rad_efficiency: 1.45,
+            tube_mouth_rad_efficiency: 1.50,
             mic_distance_m: 0.56,
             room_fdn_coupling_rad: 0.0022,
-            room_fdn_rt60_s: 0.82,
-            room_fdn_lp_hz: 3_600.0,
-            room_fdn_wet_gain: 0.22,
+            room_fdn_rt60_s: 0.92,
+            room_fdn_lp_hz: 2_400.0,
+            room_fdn_wet_gain: 0.28,
         }
     }
 }
@@ -133,7 +133,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "1/s",
         min: 0.60,
         max: 7.50,
-        default_value: 2.15,
+        default_value: 0.73,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -141,7 +141,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.0015,
         max: 0.0150,
-        default_value: 0.0026,
+        default_value: 0.0054,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -149,7 +149,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "us",
         min: 0.08,
         max: 12.0,
-        default_value: 0.30,
+        default_value: 0.28,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -157,7 +157,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.008,
         max: 0.16,
-        default_value: 0.031,
+        default_value: 0.034,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -165,7 +165,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.15,
         max: 2.50,
-        default_value: 0.56,
+        default_value: 0.67,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -173,7 +173,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.02,
         max: 0.90,
-        default_value: 0.27,
+        default_value: 0.08,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -181,7 +181,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.05,
         max: 6.00,
-        default_value: 2.35,
+        default_value: 1.30,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -189,7 +189,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "1/s",
         min: 80.0,
         max: 750.0,
-        default_value: 300.0,
+        default_value: 240.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -205,7 +205,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "N/m^p",
         min: 1.5e5,
         max: 1.2e7,
-        default_value: 1.45e6,
+        default_value: 1.13e6,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -213,7 +213,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 1.15,
         max: 1.95,
-        default_value: 1.26,
+        default_value: 1.20,
         log_scale: false,
     },
     PhysicalParamBound {
@@ -221,7 +221,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "s/m",
         min: 0.008,
         max: 0.35,
-        default_value: 0.040,
+        default_value: 0.032,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -229,7 +229,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "N/m^p",
         min: 5.0e7,
         max: 2.5e10,
-        default_value: 1.00e10,
+        default_value: 3.9e9,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -237,7 +237,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 2.10,
         max: 2.90,
-        default_value: 2.55,
+        default_value: 2.75,
         log_scale: false,
     },
     PhysicalParamBound {
@@ -245,7 +245,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "s/m",
         min: 0.008,
         max: 0.30,
-        default_value: 0.030,
+        default_value: 0.022,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -253,7 +253,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "m/s",
         min: 0.005,
         max: 0.20,
-        default_value: 0.015,
+        default_value: 0.084,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -277,7 +277,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 10.0,
         max: 45.0,
-        default_value: 22.0,
+        default_value: 25.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -293,7 +293,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.25,
         max: 2.80,
-        default_value: 1.45,
+        default_value: 1.50,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -317,7 +317,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "s",
         min: 0.22,
         max: 1.05,
-        default_value: 0.82,
+        default_value: 0.92,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -325,7 +325,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "Hz",
         min: 1_800.0,
         max: 9_500.0,
-        default_value: 3_600.0,
+        default_value: 2_400.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -333,7 +333,7 @@ pub const MARIMBA_PARAM_SPECS: [PhysicalParamBound; MARIMBA_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.04,
         max: 0.65,
-        default_value: 0.22,
+        default_value: 0.28,
         log_scale: true,
     },
 ];

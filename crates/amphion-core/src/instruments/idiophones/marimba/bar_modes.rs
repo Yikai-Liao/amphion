@@ -13,9 +13,9 @@
 
 use super::params::MarimbaParams;
 use crate::instruments::idiophones::free_bar::{
-    C_AIR, DualLayerMalletStrike, FREE_BAR_FDN_CHANNELS, FreeBarRoomBus, FreeBarVoiceDesign,
-    free_free_beam_mode_shape, mallet_patch_mode_shape, size_quarter_wave_tube,
-    unbaffled_bar_dipole_rad_pa,
+    C_AIR, DualLayerMalletStrike, FREE_BAR_FDN_CHANNELS, FREE_FREE_BETAS, FreeBarRoomBus,
+    FreeBarVoiceDesign, free_free_beam_mode_shape, mallet_patch_mode_shape,
+    size_quarter_wave_tube, unbaffled_bar_dipole_rad_pa,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -38,18 +38,25 @@ const REF_FREQ_HZ: f64 = 130.812_782_65;
 /// Honduran rosewood (*Dalbergia stevensonii*) bulk density (`kg / m^3`).
 const RHO_ROSEWOOD: f64 = 960.0;
 
-/// Secondary orthotropic rosewood torsional, lateral-bending, and cross-grain frequency ratios
-/// (modes 4..16). Strictly above `4.00 * f0` on an arch-undercut concert rosewood bar
-/// (Rossing 2000; Bork 1995 — zero spurious uniform-bar `2.76 * f0` ghost modes).
-const SECONDARY_RATIOS: [f64; 12] = [
-    3.92, 4.72, 5.55, 6.48, 7.55, 8.85, 10.90, 12.85, 15.10, 17.80, 21.20, 25.00,
+/// Cross-grain transverse arch-plate bending & high orthotropic wood-thud modes at `C3`
+/// (`1.39 kHz - 3.50 kHz`, modes 4..16).
+///
+/// On an arch-undercut Honduran rosewood bar (Bork 1995; Rossing 2000), vertical center strikes
+/// sit on a node of antisymmetric torsion (`T1`) while strongly exciting symmetric cross-grain
+/// transverse plate bending across bar width `w` (`f_cross ~ h_arch / w^2`). Starting at `1.39 kHz`
+/// at `C3` (`~1.31 kHz` at `G2`) places the warm woody body thud cleanly in `1.30-3.5 kHz` without
+/// polluting the `0.9-1.3 kHz` flexural overtone band around `4*f0`.
+const CROSS_GRAIN_C3_HZ: [f64; 12] = [
+    1_390.0, 1_510.0, 1_640.0, 1_785.0, 1_940.0, 2_110.0,
+    2_295.0, 2_500.0, 2_720.0, 2_960.0, 3_220.0, 3_500.0,
 ];
 
-/// Broadband localized Honduran rosewood thickness-shear & yarn-on-grain contact knock
-/// base frequencies at `C3` spanning `2.15 kHz – 15.8 kHz` (modes 16..32).
+/// Broadband localized Honduran rosewood thickness-shear & yarn-fiber micro-contact modes
+/// at `C3` spanning `3.15 kHz – 18.8 kHz` (modes 16..32), radiated by the compact Hertzian
+/// contact spot (`a_H ≈ 0.35 * r_c`).
 const SURFACE_KNOCK_C3_HZ: [f64; 16] = [
-    1_650.0, 1_910.0, 2_210.0, 2_560.0, 2_970.0, 3_440.0, 3_990.0, 4_630.0,
-    5_370.0, 6_230.0, 7_230.0, 8_390.0, 9_740.0, 11_300.0, 13_100.0, 15_200.0,
+    3_150.0, 3_545.0, 3_990.0, 4_490.0, 5_055.0, 5_690.0, 6_405.0, 7_210.0,
+    8_115.0, 9_135.0, 10_280.0, 11_570.0, 13_025.0, 14_660.0, 16_500.0, 18_570.0,
 ];
 
 /// Converts MIDI note number (`0..=127`) to equal-tempered concert pitch (`A4 = 440 Hz`).
@@ -86,15 +93,27 @@ fn rosewood_bar_geometry(f0_hz: f64) -> (f64, f64, f64, f64, f64) {
     (l_bar, w_bar, h_bar, m_bar, undercut_fill)
 }
 
-/// Evaluates Chaigne-Doutaut (1997) Kelvin-Voigt viscoelastic bar amplitude decay rate (`s^-1`):
-/// `sigma(f) = sigma_0 + pi * tan(delta_L) * f + 0.5 * tau_kv * (2 * pi * f)^2`.
+/// Evaluates orthotropic Timoshenko + Chaigne-Doutaut (1997) Kelvin-Voigt viscoelastic
+/// amplitude decay rate (`s^-1`) for flexural mode `mode_idx` (`0..4`) of an arch-undercut
+/// Honduran rosewood bar (`E_L / G_LT ≈ 12.5`, shear loss tangent `tan(delta_G) ≈ 3.8 * tan(delta_L)`,
+/// Bucur 2006):
+/// `sigma(f, n) = sigma_0 + pi * eta_eff(n) * f + 0.5 * tau_kv * (2 * pi * f)^2`.
 #[inline]
-fn viscoelastic_flexural_sigma(f_hz: f64, params: &MarimbaParams, decay_scale: f64) -> f64 {
+fn viscoelastic_flexural_sigma(
+    f_hz: f64,
+    mode_idx: usize,
+    h_over_l: f64,
+    params: &MarimbaParams,
+    decay_scale: f64,
+) -> f64 {
+    let beta = FREE_FREE_BETAS[mode_idx.min(FREE_FREE_BETAS.len() - 1)];
+    // Timoshenko transverse-shear-to-bending strain energy ratio: (E_L / (kappa * G_LT)) * (beta*h/(sqrt(12)*L))^2.
+    let shear_ratio = 1.25 * (beta * h_over_l).powi(2);
+    // Orthotropic wood transverse shear loss tangent is ~3.8x longitudinal bending loss tangent.
+    let eta_eff = params.loss_factor_eta * (1.0 + 3.8 * shear_ratio) / (1.0 + shear_ratio);
     let tau_kv_s = params.kelvin_voigt_tau_us * 1.0e-6;
     let omega = TAU * f_hz;
-    let raw = params.sigma_0_s_inv
-        + PI * params.loss_factor_eta * f_hz
-        + 0.5 * tau_kv_s * omega * omega;
+    let raw = params.sigma_0_s_inv + PI * eta_eff * f_hz + 0.5 * tau_kv_s * omega * omega;
     raw / decay_scale.clamp(0.25, 4.0)
 }
 
@@ -110,7 +129,8 @@ pub fn design_bar_note(
     stereo_width: f64,
 ) -> BarNoteDesign {
     let f0 = midi_note_to_hz(note);
-    let (l_bar, w_bar, _h_bar, m_bar, undercut_fill) = rosewood_bar_geometry(f0);
+    let (l_bar, w_bar, h_bar, m_bar, undercut_fill) = rosewood_bar_geometry(f0);
+    let h_over_l = h_bar / l_bar;
     let bar_area = l_bar * w_bar;
     let inv_sqrt_m = 1.0 / m_bar.sqrt();
     let w1_center = free_free_beam_mode_shape(0, 0.5);
@@ -147,18 +167,19 @@ pub fn design_bar_note(
     freq_hz[2] = f0 * params.f3_ratio * inharm_shift;
     freq_hz[3] = f0 * 17.5 * inharm_shift;
 
-    sigma_s_inv[0] = viscoelastic_flexural_sigma(f0, params, decay_scale).clamp(0.4, 45.0);
-    sigma_s_inv[1] = viscoelastic_flexural_sigma(freq_hz[1], params, decay_scale).clamp(2.0, 160.0);
-    sigma_s_inv[2] = viscoelastic_flexural_sigma(freq_hz[2], params, decay_scale).clamp(4.0, 260.0);
-    sigma_s_inv[3] = viscoelastic_flexural_sigma(freq_hz[3], params, decay_scale).clamp(8.0, 400.0);
+    sigma_s_inv[0] =
+        viscoelastic_flexural_sigma(f0, 0, h_over_l, params, decay_scale).clamp(0.4, 45.0);
+    sigma_s_inv[1] =
+        viscoelastic_flexural_sigma(freq_hz[1], 1, h_over_l, params, decay_scale).clamp(2.0, 180.0);
+    sigma_s_inv[2] =
+        viscoelastic_flexural_sigma(freq_hz[2], 2, h_over_l, params, decay_scale).clamp(4.0, 320.0);
+    sigma_s_inv[3] =
+        viscoelastic_flexural_sigma(freq_hz[3], 3, h_over_l, params, decay_scale).clamp(8.0, 480.0);
 
-    // Deep arch undercuts on bass bars concentrate Mode-2 flexural curvature into the thin central
-    // arch (Henrique & Antunes 2003), increasing off-center excitation slope by ~0.85/undercut_fill
-    // while preserving the exact W_2(0.5) == 0 antisymmetric center node.
-    let arch_f2_gain = (0.85 / undercut_fill).clamp(0.95, 1.55);
+    // Exact free-free beam modal excitation integrated over the finite mallet yarn-crown patch
+    // (preserves exact W_2(0.5) == 0 and W_4(0.5) == 0 center nodes).
     for (k, slot) in phi_mallet.iter_mut().enumerate().take(4) {
-        let shape = mallet_patch_mode_shape(k, pos, patch_hw);
-        *slot = inv_sqrt_m * shape * if k == 1 { arch_f2_gain } else { 1.0 };
+        *slot = inv_sqrt_m * mallet_patch_mode_shape(k, pos, patch_hw);
     }
 
     // Physical finite-distance 3D unbaffled rectangular-bar dipole radiation (in SI Pascals).
@@ -179,63 +200,71 @@ pub fn design_bar_note(
     // - Mode 4 (17.5*f0): short-wavelength multi-lobe bending.
     let kd1 = (TAU * f0 / C_AIR) * (0.36 * l_bar);
     let free_quad1 = (0.30 + (kd1 * kd1) / (1.0 + kd1 * kd1)).min(1.0);
-    let kl2 = (TAU * freq_hz[1] / C_AIR) * (0.50 * l_bar);
-    let lon_dip2 = kl2 / (1.0 + kl2 * kl2).sqrt();
-    let kl3 = (TAU * freq_hz[2] / C_AIR) * (0.33 * l_bar);
-    let lon_rad3 = kl3 / (1.0 + kl3 * kl3).sqrt();
-    let kl4 = (TAU * freq_hz[3] / C_AIR) * (0.20 * l_bar);
+    let kl3 = (TAU * freq_hz[2] / C_AIR) * (0.16 * l_bar);
+    let quad3 = (kl3 * kl3) / (1.0 + kl3 * kl3);
+    let kl4 = (TAU * freq_hz[3] / C_AIR) * (0.14 * l_bar);
     let lon_rad4 = (kl4 * kl4) / (1.0 + kl4 * kl4);
 
     rad_bar[0] = rad_f1 * free_quad1;
-    rad_bar[1] = rad_f2_base * lon_dip2 * params.f2_rad_efficiency * bright_scale;
-    rad_bar[2] = rad_f3_base * lon_rad3 * params.f3_rad_efficiency * bright_scale;
+    // Mode 2 (4*f0) already includes front-back strip dipole efficiency in `rad_f2_base`.
+    rad_bar[1] = rad_f2_base * params.f2_rad_efficiency * bright_scale;
+    rad_bar[2] = rad_f3_base * quad3 * params.f3_rad_efficiency * bright_scale;
     rad_bar[3] = rad_f4_base * lon_rad4 * 0.45 * params.f3_rad_efficiency * bright_scale;
     rad_room[0] = rad_bar[0];
     rad_room[1] = rad_bar[1];
-    rad_room[2] = rad_bar[2];
-    rad_room[3] = rad_bar[3] * 0.5;
+    rad_room[2] = 0.0;
+    rad_room[3] = 0.0;
 
-    // 2. Secondary orthotropic rosewood torsional, lateral-bending & cross-grain modes (4..16).
+    // 2. Symmetric orthotropic cross-grain arch-plate bending modes (4..16),
+    //    scaling physically with arch cross-section `(h_bar * undercut_fill) / w_bar^2`
+    //    normalized to `C3` (`3.4525 m^-1`). Produces warm `1.35-3.5 kHz` rosewood body
+    //    thud under the plush yarn-crown footprint (`crown_lpf`) without spilling into
+    //    the `0.9-1.3 kHz` flexural overtone band or harsh `4-6.3 kHz` band.
     let knock_base = params.wood_knock_coupling * bright_scale;
     let knock_sigma = params.wood_knock_sigma_s_inv;
     let patch_area = PI * params.mallet_contact_radius_m * params.mallet_contact_radius_m * 3.4;
-    for (idx, &ratio) in SECONDARY_RATIOS.iter().enumerate() {
+    let cross_reg =
+        (((h_bar * undercut_fill) / (w_bar * w_bar)) / 3.4525).powf(0.45).clamp(0.92, 1.25);
+    for (idx, &f_base) in CROSS_GRAIN_C3_HZ.iter().enumerate() {
         let k = 4 + idx;
-        let grain = 1.0 + 0.040 * det_wood_grain(0x4100 + u64::from(note) * 32 + idx as u64);
-        let f_k = (f0 * ratio * grain * inharm_shift).min(15_800.0);
+        let grain = 1.0 + 0.045 * det_wood_grain(0x4100 + u64::from(note) * 32 + idx as u64);
+        let f_k = (f_base * cross_reg * grain * inharm_shift).min(15_800.0);
         freq_hz[k] = f_k;
-        // Cross-grain orthotropic rosewood torsional/lateral modes damp rapidly into the attack knock
-        // (Q ~ 8-18; avoids ringing in empty semitone gaps between pitched flexural overtones).
-        sigma_s_inv[k] = (knock_sigma * (0.95 + 0.08 * idx as f64) + 0.045 * f_k).clamp(160.0, 960.0);
-        // Torsional/lateral coupling scales gently with off-centerline strike offset.
-        let tap = (0.14 + 0.20 * off_center) / (1.0 + 0.16 * idx as f64);
+        sigma_s_inv[k] =
+            (knock_sigma * (0.90 + 0.05 * idx as f64) + 0.032 * f_k).clamp(180.0, 880.0);
+        let kr_c = (TAU * f_k / C_AIR) * (1.20 * params.mallet_contact_radius_m);
+        let crown_lpf = 1.0 / (1.0 + kr_c * kr_c);
+        let tap = (0.76 + 0.20 * off_center) * crown_lpf / (1.0 + 0.05 * idx as f64);
         let sgn = if idx % 2 == 0 { 1.0 } else { -1.0 };
         phi_mallet[k] = inv_sqrt_m * tap * sgn;
         let rad_k = unbaffled_bar_dipole_rad_pa(f_k, patch_area, w_bar, m_bar, r_mic);
         let rad_pol = if idx % 3 == 0 { -1.0 } else { 1.0 };
-        rad_bar[k] = rad_pol * rad_k * knock_base * 0.28 / (1.0 + 0.14 * idx as f64);
-        rad_room[k] = rad_bar[k] * 0.25;
+        rad_bar[k] = rad_pol * rad_k * knock_base * 2.05 / (1.0 + 0.05 * idx as f64);
+        rad_room[k] = 0.0;
     }
 
-    // 3. Broadband localized Honduran rosewood thickness-shear & yarn-contact knock modes (16..32),
-    //    spanning 2.15 kHz – 17.5 kHz to reproduce crisp woody presence and upper contact air.
-    let surf_reg = (f0 / REF_FREQ_HZ).powf(0.14).clamp(0.78, 1.48);
+    // 3. Broadband localized Honduran rosewood thickness-shear & yarn-fiber micro-contact
+    //    modes (16..32), spanning `3.15 kHz - 18.8 kHz`. Radiated via compact Rayleigh
+    //    Hertzian contact-spot volume acceleration (`a_H ~ 0.27 * r_c ~ 4.0 mm`,
+    //    `p_rad ~ k * a_H`), keeping `4-6.3 kHz` plush & controlled while preserving
+    //    natural `8-16 kHz` wool-yarn contact air.
+    let surf_reg = (f0 / REF_FREQ_HZ).powf(0.10).clamp(0.86, 1.30);
     for (idx, &f_base) in SURFACE_KNOCK_C3_HZ.iter().enumerate() {
         let k = 16 + idx;
-        let grain = 1.0 + 0.072 * det_wood_grain(0x8200 + u64::from(note) * 32 + idx as u64);
-        let f_k = (f_base * surf_reg * grain * inharm_shift).min(17_600.0);
+        let grain = 1.0 + 0.07 * det_wood_grain(0x8200 + u64::from(note) * 32 + idx as u64);
+        let f_k = (f_base * surf_reg * grain * inharm_shift).min(19_800.0);
         freq_hz[k] = f_k;
         sigma_s_inv[k] =
-            (knock_sigma * (0.95 + 0.07 * idx as f64) + 0.018 * f_k).clamp(240.0, 1_600.0);
-        let tap = 0.56 + 0.14 * off_center;
+            (knock_sigma * (0.90 + 0.04 * idx as f64) + 0.012 * f_k).clamp(210.0, 950.0);
+        let tap = 0.50 + 0.10 * off_center;
         let sgn = if idx % 2 == 0 { -1.0 } else { 1.0 };
         phi_mallet[k] = inv_sqrt_m * tap * sgn;
         let rad_k = unbaffled_bar_dipole_rad_pa(f_k, patch_area, w_bar, m_bar, r_mic);
-        // Overhead on-axis acoustic beaming of localized mallet-patch radiation (k * r_patch).
-        let kr_patch = (TAU * f_k / C_AIR) * params.mallet_contact_radius_m;
-        let patch_beaming = (1.0 + kr_patch * kr_patch).sqrt().min(2.8);
+        let ka_h = (TAU * f_k / C_AIR) * (0.27 * params.mallet_contact_radius_m);
+        let compact_rad = ka_h * (1.0 + 1.45 * ka_h * ka_h).sqrt().min(5.6);
         let rad_pol = if (idx / 2) % 2 == 0 { 1.0 } else { -1.0 };
-        rad_bar[k] = rad_pol * rad_k * patch_beaming * knock_base * 0.62;
+        rad_bar[k] = rad_pol * rad_k * compact_rad * knock_base * 1.35;
+        rad_room[k] = 0.0;
     }
 
     // Bidirectional pneumatic coupling between bar fundamental antinode and quarter-wave tube.
@@ -260,9 +289,9 @@ pub fn design_bar_note(
 
 /// Computes physical dual-layer yarn+core SI mallet launch parameters for a note strike.
 ///
-/// Uses General MIDI 2 (MMA RP-027) fixed quadratic velocity/expression kinematics mapped
-/// linearly onto physical SI striking speeds `[mallet_v_min_m_s, mallet_v_max_m_s]` (zero
-/// ad-hoc calibrated velocity curve exponents).
+/// Uses Weber-Fechner perceptual dB-linear MIDI velocity mapping directly between physical
+/// SI striking speeds `[mallet_v_min_m_s, mallet_v_max_m_s]` (equal MIDI velocity increments
+/// correspond to equal dB dynamic steps; zero ad-hoc calibrated curve exponents).
 pub fn build_mallet_strike(
     velocity: f64,
     expression: f64,
@@ -272,10 +301,10 @@ pub fn build_mallet_strike(
 ) -> DualLayerMalletStrike {
     let vel = velocity.clamp(0.01, 1.0);
     let expr = expression.clamp(0.05, 1.0);
-    let gm2_dyn = (vel * vel) * (expr * expr);
-    let v_min = params.mallet_v_min_m_s.max(0.01);
+    let dyn_norm = (vel * expr).clamp(0.0, 1.0);
+    let v_min = params.mallet_v_min_m_s.max(1e-4);
     let v_max = params.mallet_v_max_m_s.max(v_min * 1.5);
-    let strike_vel_m_s = v_min + (v_max - v_min) * gm2_dyn;
+    let strike_vel_m_s = v_min * (v_max / v_min).powf(dyn_norm);
     let h2 = hardness.clamp(0.25, 2.5).powi(2);
     let f_sc = friction.clamp(0.25, 2.5);
     DualLayerMalletStrike {
@@ -291,9 +320,13 @@ pub fn build_mallet_strike(
 }
 
 fn keyboard_stereo_pan(note: u8, stereo_width: f64) -> (f64, f64) {
-    // 5-octave concert marimba: C2 (36) slightly left -> C7 (96) slightly right.
-    let norm = ((f64::from(note) - 36.0) / 60.0).clamp(0.0, 1.0);
-    let pan = (0.5 + (norm - 0.5) * 0.68 * stereo_width.clamp(0.0, 1.0)).clamp(0.14, 0.86);
+    // 5-octave concert marimba (`C2=36 .. C7=96`): bass bars are ~2x wider than treble bars,
+    // so cumulative physical distance along the 2.5 m frame follows a concave power curve
+    // placing the geometric midpoint near `G3/G#3` (`MIDI 55-56`) directly beneath an overhead
+    // stereo microphone pair.
+    let lin = ((f64::from(note) - 36.0) / 60.0).clamp(0.0, 1.0);
+    let phys_pos = lin.powf(0.62);
+    let pan = (0.5 + (phys_pos - 0.5) * 0.72 * stereo_width.clamp(0.0, 1.0)).clamp(0.14, 0.86);
     let angle = pan * std::f64::consts::FRAC_PI_2;
     (angle.cos(), angle.sin())
 }
