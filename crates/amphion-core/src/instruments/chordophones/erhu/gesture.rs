@@ -9,6 +9,41 @@ use super::params::{A4_HZ, D4_HZ, ErhuPhysicalSpec};
 /// MIDI split note separating Inner D4 string (`< 69`) from Outer A4 string (`>= 69`).
 pub const OUTER_STRING_MIDI_SPLIT: u8 = 69;
 
+/// One SI sample of a planned right and left hand performance.
+/// The sign of the transverse load chooses the string. It does not determine stroke direction.
+/// A bow can cross strings without reversing, or reverse without changing fingers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErhuMotion {
+    /// Signed bow speed, positive for a pull (m/s).
+    pub velocity_m_s: f64,
+    /// Positive for inner D, negative for outer A (N).
+    pub load_n: f64,
+    /// Bow contact measured along the string from the bridge (m).
+    pub contact_m: f64,
+    /// Bridge to finger (or qianjin) for inner and outer strings (m).
+    pub speaking_m: [f64; 2],
+    /// Tension including the stopped finger load, for each string (N).
+    pub tension_n: [f64; 2],
+    /// Deliberate stop after a phrase. This is never inferred from zero bow velocity.
+    pub damp: bool,
+}
+
+impl ErhuMotion {
+    pub(super) fn valid(&self, spec: &ErhuPhysicalSpec) -> bool {
+        let l = spec.string_length_m;
+        self.velocity_m_s.abs() <= 1.8
+            && self.load_n.abs() <= 2.5
+            && (0.05 * l..=0.14 * l).contains(&self.contact_m)
+            && self.speaking_m.iter().all(|&x| (0.31 * l..=l).contains(&x))
+            && self
+                .tension_n
+                .iter()
+                .zip([spec.tension_d4_n, spec.tension_a4_n])
+                .all(|(&t, t0)| (0.85 * t0..=1.25 * t0).contains(&t))
+            && (!self.damp || self.load_n == 0.0)
+    }
+}
+
 /// Per-sample output of the expressive Erhu performance controller.
 #[derive(Clone, Copy, Debug)]
 pub struct BowGestureFrame {
@@ -239,7 +274,8 @@ impl ErhuGestureController {
         self.bow_vel_mag += (1.0 - (-dt / tau_vb).exp()) * (target_vb - self.bow_vel_mag);
 
         let target_v_signed = self.bow_dir * self.bow_vel_mag;
-        self.bow_vel_signed += (1.0 - (-dt / 0.008).exp()) * (target_v_signed - self.bow_vel_signed);
+        self.bow_vel_signed +=
+            (1.0 - (-dt / 0.008).exp()) * (target_v_signed - self.bow_vel_signed);
 
         // Signed F_N selects which string the captive horsehair presses against.
         let curr_str = if self.signed_fn_curr >= 0.0 { 0 } else { 1 };
@@ -267,9 +303,8 @@ impl ErhuGestureController {
         let expr_curve = self.expression.clamp(0.0, 1.0).powf(1.54);
         let vel_curve = 0.22 + 1.12 * self.note_velocity.powf(1.38);
         let open_midi = if self.active_string == 0 { 62.0 } else { 69.0 };
-        let ratio = 2.0_f64.powf(
-            ((self.curr_midi_pitch[self.active_string] - open_midi) / 12.0).clamp(0.0, 2.0),
-        );
+        let ratio = 2.0_f64
+            .powf(((self.curr_midi_pitch[self.active_string] - open_midi) / 12.0).clamp(0.0, 2.0));
         // Natural bow-speed compensation for outer A4 string (lower Z0) and high stopped positions.
         let register_bow_boost =
             (if self.active_string == 1 { 1.14 } else { 1.0 }) * ratio.powf(0.24);

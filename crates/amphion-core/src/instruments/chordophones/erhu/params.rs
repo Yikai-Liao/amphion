@@ -1,8 +1,8 @@
-//! Verified SI physical parameters and passive calibration bounds for [`super::Erhu`].
+//! SI model parameters and calibration bounds for [`super::Erhu`].
 //!
-//! All baseline constants follow Samejima (2023, *Acoust. Sci. & Tech.* 44:281-291),
-//! Long & Chien (2022, 276-pt SLDV), Waltham (2018, *POMA* 35:035002),
-//! Cureton & Kuttler (1999), and Matthews & Pan (2025, ICSV31).
+//! Keep the analytic model, nominal material properties, and fitted values
+//! distinct. Defaults are working estimates, not a surveyed instrument.
+//! The full motion port supplies bow load, speed, and position in SI units.
 
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
@@ -17,11 +17,11 @@ pub const STRING_TORS_MODES: usize = 4;
 pub const STRING_TOTAL_MODES: usize = STRING_TRANS_MODES + STRING_TORS_MODES;
 /// Orthotropic hexagonal ($D_6$) python-skin membrane modes (`80`, SIMD-aligned, ~450 Hz..11.5 kHz).
 pub const SKIN_MODES: usize = 80;
-/// Number of staggered cells in the `132 mm` hexagonal soundbox tube (`dx = 9.43 mm`).
+/// Number of staggered cells in the rear 120 mm of the tube (dx ≈ 8.57 mm).
 ///
 /// Guarantees CFL `c * dt / dx < 1 / 1.08` identically across `44.1 / 47.952 / 48 / 96 kHz`.
 pub const CAVITY_BORE_CELLS: usize = 14;
-/// Orthogonal FDN channels (`Fwht16`) for wooden soundbox + close-mic studio room bloom.
+/// Orthogonal FDN channels (`Fwht16`) for the optional room.
 pub const ERHU_FDN_CHANNELS: usize = 16;
 
 /// Open fundamental frequency of the inner D4 Erhu string (Hz).
@@ -46,7 +46,7 @@ pub struct ErhuPhysicalSpec {
     pub string_sigma0_s_inv: f64,
     /// String high-frequency thermoelastic/internal loss factor `sigma_2` (`s^-1 / kHz^2`).
     pub string_hf_loss: f64,
-    /// Relative bow contact position `beta = x_bow / L` (`0.08..0.16`).
+    /// Relative bow contact position `beta = x_bow / L` (`0.052..0.115`).
     pub bow_beta: f64,
     /// Bow static friction coefficient `mu_s`.
     pub bow_mu_s: f64,
@@ -54,11 +54,11 @@ pub struct ErhuPhysicalSpec {
     pub bow_mu_d: f64,
     /// Stribeck characteristic slip velocity `v_s` (m/s).
     pub bow_v_stribeck: f64,
-    /// Rosin bristle elastic stiffness `sigma_0` (N/m, `4500..14000`).
+    /// Rosin bristle elastic stiffness `sigma_0` (N/m, `5000..11500`).
     pub bow_sigma0_n_m: f64,
     /// Nominal mezzo-forte bow velocity scale (m/s).
     pub bow_vel_scale: f64,
-    /// Dimensionless Schelleng bow-force ratio `eta = F_N / F_max` (`0.18..0.65`).
+    /// Dimensionless Schelleng bow-force ratio `eta = F_N / F_max` (`0.18..0.32`).
     pub bow_force_per_vel: f64,
     /// Python-skin effective hexagonal in-plane tension `T_H` (N/m, Samejima 2023: `1176 N/m`).
     pub skin_tension_n_m: f64,
@@ -72,29 +72,39 @@ pub struct ErhuPhysicalSpec {
     pub skin_loss_factor: f64,
     /// Berger quartic membrane stretching stiffness `alpha_m` (`N / m^3`).
     pub skin_berger_alpha: f64,
-    /// Hardwood bridge effective plunge mass `m_b` (kg, `0.4..2.0 g`).
+    /// Hardwood bridge effective plunge mass `m_b` (kg, `0.32..2.2 g`).
     pub bridge_mass_kg: f64,
-    /// Bridge-foot + felt-pad contact vertical stiffness `K_b` (N/m).
+    /// Optional [radius, height, base thickness] in metres for a distributed, circular foot.
+    pub bridge_dimensions_m: Option<[f64; 3]>,
+    /// Bridge-foot contact vertical stiffness `K_b` (N/m).
     pub bridge_stiff_n_m: f64,
-    /// Bridge-foot + felt-pad relative contact damping `R_b` (`N*s/m`).
+    /// Bridge-foot relative contact damping `R_b` (`N*s/m`).
     pub bridge_damp_ns_m: f64,
     /// Viscoelastic felt filter pad (`滤音垫`) vertical shunt damping `R_pad` (`N*s/m`).
     pub felt_pad_damp_ns_m: f64,
-    /// Off-center bridge asymmetry ratio `x_off / a_hex` (Matthews & Pan 2025).
+    /// Optional [width (m), length (m), edge clearance (m), bulk density
+    /// (kg/m^3), through-thickness secant modulus (Pa)] of a folded damper.
+    /// Both material values zero isolate the distributed contact geometry.
+    pub felt_layout: Option<[f64; 5]>,
+    /// Optional [local fingertip mass (kg), resistance (N s/m), stiffness (N/m)].
+    pub stop_contact: Option<[f64; 3]>,
+    /// Bridge rise towards the neck, as a ratio `x_off / a_hex` (Matthews & Pan 2025).
     pub bridge_offset_ratio: f64,
     /// Bridge rocking coupling ratio `c_rock / c_perp` (height-lever dipole excitation).
     pub bridge_rock_ratio: f64,
-    /// String-over-bridge break-angle mechanical transformer ratio `sin(theta_break)` (`0.07..0.22`).
+    /// String-over-bridge break-angle mechanical transformer ratio `sin(theta_break)` (`0.08..0.21`).
     pub bridge_break_lever: f64,
-    /// Hexagonal soundbox air cavity volume `V_0` (`m^3`, `0.85..1.40 L`).
+    /// Hexagonal soundbox air cavity volume `V_0` (`m^3`, `0.65..2.20 L`).
     pub cavity_volume_m3: f64,
-    /// Carved rear sound-window open area fraction `A_open / A_c` (`0.25..0.65`).
+    /// Effective thickness of each side panel, in m. Zero selects immobile walls.
+    pub panel_thickness_m: f64,
+    /// Carved rear sound-window open area fraction `A_open / A_c` (`0.22..0.72`).
     pub window_open_frac: f64,
     /// Relative monopole-to-dipole front python-skin radiation balance.
     pub rad_dipole_weight: f64,
     /// Relative rear carved sound-window (`LossyBore1D` + `Helmholtz`) radiation weight.
     pub rad_window_weight: f64,
-    /// Close-mic studio room FDN (`Fwht16`) wet mix (`0.02..0.35`).
+    /// Close-mic studio room FDN (`Fwht16`) wet mix (`0.02..0.16`).
     pub room_fdn_mix: f64,
 }
 
@@ -104,7 +114,10 @@ impl Default for ErhuPhysicalSpec {
             string_length_m: 0.42,
             tension_d4_n: 51.68,
             tension_a4_n: 51.50,
-            inharm_b_d4: 3.98e-4,
+            // Wound D string. Assume a 0.29 mm equivalent bending core rather
+            // than assigning flexural rigidity to the entire wound diameter.
+            // B = pi^3 E d^4 / (64 T L^2), E = 200 GPa.
+            inharm_b_d4: 7.52e-5,
             inharm_b_a4: 4.88e-5,
             string_sigma0_s_inv: 1.1,
             string_hf_loss: 0.34,
@@ -122,13 +135,17 @@ impl Default for ErhuPhysicalSpec {
             skin_loss_factor: 0.048,
             skin_berger_alpha: 3.0e3,
             bridge_mass_kg: 7.2e-4,
+            bridge_dimensions_m: None,
             bridge_stiff_n_m: 2.6e5,
             bridge_damp_ns_m: 0.9,
             felt_pad_damp_ns_m: 2.4,
+            felt_layout: None,
+            stop_contact: None,
             bridge_offset_ratio: 0.26,
             bridge_rock_ratio: 0.96,
             bridge_break_lever: 0.165,
-            cavity_volume_m3: 1.25e-3,
+            cavity_volume_m3: 0.87e-3,
+            panel_thickness_m: 0.0052,
             window_open_frac: 0.34,
             rad_dipole_weight: 2.75,
             rad_window_weight: 0.48,
@@ -240,7 +257,7 @@ pub const ERHU_PARAM_BOUNDS: [PhysicalParamBound; ERHU_CALIB_DIM] = [
         unit: "m^3",
         min: 6.5e-4,
         max: 2.2e-3,
-        default_value: 1.25e-3,
+        default_value: 0.87e-3,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -365,12 +382,19 @@ impl ErhuPhysicalSpec {
         out[23] = self.bow_sigma0_n_m;
     }
 
-    /// Applies a sanitized calibratable SI vector `theta` (`theta.len() == ERHU_CALIB_DIM`).
+    /// Applies a checked calibratable SI vector `theta` (`theta.len() == ERHU_CALIB_DIM`).
     pub fn apply_calib_vector(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         if theta.len() != ERHU_CALIB_DIM {
             return Err("erhu calibration parameter vector length mismatch");
         }
-        let s = |i: usize| ERHU_PARAM_BOUNDS[i].sanitize(theta[i]);
+        if ERHU_PARAM_BOUNDS
+            .iter()
+            .zip(theta)
+            .any(|(s, &x)| !s.is_valid(x))
+        {
+            return Err("erhu physical parameter is non-finite or outside its bounds");
+        }
+        let s = |i: usize| theta[i];
         self.skin_tension_n_m = s(0);
         self.skin_orthotropy = s(1);
         self.skin_bend_ratio = s(2);
@@ -405,10 +429,20 @@ impl ErhuPhysicalSpec {
         let mut spec = Self::default();
         let mut theta = [0.0_f64; ERHU_CALIB_DIM];
         spec.write_calib_vector(&mut theta);
+        if preset.instrument != "erhu" {
+            return Err("expected an erhu physical calibration preset");
+        }
+        let mut seen = [false; ERHU_CALIB_DIM];
         for (name, val) in &preset.params {
-            if let Some(idx) = ERHU_PARAM_BOUNDS.iter().position(|b| b.name == name) {
-                theta[idx] = ERHU_PARAM_BOUNDS[idx].sanitize(*val);
+            let idx = ERHU_PARAM_BOUNDS
+                .iter()
+                .position(|b| b.name == name)
+                .ok_or("unrecognized erhu calibration parameter")?;
+            if seen[idx] {
+                return Err("duplicate erhu calibration parameter");
             }
+            seen[idx] = true;
+            theta[idx] = *val;
         }
         spec.apply_calib_vector(&theta)?;
         Ok(spec)

@@ -84,6 +84,24 @@ impl ModalBank {
         self.eval_sav_gradient_on(false)
     }
 
+    /// Evaluate the same linear midpoint predictor used by the autonomous SAV step.
+    /// A coupled Schur solve calls this after prediction and before scattering any port forces.
+    pub(crate) fn eval_sav_gradient_predicted(&mut self) -> Option<(f64, &[f64], f64)> {
+        self.eval_sav_gradient_on(true)
+    }
+
+    /// Commit the coupled midpoint value without exposing the auxiliary coordinate to a recipe.
+    pub(crate) fn commit_sav_midpoint(&mut self, midpoint: f64) {
+        if let Some(nl) = self.nonlinear.as_mut() {
+            let r = match nl {
+                ModalNonlinearity::QuarticStretching { r_sav, .. }
+                | ModalNonlinearity::FactoredAiryShell { r_sav, .. } => r_sav,
+            };
+            *r = 2.0 * midpoint - *r;
+            self.sav_steps_executed += 1;
+        }
+    }
+
     fn eval_sav_gradient_on(&mut self, use_midpoint: bool) -> Option<(f64, &[f64], f64)> {
         let level = self.simd_level();
         let nl = self.nonlinear.as_mut()?;
