@@ -242,17 +242,12 @@ fn controls_conformance_matrix_all_12_instruments() {
             "{}: must reject non-finite BPTT bounds",
             id.slug()
         );
-        // Track-1 owned `plucked/` (`guzheng`/`pipa`) validates bounds but not yet `preset.instrument` slug.
-        let bptt_x_status = if matches!(id, InstrumentId::Guzheng | InstrumentId::Pipa) {
-            "NO_SLUG"
-        } else {
-            assert!(
-                inst.apply_body_bptt_preset(Some(&wrong_bptt)).is_err(),
-                "{}: must reject mismatched BPTT slug",
-                id.slug()
-            );
-            "PASS"
-        };
+        assert!(
+            inst.apply_body_bptt_preset(Some(&wrong_bptt)).is_err(),
+            "{}: must reject mismatched BPTT slug",
+            id.slug()
+        );
+        let bptt_x_status = "PASS";
         assert!(inst.apply_body_bptt_preset(None).is_ok());
         let bptt_ok = if let Some(rel) = id.descriptor().default_bptt_relpath {
             let txt = std::fs::read_to_string(root.join(rel)).unwrap();

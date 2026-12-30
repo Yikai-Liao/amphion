@@ -291,6 +291,9 @@ impl Pipa {
         &mut self,
         preset: &PassiveBodyBpttPreset,
     ) -> Result<(), &'static str> {
+        if preset.instrument != "pipa" {
+            return Err("BPTT preset instrument slug mismatch");
+        }
         self.engine.apply_body_bptt_preset(preset)
     }
 
@@ -541,7 +544,7 @@ impl Instrument for Pipa {
         preset: Option<&PassiveBodyBpttPreset>,
     ) -> Result<(), &'static str> {
         match preset {
-            Some(p) => self.engine.apply_body_bptt_preset(p),
+            Some(p) => Self::apply_body_bptt_preset(self, p),
             None => {
                 self.engine.clear_body_bptt_preset();
                 Ok(())

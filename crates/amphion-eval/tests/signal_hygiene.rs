@@ -3,8 +3,8 @@
 //! Synthetic falsification tests verify that `amphion_eval::metrics::hygiene` reliably catches
 //! ideal sawtooth waves, square waves, frozen-HF BLIT pulse trains, dead-mono stereo, ultrasonic
 //! attack hash, and impulsive sustain crest, while passing a warm decaying acoustic bell with
-//! decorrelated stereo. Live tests verify current clean controls (`ConcertPiano`, `Marimba`);
-//! plucked-string regression gates are staged `#[ignore]` until PR A Tracks 2 & 3 merge.
+//! decorrelated stereo. Live tests verify clean controls (`ConcertPiano`, `Marimba`) and
+//! plucked-string regression gates (`Guzheng`, `Pipa`, `ClassicalGuitar`, `Harpsichord`).
 
 use amphion_core::MacroParams;
 use amphion_core::instruments::InstrumentId;
@@ -324,7 +324,6 @@ fn marimba_has_zero_sawtooth_buzz_and_clean_ultrasonic_attack() {
 }
 
 #[test]
-#[ignore = "enable after PR A/B physics merge"]
 fn plucked_free_decay_centroid_falls() {
     let f0 = 261.625_6;
     for id in [
@@ -346,7 +345,6 @@ fn plucked_free_decay_centroid_falls() {
 }
 
 #[test]
-#[ignore = "enable after PR A/B physics merge"]
 fn plucked_no_1sample_attack_hash() {
     for id in [
         InstrumentId::Guzheng,
@@ -366,7 +364,6 @@ fn plucked_no_1sample_attack_hash() {
 }
 
 #[test]
-#[ignore = "enable after PR A/B physics merge"]
 fn plucked_partial_t60_ordering() {
     let f0 = 261.625_6;
     for id in [
@@ -397,7 +394,6 @@ fn plucked_partial_t60_ordering() {
 }
 
 #[test]
-#[ignore = "enable after PR A/B physics merge"]
 fn plucked_bend_continuity() {
     let mut inst = InstrumentId::Guzheng
         .create(f64::from(SR))
