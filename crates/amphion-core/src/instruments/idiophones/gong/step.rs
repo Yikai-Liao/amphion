@@ -32,9 +32,11 @@ pub(crate) fn step_gong_substep(
     let w_s_n = bank.current_port_displacement(mallet_access);
     let in_approach = mallet.active && (mallet.pos_m > -0.025 || mallet.vel_m_s > 0.0);
     if !in_approach {
-        let diss = bank.step_nonlinear_sav_simd(dt);
+        let mut diss = bank.step_nonlinear_sav_simd(dt);
         if !lossless && apply_rsav {
+            let sav_before = bank.sav_energy_j();
             bank.apply_rsav_relaxation(diss);
+            diss += sav_before - bank.sav_energy_j();
         }
         return diss;
     }
@@ -45,15 +47,22 @@ pub(crate) fn step_gong_substep(
     let delta_pred = (mallet.pos_m + h * mallet.vel_m_s) - (w_s_n + h * v_m0);
 
     if delta_pred <= 0.0 {
+        let mut extra_diss = 0.0_f64;
         mallet.pos_m += dt * mallet.vel_m_s;
-        if mallet.pos_m < -0.025 && mallet.vel_m_s <= 0.0 {
+        if !lossless && mallet.pos_m < -0.025 && mallet.vel_m_s <= 0.0 {
+            extra_diss += 0.5 * mallet.mass_kg * mallet.vel_m_s * mallet.vel_m_s
+                + 0.5 * mallet.r_sav * mallet.r_sav;
             mallet.active = false;
+            mallet.vel_m_s = 0.0;
+            mallet.r_sav = 0.0;
         }
-        let diss = bank.step_nonlinear_sav_simd(dt);
+        let mut diss = bank.step_nonlinear_sav_simd(dt);
         if !lossless && apply_rsav {
+            let sav_before = bank.sav_energy_j();
             bank.apply_rsav_relaxation(diss);
+            diss += sav_before - bank.sav_energy_j();
         }
-        return diss;
+        return diss + extra_diss;
     }
 
     step_simultaneous_contact_and_airy(
@@ -125,9 +134,11 @@ fn step_simultaneous_contact_and_airy(
             || f_m < 0.0)
     {
         mallet.pos_m += dt * mallet.vel_m_s;
-        let diss = bank.step_nonlinear_sav_simd(dt);
+        let mut diss = bank.step_nonlinear_sav_simd(dt);
         if apply_rsav {
+            let sav_before = bank.sav_energy_j();
             bank.apply_rsav_relaxation(diss);
+            diss += sav_before - bank.sav_energy_j();
         }
         return diss;
     }
@@ -150,9 +161,11 @@ fn step_simultaneous_contact_and_airy(
     bank.sav_steps_executed += 1;
     bank.reflect_state_simd();
 
-    let total_diss = diss_mod + diss_mallet;
+    let mut total_diss = diss_mod + diss_mallet;
     if !lossless && apply_rsav {
+        let sav_before = bank.sav_energy_j();
         bank.apply_rsav_relaxation(total_diss);
+        total_diss += sav_before - bank.sav_energy_j();
     }
     total_diss
 }

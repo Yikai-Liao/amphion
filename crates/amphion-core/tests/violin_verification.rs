@@ -990,3 +990,63 @@ fn violin_longitudinal_rosin_port_identity_bptt_symmetry_and_hygiene_fixes() {
         }
     }
 }
+
+#[test]
+fn bowed_no_velocity_cliff_on_first_cc11_and_cello_pp_speaks() {
+    use amphion_core::instruments::chordophones::BowedCello;
+
+    // 1. Violin: calling `set_expression(0.85)` AFTER `note_on(69, 0.25)` must produce
+    //    identical sustain level to calling it before (zero GM2 velocity-curve cliff!).
+    let mut v_pre = ConcertViolin::new(SR_48K).expect("violin pre");
+    let mut v_post = ConcertViolin::new(SR_48K).expect("violin post");
+    v_pre.set_expression(0.85);
+    v_pre.note_on(69, 0.25);
+    v_post.note_on(69, 0.25);
+    let (mut l1, mut r1) = ([0.0_f32; 128], [0.0_f32; 128]);
+    let (mut l2, mut r2) = ([0.0_f32; 128], [0.0_f32; 128]);
+    v_pre.process_block(&mut l1, &mut r1);
+    v_post.process_block(&mut l2, &mut r2);
+    v_post.set_expression(0.85);
+    let (mut t1l, mut t1r, mut t2l, mut t2r) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for blk in 0..96 {
+        v_pre.process_block(&mut l1, &mut r1);
+        v_post.process_block(&mut l2, &mut r2);
+        if blk >= 48 {
+            t1l.extend_from_slice(&l1);
+            t1r.extend_from_slice(&r1);
+            t2l.extend_from_slice(&l2);
+            t2r.extend_from_slice(&r2);
+        }
+    }
+    let rms_pre = rms_stereo(&t1l, &t1r);
+    let rms_post = rms_stereo(&t2l, &t2r);
+    let jump_db = 20.0 * (rms_post / rms_pre.max(1e-12)).abs().log10().abs();
+    assert!(
+        jump_db < 0.5,
+        "first set_expression() caused velocity cliff: pre={rms_pre:.5}, post={rms_post:.5}, diff={jump_db:.2} dB"
+    );
+
+    // 2. Calibrated BowedCello (v_min = 0.0092 m/s) at pp must sustain cleanly without premature lift-off.
+    let cello_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/presets/cello_calibrated.json");
+    let cello_preset: PhysicalCalibrationPreset = serde_json::from_str(
+        &std::fs::read_to_string(&cello_path).expect("read cello_calibrated.json"),
+    )
+    .expect("parse cello_calibrated.json");
+    let mut cello = BowedCello::from_preset(SR_48K, &cello_preset).expect("cello preset");
+    cello.set_expression(0.60);
+    cello.note_on(50, 0.20);
+    let (mut cl, mut cr) = (Vec::new(), Vec::new());
+    for blk in 0..160 {
+        cello.process_block(&mut l1, &mut r1);
+        if blk >= 96 {
+            cl.extend_from_slice(&l1);
+            cr.extend_from_slice(&r1);
+        }
+    }
+    let pp_rms = rms_stereo(&cl, &cr);
+    assert!(
+        pp_rms > 1e-4,
+        "calibrated BowedCello collapsed at pp (v_min=0.0092): rms={pp_rms:.3e}"
+    );
+}

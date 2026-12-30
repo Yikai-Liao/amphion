@@ -44,7 +44,8 @@ pub struct BronzeGongParams {
     pub mallet_damping_eta: f64,
     /// Beater spatial footprint low-pass cutoff (`Hz`) on `phi_mallet`.
     pub beater_cutoff_hz: f64,
-    /// Strike velocity curve exponent (`v = v_min + (v_max - v_min) * vel^gamma`).
+    /// Strike velocity curve exponent for Weber-Fechner dB-linear mapping
+    /// (`v = v_min * (v_max / v_min)^(dyn^velocity_curve)`).
     pub velocity_curve: f64,
     /// Radiation spectral slope exponent (`(f / 250 Hz)^(-rad_rolloff_exp)`).
     pub rad_rolloff_exp: f64,

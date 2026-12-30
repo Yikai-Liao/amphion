@@ -1,15 +1,16 @@
-//! Single air-loaded copper timpani kettle (`ModalBank` + Berger SAV + `HelmholtzCavityPort` + `MalletContactSav`).
+//! Single air-loaded copper timpani kettle (`ModalBank` + Berger SAV +
+//! `HelmholtzCavityPort` + `MalletContactSav` + 3D retarded `ModalRayleighArray`).
 
 use super::kettle_math::{
     air_added_mass_ratio, air_loaded_factor, build_kettle_membrane, build_kettle_modes,
-    build_kettle_strikes, fill_kettle_rad_weights, find_alpha_11, midi_to_hz,
-    select_preferred_modes, solve_kettle_schur,
+    build_kettle_rayleigh, build_kettle_strikes, find_alpha_11, midi_to_hz, solve_kettle_schur,
 };
 use super::spec::{KettleGeometry, TimpaniPhysicalParams};
 use crate::instruments::membranophones::membrane_basis::{
     CircularMembraneMode, build_piston_area_access, update_piston_area_access, update_point_access,
 };
 use crate::math::simd;
+use crate::phs::radiation::ModalRayleighArray;
 use crate::phs::{
     HelmholtzCavityPort, MalletContactSav, ModalAccess, ModalBank, ModalNonlinearity,
     PassiveSubsystem, PrimitiveUsageCounters, SchurPortWorkspace,
@@ -22,34 +23,40 @@ pub const KETTLE_MODES: usize = 160;
 pub const KETTLE_STRIKE_SLOTS: usize = 6;
 /// Nominal Mylar timpani head Berger modulus numerator calibrated to orchestral 5..12c glide.
 pub(crate) const BERGER_EH_TERM: f64 = 7.5e3;
+/// Condenser microphone sensitivity normalizing SI Pascals at 1.55 m ORTF into digital headroom
+/// (~133 dB SPL peak full-scale for concert orchestral timpani `ff`).
+const TIMPANI_MIC_SENS_INV_PA: f64 = 1.0 / 88.0;
+const MAX_SR_HZ: f64 = 192_000.0;
 
 /// Complete physical model of one orchestral copper timpani kettle.
 #[derive(Clone, Debug)]
 pub(crate) struct CopperKettle {
     pub geom: KettleGeometry,
+    kettle_idx: usize,
     pub modes: Box<[CircularMembraneMode]>,
     pub membrane: ModalBank,
     pub cavity: HelmholtzCavityPort,
     pub mallet: MalletContactSav,
     pub area_acc: ModalAccess,
     pub strike_accesses: Box<[ModalAccess]>,
-    pub rad_weights: Box<[f64]>,
-    pub fdn_coupled_modes: [usize; 4],
+    rayleigh: ModalRayleighArray,
     pub ws: SchurPortWorkspace,
     pub g_berger: Box<[f64]>,
+    q_dyn_scratch: Box<[f64]>,
     pub base_f11_hz: f64,
     pub current_note: u8,
     pub pitch_ratio_note: f64,
     pub strike_count: usize,
     pub active_strike_slot: usize,
-    pub prev_u_h: f64,
     pub pending_ext_work_j: f64,
+    sr: f64,
 }
 
 impl CopperKettle {
     /// Constructs one copper kettle tuned to `geom.default_midi`.
     pub fn new(
         geom: KettleGeometry,
+        kettle_idx: usize,
         params: &TimpaniPhysicalParams,
         sample_rate_hz: f64,
     ) -> Result<Self, &'static str> {
@@ -73,38 +80,49 @@ impl CopperKettle {
         let area_acc =
             build_piston_area_access(&modes, &membrane.inv_mass, membrane.padded_len, -1.0);
         let strike_accesses = build_kettle_strikes(&modes, &membrane, params);
-        let mut rad_weights = vec![0.0_f64; membrane.padded_len].into_boxed_slice();
-        fill_kettle_rad_weights(
-            &mut rad_weights,
+        let rayleigh = build_kettle_rayleigh(
+            geom,
+            kettle_idx,
             &modes,
             &membrane,
-            geom,
-            base_f11_hz,
-            params,
-            0.0,
-        );
-        let fdn_coupled_modes = select_preferred_modes(&modes, &membrane.freq_hz);
+            sample_rate_hz,
+            sample_rate_hz.max(MAX_SR_HZ),
+        )?;
         let padded = membrane.padded_len;
         Ok(Self {
             geom,
+            kettle_idx,
             modes: modes.into_boxed_slice(),
             membrane,
             cavity,
             mallet,
             area_acc,
             strike_accesses,
-            rad_weights,
-            fdn_coupled_modes,
+            rayleigh,
             ws: SchurPortWorkspace::new(3),
             g_berger: vec![0.0_f64; padded].into_boxed_slice(),
+            q_dyn_scratch: vec![0.0_f64; KETTLE_MODES].into_boxed_slice(),
             base_f11_hz,
             current_note: geom.default_midi,
             pitch_ratio_note: 1.0,
             strike_count: 0,
             active_strike_slot: 0,
-            prev_u_h: 0.0,
             pending_ext_work_j: 0.0,
+            sr: sample_rate_hz,
         })
+    }
+
+    /// Rebuilds the 3D retarded [`ModalRayleighArray`] after cold-path parameter updates.
+    pub fn rebuild_rayleigh(&mut self) -> Result<(), &'static str> {
+        self.rayleigh = build_kettle_rayleigh(
+            self.geom,
+            self.kettle_idx,
+            &self.modes,
+            &self.membrane,
+            self.sr,
+            self.sr.max(MAX_SR_HZ),
+        )?;
+        Ok(())
     }
 
     /// Updates all physical kettle parameters in place without heap allocation.
@@ -117,6 +135,8 @@ impl CopperKettle {
         hard_scale: f64,
         bend_ratio: f64,
     ) -> Result<(), &'static str> {
+        let sr_changed = (sample_rate_hz - self.sr).abs() > 1e-6;
+        self.sr = sample_rate_hz;
         let alpha11 = find_alpha_11(&self.modes);
         let loaded_11 = air_loaded_factor(
             alpha11,
@@ -125,6 +145,9 @@ impl CopperKettle {
             params.membrane_air_mass_exp,
             params.membrane_flex_stiffness,
         );
+        // Apply physical brightness macro as viscoelastic HF damping slope modulation
+        // (preserving pure 3D retarded Rayleigh acoustic radiation without post-EQ filters).
+        let eff_sigma_exp = (params.membrane_sigma_freq_exp - 0.55 * bright_shift).clamp(0.15, 2.2);
         for (k, m) in self.modes.iter().enumerate() {
             let mu_air = air_added_mass_ratio(
                 m.alpha,
@@ -159,7 +182,7 @@ impl CopperKettle {
                 * size_damp
                 * decay_mult
                 * mono_mult
-                * norm_f.powf(params.membrane_sigma_freq_exp);
+                * norm_f.powf(eff_sigma_exp);
             self.membrane.sigma_s_inv[k] = sig.clamp(0.50, 260.0);
         }
         if let Some(ModalNonlinearity::QuarticStretching { alpha, .. }) =
@@ -173,8 +196,8 @@ impl CopperKettle {
         self.membrane.prepare(sample_rate_hz)?;
         self.membrane.sync_sav_from_state();
 
-        let k_nom = crate::phs::RHO_AIR * crate::phs::C_AIR * crate::phs::C_AIR
-            / self.geom.volume_m3;
+        let k_nom =
+            crate::phs::RHO_AIR * crate::phs::C_AIR * crate::phs::C_AIR / self.geom.volume_m3;
         self.cavity.k_air = k_nom * params.kettle_cavity_stiff_scale;
         self.cavity.r_h = params.kettle_vent_resistance;
         self.cavity.prepare(sample_rate_hz)?;
@@ -198,15 +221,9 @@ impl CopperKettle {
                 1.0,
             );
         }
-        fill_kettle_rad_weights(
-            &mut self.rad_weights,
-            &self.modes,
-            &self.membrane,
-            self.geom,
-            self.base_f11_hz,
-            params,
-            bright_shift,
-        );
+        if sr_changed {
+            self.rayleigh.prepare(sample_rate_hz)?;
+        }
         Ok(())
     }
 
@@ -235,21 +252,20 @@ impl CopperKettle {
         let w_curr = self
             .membrane
             .current_port_displacement(&self.strike_accesses[slot]);
-        self.mallet
-            .strike_surface(w_curr - 2.0e-5, v_mallet, w_curr);
+        self.mallet.strike_surface(w_curr - 2.0e-5, v_mallet, w_curr);
         let e_m_after = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
             + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
         self.pending_ext_work_j += e_m_after - e_m_before;
     }
 
     /// Advances this kettle by one simultaneous `P <= 3` `PLIM-SAV-PH` Schur step,
-    /// returning `(radiated_sample, analytical_dissipated_j)`.
+    /// returning `((rad_l, rad_r), analytical_dissipated_j)` from 3D retarded ORTF radiation.
     pub fn step_frame(
         &mut self,
         params: &TimpaniPhysicalParams,
         dt: f64,
         lossless: bool,
-    ) -> (f64, f64) {
+    ) -> ((f64, f64), f64) {
         let h = 0.5 * dt;
         let slot = self.active_strike_slot;
 
@@ -327,14 +343,33 @@ impl CopperKettle {
         );
 
         let u_h_mid = u_h0 - h * y_h * p_cav_mid;
-        let vent_accel = (u_h_mid - self.prev_u_h) / dt;
-        self.prev_u_h = u_h_mid;
-
-        let level = self.membrane.simd_level();
-        let rad_mem = simd::dot_f64(level, &self.rad_weights, &self.membrane.p);
-        // Physical far-field acoustic radiation pressure from 10mm kettle pinhole volume acceleration.
-        let rad_cav = params.radiation_cavity_mix * vent_accel * 1.5e-3;
-        (0.085 * (rad_mem + rad_cav), diss_j)
+        let aperture_flows = [-u_h_mid * params.radiation_cavity_mix];
+        // Include exact midpoint external forcing (cavity pressure, Berger tension, mallet)
+        // in Newton's 2nd law `dp/dt = -omega_k q_mid - 2 sigma_k p_mid + F_k` via
+        // `q_dyn = q_mid - F_k / omega_k`, eliminating spurious DC offset without any HPF.
+        for k in 0..KETTLE_MODES {
+            let w_k = self.membrane.omega_prewarped[k];
+            if w_k > 0.0 {
+                let f_k = p_cav_mid * self.area_acc.phi[k]
+                    - r_berger_mid * self.g_berger[k]
+                    + f_mallet * self.strike_accesses[slot].phi[k];
+                self.q_dyn_scratch[k] = self.membrane.q_mid[k] - f_k / w_k;
+            } else {
+                self.q_dyn_scratch[k] = 0.0;
+            }
+        }
+        let (pl_pa, pr_pa) = self.rayleigh.step_stereo(
+            &self.q_dyn_scratch,
+            &self.membrane.p_mid[..KETTLE_MODES],
+            &aperture_flows,
+        );
+        (
+            (
+                pl_pa * TIMPANI_MIC_SENS_INV_PA,
+                pr_pa * TIMPANI_MIC_SENS_INV_PA,
+            ),
+            diss_j,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,9 +479,9 @@ impl CopperKettle {
         self.membrane.reset();
         self.cavity.reset();
         self.mallet.reset();
+        self.rayleigh.reset();
         self.strike_count = 0;
         self.active_strike_slot = 0;
-        self.prev_u_h = 0.0;
         self.pending_ext_work_j = 0.0;
     }
 

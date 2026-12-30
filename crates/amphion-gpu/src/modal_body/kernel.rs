@@ -71,19 +71,42 @@ fn apply_fdn_mixer<F: Float>(
         if is_fdn {
             wm = sh_wmix[tid] * F::new(0.25_f32);
         }
-    } else if is_fdn {
-        let s0 = F::new(0.5_f32)
-            * (sh_wmix[0usize] + sh_wmix[1usize] + sh_wmix[2usize] + sh_wmix[3usize]);
-        let s1 = F::new(0.5_f32)
-            * (sh_wmix[4usize] + sh_wmix[5usize] + sh_wmix[6usize] + sh_wmix[7usize]);
-        let proj = (couple_cos * s0 + couple_sin * s1)
-            / (couple_cos * couple_cos + couple_sin * couple_sin);
-        let delta = if tid < 4usize {
-            couple_cos * proj
-        } else {
-            couple_sin * proj
-        };
-        wm = sh_wmix[tid] - delta;
+    } else {
+        // Two full 4x4 normalized Hadamard blocks (H_4 / 2) in shared memory
+        // coupled by symmetric orthogonal reflection [[ca*I_4, sa*I_4], [sa*I_4, -ca*I_4]]
+        // (Das, Schlecht & Välimäki, IEEE TASLP 2021). Matches phs::cavity_fdn & spec.rs exactly.
+        #[unroll]
+        for lvl in 0..2usize {
+            let h = 1usize << lvl;
+            if tid < 4usize {
+                let grp = tid / 2usize;
+                let sub = tid % 2usize;
+                let base = grp * 4usize + (sub / h) * (2usize * h) + (sub % h);
+                let va = sh_wmix[base];
+                let vb = sh_wmix[base + h];
+                sh_wmix[base] = va + vb;
+                sh_wmix[base + h] = va - vb;
+            }
+            sync_cube();
+        }
+        if is_fdn {
+            let inv_norm =
+                F::new(1.0_f32) / (couple_cos * couple_cos + couple_sin * couple_sin).sqrt();
+            let ca = couple_cos * inv_norm;
+            let sa = couple_sin * inv_norm;
+            let partner = if tid < 4usize {
+                tid + 4usize
+            } else {
+                tid - 4usize
+            };
+            let self_g = sh_wmix[tid] * F::new(0.5_f32);
+            let other_g = sh_wmix[partner] * F::new(0.5_f32);
+            if tid < 4usize {
+                wm = ca * self_g + sa * other_g;
+            } else {
+                wm = sa * other_g - ca * self_g;
+            }
+        }
     }
     wm
 }

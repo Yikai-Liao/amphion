@@ -313,6 +313,45 @@ fn gate_g1_g5_bounds_presets_and_gpu_specs() {
     }
 }
 
+fn check_g3_feedforward_balance(inst: &mut dyn Instrument, note: u8, vel: f64, label: &str) {
+    inst.prepare(SR_48K, 128).unwrap();
+    inst.set_lossless_audit(false);
+    inst.reset();
+    let prev_led = inst.energy_ledger();
+    inst.note_on(note, vel);
+    let e_strike = inst.energy_ledger().total_j();
+    let mut e_prev = prev_led.total_j();
+    let mut e_inst_prev = prev_led.linear_j + prev_led.nonlinear_j;
+    let e_ref = e_strike.max(1e-12);
+    let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
+    let mut max_bal = 0.0_f64;
+    let mut max_inst_pos = 0.0_f64;
+    for step in 0..AUDIT_STEPS {
+        inst.process_block(&mut l1, &mut r1);
+        assert!(l1[0].is_finite() && r1[0].is_finite(), "{label} non-finite at step {step}");
+        let led = inst.energy_ledger();
+        let e_cur = led.total_j();
+        let e_inst_cur = led.linear_j + led.nonlinear_j;
+        assert!(led.dissipated_j >= -1e-15, "{label} negative dissipation {}", led.dissipated_j);
+        let sc = e_ref.max(e_cur).max(led.external_work_j.abs()).max(led.dissipated_j.abs());
+        max_bal = max_bal.max(((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / sc);
+        if step > 0 {
+            max_inst_pos = max_inst_pos.max((e_inst_cur - e_inst_prev) / e_ref);
+        }
+        e_prev = e_cur;
+        e_inst_prev = e_inst_cur;
+    }
+    assert!(
+        max_bal <= 1e-11,
+        "{label} Gate G3 two-sided energy balance residual {max_bal:.3e} > 1e-11"
+    );
+    assert!(
+        max_inst_pos <= 1e-11,
+        "{label} Gate G3 instrument-only positive jump {max_inst_pos:.3e} > 1e-11"
+    );
+    assert!(e_inst_prev < e_ref * 0.9, "{label} instrument failed to dissipate energy");
+}
+
 #[test]
 fn gate_g2_g3_lossless_and_dissipative_passivity() {
     let mut snare = SnareDrum::new(SR_48K).expect("snare");
@@ -325,7 +364,7 @@ fn gate_g2_g3_lossless_and_dissipative_passivity() {
 
     let mut timp = Timpani::new(SR_48K).expect("timpani");
     check_g2_lossless(&mut timp, 49, 0.82, "Timpani");
-    check_g3_dissipative(&mut timp, 49, 0.82, "Timpani");
+    check_g3_feedforward_balance(&mut timp, 49, 0.82, "Timpani");
 }
 
 fn check_strict_g3_energy_balance(
@@ -521,6 +560,58 @@ fn snare_dynamic_velocity_contrast_and_generalization() {
     assert!(
         dyn_db > 12.0,
         "snare pp->ff dynamic range {dyn_db:.1} dB too compressed (<= 12 dB)"
+    );
+}
+
+#[test]
+fn timpani_ortf_stereo_localization_and_linear_room_mix_dry_exact() {
+    let render_lr = |note: u8, room_mix: f64, frames: usize| -> (Vec<f64>, Vec<f64>, f64) {
+        let mut t = Timpani::new(SR_48K).expect("timpani");
+        t.set_macros(&MacroParams {
+            room_mix,
+            ..MacroParams::default()
+        });
+        t.note_on(note, 0.80);
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        t.process_block(&mut l, &mut r);
+        (
+            l.into_iter().map(f64::from).collect(),
+            r.into_iter().map(f64::from).collect(),
+            t.energy_ledger().wave_j,
+        )
+    };
+    let rms = |xs: &[f64]| (xs.iter().map(|v| v * v).sum::<f64>() / xs.len() as f64).sqrt();
+
+    // 1. 3D retarded StereoORTF localizes kettle 0 (32" G2 left) left of kettle 3 (23" E3 right).
+    let (ll, lr, w0) = render_lr(43, 0.0, 4_800);
+    let (rl, rr, w3) = render_lr(52, 0.0, 4_800);
+    assert_eq!(w0, 0.0);
+    assert_eq!(w3, 0.0);
+    assert!(rms(&ll) > rms(&lr), "left kettle 0 must be louder in L than R");
+    assert!(rms(&rr) > rms(&rl), "right kettle 3 must be louder in R than L");
+
+    // 2. Linear room_mix scaling (zero room_mix^2 wet jump): strictly feed-forward FDN state
+    //    energy is invariant to output mix (e50 == e25 > 0), and wet(0.5) / wet(0.25) == 2.0.
+    let (dl, dr, _) = render_lr(49, 0.0, 12_000);
+    let (w25l, w25r, e25) = render_lr(49, 0.25, 12_000);
+    let (w50l, w50r, e50) = render_lr(49, 0.50, 12_000);
+    assert!(e25 > 0.0 && (e50 - e25).abs() <= 1e-15, "feed-forward room energy must match: e25={e25:.3e}, e50={e50:.3e}");
+    let wet25: Vec<f64> = w25l[4_000..]
+        .iter()
+        .zip(&dl[4_000..])
+        .zip(w25r[4_000..].iter().zip(&dr[4_000..]))
+        .map(|((a, b), (c, d))| 0.5 * ((a - b) + (c - d)))
+        .collect();
+    let wet50: Vec<f64> = w50l[4_000..]
+        .iter()
+        .zip(&dl[4_000..])
+        .zip(w50r[4_000..].iter().zip(&dr[4_000..]))
+        .map(|((a, b), (c, d))| 0.5 * ((a - b) + (c - d)))
+        .collect();
+    let ratio = rms(&wet50) / rms(&wet25).max(1e-12);
+    assert!(
+        (ratio - 2.0).abs() < 0.05,
+        "Timpani wet tail not linear in room_mix (got ratio {ratio:.3}, expected 2.0)"
     );
 }
 

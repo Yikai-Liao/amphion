@@ -21,7 +21,7 @@ use kettle::CopperKettle;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-/// Four-kettle orchestral concert Timpani built strictly on `amphion-core::{math, phs}`.
+/// Four-kettle orchestral concert Timpani built strictly on `amphion-core::{math, phs, room}`.
 #[derive(Clone, Debug)]
 pub struct Timpani {
     sr: f64,
@@ -34,10 +34,6 @@ pub struct Timpani {
     lossless_audit: bool,
     last_dissipated_j: f64,
     last_external_work_j: f64,
-    room_active: bool,
-    hp_coeffs: [f64; 5],
-    rad_hp_z1: [f64; 2],
-    rad_hp_z2: [f64; 2],
 }
 
 impl Timpani {
@@ -54,12 +50,11 @@ impl Timpani {
         if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
             return Err("sample rate must be finite and positive");
         }
-        let k0 = CopperKettle::new(ORCHESTRAL_KETTLES[0], &params, sample_rate_hz)?;
-        let k1 = CopperKettle::new(ORCHESTRAL_KETTLES[1], &params, sample_rate_hz)?;
-        let k2 = CopperKettle::new(ORCHESTRAL_KETTLES[2], &params, sample_rate_hz)?;
-        let k3 = CopperKettle::new(ORCHESTRAL_KETTLES[3], &params, sample_rate_hz)?;
+        let k0 = CopperKettle::new(ORCHESTRAL_KETTLES[0], 0, &params, sample_rate_hz)?;
+        let k1 = CopperKettle::new(ORCHESTRAL_KETTLES[1], 1, &params, sample_rate_hz)?;
+        let k2 = CopperKettle::new(ORCHESTRAL_KETTLES[2], 2, &params, sample_rate_hz)?;
+        let k3 = CopperKettle::new(ORCHESTRAL_KETTLES[3], 3, &params, sample_rate_hz)?;
         let hall = TimpaniHallFdn::new(&params, sample_rate_hz)?;
-        let hp_coeffs = compute_subsonic_hpf_coeffs(70.0, sample_rate_hz);
         Ok(Self {
             sr: sample_rate_hz,
             params,
@@ -71,10 +66,6 @@ impl Timpani {
             lossless_audit: false,
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
-            room_active: true,
-            hp_coeffs,
-            rad_hp_z1: [0.0; 2],
-            rad_hp_z2: [0.0; 2],
         })
     }
 
@@ -152,17 +143,24 @@ impl Timpani {
                 bend_ratio,
             )?;
         }
-        let room_active_next = self.macros.room_mix > 1e-6;
-        if room_active_next != self.room_active {
-            self.hall.reset();
-            self.room_active = room_active_next;
+        if self.macros.room_mix <= 1e-6 {
+            self.hall.flush_if_active();
         }
-        let room_mix_scale = if room_active_next {
-            (2.0 * self.macros.room_mix).clamp(0.0, 2.0)
-        } else {
+        self.hall.update_in_place(&self.params)
+    }
+
+    #[inline]
+    fn effective_room_mix(&self) -> f64 {
+        if self.lossless_audit || self.macros.room_mix <= 1e-6 {
             0.0
-        };
-        self.hall.update_in_place(&self.params, self.sr, room_mix_scale)
+        } else {
+            let max_mix = TIMPANI_PARAM_SPECS
+                .iter()
+                .find(|s| s.name == "hall.fdn_mix")
+                .map(|s| s.max)
+                .unwrap_or(0.38);
+            (self.macros.room_mix * (self.params.hall_fdn_mix / max_mix.max(1e-6))).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -176,8 +174,8 @@ impl Instrument for Timpani {
             return Err("sample rate must be finite and positive");
         }
         self.sr = sample_rate_hz;
-        self.hp_coeffs = compute_subsonic_hpf_coeffs(70.0, sample_rate_hz);
         self.apply_macro_state()?;
+        self.hall.prepare(sample_rate_hz)?;
         for k in self.kettles.iter_mut() {
             k.set_lossless_audit(self.lossless_audit);
         }
@@ -192,8 +190,6 @@ impl Instrument for Timpani {
         self.hall.reset();
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
-        self.rad_hp_z1 = [0.0; 2];
-        self.rad_hp_z2 = [0.0; 2];
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -252,51 +248,34 @@ impl Instrument for Timpani {
             block_ext_work_j += k.pending_ext_work_j;
             k.pending_ext_work_j = 0.0;
         }
-        // Scale FDN wet gain inversely with small physical Givens coupling angle (~0.003 rad)
-        // so natural concert-hall wetness stays rich without reactive delay-line pitch pulling.
-        let room_mix_scale = if self.room_active {
-            (2.0 * self.macros.room_mix).clamp(0.0, 2.0)
-        } else {
-            0.0
-        };
-        let wet = room_mix_scale
-            * self.params.hall_fdn_mix
-            * (0.012 / self.params.hall_symp_angle.max(0.0008));
-        // Precomputed 2nd-order Butterworth baffled acoustic radiation HPF at 70 Hz (below
-        // D2 = 73.4 Hz and G2 = 98.0 Hz so fundamental kettle boom stays intact while removing
-        // unradiated sub-70 Hz near-field rumble).
-        let [b0, b1, b2, a1, a2] = self.hp_coeffs;
+        let mix = self.effective_room_mix();
         for i in 0..n {
             let mut dry_l = 0.0_f64;
             let mut dry_r = 0.0_f64;
             for k in self.kettles.iter_mut() {
-                let (s, kd) = k.step_frame(&self.params, dt, self.lossless_audit);
+                let ((kl, kr), kd) = k.step_frame(&self.params, dt, self.lossless_audit);
                 block_diss_j += kd;
-                let pan = k.geom.stereo_pan;
-                dry_l += s * (0.5 * (1.0 - pan)).sqrt();
-                dry_r += s * (0.5 * (1.0 + pan)).sqrt();
+                dry_l += kl;
+                dry_r += kr;
             }
-            let ((fl, fr), fdn_diss) = if self.room_active {
-                self.hall.step_coupled_kettles(&mut self.kettles)
-            } else {
-                ((0.0, 0.0), 0.0)
-            };
+            let ((yl, yr), room_led) = self.hall.step_stereo(dry_l, dry_r, mix);
             if !self.lossless_audit {
-                block_diss_j += fdn_diss;
+                block_diss_j += room_led.dissipated_j;
+                block_ext_work_j += room_led.external_work_j;
             }
-            let raw_l = dry_l + wet * fl;
-            let raw_r = dry_r + wet * fr;
-            let yl = b0 * raw_l + self.rad_hp_z1[0];
-            self.rad_hp_z1[0] = b1 * raw_l - a1 * yl + self.rad_hp_z2[0];
-            self.rad_hp_z2[0] = b2 * raw_l - a2 * yl;
-            let yr = b0 * raw_r + self.rad_hp_z1[1];
-            self.rad_hp_z1[1] = b1 * raw_r - a1 * yr + self.rad_hp_z2[1];
-            self.rad_hp_z2[1] = b2 * raw_r - a2 * yr;
             out_left[i] = yl as f32;
             out_right[i] = yr as f32;
         }
-        self.last_dissipated_j = if self.lossless_audit { 0.0 } else { block_diss_j };
-        self.last_external_work_j = block_ext_work_j;
+        self.last_dissipated_j = if self.lossless_audit {
+            0.0
+        } else {
+            block_diss_j
+        };
+        self.last_external_work_j = if self.lossless_audit {
+            0.0
+        } else {
+            block_ext_work_j
+        };
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {
@@ -345,20 +324,10 @@ impl Instrument for Timpani {
 
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params = TimpaniPhysicalParams::from_slice(theta)?;
-        self.apply_macro_state()
+        self.apply_macro_state()?;
+        for k in self.kettles.iter_mut() {
+            k.rebuild_rayleigh()?;
+        }
+        Ok(())
     }
-}
-
-fn compute_subsonic_hpf_coeffs(fc_hz: f64, sr: f64) -> [f64; 5] {
-    let k = (std::f64::consts::PI * fc_hz / sr.max(1000.0)).tan();
-    let k2 = k * k;
-    let sqrt2_k = std::f64::consts::SQRT_2 * k;
-    let norm = 1.0 / (1.0 + sqrt2_k + k2);
-    [
-        norm,
-        -2.0 * norm,
-        norm,
-        2.0 * (k2 - 1.0) * norm,
-        (1.0 - sqrt2_k + k2) * norm,
-    ]
 }
