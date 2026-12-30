@@ -251,6 +251,7 @@ impl Pipa {
                 },
                 default_last_string: 3,
                 output_gain: OUTPUT_GAIN,
+                sympathetic_bridge_coupling: false,
             },
             sample_rate_hz,
         )?;
@@ -389,17 +390,19 @@ impl Pipa {
         let st_params = Self::string_params(&self.params);
         let lossless = self.engine.lossless_audit();
         let w_prim = self.params.get(P_NAIL_WIDTH);
-        let w_edge = (0.78 * w_prim).max(0.0005);
+        let w_edge = (0.78 * w_prim).clamp(0.00025, w_prim);
         let nail_dist = self.params.get(P_NAIL_DIST);
         let release_damp = self.params.get(P_STR_REL);
+        let mut work_j = 0.0_f64;
         for st in self.engine.strings_mut() {
             let beta = ((nail_dist + m.exciter_pos_delta * 0.05) / st.active_length_m)
                 .clamp(0.06, 0.44);
-            st.tune_fretted(st.active_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
+            work_j += st.tune_fretted(st.active_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
             if !st.key_down && !lossless {
                 st.apply_release_damping(release_damp);
             }
         }
+        self.engine.record_external_work_j(work_j);
         self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
         let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
         self.engine.apply_body_and_rayleigh(
@@ -478,7 +481,7 @@ impl Instrument for Pipa {
         st.last_pluck_seq = seq;
         st.last_pluck_sample = now;
         let w_prim = self.params.get(P_NAIL_WIDTH) * w_mult;
-        let w_edge = (0.78 * w_prim).max(0.0005);
+        let w_edge = (0.78 * w_prim).clamp(0.00025, w_prim);
         let raw_dist =
             (self.params.get(P_NAIL_DIST) + m.exciter_pos_delta * 0.05 + pos_shift).clamp(0.024, 0.20);
         let fret_len = st.spec.open_length_m

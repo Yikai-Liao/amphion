@@ -264,6 +264,7 @@ impl Guzheng {
                 },
                 default_last_string: 10,
                 output_gain: OUTPUT_GAIN,
+                sympathetic_bridge_coupling: true,
             },
             sample_rate_hz,
         )?;
@@ -383,13 +384,15 @@ impl Guzheng {
         let st_params = Self::string_params(&self.params);
         let beta = (self.params.get(P_PICK_DIST) + m.exciter_pos_delta * 0.08).clamp(0.06, 0.42);
         let w_prim = self.params.get(P_PICK_WIDTH);
-        let w_edge = (0.78 * w_prim).max(0.0006);
+        let w_edge = (0.78 * w_prim).clamp(0.00025, w_prim);
+        let mut work_j = 0.0_f64;
         for st in self.engine.strings_mut() {
             let saved_midi = st.active_midi;
-            st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
+            work_j += st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
             st.active_midi = saved_midi;
-            st.update_tension_bend(st.base_press_semi, st.live_bend_semi);
+            work_j += st.update_tension_bend(st.base_press_semi, st.live_bend_semi);
         }
+        self.engine.record_external_work_j(work_j);
         self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
         let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
         self.engine.apply_body_and_rayleigh(
@@ -502,7 +505,7 @@ impl Instrument for Guzheng {
             velocity: vel_eff,
             beta,
             primary_width_m: w_prim,
-            edge_width_m: (0.78 * w_prim).max(0.0006),
+            edge_width_m: (0.78 * w_prim).clamp(0.00025, w_prim),
             edge_share,
             force_min_n: self.params.get(P_PICK_FMIN),
             force_max_n: self.params.get(P_PICK_FMAX),

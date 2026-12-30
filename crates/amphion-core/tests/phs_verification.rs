@@ -2684,3 +2684,182 @@ fn pluck_exciter_continuous_slip_threshold_sweep_bass_and_treble() {
         }
     }
 }
+
+#[test]
+fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_couple() {
+    use amphion_core::phs::modal_bank::CoupledQuarticSav;
+
+    let dt = 1.0 / SR_48K;
+    let n = 16;
+    let padded = pad_to_simd(n);
+    let make_bank = |detune: f64| {
+        let mut b = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: (0..n).map(|k| 110.0 * detune * (k as f64 + 1.0)).collect(),
+                sigma_s_inv: (0..n).map(|k| 1.5 + 0.3 * k as f64).collect(),
+                inv_mass: vec![1.0; n],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            SR_48K,
+        )
+        .unwrap();
+        b.set_lossless_audit(true);
+        b
+    };
+
+    let gamma_v: Vec<f64> = (0..n).map(|k| ((k + 1) as f64).powi(2) * 0.5).collect();
+    let gamma_h: Vec<f64> = (0..n).map(|k| ((k + 1) as f64).powi(2) * 0.5).collect();
+    let alpha = 2.5e7;
+    let shift_c0 = 1.0e-6;
+    let mut kc = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
+    assert!(CoupledQuarticSav::new(-1.0, shift_c0, 0.0, &gamma_v, &gamma_h).is_err());
+    assert!(CoupledQuarticSav::new(alpha, 0.0, 0.0, &gamma_v, &gamma_h).is_err());
+    assert!(CoupledQuarticSav::new(alpha, shift_c0, 0.0, &[f64::NAN], &gamma_h).is_err());
+
+    // 1. Verify exact 2*S_v*S_h cross-polarization potential term at realistic ~3 mm deflection
+    //    (at 110 Hz, omega ~= 691 rad/s so q ~= 2.1 corresponds to x = q/omega ~= 3 mm).
+    let mut bv = make_bank(1.0);
+    let mut bh = make_bank(1.0005);
+    bv.q[0] = 2.0;
+    bv.p[1] = 0.3;
+    bh.q[0] = 2.5;
+    bh.p[0] = -0.2;
+    let v_both = kc.potential(&bv, &bh);
+    let mut bv_only = bv.clone();
+    let mut bh_only = bh.clone();
+    bh_only.q.fill(0.0);
+    let v_v = kc.potential(&bv_only, &bh_only);
+    bv_only.q.fill(0.0);
+    let v_h = kc.potential(&bv_only, &bh);
+    let cross = v_both - v_v - v_h;
+    assert!(
+        cross > 0.25 * v_both.min(v_v + v_h),
+        "expected strong 2*S_v*S_h cross-polarization potential: v_both={v_both:.3e}, v_v={v_v:.3e}, v_h={v_h:.3e}"
+    );
+
+    // 2. Lossless coupled 2-polarization free evolution: < 1e-12 drift over 12,800 steps
+    //    AND clear cross-polarization effect (whirling phase/frequency shift) vs decoupled h=0 run.
+    let mut bv_dec = bv.clone();
+    let mut bh_dec = make_bank(1.0005);
+    let mut kc_dec = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
+    kc.sync_from_state(&bv, &bh);
+    kc_dec.sync_from_state(&bv_dec, &bh_dec);
+    let e0 = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j() + kc.sav_energy_j();
+    let mut max_drift = 0.0_f64;
+    for _ in 0..AUDIT_STEPS {
+        let d = kc.step_dual_pol(&mut bv, &mut bh, dt);
+        assert_eq!(d, 0.0);
+        let _ = kc_dec.step_dual_pol(&mut bv_dec, &mut bh_dec, dt);
+        let e = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j() + kc.sav_energy_j();
+        max_drift = max_drift.max((e - e0).abs() / e0);
+    }
+    assert!(
+        max_drift < 1e-12,
+        "CoupledQuarticSav lossless drift {max_drift:.3e} >= 1e-12"
+    );
+    let vert_diff: f64 = bv
+        .q
+        .iter()
+        .zip(&bv_dec.q)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        vert_diff > 1e-2,
+        "CoupledQuarticSav cross-polarization 2*S_v*S_h had negligible effect on vert state: {vert_diff:.3e}"
+    );
+    assert_eq!(kc.steps_executed, AUDIT_STEPS as u64);
+    assert_eq!(bv.usage_counters().modal_sav_steps, AUDIT_STEPS as u64);
+    assert_eq!(bh.usage_counters().modal_sav_steps, AUDIT_STEPS as u64);
+
+    // 3. Simultaneous CoupledQuarticSav + UnilateralBarrierBedSav fret collision:
+    //    lossless Hamiltonian conservation < 1e-12, r_kc moves dynamically (NOT frozen!),
+    //    and dissipative mode satisfies exact power balance < 1e-12.
+    let mut bv_f = make_bank(1.0);
+    let mut bh_f = make_bank(1.0005);
+    excite_bank(&mut bv_f, 0.35);
+    excite_bank(&mut bh_f, 0.25);
+    let mut kc_f = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
+    kc_f.sync_from_state(&bv_f, &bh_f);
+    let fret_shapes: Vec<f64> = (0..n)
+        .map(|k| 2.0 * (PI * (k + 1) as f64 * 0.22).sin())
+        .collect();
+    let fret_acc = [ModalAccess::from_shapes(&fret_shapes, &bv_f)];
+    let mut bed = UnilateralBarrierBedSav::new(1, 8.0e6, 1.8, 0.25);
+    bed.lossless_audit = true;
+    bed.clearance_m[0] = 1.0e-5; // tight clearance forces repeated collisions!
+    let r_kc_init = kc_f.r_sav;
+    let mut max_f = 0.0_f64;
+    let mut max_r_kc_delta = 0.0_f64;
+    let e0_f = bv_f.hamiltonian_energy_j()
+        + bh_f.hamiltonian_energy_j()
+        + kc_f.sav_energy_j()
+        + bed.hamiltonian_energy_j();
+    let mut max_drift_f = 0.0_f64;
+    for _ in 0..AUDIT_STEPS {
+        let (f_c, d_m, d_hc) =
+            bed.step_bed_with_coupled_quartic_sav(&mut kc_f, &mut bv_f, &mut bh_f, &fret_acc, dt);
+        assert_eq!(d_m, 0.0);
+        assert_eq!(d_hc, 0.0);
+        max_f = max_f.max(f_c);
+        max_r_kc_delta = max_r_kc_delta.max((kc_f.r_sav - r_kc_init).abs());
+        let e = bv_f.hamiltonian_energy_j()
+            + bh_f.hamiltonian_energy_j()
+            + kc_f.sav_energy_j()
+            + bed.hamiltonian_energy_j();
+        max_drift_f = max_drift_f.max((e - e0_f).abs() / e0_f);
+    }
+    assert!(max_f > 0.0, "coupled KC-SAV barrier never made contact");
+    assert!(
+        max_r_kc_delta > 1e-6,
+        "CoupledQuarticSav r_sav froze during fret contact: delta={max_r_kc_delta:.3e}"
+    );
+    assert!(
+        max_drift_f < 1e-12,
+        "coupled KC-SAV + barrier lossless drift {max_drift_f:.3e} >= 1e-12"
+    );
+
+    // Dissipative power balance across active fret buzz + coupled KC-SAV.
+    bv_f.set_lossless_audit(false);
+    bh_f.set_lossless_audit(false);
+    bed.lossless_audit = false;
+    let mut max_g3 = 0.0_f64;
+    let mut prev_e = bv_f.hamiltonian_energy_j()
+        + bh_f.hamiltonian_energy_j()
+        + kc_f.sav_energy_j()
+        + bed.hamiltonian_energy_j();
+    for _ in 0..4_800 {
+        let (_, d_m, d_hc) =
+            bed.step_bed_with_coupled_quartic_sav(&mut kc_f, &mut bv_f, &mut bh_f, &fret_acc, dt);
+        assert!(d_m >= 0.0 && d_hc >= 0.0);
+        let now_e = bv_f.hamiltonian_energy_j()
+            + bh_f.hamiltonian_energy_j()
+            + kc_f.sav_energy_j()
+            + bed.hamiltonian_energy_j();
+        let res = (now_e - prev_e + d_m + d_hc).abs();
+        let scale = prev_e.max(now_e).max(1e-9);
+        max_g3 = max_g3.max(res / scale);
+        prev_e = now_e;
+    }
+    assert!(
+        max_g3 < 1e-12,
+        "coupled KC-SAV + barrier dissipative balance residual {max_g3:.3e} >= 1e-12"
+    );
+
+    // 4. Directly mutating pub friction fields to NaN in PluckExciter stays finite.
+    let mut bv_nan = make_bank(1.0);
+    let mut bh_nan = make_bank(1.0008);
+    bv_nan.set_lossless_audit(false);
+    bh_nan.set_lossless_audit(false);
+    let acc_v = ModalAccess::from_shapes(&vec![1.0; padded][..n], &bv_nan);
+    let acc_h = ModalAccess::from_shapes(&vec![1.0; padded][..n], &bh_nan);
+    let mut pluck = PluckExciter::new(2_000.0, 0.06, 3.0, 0.55);
+    pluck.trigger(1.2, 0.55, 3.0);
+    pluck.friction_mu_kinetic = f64::NAN;
+    pluck.friction_mu_static = f64::NAN;
+    for _ in 0..256 {
+        let (fv, fh) = pluck.step_dual_pol(&mut bv_nan, &acc_v, &mut bh_nan, &acc_h, dt);
+        assert!(fv.is_finite() && fh.is_finite(), "NaN friction leaked non-finite force");
+    }
+}

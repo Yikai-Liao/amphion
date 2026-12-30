@@ -1,11 +1,12 @@
 //! Pure-SI 2-polarization stiff plucked string built strictly on [`ModalBank`],
-//! Risse-Hélie-Bilbao (DAFx25) drift-regulated [`ModalNonlinearity::QuarticStretching`] SAV,
-//! live real-time viscoelastic [`PluckExciter`], and optional unilateral
-//! [`UnilateralBarrierBedSav`] fret/bridge contact barrier.
+//! shared 2-polarization [`CoupledQuarticSav`] (Ducceschi & Bilbao *JSV* 2019;
+//! Risse, Hélie & Bilbao *DAFx* 2025), live real-time viscoelastic [`PluckExciter`],
+//! and optional unilateral [`UnilateralBarrierBedSav`] fret/bridge contact barrier.
 
+use crate::phs::modal_bank::CoupledQuarticSav;
 use crate::phs::{
-    ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization, ModalNonlinearity,
-    PassiveSubsystem, PluckExciter, PrimitiveUsageCounters, UnilateralBarrierBedSav,
+    ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization, PassiveSubsystem, PluckExciter,
+    PrimitiveUsageCounters, UnilateralBarrierBedSav,
 };
 use std::f64::consts::PI;
 
@@ -66,8 +67,10 @@ pub struct PluckedStringParams {
     pub fret_barrier: Option<(f64, f64, f64)>,
 }
 
-/// Derives Hertzian normal contact stiffness `K_H = (4/3) * E* * sqrt(R_tip + r_s)` (`N / m^(3/2)`)
-/// from tip Young's modulus `E` (`Pa`, Poisson ratio `nu = 0.35`) and effective contact radius.
+/// Derives Hertzian normal contact stiffness `K_H = (4/3) * E* * sqrt(R*)` (`N / m^(3/2)`)
+/// using the classical Hertz reduced curvature radius `R* = (R_tip * r_s) / (R_tip + r_s)`
+/// (Johnson *Contact Mechanics* 1985), tip Young's modulus `E` (`Pa`, Poisson ratio `nu = 0.35`),
+/// and string radius `r_s` (`m`).
 #[inline]
 pub fn hertz_contact_stiffness(
     youngs_modulus_pa: f64,
@@ -75,8 +78,18 @@ pub fn hertz_contact_stiffness(
     string_radius_m: f64,
 ) -> f64 {
     const POISSON_NU: f64 = 0.35;
+    if !youngs_modulus_pa.is_finite()
+        || youngs_modulus_pa <= 0.0
+        || !tip_radius_m.is_finite()
+        || !string_radius_m.is_finite()
+        || tip_radius_m <= 0.0
+        || string_radius_m <= 0.0
+    {
+        return 0.0;
+    }
     let e_star = youngs_modulus_pa / (1.0 - POISSON_NU * POISSON_NU);
-    (4.0 / 3.0) * e_star * (tip_radius_m + string_radius_m).sqrt()
+    let r_star = (tip_radius_m * string_radius_m) / (tip_radius_m + string_radius_m);
+    (4.0 / 3.0) * e_star * r_star.sqrt()
 }
 
 /// Pure-SI per-note live pluck trigger parameters.
@@ -151,10 +164,13 @@ pub struct PluckedString {
     pub last_pluck_seq: u64,
     /// Sample counter at the most recent pluck (for detecting rapid `摇指` / `轮指` re-plucks).
     pub last_pluck_sample: u64,
-    /// Vertical-polarization (soundboard-normal) `ModalBank`.
+    /// Vertical-polarization (soundboard-normal) linear `ModalBank`.
     pub vert_bank: ModalBank,
-    /// Horizontal-polarization (soundboard-parallel) `ModalBank` with DAFx25 SAV.
+    /// Horizontal-polarization (soundboard-parallel) linear `ModalBank`.
     pub horiz_bank: ModalBank,
+    /// Shared 2-polarization Kirchhoff–Carrier quartic axial-tension SAV (`V = alpha/4 * (S_v + S_h)^2`).
+    pub kc_sav: CoupledQuarticSav,
+    gamma_scratch: Box<[f64]>,
     /// Live viscoelastic `PluckExciter`.
     pub pluck: PluckExciter,
     pluck_base_k: f64,
@@ -214,29 +230,21 @@ impl PluckedString {
         let inv_l = PI / spec.open_length_m;
         let alpha_kc = (params.axial_ea_ratio * spec.axial_ea_n / (2.0 * spec.open_length_m))
             .clamp(1.0, MAX_KC_ALPHA_N_M);
-        let make_kc_sav = |n_modes: usize| {
-            let gamma: Vec<f64> = (0..n_modes)
-                .map(|k| {
-                    let kn = (k + 1) as f64 * inv_l;
-                    (kn * kn) / mu
-                })
-                .collect();
-            ModalNonlinearity::QuarticStretching {
-                alpha: alpha_kc,
-                shift_c0: KC_SHIFT_C0_J,
-                drift_lambda: 30.0,
-                gamma: gamma.into_boxed_slice(),
-                g_scratch: vec![0.0; n_modes].into_boxed_slice(),
-                r_sav: 0.0,
-            }
-        };
+        let gamma_v: Vec<f64> = (0..nv)
+            .map(|k| {
+                let kn = (k + 1) as f64 * inv_l;
+                (kn * kn) / mu
+            })
+            .collect();
+        let gamma_h = gamma_v[..nh].to_vec();
+        let kc_sav = CoupledQuarticSav::new(alpha_kc, KC_SHIFT_C0_J, 30.0, &gamma_v, &gamma_h)?;
         let vert_bank = ModalBank::from_spec(
             ModalBankSpec {
                 freq_hz: vec![spec.open_freq_hz; nv],
                 sigma_s_inv: vec![1.0; nv],
                 inv_mass: vec![1.0; nv],
                 discretization: ModalDiscretization::PrewarpedCayley,
-                nonlinear: Some(make_kc_sav(nv)),
+                nonlinear: None,
             },
             sample_rate_hz,
         )?;
@@ -246,7 +254,7 @@ impl PluckedString {
                 sigma_s_inv: vec![1.0; nh],
                 inv_mass: vec![1.0; nh],
                 discretization: ModalDiscretization::PrewarpedCayley,
-                nonlinear: Some(make_kc_sav(nh)),
+                nonlinear: None,
             },
             sample_rate_hz,
         )?;
@@ -274,6 +282,8 @@ impl PluckedString {
             last_pluck_sample: 0,
             vert_bank,
             horiz_bank,
+            kc_sav,
+            gamma_scratch: gamma_v.into_boxed_slice(),
             pluck: PluckExciter::new(1_800.0, 0.08, 4.5, 0.55),
             pluck_base_k: 1_800.0,
             plant_steps_remaining: 0,
@@ -313,6 +323,7 @@ impl PluckedString {
     pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
         self.vert_bank.prepare(sample_rate_hz)?;
         self.horiz_bank.prepare(sample_rate_hz)?;
+        self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
         self.sample_rate_hz = sample_rate_hz;
         self.sync_active_caches();
         Ok(())
@@ -329,6 +340,7 @@ impl PluckedString {
         self.horiz_bank.pitch_ratio = 1.0;
         self.vert_bank.reset();
         self.horiz_bank.reset();
+        self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
         self.pluck.reset();
         self.plant_steps_remaining = 0;
         self.pending_pluck = None;
@@ -374,12 +386,14 @@ impl PluckedString {
         let ratio = 2.0_f64.powf((self.base_press_semi + self.live_bend_semi) / 12.0);
         let prev_v = self.vert_bank.pitch_ratio;
         let prev_h = self.horiz_bank.pitch_ratio;
-        let work_v = self.vert_bank.set_pitch_ratio_work_j(ratio);
-        let work_h = self.horiz_bank.set_pitch_ratio_work_j(ratio);
+        let e_before = self.total_energy_j();
+        self.vert_bank.set_pitch_ratio(ratio);
+        self.horiz_bank.set_pitch_ratio(ratio);
+        self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
         if self.vert_bank.pitch_ratio != prev_v || self.horiz_bank.pitch_ratio != prev_h {
             self.sync_active_caches();
         }
-        work_v + work_h
+        self.total_energy_j() - e_before
     }
 
     /// Retunes this string for a fretted MIDI note (`fret = midi - open_midi`) or open string
@@ -397,7 +411,9 @@ impl PluckedString {
         edge_width_m: f64,
         edge_share: f64,
     ) -> f64 {
-        let e_before = self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j();
+        let e_before = self.vert_bank.hamiltonian_energy_j()
+            + self.horiz_bank.hamiltonian_energy_j()
+            + self.kc_sav.sav_energy_j();
         let clamped_midi = midi_note.max(self.spec.open_midi);
         let fret = clamped_midi - self.spec.open_midi;
         self.active_midi = clamped_midi;
@@ -443,26 +459,23 @@ impl PluckedString {
         let alpha_kc = (params.axial_ea_ratio * self.spec.axial_ea_n
             / (2.0 * self.active_length_m))
             .clamp(1.0, MAX_KC_ALPHA_N_M);
-        for (bank, n_modes) in [
-            (&mut self.vert_bank, self.n_vert),
-            (&mut self.horiz_bank, self.n_horiz),
-        ] {
-            if let Some(ModalNonlinearity::QuarticStretching { alpha, gamma, .. }) =
-                &mut bank.nonlinear
-            {
-                for (k, slot) in gamma.iter_mut().take(n_modes).enumerate() {
-                    let kn = (k + 1) as f64 * inv_l;
-                    *slot = (kn * kn) / mu;
-                }
-                *alpha = alpha_kc;
-            }
+        for (k, slot) in self.gamma_scratch.iter_mut().take(self.n_vert).enumerate() {
+            let kn = (k + 1) as f64 * inv_l;
+            *slot = (kn * kn) / mu;
         }
+        self.kc_sav.set_geometry(
+            alpha_kc,
+            &self.gamma_scratch[..self.n_vert],
+            &self.gamma_scratch[..self.n_horiz],
+        );
         let _ = self.vert_bank.prepare(self.sample_rate_hz);
         let _ = self.horiz_bank.prepare(self.sample_rate_hz);
-        self.vert_bank.sync_sav_from_state();
-        self.horiz_bank.sync_sav_from_state();
+        self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
         self.rebuild_accesses(beta, b_eff, primary_width_m, edge_width_m, edge_share);
-        (self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j()) - e_before
+        (self.vert_bank.hamiltonian_energy_j()
+            + self.horiz_bank.hamiltonian_energy_j()
+            + self.kc_sav.sav_energy_j())
+            - e_before
     }
 
     /// Rebuilds un-culled geometric pluck, fret, bridge-slope, and polarization vectors
@@ -478,8 +491,8 @@ impl PluckedString {
         let len = self.active_length_m;
         let norm = (2.0 / (self.spec.linear_mass_kg_m * len)).sqrt();
         let beta = beta.clamp(0.05, 0.485);
-        let w_prim = primary_width_m.clamp(0.0006, 0.030);
-        let w_edge = edge_width_m.clamp(0.75 * w_prim, w_prim);
+        let w_prim = primary_width_m.clamp(0.0003, 0.030);
+        let w_edge = edge_width_m.clamp(0.00025, w_prim);
         let a_edge = edge_share.clamp(0.0, 0.25);
         let a_prim = 1.0 - a_edge;
         let bridge_scale = (2.0 * self.spec.tension_n / len).sqrt();
@@ -663,21 +676,9 @@ impl PluckedString {
             cfg.edge_share,
         );
 
-        let dt = 1.0 / self.sample_rate_hz;
-        let y_eff = self
-            .vert_bank
-            .port_mobility(&self.pluck_v_acc, &self.pluck_v_acc)
-            .max(
-                self.horiz_bank
-                    .port_mobility(&self.pluck_h_acc, &self.pluck_h_acc),
-            )
-            .max(1e-6);
-        let c_stable_max = 0.55 / (0.5 * dt * y_eff);
-        let k_stable_max = 0.35 / (0.25 * dt * dt * y_eff);
-        let k_pluck = (cfg.stiffness_n_m * (0.82 + 0.36 * vel))
-            .clamp(300.0, k_stable_max.min(12_000.0));
-        let c_pluck = (cfg.damping_ns_m * (1.12 - 0.25 * vel))
-            .clamp(0.01, c_stable_max.min(0.45));
+        // Implicit-midpoint PluckExciter is unconditionally stable; avoid obsolete explicit-Euler dt^2 caps.
+        let k_pluck = (cfg.stiffness_n_m * (0.82 + 0.36 * vel)).clamp(300.0, 20_000.0);
+        let c_pluck = (cfg.damping_ns_m * (1.12 - 0.25 * vel)).clamp(0.005, 0.60);
         self.pluck.stiffness_k = k_pluck;
         self.pluck.damping_c = c_pluck;
         self.pluck_base_k = k_pluck;
@@ -753,8 +754,9 @@ impl PluckedString {
         }
         // 1. Live passive pre-pluck pick/nail contact damping.
         if self.plant_steps_remaining > 0 {
-            let diss_v = self.vert_bank.step_nonlinear_sav_simd(dt);
-            let diss_h = self.horiz_bank.step_nonlinear_sav_simd(dt);
+            let diss = self
+                .kc_sav
+                .step_dual_pol(&mut self.vert_bank, &mut self.horiz_bank, dt);
             self.plant_steps_remaining -= 1;
             if self.plant_steps_remaining == 0 {
                 self.set_plant_modal_damping(false);
@@ -762,7 +764,7 @@ impl PluckedString {
                     self.arm_live_pluck(pull_vel, angle, f_slip_n);
                 }
             }
-            return (if lossless_audit { 0.0 } else { diss_v + diss_h }, 0.0);
+            return (if lossless_audit { 0.0 } else { diss }, 0.0);
         }
 
         // 2. Live real-time viscoelastic pick/nail draw & slip release.
@@ -789,73 +791,56 @@ impl PluckedString {
                 self.pluck.engaged = false;
             }
             if !self.pluck.engaged {
-                let sav_before = self.vert_bank.sav_energy_j() + self.horiz_bank.sav_energy_j();
-                self.vert_bank.sync_sav_from_state();
-                self.horiz_bank.sync_sav_from_state();
-                let sav_after = self.vert_bank.sav_energy_j() + self.horiz_bank.sav_energy_j();
+                let sav_before = self.kc_sav.sav_energy_j();
+                self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
+                let sav_after = self.kc_sav.sav_energy_j();
                 ext_work_j += sav_after - sav_before;
             }
             return (diss_modal, ext_work_j);
         }
 
-        // 3. Strictly unforced passive free decay (DAFx25 KC SAV on both polarizations + optional fret buzz).
+        // 3. Strictly unforced passive free decay (coupled 2-pol KC-SAV + simultaneous fret barrier).
         let fret_clear = self.fret_bed.clearance_m[0];
         let r_rest = (2.0 * self.fret_bed.shift_c0).sqrt();
         let provably_clear = if !self.fret_enabled {
             true
         } else if (self.fret_bed.r_sav - r_rest).abs() <= 1e-12 {
-            let e_v_lin =
-                (self.vert_bank.hamiltonian_energy_j() - self.vert_bank.sav_energy_j()).max(0.0);
+            let e_v_lin = self.vert_bank.hamiltonian_energy_j().max(0.0);
             self.fret_disp_bound * (2.0 * e_v_lin).sqrt() < 0.70 * fret_clear
         } else {
             false
         };
-        let diss_v = if provably_clear {
-            self.vert_bank.step_nonlinear_sav_simd(dt)
+        let (diss_total, lin_e_after) = if provably_clear {
+            self.kc_sav
+                .step_dual_pol_with_lin_energy(&mut self.vert_bank, &mut self.horiz_bank, dt)
         } else {
-            let (w_n, v_b0) = if !lossless_audit {
-                let wn = self.vert_bank.current_port_displacement(&self.fret_acc[0]);
-                if -wn > 0.5 * fret_clear {
-                    self.vert_bank.predict_midpoint_simd(dt);
-                    (wn, self.vert_bank.gather_port_velocity(&self.fret_acc[0]))
-                } else {
-                    (wn, 0.0)
-                }
+            let (_contact_f, diss_modal, diss_fret_hc) =
+                self.fret_bed.step_bed_with_coupled_quartic_sav(
+                    &mut self.kc_sav,
+                    &mut self.vert_bank,
+                    &mut self.horiz_bank,
+                    &self.fret_acc,
+                    dt,
+                );
+            let lin_e = if !lossless_audit && !self.key_down {
+                self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j()
             } else {
-                (0.0, 0.0)
+                1.0
             };
-            let contact_f = self
-                .fret_bed
-                .step_bed_modal(&mut self.vert_bank, &self.fret_acc, dt);
-            let diss_v_modal = self.vert_bank.midpoint_dissipation_j(dt);
-            let diss_fret_hc = if !lossless_audit && contact_f > 0.0 {
-                let delta_pred = -(w_n + 0.5 * dt * v_b0) - fret_clear;
-                if delta_pred > 0.0 {
-                    let r_hc = self.fret_bed.damping_eta[0]
-                        * self.fret_bed.stiffness_k[0]
-                        * delta_pred.powf(self.fret_bed.exponent_p[0]);
-                    let v_mid = self.vert_bank.gather_port_velocity(&self.fret_acc[0]);
-                    dt * r_hc * v_mid * v_mid
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            diss_v_modal + diss_fret_hc
+            (diss_modal + diss_fret_hc, lin_e)
         };
 
-        let diss_h = self.horiz_bank.step_nonlinear_sav_simd(dt);
-        if !lossless_audit && !self.key_down {
-            let (lin_e, nl_e) = self.energies_j();
-            let rest_nl = 2.0 * KC_SHIFT_C0_J + self.fret_bed.shift_c0;
-            if lin_e < IDLE_SLEEP_ENERGY_J && (nl_e - rest_nl).abs() < IDLE_SLEEP_ENERGY_J {
+        if !lossless_audit && !self.key_down && lin_e_after < IDLE_SLEEP_ENERGY_J {
+            let nl_e = self.kc_sav.sav_energy_j() + self.fret_bed.hamiltonian_energy_j();
+            let rest_nl = KC_SHIFT_C0_J + self.fret_bed.shift_c0;
+            if (nl_e - rest_nl).abs() < IDLE_SLEEP_ENERGY_J {
                 self.vert_bank.reset();
                 self.horiz_bank.reset();
+                self.kc_sav.sync_from_state(&self.vert_bank, &self.horiz_bank);
                 self.awake = false;
             }
         }
-        (if lossless_audit { 0.0 } else { diss_v + diss_h }, 0.0)
+        (if lossless_audit { 0.0 } else { diss_total }, 0.0)
     }
 
     /// Enables or disables lossless Hamiltonian audit mode across all string primitives.
@@ -869,12 +854,8 @@ impl PluckedString {
     /// Returns `(linear_j, sav_and_fret_nonlinear_j)` stored in this string.
     #[inline]
     pub fn energies_j(&self) -> (f64, f64) {
-        let hv_sav = self.vert_bank.sav_energy_j();
-        let hv_lin = (self.vert_bank.hamiltonian_energy_j() - hv_sav).max(0.0);
-        let hh_sav = self.horiz_bank.sav_energy_j();
-        let hh_lin = (self.horiz_bank.hamiltonian_energy_j() - hh_sav).max(0.0);
-        let linear = hv_lin + hh_lin;
-        let nonlinear = hv_sav + hh_sav + self.fret_bed.hamiltonian_energy_j();
+        let linear = self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j();
+        let nonlinear = self.kc_sav.sav_energy_j() + self.fret_bed.hamiltonian_energy_j();
         (linear, nonlinear)
     }
 

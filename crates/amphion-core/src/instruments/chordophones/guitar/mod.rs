@@ -151,7 +151,7 @@ impl ClassicalGuitar {
                 sample_rate_hz,
             )?;
             let beta = pluck_beta(&params, 0.0, pspec.open_length_m);
-            let nail_w = params.pluck_nail_width_m.clamp(0.75 * params.pluck_flesh_width_m, params.pluck_flesh_width_m);
+            let nail_w = params.pluck_nail_width_m.clamp(0.00025, params.pluck_flesh_width_m);
             st.tune_fretted(
                 pspec.open_midi,
                 &sparams,
@@ -395,7 +395,7 @@ impl ClassicalGuitar {
             let nail_w = self
                 .params
                 .pluck_nail_width_m
-                .clamp(0.75 * self.params.pluck_flesh_width_m, self.params.pluck_flesh_width_m);
+                .clamp(0.00025, self.params.pluck_flesh_width_m);
             work_j += st.tune_fretted(
                 st.active_midi,
                 &sparams,
@@ -487,7 +487,7 @@ impl Instrument for ClassicalGuitar {
         let beta = pluck_beta(&self.params, dist_off_m + vel_dist_shift_m, fret_len.clamp(0.14, 0.72));
         let digit_scale = if st.spec.is_wound { 1.35 } else { 1.0 };
         let flesh_w = self.params.pluck_flesh_width_m * digit_scale;
-        let nail_w = (self.params.pluck_nail_width_m * digit_scale).clamp(0.75 * flesh_w, flesh_w);
+        let nail_w = (self.params.pluck_nail_width_m * digit_scale).clamp(0.00025, flesh_w);
         let nail_share = ((0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.08, 0.25);
         let mut work_j = st.tune_fretted(
             note,
