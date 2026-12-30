@@ -32,8 +32,10 @@ use amphion_eval::{
 };
 use amphion_core::instruments::membranophones::{MembranophoneBpttBundle, SnareDrum, Timpani};
 use std::env;
+use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 struct TargetSpec {
     name: &'static str,
@@ -167,6 +169,7 @@ struct CliArgs {
     bptt_l2: f64,
     verify_fd: bool,
     max_seconds: f64,
+    calib_sr: u32,
     threads: usize,
     seed: u64,
     use_defaults: bool,
@@ -210,7 +213,7 @@ fn usage() -> &'static str {
      [--generations N] [--population N] [--polish N] [--sigma F] [--bptt-steps N] [--bptt-lr F] \
      [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
      [--bptt-start F] [--bptt-l2 F] \
-     [--verify-fd] [--max-seconds F] [--threads N] [--seed N] [--defaults] \
+     [--verify-fd] [--max-seconds F] [--calib-sr HZ] [--threads N] [--seed N] [--defaults] \
      [--init-preset PATH] [--out PATH] [--out-bptt PATH]"
 }
 
@@ -241,6 +244,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut bptt_l2 = 5e-4_f64;
     let mut verify_fd = false;
     let mut max_seconds = 0.0_f64;
+    let mut calib_sr = 0_u32;
     let mut threads = default_safe_threads();
     let mut seed = 2026_1225_u64;
     let mut use_defaults = false;
@@ -347,6 +351,14 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     return Err("--max-seconds must be finite and >= 0".into());
                 }
             }
+            "--calib-sr" => {
+                calib_sr = next_val(&mut i, a)?
+                    .parse()
+                    .map_err(|e| format!("invalid --calib-sr: {e}"))?;
+                if calib_sr != 0 && calib_sr < 16_000 {
+                    return Err("--calib-sr must be 0 (native) or >= 16000".into());
+                }
+            }
             "--threads" => {
                 threads = next_val(&mut i, a)?
                     .parse::<usize>()
@@ -391,6 +403,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         bptt_l2,
         verify_fd,
         max_seconds,
+        calib_sr,
         threads,
         seed,
         use_defaults,
@@ -842,6 +855,76 @@ fn slice_audio(audio: &AudioBuffer, max_frames: usize) -> AudioBuffer {
     }
 }
 
+fn resample_audio_buffer(src: &AudioBuffer, dst_sr: u32) -> AudioBuffer {
+    let src_sr = src.sample_rate_hz;
+    if dst_sr == 0 || dst_sr == src_sr || src.is_empty() {
+        return src.clone();
+    }
+    let ratio = f64::from(src_sr) / f64::from(dst_sr);
+    let dst_len = ((src.len() as f64) / ratio).round().max(1.0) as usize;
+    let scale = ratio.max(1.0);
+    let fc = 0.42 / scale;
+    let half_taps = (16.0 * scale).ceil() as isize;
+    let half_f = half_taps as f64;
+    let src_len = src.len() as isize;
+    let mut left = Vec::with_capacity(dst_len);
+    let mut right = Vec::with_capacity(dst_len);
+    let mut mono = Vec::with_capacity(dst_len);
+    for i in 0..dst_len {
+        let center = (i as f64) * ratio;
+        let base = center.round() as isize;
+        let k_lo = (base - half_taps).max(0);
+        let k_hi = (base + half_taps).min(src_len - 1);
+        let (mut acc_l, mut acc_r, mut w_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for k in k_lo..=k_hi {
+            let x = (k as f64) - center;
+            if x.abs() >= half_f {
+                continue;
+            }
+            let arg = 2.0 * fc * x;
+            let sinc = if arg.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = PI * arg;
+                px.sin() / px
+            };
+            let u = 0.5 * (1.0 + x / half_f);
+            let win = 0.42 - 0.5 * (2.0 * PI * u).cos() + 0.08 * (4.0 * PI * u).cos();
+            let w = sinc * win;
+            let idx = k as usize;
+            acc_l += w * src.left[idx];
+            acc_r += w * src.right[idx];
+            w_sum += w;
+        }
+        let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 0.0 };
+        let l = acc_l * inv;
+        let r = acc_r * inv;
+        left.push(l);
+        right.push(r);
+        mono.push(0.5 * (l + r));
+    }
+    AudioBuffer {
+        sample_rate_hz: dst_sr,
+        channels_original: src.channels_original,
+        left,
+        right,
+        mono,
+    }
+}
+
+fn eval_native_loss(
+    name: &str,
+    sr: u32,
+    preset: Option<&PhysicalCalibrationPreset>,
+    master: &AudioBuffer,
+    events: &[MidiEvent],
+    cfg: &CalibrationConfig,
+) -> Result<f64, String> {
+    let mut inst = build_instrument(name, f64::from(sr), preset)?;
+    let rendered = render_instrument_events(inst.as_mut(), events, sr, master.len(), cfg.block_size)?;
+    Ok(evaluate_objective_breakdown(master, events, &rendered.mono, cfg).total_loss)
+}
+
 fn run(cli: CliArgs) -> Result<(), String> {
     let spec = TARGETS
         .iter()
@@ -860,6 +943,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let events_full = parse_midi_events(&score_mid_path)?;
     let sr = master_full.sample_rate_hz;
     let sr_f = f64::from(sr);
+    if cli.calib_sr != 0 && (cli.calib_sr < 16_000 || cli.calib_sr >= sr) {
+        return Err(format!(
+            "--calib-sr ({}) must be 0 (native) or in [16000, {})",
+            cli.calib_sr, sr
+        ));
+    }
 
     let max_frames = if cli.max_seconds > 0.0 {
         ((cli.max_seconds * sr_f).round() as usize)
@@ -927,34 +1016,124 @@ fn run(cli: CliArgs) -> Result<(), String> {
     }
 
     if cli.run_stage1 {
-        let target = CalibrationTarget::from_audio_and_events(master.clone(), events.clone());
-        let cal = PhysicalCalibrator::new(s1_cfg.clone());
         let name = spec.name;
-        let warm = active_preset.clone();
-        println!(
-            "[Stage-1 SI | {}] dur={:.2}s @ {}Hz | gen={} pop={} polish={} threads={}",
-            spec.name,
-            master.duration_s(),
-            sr,
-            s1_cfg.generations,
-            s1_cfg.population_size,
-            s1_cfg.polish_rounds,
-            s1_cfg.max_threads
-        );
-        let mut res = cal.calibrate_boxed(
-            spec.canonical_slug,
-            move || build_instrument(name, sr_f, warm.as_ref()).expect("build instrument"),
-            &target,
-        )?;
-        let optimizer_desc = format!(
-            "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2})",
-            s1_cfg.generations,
-            s1_cfg.population_size,
-            s1_cfg.polish_rounds,
-            s1_cfg.initial_sigma,
-            s1_cfg.seed,
-            cli.max_seconds
-        );
+        let native_target = CalibrationTarget::from_audio_and_events(master.clone(), events.clone());
+        let mut res = if cli.calib_sr > 0 {
+            let coarse_sr = cli.calib_sr;
+            let coarse_sr_f = f64::from(coarse_sr);
+            build_instrument(name, coarse_sr_f, active_preset.as_ref())?;
+            let native_init_loss =
+                eval_native_loss(name, sr, active_preset.as_ref(), &master, &events, &s1_cfg)?;
+
+            let t_coarse = Instant::now();
+            let coarse_master = resample_audio_buffer(&master, coarse_sr);
+            let coarse_target =
+                CalibrationTarget::from_audio_and_events(coarse_master, events.clone());
+            let coarse_cfg = CalibrationConfig {
+                polish_rounds: 0,
+                ..s1_cfg.clone()
+            };
+            let warm_coarse = active_preset.clone();
+            println!(
+                "[Stage-1 Coarse | {}] dur={:.2}s @ {}Hz (from {}Hz) | gen={} pop={} threads={}",
+                spec.name,
+                master.duration_s(),
+                coarse_sr,
+                sr,
+                coarse_cfg.generations,
+                coarse_cfg.population_size,
+                coarse_cfg.max_threads
+            );
+            let coarse_res = PhysicalCalibrator::new(coarse_cfg).calibrate_boxed(
+                spec.canonical_slug,
+                move || build_instrument(name, coarse_sr_f, warm_coarse.as_ref()).expect("build instrument"),
+                &coarse_target,
+            )?;
+            let coarse_s = t_coarse.elapsed().as_secs_f64();
+            println!(
+                "[Stage-1 Coarse | {}] done in {:.2}s | coarse loss {:.4} -> {:.4} ({} evals)",
+                spec.name,
+                coarse_s,
+                coarse_res.initial_loss,
+                coarse_res.final_loss,
+                coarse_res.evaluations,
+            );
+
+            let t_polish = Instant::now();
+            let native_coarse_loss =
+                eval_native_loss(name, sr, Some(&coarse_res.preset), &master, &events, &s1_cfg)?;
+            let warm_native = if native_coarse_loss <= native_init_loss {
+                Some(coarse_res.preset)
+            } else {
+                eprintln!(
+                    "[Stage-1 Native | {}] coarse candidate regressed at {}Hz ({:.4} > {:.4}); polishing initial preset",
+                    spec.name, sr, native_coarse_loss, native_init_loss
+                );
+                active_preset.clone()
+            };
+            let polish_cfg = CalibrationConfig {
+                generations: 0,
+                ..s1_cfg.clone()
+            };
+            println!(
+                "[Stage-1 Polish | {}] native {}Hz | polish={} threads={}",
+                spec.name, sr, polish_cfg.polish_rounds, polish_cfg.max_threads
+            );
+            let mut native_res = PhysicalCalibrator::new(polish_cfg).calibrate_boxed(
+                spec.canonical_slug,
+                move || build_instrument(name, sr_f, warm_native.as_ref()).expect("build instrument"),
+                &native_target,
+            )?;
+            let polish_s = t_polish.elapsed().as_secs_f64();
+            native_res.initial_loss = native_init_loss;
+            native_res.evaluations += coarse_res.evaluations + 2;
+            native_res.wall_time_s = coarse_s + polish_s;
+            println!(
+                "[Stage-1 Timing | {}] coarse={:.2}s ({}Hz) + native_polish={:.2}s ({}Hz) = {:.2}s",
+                spec.name, coarse_s, coarse_sr, polish_s, sr, native_res.wall_time_s
+            );
+            native_res
+        } else {
+            let cal = PhysicalCalibrator::new(s1_cfg.clone());
+            let warm = active_preset.clone();
+            println!(
+                "[Stage-1 SI | {}] dur={:.2}s @ {}Hz | gen={} pop={} polish={} threads={}",
+                spec.name,
+                master.duration_s(),
+                sr,
+                s1_cfg.generations,
+                s1_cfg.population_size,
+                s1_cfg.polish_rounds,
+                s1_cfg.max_threads
+            );
+            cal.calibrate_boxed(
+                spec.canonical_slug,
+                move || build_instrument(name, sr_f, warm.as_ref()).expect("build instrument"),
+                &native_target,
+            )?
+        };
+        let optimizer_desc = if cli.calib_sr > 0 {
+            format!(
+                "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2},calib_sr={})",
+                s1_cfg.generations,
+                s1_cfg.population_size,
+                s1_cfg.polish_rounds,
+                s1_cfg.initial_sigma,
+                s1_cfg.seed,
+                cli.max_seconds,
+                cli.calib_sr
+            )
+        } else {
+            format!(
+                "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2})",
+                s1_cfg.generations,
+                s1_cfg.population_size,
+                s1_cfg.polish_rounds,
+                s1_cfg.initial_sigma,
+                s1_cfg.seed,
+                cli.max_seconds
+            )
+        };
         let prov = build_calibration_provenance(
             optimizer_desc,
             &repo_root,

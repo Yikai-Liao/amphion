@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin, Erhu};
+use amphion_core::instruments::chordophones::{
+    BowedCello, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
+};
 use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
 use amphion_core::instruments::membranophones::{SnareDrum, Timpani};
 use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
@@ -52,6 +54,20 @@ const TARGETS: &[TargetSpec] = &[
         out_wav: "renders/amphion_guitar_sota.wav",
         preset_path: "data/presets/guitar_calibrated.json",
         bptt_preset_path: Some("data/presets/guitar_bptt.json"),
+    },
+    TargetSpec {
+        name: "guzheng",
+        bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
+        out_wav: "renders/amphion_guzheng_sota.wav",
+        preset_path: "data/presets/guzheng_calibrated.json",
+        bptt_preset_path: None,
+    },
+    TargetSpec {
+        name: "pipa",
+        bench_dir: "benchmarks/chordophones/pipa/pieces/01_dalangtaosha_pluck",
+        out_wav: "renders/amphion_pipa_sota.wav",
+        preset_path: "data/presets/pipa_calibrated.json",
+        bptt_preset_path: None,
     },
     TargetSpec {
         name: "snare",
@@ -128,6 +144,22 @@ fn build_instrument(
             };
             return Ok(Box::new(g));
         }
+        "guzheng" => {
+            let gz = if let Some(p) = preset {
+                Guzheng::from_preset(sr, p)?
+            } else {
+                Guzheng::new(sr)?
+            };
+            return Ok(Box::new(gz));
+        }
+        "pipa" => {
+            let pp = if let Some(p) = preset {
+                Pipa::from_preset(sr, p)?
+            } else {
+                Pipa::new(sr)?
+            };
+            return Ok(Box::new(pp));
+        }
         "snare" => {
             let mut s = SnareDrum::new(sr)?;
             if let Some(p) = preset {
@@ -165,25 +197,36 @@ fn resolve_repo_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage: render_sota [instrument ...] [--repo-root PATH] [--defaults] [--no-bptt] [--dry] [--out PATH]"
+    "Usage: render_sota [instrument ...] [--repo-root PATH] [--bench-dir PATH] [--preset PATH] [--defaults] [--no-bptt] [--dry] [--out PATH]"
 }
 
-fn render_one(
-    spec: &TargetSpec,
-    repo_root: &Path,
+struct RenderOpts<'a> {
+    repo_root: &'a Path,
+    bench_dir_override: Option<&'a Path>,
+    preset_override: Option<&'a Path>,
     skip_preset: bool,
     skip_bptt: bool,
     dry_only: bool,
-    out_override: Option<&Path>,
-) -> Result<(), String> {
-    let bench = repo_root.join(spec.bench_dir);
+    out_override: Option<&'a Path>,
+}
+
+fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
+    let bench = match opts.bench_dir_override {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => opts.repo_root.join(p),
+        None => opts.repo_root.join(spec.bench_dir),
+    };
     let master = load_wav(&bench.join("master.wav"))?;
     let events = parse_midi_events(&bench.join("score.mid"))?;
     let sr = master.sample_rate_hz;
     let frames = master.len();
 
-    let si_preset = if !skip_preset {
-        let preset_path = repo_root.join(spec.preset_path);
+    let si_preset = if !opts.skip_preset {
+        let preset_path = match opts.preset_override {
+            Some(p) if p.is_absolute() => p.to_path_buf(),
+            Some(p) => opts.repo_root.join(p),
+            None => opts.repo_root.join(spec.preset_path),
+        };
         let preset_txt = fs::read_to_string(&preset_path)
             .map_err(|e| format!("read preset {}: {e}", preset_path.display()))?;
         Some(
@@ -193,9 +236,9 @@ fn render_one(
     } else {
         None
     };
-    let bptt_preset = if !skip_preset && !skip_bptt {
+    let bptt_preset = if !opts.skip_preset && !opts.skip_bptt {
         if let Some(rel) = spec.bptt_preset_path {
-            let path = repo_root.join(rel);
+            let path = opts.repo_root.join(rel);
             if path.exists() {
                 let txt = fs::read_to_string(&path)
                     .map_err(|e| format!("read bptt preset {}: {e}", path.display()))?;
@@ -219,7 +262,7 @@ fn render_one(
         si_preset.as_ref(),
         bptt_preset.as_ref(),
     )?;
-    if dry_only {
+    if opts.dry_only {
         inst.set_macros(&MacroParams {
             room_mix: 0.0,
             ..MacroParams::default()
@@ -246,8 +289,8 @@ fn render_one(
     let scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
     let out_lvl = measure_levels(&scaled);
 
-    let out_path = out_override.map(PathBuf::from).unwrap_or_else(|| {
-        let out_rel = if dry_only {
+    let out_path = opts.out_override.map(PathBuf::from).unwrap_or_else(|| {
+        let out_rel = if opts.dry_only {
             spec.out_wav.replace(".wav", "_dry.wav")
         } else {
             spec.out_wav.to_string()
@@ -268,7 +311,7 @@ fn render_one(
         scaled.duration_s(),
         sr,
         bptt_preset.is_some(),
-        dry_only,
+        opts.dry_only,
         raw_lvl.integrated_lufs.unwrap_or(raw_lvl.rms_dbfs),
         raw_lvl.true_peak_dbtp,
         out_lvl.integrated_lufs.unwrap_or(out_lvl.rms_dbfs),
@@ -289,6 +332,8 @@ fn main() {
     let mut skip_bptt = false;
     let mut dry_only = false;
     let mut repo_root_override: Option<PathBuf> = None;
+    let mut bench_dir_override: Option<PathBuf> = None;
+    let mut preset_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
     let mut i = 0_usize;
@@ -305,6 +350,22 @@ fn main() {
                 };
                 repo_root_override = Some(PathBuf::from(val));
             }
+            "--bench-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("--bench-dir requires a directory path");
+                    std::process::exit(1);
+                };
+                bench_dir_override = Some(PathBuf::from(val));
+            }
+            "--preset" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("--preset requires a file path");
+                    std::process::exit(1);
+                };
+                preset_override = Some(PathBuf::from(val));
+            }
             "--out" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -320,6 +381,10 @@ fn main() {
             }
         }
         i += 1;
+    }
+    if skip_preset && preset_override.is_some() {
+        eprintln!("--defaults and --preset cannot be combined");
+        std::process::exit(1);
     }
     let repo_root = match resolve_repo_root(repo_root_override.as_deref()) {
         Ok(p) => p,
@@ -342,16 +407,24 @@ fn main() {
             })
             .collect()
     };
+    if selected.len() != 1
+        && (bench_dir_override.is_some() || preset_override.is_some() || out_override.is_some())
+    {
+        eprintln!("--bench-dir, --preset, and --out require exactly one instrument target");
+        std::process::exit(1);
+    }
 
+    let opts = RenderOpts {
+        repo_root: &repo_root,
+        bench_dir_override: bench_dir_override.as_deref(),
+        preset_override: preset_override.as_deref(),
+        skip_preset,
+        skip_bptt,
+        dry_only,
+        out_override: out_override.as_deref(),
+    };
     for spec in selected {
-        if let Err(err) = render_one(
-            spec,
-            &repo_root,
-            skip_preset,
-            skip_bptt,
-            dry_only,
-            out_override.as_deref(),
-        ) {
+        if let Err(err) = render_one(spec, &opts) {
             eprintln!("error rendering {}: {err}", spec.name);
             std::process::exit(1);
         }
