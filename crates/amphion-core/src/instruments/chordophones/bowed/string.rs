@@ -882,8 +882,9 @@ fn build_bowed_string_banks(
         },
         sample_rate_hz * bow_oversample as f64,
     )?;
+    let mu = spec.density_kg_m3 * PI * spec.radius_m * spec.radius_m;
     let gamma: Vec<f64> = (0..HORIZ_MODES)
-        .map(|k| 0.5 * (((k + 1) as f64) * PI / spec.open_length_m).powi(2))
+        .map(|k| (((k + 1) as f64) * PI / spec.open_length_m).powi(2) / mu)
         .collect();
     let alpha_kc = params.string_sav_alpha_scale
         * (spec.young_pa * PI * spec.radius_m * spec.radius_m)

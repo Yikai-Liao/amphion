@@ -16,11 +16,48 @@ use super::body::{PluckedBodyProfile, PluckedBodyTuning, PluckedResonator};
 use super::schur::PluckedSchurBridge;
 use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
 use crate::MacroParams;
-use crate::instruments::chordophones::bowed::couple_banks_cayley_2way;
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
-use crate::math::simd;
-use crate::phs::{EnergyLedger, ModalAccess, ModalBank, PassiveSubsystem, PrimitiveUsageCounters};
-use fearless_simd::Level;
+use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+
+/// Target upper modal coverage frequency (`Hz`) for plucked strings.
+const STRING_F_MAX_HZ: f64 = 16_000.0;
+
+/// Computes the SIMD-aligned symmetric per-string mode count (`n_horiz == n_vert`)
+/// covering `min(0.44 * sample_rate_hz, 16_000.0)` Hz, clamped to `[24, 192]`.
+#[inline]
+pub fn recommended_string_modes(open_freq_hz: f64, sample_rate_hz: f64) -> usize {
+    let f_max = (0.44 * sample_rate_hz.max(8_000.0)).min(STRING_F_MAX_HZ);
+    let needed = (f_max / open_freq_hz.max(20.0)).ceil() as usize;
+    needed.next_multiple_of(8).clamp(24, 192)
+}
+
+/// Energy-preserving mode-paired polarization exchange (`k <-> k` for `0..n_pair`).
+///
+/// Applies an orthogonal Givens rotation to `(vert.p[k], horiz.p[k])` on active mode pairs,
+/// preserving exact kinetic energy (`< 1e-15`), leaving `q` and SAV potentials untouched,
+/// and eliminating cross-mode scrambling.
+#[inline]
+pub(crate) fn couple_mode_paired_polarization(
+    st: &mut PluckedString,
+    kappa_vh: f64,
+    dt: f64,
+) {
+    if kappa_vh == 0.0 {
+        return;
+    }
+    let n_pair = st.n_vert.min(st.n_horiz);
+    for k in 0..n_pair {
+        if st.vert_bank.omega_prewarped[k] <= 0.0 || st.horiz_bank.omega_prewarped[k] <= 0.0 {
+            continue;
+        }
+        let theta = (kappa_vh * dt / ((k + 1) as f64).sqrt()).clamp(-0.05, 0.05);
+        let (sn, cs) = theta.sin_cos();
+        let pv = st.vert_bank.p[k];
+        let ph = st.horiz_bank.p[k];
+        st.vert_bank.p[k] = cs * pv + sn * ph;
+        st.horiz_bank.p[k] = -sn * pv + cs * ph;
+    }
+}
 
 /// Normalized macro modifiers computed from [`MacroParams`].
 #[derive(Clone, Copy, Debug)]
@@ -71,10 +108,6 @@ pub struct PluckedBridgeCoupling {
 pub struct PluckedEngineConfig<'a> {
     /// Static open-string specifications (length must be divisible by `body_profile.bridge_zones`).
     pub string_specs: &'a [PluckedStringSpec],
-    /// Vertical modes per string (SIMD-aligned multiple of 8).
-    pub n_vert: usize,
-    /// Horizontal modes per string carrying DAFx25 SAV (SIMD-aligned multiple of 8).
-    pub n_horiz: usize,
     /// Initial pure-SI string parameters.
     pub string_params: &'a PluckedStringParams,
     /// Declarative soundbox profile.
@@ -114,12 +147,10 @@ pub struct PluckedEngine {
     expression: f64,
     macros: MacroParams,
     lossless_audit: bool,
-    dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
     last_external_work_j: f64,
     last_bridge_drive: (f64, f64),
     last_cavity_rad: f64,
-    simd_level: Level,
 }
 
 impl PluckedEngine {
@@ -134,11 +165,12 @@ impl PluckedEngine {
         }
         let mut strings_vec = Vec::with_capacity(n_str);
         for &spec in cfg.string_specs {
+            let n_modes = recommended_string_modes(spec.open_freq_hz, sample_rate_hz);
             strings_vec.push(PluckedString::new(
                 spec,
                 cfg.string_params,
-                cfg.n_vert,
-                cfg.n_horiz,
+                n_modes,
+                n_modes,
                 sample_rate_hz,
             )?);
         }
@@ -176,12 +208,10 @@ impl PluckedEngine {
             expression: 1.0,
             macros: MacroParams::default(),
             lossless_audit: false,
-            dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0),
             last_cavity_rad: 0.0,
-            simd_level: Level::new(),
         })
     }
 
@@ -247,7 +277,7 @@ impl PluckedEngine {
     }
 
     /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`
-    /// summed across active bridge zones (Schur + causal axial impulses).
+    /// summed across active conservative Schur bridge zones.
     #[inline]
     pub fn last_bridge_drive(&self) -> (f64, f64) {
         self.last_bridge_drive
@@ -335,54 +365,20 @@ impl PluckedEngine {
         let mut step_ext_work_j = 0.0_f64;
         let n_zones = self.body.bridge_zones();
         let zone_size = self.strings.len() / n_zones;
-        let mut axial_zone_n = [0.0_f64; 3];
 
-        for (idx, st) in self.strings.iter_mut().enumerate() {
+        for st in self.strings.iter_mut() {
             let (d, w) = st.step_local(dt, self.lossless_audit);
             step_diss_j += d;
             step_ext_work_j += w;
-            let f_ax = st.take_axial_bridge_force_n();
-            if !self.lossless_audit && f_ax != 0.0 {
-                axial_zone_n[idx / zone_size] += f_ax;
-            }
         }
         for st in self.strings.iter_mut() {
             if self.lossless_audit || st.is_active() {
-                couple_banks_cayley_2way(
-                    &mut st.vert_bank,
-                    &st.pol_v_acc,
-                    &mut st.horiz_bank,
-                    &st.pol_h_acc,
-                    kappa_vh,
-                    dt,
-                    &mut self.dirac_counters,
-                );
+                couple_mode_paired_polarization(st, kappa_vh, dt);
             }
         }
         let mut drive_v_imp = 0.0_f64;
         let mut drive_h_imp = 0.0_f64;
         for z in 0..n_zones {
-            if !self.lossless_audit && axial_zone_n[z] != 0.0 {
-                let f_scaled = axial_zone_n[z] * c_bridge_v.sqrt();
-                let fv = 0.85 * f_scaled;
-                let fh = 0.45 * f_scaled;
-                step_ext_work_j += apply_axial_impulse(
-                    &mut self.body.top_bank,
-                    &self.body.bridge_v_acc[z],
-                    fv,
-                    dt,
-                    self.simd_level,
-                );
-                step_ext_work_j += apply_axial_impulse(
-                    &mut self.body.top_bank,
-                    &self.body.bridge_h_acc[z],
-                    fh,
-                    dt,
-                    self.simd_level,
-                );
-                drive_v_imp += dt * fv;
-                drive_h_imp += dt * fh;
-            }
             let lo = z * zone_size;
             let slice = &mut self.strings[lo..lo + zone_size];
             drive_v_imp += self.bridge.couple_vertical_slice(
@@ -586,37 +582,11 @@ impl PluckedEngine {
 
     /// Returns aggregated Gate G9 narrow-waist primitive execution counters.
     pub fn primitive_usage(&self) -> PrimitiveUsageCounters {
-        let mut total = self.dirac_counters;
-        total.merge(self.bridge.usage_counters());
+        let mut total = self.bridge.usage_counters();
         total.merge(self.body.usage_counters());
         for st in self.strings.iter() {
             total.merge(st.usage_counters());
         }
         total
     }
-}
-
-/// Applies a causal axial bridge impulse `dt * force_n * phi` to a mass-normalized modal bank
-/// (`inv_mass == 1.0`), returning exact midpoint external work `dt * force_n * 0.5 * (v0 + v1)`.
-#[inline]
-fn apply_axial_impulse(
-    bank: &mut ModalBank,
-    acc: &ModalAccess,
-    force_n: f64,
-    dt: f64,
-    lvl: Level,
-) -> f64 {
-    if force_n == 0.0 || acc.eff_inv_mass <= 0.0 {
-        return 0.0;
-    }
-    let cn = bank.padded_len;
-    let v_before = simd::dot_f64(lvl, &acc.phi[..cn], &bank.p[..cn]);
-    let dt_f = dt * force_n;
-    let p = &mut bank.p[..cn];
-    let phi = &acc.phi[..cn];
-    for m in 0..cn {
-        p[m] += dt_f * phi[m];
-    }
-    let v_after = v_before + dt_f * acc.eff_inv_mass;
-    dt_f * 0.5 * (v_before + v_after)
 }

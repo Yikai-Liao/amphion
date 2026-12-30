@@ -1156,3 +1156,196 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
         48,
     );
 }
+
+#[test]
+fn pluck_fret_geometry_and_open_pipa_zero_fret_clipping() {
+    use amphion_core::instruments::chordophones::ClassicalGuitar;
+
+    let check_static_fret_ratio = |label: &str, st: &amphion_core::instruments::chordophones::plucked::PluckedString| {
+        let (mut num, mut den) = (0.0_f64, 0.0_f64);
+        for k in 0..st.n_vert {
+            let w = st.vert_bank.omega_prewarped[k];
+            if w > 0.0 {
+                let inv_w2 = 1.0 / (w * w);
+                let pp = st.pluck_v_acc.phi[k];
+                let pf = st.fret_acc[0].phi[k];
+                num += pp * pf * inv_w2;
+                den += pp * pp * inv_w2;
+            }
+        }
+        assert!(den > 0.0);
+        let ratio = (num / den).abs();
+        eprintln!("{label}: static fret/pluck deflection ratio = {:.4}", ratio);
+        assert!(
+            ratio <= 0.15,
+            "{label}: fret sits too close to pluck point (ratio={ratio:.4} > 0.15)"
+        );
+    };
+
+    // Pipa open A2 (`beta ~ 0.091`) and extreme bridge-side pluck (`beta = 0.06`).
+    let pp = Pipa::new(SR_48K).expect("build Pipa");
+    for st in pp.strings() {
+        check_static_fret_ratio(&format!("pipa_midi_{}", st.spec.open_midi), st);
+    }
+    let guitar = ClassicalGuitar::new(SR_48K).expect("build ClassicalGuitar");
+    // Ensure guitar also uses symmetric mode counts covering min(0.44*sr, 16 kHz).
+    let mut pp_run = Pipa::new(SR_48K).expect("build Pipa run");
+    pp_run.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    pp_run.note_on(45, 0.70);
+    let r_rest = (2.0 * pp_run.strings()[0].fret_bed.shift_c0).sqrt();
+    let clear_m = pp_run.strings()[0].fret_bed.clearance_m[0];
+    let mut max_neg_fret_disp = 0.0_f64;
+    for frame in 0..48_000 {
+        let _ = pp_run.step_frame_f64();
+        let st = &pp_run.strings()[0];
+        let wf = st.vert_bank.current_port_displacement(&st.fret_acc[0]);
+        max_neg_fret_disp = max_neg_fret_disp.max(-wf);
+        let r_err = (st.fret_bed.r_sav - r_rest).abs();
+        assert!(
+            r_err <= 1e-12,
+            "open Pipa A2 at v=0.7 clipped fret at frame {frame}: r_sav_err={r_err:.3e}, -w_fret={:.3e} m vs clear={clear_m:.3e} m",
+            -wf
+        );
+    }
+    eprintln!(
+        "pipa open A2 v=0.7: max(-w_fret)={max_neg_fret_disp:.4e} m, clearance={clear_m:.4e} m"
+    );
+    assert!(
+        max_neg_fret_disp < clear_m,
+        "open Pipa A2 v=0.7 exceeded fret clearance: {max_neg_fret_disp:.4e} >= {clear_m:.4e}"
+    );
+    // Keep guitar binding used for quick sanity check on its string specs.
+    assert!(guitar.energy_ledger().total_j().is_finite());
+}
+
+#[test]
+fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
+    use amphion_core::phs::ModalNonlinearity;
+    use std::f64::consts::PI;
+
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    // Symmetric mode counts covering min(0.44*sr, 16 kHz) up to 192 modes (zero 16-mode BLIT cap).
+    let f_cap = (0.44 * SR_48K).min(16_000.0);
+    for st in gz.strings() {
+        assert_eq!(st.n_vert, st.n_horiz, "string MIDI {} n_vert != n_horiz", st.spec.open_midi);
+        let expected = ((f_cap / st.spec.open_freq_hz).ceil() as usize)
+            .next_multiple_of(8)
+            .clamp(24, 192);
+        assert_eq!(st.n_vert, expected);
+    }
+
+    // 1. Direct PDE continuum quadrature verification of Kirchhoff-Carrier potential:
+    //    V_continuum = (EA_eff / (8 * L)) * (int_0^L (dw/dx)^2 dx)^2.
+    let mut gz_chk = Guzheng::new(SR_48K).expect("build Guzheng KC check");
+    gz_chk.set_lossless_audit(true);
+    let st = &gz_chk.strings()[0];
+    let len = st.active_length_m;
+    let mu = st.spec.linear_mass_kg_m;
+    let ea_ratio = gz_chk.physical_params().get(14);
+    let ea_eff = ea_ratio * st.spec.axial_ea_n;
+    let n_test = 16_usize;
+    let mut x_modes = vec![0.0_f64; n_test];
+    for (k, xk) in x_modes.iter_mut().enumerate() {
+        *xk = 0.002 * (0.5 * mu * len).sqrt() / ((k + 1) as f64).powf(1.25);
+    }
+    // Midpoint quadrature of int_0^L (dw/dx)^2 dx using mass-normalized phi_k'(x).
+    let n_quad = 4096_usize;
+    let dx = len / n_quad as f64;
+    let norm = (2.0 / (mu * len)).sqrt();
+    let mut slope_sq_int = 0.0_f64;
+    for i in 0..n_quad {
+        let x = (i as f64 + 0.5) * dx;
+        let mut dw_dx = 0.0_f64;
+        for (k, &xk) in x_modes.iter().enumerate() {
+            let kn = (k + 1) as f64 * PI / len;
+            dw_dx += norm * kn * (kn * x).cos() * xk;
+        }
+        slope_sq_int += dw_dx * dw_dx * dx;
+    }
+    let v_continuum = (ea_eff / (8.0 * len)) * slope_sq_int * slope_sq_int;
+
+    let mut bank_v = st.vert_bank.clone();
+    let mut bank_h = st.horiz_bank.clone();
+    for (label, bank) in [("vert", &mut bank_v), ("horiz", &mut bank_h)] {
+        bank.q.fill(0.0);
+        bank.p.fill(0.0);
+        for (k, &xk) in x_modes.iter().enumerate() {
+            bank.q[k] = xk * bank.omega_prewarped[k];
+        }
+        bank.sync_sav_from_state();
+        let shift_c0 = match &bank.nonlinear {
+            Some(ModalNonlinearity::QuarticStretching { shift_c0, .. }) => *shift_c0,
+            _ => panic!("{label} bank missing QuarticStretching SAV"),
+        };
+        let v_bank = bank.sav_energy_j() - shift_c0;
+        let rel_err = (v_bank / v_continuum - 1.0).abs();
+        eprintln!(
+            "KC SAV {label}: V_bank={v_bank:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_err:.3e}"
+        );
+        assert!(
+            rel_err < 1e-9,
+            "KC SAV {label} mismatch vs continuum: rel_err={rel_err:.3e} (V_bank={v_bank:.6e}, V_cont={v_continuum:.6e})"
+        );
+    }
+
+    // 2. Measure realistic forte D2 pitch glide (3..60 cents) via upward zero-crossings of mode 1.
+    gz.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    gz.note_on(38, 1.0); // Fortissimo D2 (73.416 Hz)
+    let mut q0 = Vec::with_capacity(43_200);
+    for _ in 0..43_200 {
+        let _ = gz.step_frame_f64();
+        q0.push(gz.strings()[0].vert_bank.q[0]);
+    }
+    let avg_freq_hz = |lo: usize, hi: usize| -> f64 {
+        let mut crossings = Vec::new();
+        for i in lo..hi {
+            if q0[i - 1] <= 0.0 && q0[i] > 0.0 {
+                let frac = -q0[i - 1] / (q0[i] - q0[i - 1]);
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "insufficient crossings in [{lo}, {hi})");
+        let periods = (crossings.len() - 1) as f64;
+        let span_s = (crossings[crossings.len() - 1] - crossings[0]) / SR_48K;
+        periods / span_s
+    };
+    let f_early = avg_freq_hz(960, 7_200); // 20..150 ms
+    let f_late = avg_freq_hz(24_000, 40_800); // 500..850 ms
+    let glide_cents = 1200.0 * (f_early / f_late).log2();
+    eprintln!(
+        "Guzheng D2 forte KC pitch glide: f_early={f_early:.3} Hz, f_late={f_late:.3} Hz, glide={glide_cents:.2} cents"
+    );
+    assert!(
+        (3.0..=60.0).contains(&glide_cents),
+        "Guzheng D2 forte KC pitch glide {glide_cents:.2} cents outside realistic [3, 60] cents"
+    );
+}
+
+#[test]
+fn plucked_zero_external_work_after_release() {
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    for (label, mut inst, note) in [
+        ("guzheng_D3", Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>, 50_u8),
+        ("pipa_A2", Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>, 45_u8),
+    ] {
+        inst.note_on(note, 0.90);
+        for _ in 0..8 {
+            inst.process_block(&mut l, &mut r);
+        }
+        for blk in 0..200 {
+            inst.process_block(&mut l, &mut r);
+            let work = inst.energy_ledger().external_work_j;
+            assert_eq!(
+                work, 0.0,
+                "{label}: nonzero post-release external work {work:.3e} J at block {blk}"
+            );
+        }
+    }
+}

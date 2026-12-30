@@ -430,7 +430,7 @@ impl PluckedResonator {
         let p = self.profile;
         let inv_sz = (1.0 / tuning.size_scale.clamp(0.75, 1.35)).clamp(0.74, 1.33);
         let t1_hz = tuning.t1_freq_hz * inv_sz;
-        let q_base = tuning.q_factor.clamp(3.0, 26.0);
+        let q_base = tuning.q_factor.clamp(3.0, 40.0);
         let m_top = tuning.top_mass_kg.max(0.03);
         let inv_sqrt_m = 1.0 / m_top.sqrt();
         let r_mic = tuning.mic_distance_m.clamp(0.25, 2.0);

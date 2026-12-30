@@ -29,8 +29,6 @@ pub const PIPA_PARAM_COUNT: usize = 25;
 /// Orthotropic Wutong soundboard modes (SIMD-aligned multiple of 8).
 pub const PIPA_TOP_MODES: usize = 128;
 
-const PIPA_VERT_MODES: usize = 48;
-const PIPA_HORIZ_MODES: usize = 24;
 const PIPA_MIC_DISTANCE_M: f64 = 1.45;
 const OUTPUT_GAIN: f64 = 22.0;
 const LUNZHI_WINDOW_S: f64 = 0.145;
@@ -77,11 +75,11 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
     PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
-    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 440.0, max: 920.0, default_value: 640.0, log_scale: false },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 440.0, max: 920.0, default_value: 560.0, log_scale: false },
     PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.050, max: 0.220, default_value: 0.095, log_scale: true },
-    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 16.0, default_value: 8.5, log_scale: true },
+    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 24.0, default_value: 11.0, log_scale: true },
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_000.0, max: 13_000.0, default_value: 6_800.0, log_scale: true },
-    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.060, max: 0.185, default_value: 0.115, log_scale: false },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.060, max: 0.220, default_value: 0.160, log_scale: false },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
 ];
 
@@ -132,7 +130,7 @@ const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     low_modes: &PIPA_LOW_MODES,
     continuum_zones: &PIPA_CONT_ZONES,
     low_freq_clamp_hz: (220.0, 14_000.0),
-    low_q_floor: 2.8,
+    low_q_floor: 8.0,
     low_sigma_clamp: (16.0, 6_000.0),
     bridge_h_ratio_low: 0.34,
     bridge_h_ratio_cont: 0.32,
@@ -152,15 +150,15 @@ const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_q_scale: 0.90,
     cont_q_hf_drop: 0.25,
     cont_q_ref_hz: 3_000.0,
-    cont_q_floor: 3.5,
+    cont_q_floor: 8.0,
     cont_sigma_clamp: (35.0, 11_000.0),
     cont_wood_lp_exp: 0.58,
     cont_bridge_lp_hz: 9_000.0,
     cont_bridge_lp_exp: 0.22,
     cont_coinc_hz: 2_400.0,
-    cont_coinc_exp: 0.42,
-    cont_rad_hf_exp: 0.72,
-    cont_rad_hf_max: 22.0,
+    cont_coinc_exp: 0.18,
+    cont_rad_hf_exp: 0.32,
+    cont_rad_hf_max: 2.8,
     cont_bridge_amp: 0.56,
     cont_rad_amp: 1.65,
     fdn_subspace_modes: 64,
@@ -228,13 +226,11 @@ impl Pipa {
         let engine = PluckedEngine::new(
             PluckedEngineConfig {
                 string_specs: &PIPA_STRING_SPECS,
-                n_vert: PIPA_VERT_MODES,
-                n_horiz: PIPA_HORIZ_MODES,
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 380.0),
-                baffle_order: 2,
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 210.0),
+                baffle_order: 1,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),
                     h_ratio: 0.28,
@@ -377,13 +373,13 @@ impl Pipa {
         let st_params = Self::string_params(&self.params);
         let lossless = self.engine.lossless_audit();
         let w_prim = self.params.get(P_NAIL_WIDTH);
-        let w_edge = (0.45 * w_prim).max(0.0004);
+        let w_edge = (0.78 * w_prim).max(0.0005);
         let nail_dist = self.params.get(P_NAIL_DIST);
         let release_damp = self.params.get(P_STR_REL);
         for st in self.engine.strings_mut() {
             let beta = ((nail_dist + m.exciter_pos_delta * 0.05) / st.active_length_m)
                 .clamp(0.06, 0.44);
-            st.tune_fretted(st.active_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.65);
+            st.tune_fretted(st.active_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
             if !st.key_down && !lossless {
                 st.apply_release_damping(release_damp);
             }
@@ -466,16 +462,17 @@ impl Instrument for Pipa {
         st.last_pluck_seq = seq;
         st.last_pluck_sample = now;
         let w_prim = self.params.get(P_NAIL_WIDTH) * w_mult;
-        let w_edge = (0.42 * w_prim).max(0.0004);
+        let w_edge = (0.78 * w_prim).max(0.0005);
         let raw_dist =
             (self.params.get(P_NAIL_DIST) + m.exciter_pos_delta * 0.05 + pos_shift).clamp(0.024, 0.20);
         let fret_len = st.spec.open_length_m
             * 2.0_f64.powf(-f64::from(note.saturating_sub(st.spec.open_midi)) / 12.0);
         let beta = (raw_dist / fret_len.max(0.14)).clamp(0.06, 0.45);
-        st.tune_fretted(note, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.68);
+        let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
+        let edge_share = ((0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.08, 0.25);
+        st.tune_fretted(note, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, edge_share);
         st.update_tension_bend(0.0, 0.0);
 
-        let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
         let lunzhi_damp = self.params.get(P_NAIL_LUNZHI);
         let (plant_dur, plant_damp, release_scale) = if is_lunzhi {
             (0.000_20, (lunzhi_damp * 0.50).max(90.0), 0.75)
@@ -489,7 +486,7 @@ impl Instrument for Pipa {
             beta,
             primary_width_m: w_prim,
             edge_width_m: w_edge,
-            edge_share: ((0.52 + 0.34 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.28, 0.88),
+            edge_share,
             force_min_n: self.params.get(P_NAIL_FMIN),
             force_max_n: self.params.get(P_NAIL_FMAX),
             stiffness_n_m: self.params.get(P_NAIL_K) * m.hardness,
@@ -499,7 +496,7 @@ impl Instrument for Pipa {
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
-            asperity_depth: if st.spec.is_wound { 0.20 } else { 0.14 },
+            slip_width_m: 0.00050,
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.set_pitch_bend(bend);
