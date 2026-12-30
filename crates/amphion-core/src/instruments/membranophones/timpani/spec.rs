@@ -1,5 +1,6 @@
 //! Passive SI physical parameters, kettle geometries, and JSON presets for [`super::Timpani`].
 
+use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -278,33 +279,34 @@ impl Default for TimpaniPhysicalParams {
 }
 
 impl TimpaniPhysicalParams {
-    /// Decodes a parameter vector strictly sanitized to [`TIMPANI_PARAM_SPECS`].
+    /// Strictly validates and decodes a parameter vector against [`TIMPANI_PARAM_SPECS`].
     pub fn from_slice(theta: &[f64]) -> Result<Self, &'static str> {
-        if theta.len() != TIMPANI_PARAM_COUNT {
-            return Err("timpani calibration parameter vector length mismatch");
-        }
-        let s = |idx: usize| TIMPANI_PARAM_SPECS[idx].sanitize(theta[idx]);
+        validate_bounded_params(
+            theta,
+            &TIMPANI_PARAM_SPECS,
+            "timpani calibration parameter vector length mismatch",
+        )?;
         Ok(Self {
-            membrane_air_mass_coeff: s(0),
-            membrane_air_mass_exp: s(1),
-            membrane_flex_stiffness: s(2),
-            membrane_sigma0_s_inv: s(3),
-            membrane_sigma_freq_exp: s(4),
-            membrane_mono_damp_mult: s(5),
-            membrane_berger_scale: s(6),
-            kettle_cavity_stiff_scale: s(7),
-            kettle_vent_resistance: s(8),
-            mallet_mass_kg: s(9),
-            mallet_stiffness_k: s(10),
-            mallet_exponent_p: s(11),
-            mallet_damping_eta: s(12),
-            mallet_strike_radius_frac: s(13),
-            radiation_rad_tilt: s(14),
-            radiation_cavity_mix: s(15),
-            hall_fdn_mix: s(16),
-            hall_fdn_rt60_s: s(17),
-            hall_fdn_lp_hz: s(18),
-            hall_symp_angle: s(19),
+            membrane_air_mass_coeff: theta[0],
+            membrane_air_mass_exp: theta[1],
+            membrane_flex_stiffness: theta[2],
+            membrane_sigma0_s_inv: theta[3],
+            membrane_sigma_freq_exp: theta[4],
+            membrane_mono_damp_mult: theta[5],
+            membrane_berger_scale: theta[6],
+            kettle_cavity_stiff_scale: theta[7],
+            kettle_vent_resistance: theta[8],
+            mallet_mass_kg: theta[9],
+            mallet_stiffness_k: theta[10],
+            mallet_exponent_p: theta[11],
+            mallet_damping_eta: theta[12],
+            mallet_strike_radius_frac: theta[13],
+            radiation_rad_tilt: theta[14],
+            radiation_cavity_mix: theta[15],
+            hall_fdn_mix: theta[16],
+            hall_fdn_rt60_s: theta[17],
+            hall_fdn_lp_hz: theta[18],
+            hall_symp_angle: theta[19],
         })
     }
 
@@ -341,14 +343,11 @@ impl TimpaniPhysicalParams {
         ]
     }
 
-    /// Builds a [`TimpaniPhysicalParams`] from a [`PhysicalCalibrationPreset`].
+    /// Strictly builds a [`TimpaniPhysicalParams`] from a [`PhysicalCalibrationPreset`]
+    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut vals = Self::default().to_array();
-        for (name, val) in &preset.params {
-            if let Some(idx) = TIMPANI_PARAM_SPECS.iter().position(|s| s.name == name) {
-                vals[idx] = TIMPANI_PARAM_SPECS[idx].sanitize(*val);
-            }
-        }
+        merge_strict_preset_into_slice(preset, &TIMPANI_PARAM_SPECS, &mut vals)?;
         Self::from_slice(&vals)
     }
 
@@ -368,7 +367,7 @@ impl TimpaniPhysicalParams {
         let params = TIMPANI_PARAM_SPECS
             .iter()
             .zip(vals)
-            .map(|(s, v)| (s.name.to_string(), s.sanitize(v)))
+            .map(|(s, v)| (s.name.to_string(), v))
             .collect();
         PhysicalCalibrationPreset {
             instrument: "timpani".to_string(),

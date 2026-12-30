@@ -1,6 +1,7 @@
 //! Shared parameter schema and physical family profiles for 4-string bowed chordophones
 //! (`BowedCello`, `ConcertViolin`).
 
+use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
 /// Number of physical strings in the violin/cello family (`4`).
@@ -257,52 +258,60 @@ impl BowedPhysicalParams {
         Self::from_slice_with_bounds(&vals, bounds).expect("default bowed params inside bounds")
     }
 
-    /// Decodes a parameter vector strictly clamped to `bounds`.
+    /// Strictly validates and decodes a parameter vector against `bounds` and cross-parameter
+    /// friction/velocity invariants.
     pub fn from_slice_with_bounds(
         theta: &[f64],
         bounds: &[PhysicalParamBound; BOWED_PARAM_COUNT],
     ) -> Result<Self, &'static str> {
-        if theta.len() != BOWED_PARAM_COUNT {
-            return Err("bowed calibration parameter vector length mismatch");
+        validate_bounded_params(
+            theta,
+            bounds,
+            "bowed calibration parameter vector length mismatch",
+        )?;
+        let mu_s = theta[5];
+        let mu_d = theta[6];
+        if mu_d > mu_s - 0.15 {
+            return Err("bowed bow.mu_dynamic must be at least 0.15 below bow.mu_static");
         }
-        let s = |i: usize| bounds[i].sanitize(theta[i]);
-        let mu_s = s(5);
-        let mu_d = s(6).min(mu_s - 0.15).max(bounds[6].min);
-        let v_max = s(2);
-        let v_min = s(3).min(v_max * 0.70).max(bounds[3].min);
+        let v_max = theta[2];
+        let v_min = theta[3];
+        if v_min > v_max * 0.70 {
+            return Err("bowed bow.velocity_min must not exceed 0.70 * bow.velocity_max");
+        }
         Ok(Self {
-            bow_position_beta: s(0),
-            bow_force_schelleng: s(1),
+            bow_position_beta: theta[0],
+            bow_force_schelleng: theta[1],
             bow_velocity_max: v_max,
             bow_velocity_min: v_min,
-            bow_bridge_shift_m: s(4),
+            bow_bridge_shift_m: theta[4],
             bow_mu_static: mu_s,
             bow_mu_dynamic: mu_d,
-            bow_v_stribeck: s(7),
-            bow_thermal_cap_j_per_k: s(8),
-            bow_thermal_res_k_per_w: s(9),
-            bow_thermal_softening_per_k: s(10),
-            bow_hair_stiffness_n_m: s(11),
-            bow_hair_damping_kg_s: s(12),
-            bow_rosin_grain_wavelength_m: s(13),
-            bow_rosin_asperity_depth: s(14),
-            bow_rosin_long_coupling: s(15),
-            string_damping_scale: s(16),
-            string_hf_loss_scale: s(17),
-            string_torsion_couple: s(18),
-            string_sav_alpha_scale: s(19),
-            bridge_coupling_kappa: s(20),
-            corpus_a0_freq_hz: s(21),
-            corpus_b1_minus_hz: s(22),
-            corpus_b1_plus_hz: s(23),
-            corpus_bridge_hill_hz: s(24),
-            corpus_bridge_hill_gain: s(25),
-            corpus_upper_sheen_gain: s(26),
-            corpus_long_bridge_hp_hz: s(27),
-            corpus_damping_scale: s(28),
-            cavity_rad_mix: s(29),
-            room_fdn_rt60_s: s(30),
-            room_fdn_wet: s(31),
+            bow_v_stribeck: theta[7],
+            bow_thermal_cap_j_per_k: theta[8],
+            bow_thermal_res_k_per_w: theta[9],
+            bow_thermal_softening_per_k: theta[10],
+            bow_hair_stiffness_n_m: theta[11],
+            bow_hair_damping_kg_s: theta[12],
+            bow_rosin_grain_wavelength_m: theta[13],
+            bow_rosin_asperity_depth: theta[14],
+            bow_rosin_long_coupling: theta[15],
+            string_damping_scale: theta[16],
+            string_hf_loss_scale: theta[17],
+            string_torsion_couple: theta[18],
+            string_sav_alpha_scale: theta[19],
+            bridge_coupling_kappa: theta[20],
+            corpus_a0_freq_hz: theta[21],
+            corpus_b1_minus_hz: theta[22],
+            corpus_b1_plus_hz: theta[23],
+            corpus_bridge_hill_hz: theta[24],
+            corpus_bridge_hill_gain: theta[25],
+            corpus_upper_sheen_gain: theta[26],
+            corpus_long_bridge_hp_hz: theta[27],
+            corpus_damping_scale: theta[28],
+            cavity_rad_mix: theta[29],
+            room_fdn_rt60_s: theta[30],
+            room_fdn_wet: theta[31],
         })
     }
 
@@ -346,18 +355,15 @@ impl BowedPhysicalParams {
         out[..n].copy_from_slice(&vals[..n]);
     }
 
-    /// Applies a [`PhysicalCalibrationPreset`] clamped against `bounds`.
+    /// Strictly applies a [`PhysicalCalibrationPreset`] validated against `bounds`
+    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
     pub fn from_preset_with_bounds(
         preset: &PhysicalCalibrationPreset,
         bounds: &[PhysicalParamBound; BOWED_PARAM_COUNT],
     ) -> Result<Self, &'static str> {
         let mut theta = [0.0_f64; BOWED_PARAM_COUNT];
         Self::defaults_from_bounds(bounds).write_slice(&mut theta);
-        for (name, val) in &preset.params {
-            if let Some(idx) = bounds.iter().position(|b| b.name == name) {
-                theta[idx] = bounds[idx].sanitize(*val);
-            }
-        }
+        merge_strict_preset_into_slice(preset, bounds, &mut theta)?;
         Self::from_slice_with_bounds(&theta, bounds)
     }
 }

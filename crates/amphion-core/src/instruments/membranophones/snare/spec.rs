@@ -1,5 +1,6 @@
 //! Passive SI physical parameters, bounds, and JSON presets for [`super::SnareDrum`].
 
+use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -348,45 +349,46 @@ impl Default for SnarePhysicalParams {
 }
 
 impl SnarePhysicalParams {
-    /// Decodes a parameter vector strictly sanitized to [`SNARE_PARAM_SPECS`].
+    /// Strictly validates and decodes a parameter vector against [`SNARE_PARAM_SPECS`].
     pub fn from_slice(theta: &[f64]) -> Result<Self, &'static str> {
-        if theta.len() != SNARE_PARAM_COUNT {
-            return Err("snare calibration parameter vector length mismatch");
-        }
-        let s = |idx: usize| SNARE_PARAM_SPECS[idx].sanitize(theta[idx]);
+        validate_bounded_params(
+            theta,
+            &SNARE_PARAM_SPECS,
+            "snare calibration parameter vector length mismatch",
+        )?;
         Ok(Self {
-            batter_f01_hz: s(0),
-            batter_sigma0_s_inv: s(1),
-            batter_sigma_freq_exp: s(2),
-            batter_mono_damp_mult: s(3),
-            batter_berger_scale: s(4),
-            batter_flex_stiffness: s(5),
-            resonant_freq_ratio: s(6),
-            resonant_sigma0_s_inv: s(7),
-            shell_wall_sigma0_s_inv: s(8),
-            shell_wall_rim_couple: s(9),
-            shell_wall_rad_gain: s(10),
-            cavity_coupling_scale: s(11),
-            cavity_vent_resistance: s(12),
-            cavity_cross_mode_couple: s(13),
-            stick_v_min_m_s: s(14),
-            stick_v_max_m_s: s(15),
-            stick_stiffness_k: s(16),
-            stick_core_stiffness_k: s(17),
-            stick_damping_eta: s(18),
-            stick_strike_radius_frac: s(19),
-            snare_wire_stiffness_k: s(20),
-            snare_wire_clearance_um: s(21),
-            snare_wire_stagger_um: s(22),
-            snare_coil_couple_angle: s(23),
-            snare_coil_sigma0_s_inv: s(24),
-            snare_coil_rad_gain: s(25),
-            snare_coil_rad_tilt: s(26),
-            snare_body_rad_tilt: s(27),
-            hall_fdn_mix: s(28),
-            hall_fdn_rt60_s: s(29),
-            hall_fdn_lp_hz: s(30),
-            hall_wire_port_angle: s(31),
+            batter_f01_hz: theta[0],
+            batter_sigma0_s_inv: theta[1],
+            batter_sigma_freq_exp: theta[2],
+            batter_mono_damp_mult: theta[3],
+            batter_berger_scale: theta[4],
+            batter_flex_stiffness: theta[5],
+            resonant_freq_ratio: theta[6],
+            resonant_sigma0_s_inv: theta[7],
+            shell_wall_sigma0_s_inv: theta[8],
+            shell_wall_rim_couple: theta[9],
+            shell_wall_rad_gain: theta[10],
+            cavity_coupling_scale: theta[11],
+            cavity_vent_resistance: theta[12],
+            cavity_cross_mode_couple: theta[13],
+            stick_v_min_m_s: theta[14],
+            stick_v_max_m_s: theta[15],
+            stick_stiffness_k: theta[16],
+            stick_core_stiffness_k: theta[17],
+            stick_damping_eta: theta[18],
+            stick_strike_radius_frac: theta[19],
+            snare_wire_stiffness_k: theta[20],
+            snare_wire_clearance_um: theta[21],
+            snare_wire_stagger_um: theta[22],
+            snare_coil_couple_angle: theta[23],
+            snare_coil_sigma0_s_inv: theta[24],
+            snare_coil_rad_gain: theta[25],
+            snare_coil_rad_tilt: theta[26],
+            snare_body_rad_tilt: theta[27],
+            hall_fdn_mix: theta[28],
+            hall_fdn_rt60_s: theta[29],
+            hall_fdn_lp_hz: theta[30],
+            hall_wire_port_angle: theta[31],
         })
     }
 
@@ -435,15 +437,11 @@ impl SnarePhysicalParams {
         ]
     }
 
-    /// Builds a [`SnarePhysicalParams`] from a [`PhysicalCalibrationPreset`] (missing newer
-    /// parameters gracefully fall back to SI defaults).
+    /// Strictly builds a [`SnarePhysicalParams`] from a [`PhysicalCalibrationPreset`]
+    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut vals = Self::default().to_array();
-        for (name, val) in &preset.params {
-            if let Some(idx) = SNARE_PARAM_SPECS.iter().position(|s| s.name == name) {
-                vals[idx] = SNARE_PARAM_SPECS[idx].sanitize(*val);
-            }
-        }
+        merge_strict_preset_into_slice(preset, &SNARE_PARAM_SPECS, &mut vals)?;
         Self::from_slice(&vals)
     }
 
@@ -462,7 +460,7 @@ impl SnarePhysicalParams {
         let params = SNARE_PARAM_SPECS
             .iter()
             .zip(vals)
-            .map(|(s, v)| (s.name.to_string(), s.sanitize(v)))
+            .map(|(s, v)| (s.name.to_string(), v))
             .collect();
         PhysicalCalibrationPreset {
             instrument: "snare".to_string(),

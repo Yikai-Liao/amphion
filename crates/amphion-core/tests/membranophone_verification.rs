@@ -635,7 +635,7 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
     let p_custom = SnarePhysicalParams {
         batter_f01_hz: 196.0,
         shell_wall_rad_gain: 2.1,
-        hall_wire_port_angle: 0.36,
+        hall_wire_port_angle: 0.30,
         ..SnarePhysicalParams::default()
     };
     let mut s_fp = SnareDrum::from_params(p_custom, SR_48K).expect("from_params");
@@ -661,7 +661,7 @@ fn snare_true_dry_broadband_fdn_buzz_roll_and_edge_contracts() {
         ..SnarePhysicalParams::default()
     };
     let p_dry_b = SnarePhysicalParams {
-        hall_fdn_mix: 0.50,
+        hall_fdn_mix: 0.38,
         hall_fdn_rt60_s: 1.50,
         ..SnarePhysicalParams::default()
     };

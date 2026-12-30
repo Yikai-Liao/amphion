@@ -402,12 +402,9 @@ fn violin_true_dry_decoupling_zero_echo_leak_and_fdn_invariance() {
     v_a.get_physical_params(&mut theta_a);
     v_b.get_physical_params(&mut theta_b);
     for (i, s) in specs.iter().enumerate() {
-        if s.name == "room.fdn_rt60_s" {
-            theta_a[i] = 0.14;
-            theta_b[i] = 0.44;
-        } else if s.name == "room.fdn_wet" {
-            theta_a[i] = 0.015;
-            theta_b[i] = 0.115;
+        if s.name == "room.fdn_rt60_s" || s.name == "room.fdn_wet" {
+            theta_a[i] = s.min;
+            theta_b[i] = s.max;
         }
     }
     v_a.apply_physical_params(&theta_a).expect("apply a");

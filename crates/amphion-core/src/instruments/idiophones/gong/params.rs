@@ -6,9 +6,11 @@
 //! - **Contract**: Every parameter in [`GONG_PARAM_SPECS`] is strictly bounded
 //!   inside its passive physical domain (positive stiffness, mass, damping, and
 //!   Airy stress weights), guaranteeing passivity under arbitrary CMA-ES search.
-//! - **Failure**: [`BronzeGongParams::from_slice`] returns `Err` on length mismatch.
+//! - **Failure**: [`BronzeGongParams::from_slice`] returns `Err` on length mismatch,
+//!   non-finite values, or out-of-bounds values.
 
 use crate::instruments::PhysicalParamBound;
+use crate::instruments::idiophones::validate_bounded_params;
 
 /// Number of model-driven calibratable physical SI parameters exposed by [`super::BronzeGong`].
 pub const GONG_PARAM_COUNT: usize = 16;
@@ -229,29 +231,30 @@ impl BronzeGongParams {
         out[15] = self.fdn_coupling_rad;
     }
 
-    /// Parses and sanitizes a `GONG_PARAM_COUNT`-element SI parameter slice into passive bounds.
+    /// Validates and decodes a `GONG_PARAM_COUNT`-element SI parameter slice against [`GONG_PARAM_SPECS`].
     pub fn from_slice(theta: &[f64]) -> Result<Self, &'static str> {
-        if theta.len() != GONG_PARAM_COUNT {
-            return Err("BronzeGong calibration parameter vector length mismatch");
-        }
-        let s = |i: usize| GONG_PARAM_SPECS[i].sanitize(theta[i]);
+        validate_bounded_params(
+            theta,
+            &GONG_PARAM_SPECS,
+            "BronzeGong calibration parameter vector length mismatch",
+        )?;
         Ok(Self {
-            fundamental_hz: s(0),
-            max_mode_hz: s(1),
-            sigma_base_s_inv: s(2),
-            damp_knee_hz: s(3),
-            damp_exponent: s(4),
-            airy_gamma_scale: s(5),
-            airy_freq_exponent: s(6),
-            shell_curv_scale: s(7),
-            mallet_mass_kg: s(8),
-            mallet_stiffness_k: s(9),
-            mallet_exponent_p: s(10),
-            mallet_damping_eta: s(11),
-            beater_cutoff_hz: s(12),
-            velocity_curve: s(13),
-            rad_rolloff_exp: s(14),
-            fdn_coupling_rad: s(15),
+            fundamental_hz: theta[0],
+            max_mode_hz: theta[1],
+            sigma_base_s_inv: theta[2],
+            damp_knee_hz: theta[3],
+            damp_exponent: theta[4],
+            airy_gamma_scale: theta[5],
+            airy_freq_exponent: theta[6],
+            shell_curv_scale: theta[7],
+            mallet_mass_kg: theta[8],
+            mallet_stiffness_k: theta[9],
+            mallet_exponent_p: theta[10],
+            mallet_damping_eta: theta[11],
+            beater_cutoff_hz: theta[12],
+            velocity_curve: theta[13],
+            rad_rolloff_exp: theta[14],
+            fdn_coupling_rad: theta[15],
         })
     }
 }

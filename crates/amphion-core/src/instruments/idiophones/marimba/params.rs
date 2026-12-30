@@ -7,9 +7,11 @@
 //!   masses, stiffnesses, viscoelastic damping rates, dual-layer yarn+core
 //!   contact passivity, and sub-critical resonator-tube coupling. Zero
 //!   dimensionless curve-hack exponents exist in this schema.
-//! - **Failure**: [`MarimbaParams::from_slice`] returns `Err` on length mismatch.
+//! - **Failure**: [`MarimbaParams::from_slice`] returns `Err` on length mismatch,
+//!   non-finite values, or out-of-bounds values.
 
 use crate::instruments::PhysicalParamBound;
+use crate::instruments::idiophones::validate_bounded_params;
 
 /// Number of model-driven calibratable physical SI parameters exposed by [`super::Marimba`].
 pub const MARIMBA_PARAM_COUNT: usize = 28;
@@ -374,41 +376,42 @@ impl MarimbaParams {
         out[27] = self.room_fdn_wet_gain;
     }
 
-    /// Parses and sanitizes a `MARIMBA_PARAM_COUNT`-element SI slice into passive bounds.
+    /// Validates and decodes a `MARIMBA_PARAM_COUNT`-element SI slice against [`MARIMBA_PARAM_SPECS`].
     pub fn from_slice(theta: &[f64]) -> Result<Self, &'static str> {
-        if theta.len() != MARIMBA_PARAM_COUNT {
-            return Err("Marimba calibration parameter vector length mismatch");
-        }
-        let s = |i: usize| MARIMBA_PARAM_SPECS[i].sanitize(theta[i]);
+        validate_bounded_params(
+            theta,
+            &MARIMBA_PARAM_SPECS,
+            "Marimba calibration parameter vector length mismatch",
+        )?;
         Ok(Self {
-            f2_ratio: s(0),
-            f3_ratio: s(1),
-            sigma_0_s_inv: s(2),
-            loss_factor_eta: s(3),
-            kelvin_voigt_tau_us: s(4),
-            strike_offset_ratio: s(5),
-            f2_rad_efficiency: s(6),
-            f3_rad_efficiency: s(7),
-            wood_knock_coupling: s(8),
-            wood_knock_sigma_s_inv: s(9),
-            mallet_mass_kg: s(10),
-            yarn_stiffness_k: s(11),
-            yarn_exponent_p: s(12),
-            yarn_damping_eta: s(13),
-            core_stiffness_k: s(14),
-            core_exponent_p: s(15),
-            core_damping_eta: s(16),
-            mallet_v_min_m_s: s(17),
-            mallet_v_max_m_s: s(18),
-            mallet_contact_radius_m: s(19),
-            tube_q_ref: s(20),
-            tube_aperture_coupling: s(21),
-            tube_mouth_rad_efficiency: s(22),
-            mic_distance_m: s(23),
-            room_fdn_coupling_rad: s(24),
-            room_fdn_rt60_s: s(25),
-            room_fdn_lp_hz: s(26),
-            room_fdn_wet_gain: s(27),
+            f2_ratio: theta[0],
+            f3_ratio: theta[1],
+            sigma_0_s_inv: theta[2],
+            loss_factor_eta: theta[3],
+            kelvin_voigt_tau_us: theta[4],
+            strike_offset_ratio: theta[5],
+            f2_rad_efficiency: theta[6],
+            f3_rad_efficiency: theta[7],
+            wood_knock_coupling: theta[8],
+            wood_knock_sigma_s_inv: theta[9],
+            mallet_mass_kg: theta[10],
+            yarn_stiffness_k: theta[11],
+            yarn_exponent_p: theta[12],
+            yarn_damping_eta: theta[13],
+            core_stiffness_k: theta[14],
+            core_exponent_p: theta[15],
+            core_damping_eta: theta[16],
+            mallet_v_min_m_s: theta[17],
+            mallet_v_max_m_s: theta[18],
+            mallet_contact_radius_m: theta[19],
+            tube_q_ref: theta[20],
+            tube_aperture_coupling: theta[21],
+            tube_mouth_rad_efficiency: theta[22],
+            mic_distance_m: theta[23],
+            room_fdn_coupling_rad: theta[24],
+            room_fdn_rt60_s: theta[25],
+            room_fdn_lp_hz: theta[26],
+            room_fdn_wet_gain: theta[27],
         })
     }
 }

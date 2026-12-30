@@ -46,8 +46,8 @@ impl SnareDrum {
         Self::from_params(SnarePhysicalParams::default(), sample_rate_hz)
     }
 
-    /// Constructs a concert snare drum from explicit passive SI parameters (sanitized to
-    /// [`SNARE_PARAM_SPECS`] so `from_params(p, sr) == new(sr) + apply_physical_params(p)`).
+    /// Constructs a concert snare drum from explicit passive SI parameters (validated strictly
+    /// against [`SNARE_PARAM_SPECS`] so `from_params(p, sr) == new(sr) + apply_physical_params(p)`).
     pub fn from_params(
         params: SnarePhysicalParams,
         sample_rate_hz: f64,

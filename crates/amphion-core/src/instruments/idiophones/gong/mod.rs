@@ -21,9 +21,9 @@ pub use shell_modes::{
     GONG_STRUCK_MODES, GongAiryGpuExport, ShellModalDesign,
 };
 
-use super::{apply_calibration_preset, load_gong_calibrated_preset};
+use super::load_gong_calibrated_preset;
 use crate::MacroParams;
-use crate::instruments::{BodyGpuSpec, Instrument, PhysicalParamBound};
+use crate::instruments::{BodyGpuSpec, Instrument, InstrumentId, PhysicalParamBound, apply_preset};
 use crate::phs::{
     EnergyLedger, FdnMixerKind, MalletContactSav, ModalAccess, ModalBank, ModalNonlinearity,
     PassiveSubsystem, PrimitiveUsageCounters, SchurPortWorkspace, UnitaryFdnBank,
@@ -61,9 +61,9 @@ impl BronzeGong {
     /// Constructs a calibrated 28" orchestral [`BronzeGong`] at `sample_rate_hz`.
     pub fn new(sample_rate_hz: f64) -> Result<Self, &'static str> {
         let mut gong = Self::from_params(sample_rate_hz, BronzeGongParams::default())?;
-        if let Ok(preset) = load_gong_calibrated_preset() {
-            let _ = apply_calibration_preset(&mut gong, &preset);
-        }
+        let preset = load_gong_calibrated_preset()?;
+        apply_preset(InstrumentId::BronzeGong, &mut gong, &preset)
+            .map_err(|_| "failed to apply embedded BronzeGong preset")?;
         Ok(gong)
     }
 
