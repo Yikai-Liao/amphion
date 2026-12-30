@@ -1464,11 +1464,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
             steps: cli.bptt_steps,
             learning_rate: cli.bptt_lr,
             l2_reg: cli.bptt_l2,
-            fft_sizes: if matches!(spec.name, "violin" | "cello") {
+            fft_sizes: if matches!(spec.name, "violin" | "cello" | "guzheng" | "pipa") {
                 vec![256, 512, 1024, 2048]
             } else {
                 Stage2BpttConfig::default().fft_sizes
             },
+            threads: cli.threads.clamp(1, 3),
             ..Stage2BpttConfig::default()
         };
         let mut s2 = Stage2BodyBpttCalibrator::new(model, baseline, bptt_cfg)?;
@@ -1476,18 +1477,15 @@ fn run(cli: CliArgs) -> Result<(), String> {
             s2 = s2.with_longitudinal_baseline(bw_l)?;
         }
 
-        // Select multi-register training windows automatically on long bowed phrases (`>= 12 s`)
-        // when `--bptt-start` is not pinned, spanning opening fast détaché, middle sustained
-        // legato, and late high register so BPTT never overfits one register and starves another.
+        // Select multi-register training windows automatically on long phrases (`>= 12 s`)
+        // when `--bptt-start` is not pinned, spanning opening, middle, and late registers
+        // so BPTT never overfits one phrase and starves another.
         let win_starts: Vec<usize> = if cli.bptt_start >= 0.0 {
             vec![
                 ((cli.bptt_start * sr_f).round() as usize)
                     .min(master.len().saturating_sub(bptt_frames)),
             ]
-        } else if matches!(spec.name, "violin" | "cello")
-            && master.len() >= bptt_frames * 4
-            && master.duration_s() >= 12.0
-        {
+        } else if master.len() >= bptt_frames * 4 && master.duration_s() >= 12.0 {
             let total = master.len();
             let thirds = [
                 (0_usize, (total * 20) / 100),
