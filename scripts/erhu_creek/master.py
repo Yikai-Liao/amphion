@@ -26,8 +26,18 @@ TITLES = {
     "v62-dry": "干声",
     "v61": "二胡独奏",
     "v61-dry": "干声",
+    "v60": "二胡独奏",
+    "v60-dry": "干声",
+    "v60-duo": "二胡与钢琴",
     "duo": "二胡与钢琴",
     "v61-duo": "二胡与钢琴",
+}
+EXPERIMENT_TITLES = {
+    "window-276": "后窗开口 27.60% 干声",
+    "window-503": "后窗开口 50.34% 干声",
+    "window-720": "后窗开口 72.00% 干声",
+    "test-touch": "双峰试验 · 明亮干声",
+    "test-seat1": "双峰试验 · 柔和干声",
 }
 
 
@@ -169,8 +179,8 @@ def verdict(key, info):
 
 
 def encode(wav, key):
-    rev = "6.1" if key.startswith("v61") else "6.0" if key.startswith("v60") else "6.2"
-    title = TITLES.get(key, key)
+    rev = "6.1" if key.startswith("v61") else "6" if key.startswith("v60") else "6.2"
+    title = EXPERIMENT_TITLES.get(key, f"V{rev} {TITLES.get(key, key)}")
     subprocess.run(
         [
             "ffmpeg",
@@ -184,7 +194,7 @@ def encode(wav, key):
             "-map_metadata",
             "-1",
             "-metadata",
-            f"title=溪桥暮归 · V{rev} {title}",
+            f"title=溪桥暮归 · {title}",
             "-metadata",
             f"album=Amphion 二胡试音室 0{rev}",
             "-metadata",

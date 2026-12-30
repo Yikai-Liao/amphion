@@ -121,6 +121,19 @@ class Creek(unittest.TestCase):
         alternate["true_peak_db_x4"] += 1.0
         self.assertEqual(master.verdict("long-soft", alternate)["status"], "different")
 
+    def test_original_mp3_tags(self):
+        for key, title, album in [
+            ("v60-duo", "V6 二胡与钢琴", "06"),
+            ("v61", "V6.1 二胡独奏", "06.1"),
+            ("window-503", "后窗开口 50.34% 干声", "06.2"),
+            ("test-seat1", "双峰试验 · 柔和干声", "06.2"),
+        ]:
+            with patch("master.subprocess.run") as run:
+                master.encode(Path("take.wav"), key)
+                args = run.call_args.args[0]
+                self.assertIn("title=溪桥暮归 · " + title, args)
+                self.assertIn("album=Amphion 二胡试音室 " + album, args)
+
     def test_archived_player_map(self):
         pages = portable.ARCHIVE["pages"]
         choices = [
@@ -149,7 +162,11 @@ class Creek(unittest.TestCase):
 
     def test_soundbox_comparisons(self):
         baseline = TAKES["long-dry"]
-        self.assertEqual(REF["tracks"]["window-503"], REF["tracks"]["long-dry"])
+        # Identical dry audio, distinct ID3 titles for the two listening sets.
+        control = REF["tracks"]["window-503"].copy()
+        original = REF["tracks"]["long-dry"].copy()
+        self.assertNotEqual(control.pop("mp3_sha256"), original.pop("mp3_sha256"))
+        self.assertEqual(control, original)
         for name in (
             "window-276",
             "window-503",

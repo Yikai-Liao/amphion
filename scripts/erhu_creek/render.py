@@ -154,6 +154,12 @@ def generate(options, folder, cache):
         record["check"] = master.verdict(key, record)
         if options.mp3:
             master.encode(path, key)
+            encoded = digest(path.with_suffix(".mp3"))
+            expected = REF["tracks"][key].get("mp3_sha256")
+            record["mp3"] = {
+                "sha256": encoded,
+                "matches_reference": encoded == expected if expected else None,
+            }
         info["tracks"][key] = record
         show(key, record)
 

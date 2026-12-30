@@ -42,7 +42,8 @@
         -43.559
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.1788
+      "true_peak_db_x4": -10.1788,
+      "mp3_sha256": "ca082e839455b05641d68302331d99fb8cb535b7acca7bd6c5eecf66f87d9a93"
     },
     "long-soft-dry": {
       "raw_sha256": "002d81c625e7060f7ff5237ffc235758b2bf94254a826c2d1e991d1c47adfa46",
@@ -75,7 +76,8 @@
         -43.737
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.0216
+      "true_peak_db_x4": -10.0216,
+      "mp3_sha256": "2d278b17688eed8bace96c0e7567f6a8a3e197f40120e3ca9bcbaa0f3825d80c"
     },
     "long": {
       "raw_sha256": "440daa5e5c3098c2f947bc69f8253a2f416b643c5db03461b42c3a036245abf0",
@@ -108,7 +110,8 @@
         -34.944
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.4334
+      "true_peak_db_x4": -10.4334,
+      "mp3_sha256": "44a48118ef07ddac0b4a9be080abd089e32460337fc80a00702a2c76bb9e8dee"
     },
     "long-dry": {
       "raw_sha256": "a4380de3d314047d58b7a243470d8b725046e2dd7463ade457b4e4fe72264636",
@@ -141,7 +144,8 @@
         -35.093
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.2242
+      "true_peak_db_x4": -10.2242,
+      "mp3_sha256": "fe613149ceaca9356848536958bf1923fcf1a0e1a71c04ee7fd46af592c8c531"
     },
     "soft": {
       "raw_sha256": "3647e6afc59f4cbc025cbf9ad7cebf03772baec8231b89f4f2e88f44c01bc42e",
@@ -174,7 +178,8 @@
         -43.713
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.2437
+      "true_peak_db_x4": -10.2437,
+      "mp3_sha256": "e077ce15d2bed12d940b9666de19c2e1f2d36690c9425ac1c9841ab584212ee8"
     },
     "soft-dry": {
       "raw_sha256": "493dd91baf34f5f4c3a9882b1f383ee151426afb5ef368b917402f5ce0ec013d",
@@ -207,7 +212,8 @@
         -43.885
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.0199
+      "true_peak_db_x4": -10.0199,
+      "mp3_sha256": "60aa468e33c10cee4498a498f7e0360370148f6d48b32a89ada02e5a5ac81c9f"
     },
     "legato": {
       "raw_sha256": "3dfe3158a27733565ddb087ffc8404a3c490ca37ad711a5197dbe53ac53d5b9c",
@@ -240,7 +246,8 @@
         -35.094
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.4999
+      "true_peak_db_x4": -10.4999,
+      "mp3_sha256": "06bf2a839554b7a90c5b2c5df24e82ee38e6a3da3b060b17b9c78b371a42c3cf"
     },
     "legato-dry": {
       "raw_sha256": "8755970c649dc4acc626717b78895d909646b042d70d6aa88968874295378220",
@@ -273,7 +280,8 @@
         -35.235
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.2223
+      "true_peak_db_x4": -10.2223,
+      "mp3_sha256": "327426407bf2bff58d953ad20132177f3842747a8ebd8acf3f76f491d34dd75f"
     },
     "v62": {
       "raw_sha256": "29f1d7b63d685473c22f443b62d4d3d4f63ac2222af2cd675bd032a7e262c363",
@@ -306,7 +314,8 @@
         -34.1
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.4952
+      "true_peak_db_x4": -10.4952,
+      "mp3_sha256": "77855178e419cb6f33622fb9cca61b8a30d1dbb9d4ec0c39b05c3cb0e8e63196"
     },
     "v62-dry": {
       "raw_sha256": "ce18c71b157202f262bf33b3ceced22e195febc51eb119707b94cde9ac252d17",
@@ -339,7 +348,8 @@
         -34.343
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -10.5239
+      "true_peak_db_x4": -10.5239,
+      "mp3_sha256": "defb2ad56b6d4c11f9bc2d5d24ca45ed044ebbb35d89d28519d8e1c3c5d45ab6"
     },
     "v61": {
       "raw_sha256": "fda4bf4d392387ecf799c4bf21eb6b7f3b7cd0fc4e39af645cdb79d776432157",
@@ -372,7 +382,8 @@
         -45.703
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -9.0597
+      "true_peak_db_x4": -9.0597,
+      "mp3_sha256": "0aeca69571cb9488fceb1f4dcea7f4ec955135c23a042936c5b3c4891397660b"
     },
     "v61-dry": {
       "raw_sha256": "3d79673bcfb68a0c666c4cf8a830edf17dab06bd351f6156766ee75c4522621c",
@@ -405,7 +416,8 @@
         -45.763
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -8.8481
+      "true_peak_db_x4": -8.8481,
+      "mp3_sha256": "a7e274f6930626ea7b3bf28142f431302c8953af993a874d6b0a38353b1efef0"
     },
     "v60": {
       "raw_sha256": "4b5b7678bf2556eda2eaa491bf11af1be799e35341f1e2990cae1927d48a034b",
@@ -438,7 +450,8 @@
         -44.415
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -8.5486
+      "true_peak_db_x4": -8.5486,
+      "mp3_sha256": "524d3309710c19a9bc6b6c0361db24144910d961f6a99b8a70aa4368fbff522e"
     },
     "v60-dry": {
       "raw_sha256": "fce2b37fdb049cc694ee70b5c50940a9ec682c2f3f631ceff1fda2b1eb945250",
@@ -471,7 +484,8 @@
         -44.117
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -8.1827
+      "true_peak_db_x4": -8.1827,
+      "mp3_sha256": "6da403f42075ed814a81242fcf4fac04816aecc67355c01fe91452253ac7abee"
     },
     "fixed": {
       "raw_sha256": "082f4970d30ecef21f59d7dd525b8ce88383ab78dbd8dd7c023580df1fa50d5d",
@@ -767,7 +781,8 @@
         -36.506
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -7.0155
+      "true_peak_db_x4": -7.0155,
+      "mp3_sha256": "2b8793ffc65b1abd35592702535f3e036e9474dd87ab283799ee96e2485b5591"
     },
     "v61-duo": {
       "pcm24_sha256": "8f2b9b78df141b4f406b2cfcf31ebc465722198cce2527c1067f3fd30f759143",
@@ -799,7 +814,8 @@
         -47.145
       ],
       "lufs": -19.8,
-      "true_peak_db_x4": -6.6809
+      "true_peak_db_x4": -6.6809,
+      "mp3_sha256": "2b0f1512c6e6f494507a8faccae4fbd25ff4be9bf800390b458418615c327793"
     },
     "piano": {
       "pcm24_sha256": "c14f7ceacf04da7b6f292c76e622dced98212c92baf3295ad2c1fba0eaa37293",
@@ -930,7 +946,8 @@
         -13.791,
         -29.227,
         -45.783
-      ]
+      ],
+      "mp3_sha256": "5558ef7020b41f157087ed54ffb5a93b2908f166f8afb4bc91393a484225ddcb"
     },
     "window-276": {
       "raw_sha256": "5cd65ed1063a06405307450b30d90083acd5cf0f50309821e7afc7a62362a60d",
@@ -963,7 +980,8 @@
         -16.453,
         -23.637,
         -34.424
-      ]
+      ],
+      "mp3_sha256": "c3e3e4579d8d24ef2f7a06ce546f1e5c5f5c0b32317e126a7057848a75b1c9b5"
     },
     "window-503": {
       "raw_sha256": "a4380de3d314047d58b7a243470d8b725046e2dd7463ade457b4e4fe72264636",
@@ -996,7 +1014,8 @@
         -16.968,
         -24.277,
         -35.093
-      ]
+      ],
+      "mp3_sha256": "5b62d8ac0d11bd77d529320fb211868bd25f12df1b5bae80e7c48fed40914a63"
     },
     "window-720": {
       "raw_sha256": "4435d13d923badd89e14f65eebdbfe5c63f53979f6a2e9b4bb5a4f997734f38c",
@@ -1029,7 +1048,8 @@
         -16.5,
         -23.839,
         -34.717
-      ]
+      ],
+      "mp3_sha256": "18cd7ccf0dd0155828b7515601cca46e221c5b0db231f46c30dc7831212bd598"
     },
     "test-touch": {
       "raw_sha256": "f804538e8b13635b7578736fd8b265b71681b7a45b35b9b4a4e9589434f71b00",
@@ -1062,7 +1082,8 @@
         -19.948,
         -26.201,
         -35.562
-      ]
+      ],
+      "mp3_sha256": "7fd540a1c841814857f2afea2958d340d7fc136ddcd6af8cceffba1b6380a77e"
     },
     "test-seat1": {
       "raw_sha256": "4f78ac2cde511f06117522aeee1d24372f9ecd549a670f980b55e1cf8e0fdcaf",
@@ -1095,7 +1116,8 @@
         -21.357,
         -28.865,
         -43.514
-      ]
+      ],
+      "mp3_sha256": "6da87eb08f12b88be47bcf01c2836253d7532a544b003c2a90ca435b3fc77a67"
     }
   }
 }

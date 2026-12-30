@@ -65,6 +65,8 @@ python scripts/erhu_creek/resonator.py --jobs 2
 3. `Creek-*.wav` 是 24 位 PCM。用 DeMan 表对整轨施加一次固定增益，独奏与合奏目标 −19.8 LUFS。钢琴独立调到 −25.5 LUFS，最后 360 ms 衰减。合奏混入的是单独导出的 24 位钢琴轨，二胡仍为浮点。没有对二胡成品做逐音均衡、门限或降噪。
 4. 看到 `exact` 表示该轨原始文件和成品的 SHA-256 均匹配，合奏仅比成品。`levels close, hash differs` 表示哈希不同，17 个五秒片段、6 个频段和四倍采样峰值的最大差均不超过 0.5 dB。这个提示只能帮助定位差异。`different` 返回非零。严格模式还要求全部动作和 MIDI 哈希匹配。编码器不同可能令 MP3 字节不同，校验以 WAV 为准。
 
+使用 `--mp3` 时，`report.json` 的 `mp3` 字段另记文件 SHA-256 和 `matches_reference`。原有的 22 份 MP3 在 Windows 的 FFmpeg 8.1.2、libmp3lame、320 kb/s 下逐字节匹配。没有旧 MP3 的实验轨返回 `null`。标签、封装和编码器版本都可能影响文件哈希。MP3 对比不参与 `--strict` 的 WAV 判定。
+
 ### 复核旧试听网页
 
 原试听页内嵌 48 kHz、16 位 FLAC。二胡用增益调整后的浮点数据直接编码，左右相同的干声只存一个声道。钢琴从已导出的 24 位成品读取。原始浮点音轨和母带都要保留到打包完成。
