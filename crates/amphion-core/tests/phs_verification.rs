@@ -2507,3 +2507,180 @@ fn pluck_exciter_2d_polarization_rotation_and_mirror_symmetry() {
     assert!(f0_neg_ang.0 > 0.0 && f0_neg_ang.1 < 0.0);
     assert!(f0_neg_vel.0 < 0.0 && f0_neg_vel.1 < 0.0);
 }
+
+#[test]
+fn pluck_exciter_full_coupled_2x2_energy_balance_and_passivity() {
+    let sr = SR_48K;
+    let dt = 1.0 / sr;
+    let n_modes = 24;
+    let f0 = 196.0_f64;
+    let len_m = 0.65_f64;
+    let make_bank = |mu: f64, detune: f64, beta: f64, lossless: bool| {
+        let mut bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: (1..=n_modes)
+                    .map(|k| f0 * detune * k as f64 * (1.0 + 0.00018 * (k * k) as f64).sqrt())
+                    .collect(),
+                sigma_s_inv: (1..=n_modes).map(|k| 1.2 + 0.25 * k as f64).collect(),
+                inv_mass: vec![1.0; n_modes],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sr,
+        )
+        .unwrap();
+        bank.set_lossless_audit(lossless);
+        let norm = (2.0 / (mu * len_m)).sqrt();
+        let shapes: Vec<f64> = (1..=n_modes)
+            .map(|k| norm * (PI * k as f64 * beta).sin())
+            .collect();
+        let acc = ModalAccess::from_shapes(&shapes, &bank);
+        (bank, acc)
+    };
+
+    // Deliberately unequal V/H mobility (`y_str_v != y_str_h`) + anisotropic cantilever + friction.
+    for (label, lossless, mu_s, mu_k, pull_v) in [
+        ("lossless_aniso", true, 0.32, 0.20, 1.2),
+        ("dissipative_stribeck", false, 0.45, 0.25, 1.2),
+        ("dissipative_stick_heavy", false, 0.90, 0.65, 0.25),
+    ] {
+        let (mut bv, av) = make_bank(0.0018, 1.0, 0.16, lossless);
+        let (mut bh, ah) = make_bank(0.0064, 1.003, 0.29, lossless);
+        let mut pluck = PluckExciter::new(2_400.0, 0.06, 4.0, 0.58)
+            .with_slip_width_m(0.00028)
+            .with_tip_mass_kg(3.5e-4)
+            .with_string_radius_m(0.0004)
+            .with_friction(mu_s, mu_k)
+            .with_contact_stiffness_hertz(2.5e7)
+            .with_bevel_angle_rad(0.65);
+        pluck.lossless_audit = lossless;
+        pluck.trigger(pull_v, 0.58, 4.0);
+
+        let mut max_rel_err = 0.0_f64;
+        let mut max_active_excess = 0.0_f64;
+        let mut engaged_contact_steps = 0_usize;
+        for step in 0..800 {
+            let was_engaged = pluck.engaged;
+            let e_before = bv.hamiltonian_energy_j()
+                + bh.hamiltonian_energy_j()
+                + pluck.hamiltonian_energy_j();
+            let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+            assert!(fv.is_finite() && fh.is_finite(), "{label} step {step}: non-finite force");
+            if was_engaged && pluck.engaged {
+                let (d_exc, w_base) = pluck.last_step_energy_terms();
+                let d_str = if lossless {
+                    0.0
+                } else {
+                    bv.midpoint_dissipation_j(dt) + bh.midpoint_dissipation_j(dt)
+                };
+                let d_total = d_str + d_exc;
+                assert!(d_exc >= -1e-18, "{label} step {step}: negative exciter dissipation {d_exc:.3e}");
+                let e_after = bv.hamiltonian_energy_j()
+                    + bh.hamiltonian_energy_j()
+                    + pluck.hamiltonian_energy_j();
+                let residual = (e_after - e_before) + d_total - w_base;
+                let scale = e_before.max(e_after).max(w_base.abs()).max(d_total).max(1e-9);
+                max_rel_err = max_rel_err.max(residual.abs() / scale);
+                max_active_excess = max_active_excess.max(residual);
+                if f64::hypot(fv, fh) > 1e-4 {
+                    engaged_contact_steps += 1;
+                }
+            }
+        }
+        assert!(
+            engaged_contact_steps >= 10,
+            "{label}: too few engaged contact steps ({engaged_contact_steps})"
+        );
+        assert!(
+            max_rel_err < 1e-12,
+            "{label}: coupled 2x2 relative energy error {max_rel_err:.3e} >= 1e-12"
+        );
+        assert!(
+            max_active_excess <= 1e-11,
+            "{label}: active energy creation detected ({max_active_excess:.3e} J > 1e-11 J)"
+        );
+    }
+}
+
+#[test]
+fn pluck_exciter_continuous_slip_threshold_sweep_bass_and_treble() {
+    let sr = SR_48K;
+    let dt = 1.0 / sr;
+    let beta = 0.155_f64;
+    let angle = 0.55_f64;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let thresholds = [0.2_f64, 0.5, 1.0, 2.0, 4.0];
+
+    for (label, f0, len_m, tension_n, inharm_b, string_r_m) in [
+        ("guzheng_D2_bass", 73.416_192, 1.18, 112.0, 1.2e-5, 0.00058),
+        ("guzheng_D6_treble", 1_174.659_072, 0.24, 58.0, 6.24e-5, 0.00018),
+    ] {
+        let c_wave = 2.0 * len_m * f0;
+        let mu = tension_n / (c_wave * c_wave);
+        let n_modes = (((0.44 * sr).min(16_000.0) / f0).ceil() as usize).clamp(16, 128);
+        let norm = (2.0 / (mu * len_m)).sqrt();
+        let make_bank = |detune: f64| {
+            let bank = ModalBank::from_spec(
+                ModalBankSpec {
+                    freq_hz: (1..=n_modes)
+                        .map(|k| f0 * detune * k as f64 * (1.0 + inharm_b * (k * k) as f64).sqrt())
+                        .collect(),
+                    sigma_s_inv: (1..=n_modes).map(|k| 1.55 + 0.0024 * f0 * k as f64).collect(),
+                    inv_mass: vec![1.0; n_modes],
+                    discretization: ModalDiscretization::PrewarpedCayley,
+                    nonlinear: None,
+                },
+                sr,
+            )
+            .unwrap();
+            let shapes: Vec<f64> = (1..=n_modes)
+                .map(|k| norm * (PI * k as f64 * (1.0 - beta)).sin())
+                .collect();
+            let acc = ModalAccess::from_shapes(&shapes, &bank);
+            (bank, acc)
+        };
+
+        let k_string = tension_n / (len_m * beta * (1.0 - beta));
+        let k_pick = 3_200.0_f64;
+        let k_eff = (k_pick * k_string) / (k_pick + k_string);
+        let draw_t = 0.0022_f64.max(0.38 / f0);
+
+        let mut peaks = Vec::with_capacity(thresholds.len());
+        for &f_slip in &thresholds {
+            let (mut bv, av) = make_bank(1.0);
+            let (mut bh, ah) = make_bank(1.00045);
+            let pull_v = (f_slip / (k_eff * draw_t)).clamp(0.015, 9.0);
+            let mut pluck = PluckExciter::new(k_pick, 0.055, f_slip, angle)
+                .with_slip_width_m(0.00028)
+                .with_tip_mass_kg(3.5e-4)
+                .with_string_radius_m(string_r_m)
+                .with_friction(0.32, 0.20)
+                .with_contact_stiffness_hertz(2.5e7)
+                .with_bevel_angle_rad(0.65);
+            pluck.trigger(pull_v, angle, f_slip);
+
+            let mut peak_f_par = 0.0_f64;
+            for _ in 0..1_200 {
+                let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+                let f_par = cos_a * fv + sin_a * fh;
+                peak_f_par = peak_f_par.max(f_par);
+                if !pluck.engaged {
+                    break;
+                }
+            }
+            let ratio = peak_f_par / f_slip;
+            assert!(
+                (0.50..=2.20).contains(&ratio),
+                "{label} f_slip={f_slip:.2} N: peak_f_par={peak_f_par:.3} N (ratio={ratio:.3}) drifted off target"
+            );
+            peaks.push(peak_f_par);
+        }
+
+        for i in 1..peaks.len() {
+            assert!(
+                peaks[i] > peaks[i - 1],
+                "{label}: non-monotonic peak force across slip_threshold_n: {peaks:?}"
+            );
+        }
+    }
+}

@@ -37,13 +37,19 @@ pub use engine::{
 };
 pub use params::{BoundedParams, default_param_array, parse_bounded_preset, validate_param_slice};
 pub use schur::PluckedSchurBridge;
-pub use string::{PluckTriggerParams, PluckedString, PluckedStringParams, PluckedStringSpec};
+pub use string::{
+    PluckTriggerParams, PluckedString, PluckedStringParams, PluckedStringSpec,
+    hertz_contact_stiffness,
+};
 
 use std::f64::consts::TAU;
 
-/// Causal finite-distance 3D spherical-wave Rayleigh acoustic radiation filter
-/// (`H(s) = (s + c_air / r_mic) / (s + c_air / a_eff)`) cascaded with a finite-baffle DC zero
+/// Causal baffled-radiator acoustic pressure filter
+/// (`H(s) = s / (s + c_air / a_eff)`) cascaded with a finite-baffle DC zero
 /// (Kinsler & Frey Ch. 7), discretized via exact bilinear (Tustin) transform.
+///
+/// The radial-particle-velocity proximity pole/zero `(s + c_air / r_mic)` is deliberately
+/// omitted (`hr = 0.0`) because it applies to radial particle velocity, not acoustic pressure.
 #[derive(Clone, Copy, Debug)]
 pub struct RayleighNearfieldFilter {
     b0: f64,
@@ -63,9 +69,9 @@ pub struct RayleighNearfieldFilter {
 }
 
 impl RayleighNearfieldFilter {
-    /// Creates a new filter for radiator radius `plate_radius_m`, mic range `mic_distance_m`
-    /// (`f64::INFINITY` selects true acoustic pressure differentiation `hr = 0`),
-    /// finite-baffle DC cutoff `dc_hz`, and sample rate `sr_hz`.
+    /// Creates a new acoustic pressure filter for radiator radius `plate_radius_m`,
+    /// nominal mic range `_mic_distance_m` (retained for API compatibility; distance attenuation
+    /// is applied via geometric `1 / r_mic`), finite-baffle DC cutoff `dc_hz`, and sample rate `sr_hz`.
     pub fn new(plate_radius_m: f64, mic_distance_m: f64, dc_hz: f64, sr_hz: f64) -> Self {
         let mut f = Self {
             b0: 1.0,
@@ -107,18 +113,15 @@ impl RayleighNearfieldFilter {
         if self.baffle_2nd_order { 2 } else { 1 }
     }
 
-    /// Recomputes Tustin radiation and DC-zero coefficients without allocating.
+    /// Recomputes Tustin baffled-radiator pressure (`H(s) = s / (s + c_air / a_eff)`, `hr = 0.0`)
+    /// and DC-zero coefficients without allocating.
     #[inline]
-    pub fn configure(&mut self, plate_radius_m: f64, mic_distance_m: f64, sr_hz: f64) {
+    pub fn configure(&mut self, plate_radius_m: f64, _mic_distance_m: f64, sr_hz: f64) {
         const C_AIR: f64 = 343.2;
         let dt = 1.0 / sr_hz.max(1.0);
         let a_eff = plate_radius_m.clamp(0.06, 0.45);
         let ha = 0.5 * (C_AIR / a_eff) * dt;
-        let hr = if mic_distance_m.is_infinite() && mic_distance_m > 0.0 {
-            0.0
-        } else {
-            0.5 * (C_AIR / mic_distance_m.clamp(0.18, 2.5)) * dt
-        };
+        let hr = 0.0;
         let inv = 1.0 / (1.0 + ha);
         self.b0 = (1.0 + hr) * inv;
         self.b1 = (hr - 1.0) * inv;
@@ -161,19 +164,14 @@ impl RayleighNearfieldFilter {
         }
     }
 
-    /// Exact finite-distance 3D spherical-wave Rayleigh radiation efficiency magnitude
-    /// `|(j w + c_air / r_mic) / (j w + c_air / a_eff)|` (Kinsler & Frey Ch. 7).
+    /// Exact baffled-radiator acoustic pressure radiation efficiency magnitude
+    /// `|j w / (j w + c_air / a_eff)|` (Kinsler & Frey Ch. 7, `hr = 0.0`).
     #[inline]
-    pub fn nearfield_efficiency(freq_hz: f64, plate_radius_m: f64, mic_distance_m: f64) -> f64 {
+    pub fn nearfield_efficiency(freq_hz: f64, plate_radius_m: f64, _mic_distance_m: f64) -> f64 {
         const C_AIR: f64 = 343.2;
         let w = TAU * freq_hz.max(0.0);
         let w_a = C_AIR / plate_radius_m.clamp(0.06, 0.45);
-        let w_r = if mic_distance_m.is_infinite() && mic_distance_m > 0.0 {
-            0.0
-        } else {
-            C_AIR / mic_distance_m.clamp(0.18, 2.5)
-        };
-        ((w * w + w_r * w_r) / (w * w + w_a * w_a)).sqrt()
+        w / w.hypot(w_a)
     }
 
     /// Combined finite-distance Rayleigh near-field efficiency and cascaded finite-baffle

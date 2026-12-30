@@ -472,11 +472,9 @@ impl GuitarBody {
                 c_plates_dyn += (phi_area * phi_area) / (wk * wk - w_a0 * w_a0);
             }
 
-            // Monopole piston volume-velocity weights (causal finite-distance 3D Rayleigh radiation
-            // is applied in `ClassicalGuitar::step_frame_f64()`).
-            let kr = (TAU * hz / C_AIR) * r_mic;
-            let near_field = (1.0 + 0.6 / (1.0 + kr * kr)).sqrt();
-            let rad_amp = dist_gain * near_field * rad_w * inv_sqrt_m;
+            // Monopole piston volume-velocity weights (causal baffled-radiator acoustic pressure
+            // filter is applied in `ClassicalGuitar::step_frame_f64()`).
+            let rad_amp = dist_gain * rad_w * inv_sqrt_m;
             let pan = (0.045 / r_mic.sqrt()).min(0.10) * pan_sign;
             self.rad_l[k] = rad_amp * (1.0 + pan);
             self.rad_r[k] = rad_amp * (1.0 - pan);

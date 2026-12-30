@@ -14,6 +14,7 @@ use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
     PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    hertz_contact_stiffness,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -25,7 +26,7 @@ use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 /// Standard concert 21-string Chinese Guzheng (`D2..D6`, D-major pentatonic).
 pub const NUM_GUZHENG_STRINGS: usize = 21;
 /// Number of pure-SI calibratable physical parameters for [`Guzheng`].
-pub const GUZHENG_PARAM_COUNT: usize = 25;
+pub const GUZHENG_PARAM_COUNT: usize = 31;
 /// Orthotropic arched Paulownia soundboard modes (SIMD-aligned multiple of 8).
 pub const GUZHENG_TOP_MODES: usize = 128;
 /// Spatial `雁柱` bridge zones along the 1.63 m soundboard (7 strings per zone -> 8-port Schur).
@@ -92,6 +93,12 @@ pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
     PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.12, max: 0.48, default_value: 0.36, log_scale: false },
     PhysicalParamBound { name: "body.mic_distance_m", unit: "m", min: 0.28, max: 1.50, default_value: 0.62, log_scale: true },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.14, max: 0.65, default_value: 0.36, log_scale: true },
+    PhysicalParamBound { name: "pick.tip_radius_m", unit: "m", min: 8.0e-5, max: 1.5e-3, default_value: 2.8e-4, log_scale: true },
+    PhysicalParamBound { name: "pick.tip_mass_kg", unit: "kg", min: 5.0e-5, max: 1.5e-3, default_value: 3.5e-4, log_scale: true },
+    PhysicalParamBound { name: "pick.bevel_angle_rad", unit: "rad", min: 0.30, max: 1.15, default_value: 0.65, log_scale: false },
+    PhysicalParamBound { name: "pick.friction_mu_kinetic", unit: "ratio", min: 0.05, max: 0.60, default_value: 0.20, log_scale: false },
+    PhysicalParamBound { name: "pick.friction_delta_mu", unit: "ratio", min: 0.0, max: 0.45, default_value: 0.12, log_scale: false },
+    PhysicalParamBound { name: "pick.youngs_modulus_pa", unit: "Pa", min: 2.0e8, max: 1.2e10, default_value: 2.5e9, log_scale: true },
 ];
 
 const P_PICK_DIST: usize = 0;
@@ -119,6 +126,12 @@ const P_BODY_HF: usize = 21;
 const P_BODY_RAD: usize = 22;
 const P_BODY_MIC: usize = 23;
 const P_ROOM_RT60: usize = 24;
+const P_PICK_TIP_RAD: usize = 25;
+const P_PICK_TIP_MASS: usize = 26;
+const P_PICK_BEVEL: usize = 27;
+const P_PICK_MU_K: usize = 28;
+const P_PICK_DELTA_MU: usize = 29;
+const P_PICK_YOUNGS: usize = 30;
 
 const GUZHENG_LOW_MODES: [PluckedLowModeSpec; 8] = [
     PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.72, 0.34], area_m2: 0.068, rad_weight: 1.35 },
@@ -148,7 +161,7 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     bridge_h_ratio_low: 0.28,
     bridge_h_ratio_cont: 0.26,
     dist_gain_num: 0.60,
-    low_near_field: true,
+    low_near_field: false,
     low_pan_num: 0.12,
     low_pan_max: 0.24,
     cont_pan_num: 0.21,
@@ -480,6 +493,11 @@ impl Instrument for Guzheng {
         let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
             .sqrt()
             .clamp(8.0e-5, 2.0e-3);
+        let tip_radius_m = self.params.get(P_PICK_TIP_RAD);
+        let mu_k = self.params.get(P_PICK_MU_K);
+        let mu_s = mu_k + self.params.get(P_PICK_DELTA_MU);
+        let contact_stiffness_hertz =
+            hertz_contact_stiffness(self.params.get(P_PICK_YOUNGS), tip_radius_m, string_radius_m);
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -495,13 +513,13 @@ impl Instrument for Guzheng {
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
-            slip_width_m: 0.0014,
-            tip_mass_kg: 3.5e-4,
-            friction_mu_static: 0.32,
-            friction_mu_kinetic: 0.20,
-            contact_stiffness_hertz: 2.5e7,
+            slip_width_m: tip_radius_m,
+            tip_mass_kg: self.params.get(P_PICK_TIP_MASS),
+            friction_mu_static: mu_s,
+            friction_mu_kinetic: mu_k,
+            contact_stiffness_hertz,
             string_radius_m,
-            bevel_angle_rad: 0.65,
+            bevel_angle_rad: self.params.get(P_PICK_BEVEL),
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.record_external_work_j(bend_work_j);

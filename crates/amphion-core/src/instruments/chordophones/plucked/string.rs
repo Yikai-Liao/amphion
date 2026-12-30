@@ -66,6 +66,19 @@ pub struct PluckedStringParams {
     pub fret_barrier: Option<(f64, f64, f64)>,
 }
 
+/// Derives Hertzian normal contact stiffness `K_H = (4/3) * E* * sqrt(R_tip + r_s)` (`N / m^(3/2)`)
+/// from tip Young's modulus `E` (`Pa`, Poisson ratio `nu = 0.35`) and effective contact radius.
+#[inline]
+pub fn hertz_contact_stiffness(
+    youngs_modulus_pa: f64,
+    tip_radius_m: f64,
+    string_radius_m: f64,
+) -> f64 {
+    const POISSON_NU: f64 = 0.35;
+    let e_star = youngs_modulus_pa / (1.0 - POISSON_NU * POISSON_NU);
+    (4.0 / 3.0) * e_star * (tip_radius_m + string_radius_m).sqrt()
+}
+
 /// Pure-SI per-note live pluck trigger parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct PluckTriggerParams {
@@ -636,7 +649,7 @@ impl PluckedString {
         let vel = cfg.velocity.clamp(0.05, 1.0);
         let f_min = cfg.force_min_n.max(0.02);
         let f_max = cfg.force_max_n.max(f_min * 1.5);
-        let f_slip_n = f_min * (f_max / f_min).powf(vel);
+        let f_slip_n = f_min + (f_max - f_min) * vel * vel;
 
         let len = self.active_length_m;
         let len_ratio = (len / self.spec.open_length_m).max(0.15);

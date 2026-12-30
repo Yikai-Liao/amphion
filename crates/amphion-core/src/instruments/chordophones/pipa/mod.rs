@@ -14,6 +14,7 @@ use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
     PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    hertz_contact_stiffness,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -25,7 +26,7 @@ use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 /// Standard 4-string Chinese concert Pipa (`A2=45, D3=50, E3=52, A3=57`).
 pub const NUM_PIPA_STRINGS: usize = 4;
 /// Number of pure-SI calibratable physical parameters for [`Pipa`].
-pub const PIPA_PARAM_COUNT: usize = 25;
+pub const PIPA_PARAM_COUNT: usize = 31;
 /// Orthotropic Wutong soundboard modes (SIMD-aligned multiple of 8).
 pub const PIPA_TOP_MODES: usize = 128;
 
@@ -71,7 +72,7 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.50, max: 48.0, default_value: 12.0, log_scale: true },
     PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0020, default_value: 0.00055, log_scale: true },
     PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.25, default_value: 0.48, log_scale: true },
-    PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0007, max: 0.0030, default_value: 0.0014, log_scale: true },
+    PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0007, max: 0.0030, default_value: 0.0016, log_scale: true },
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
     PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
@@ -81,6 +82,12 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_000.0, max: 13_000.0, default_value: 6_800.0, log_scale: true },
     PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.060, max: 0.220, default_value: 0.160, log_scale: false },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
+    PhysicalParamBound { name: "nail.tip_radius_m", unit: "m", min: 6.0e-5, max: 1.2e-3, default_value: 1.8e-4, log_scale: true },
+    PhysicalParamBound { name: "nail.tip_mass_kg", unit: "kg", min: 3.0e-5, max: 8.0e-4, default_value: 1.2e-4, log_scale: true },
+    PhysicalParamBound { name: "nail.bevel_angle_rad", unit: "rad", min: 0.30, max: 1.15, default_value: 0.60, log_scale: false },
+    PhysicalParamBound { name: "nail.friction_mu_kinetic", unit: "ratio", min: 0.05, max: 0.60, default_value: 0.18, log_scale: false },
+    PhysicalParamBound { name: "nail.friction_delta_mu", unit: "ratio", min: 0.0, max: 0.45, default_value: 0.10, log_scale: false },
+    PhysicalParamBound { name: "nail.youngs_modulus_pa", unit: "Pa", min: 4.0e8, max: 2.0e10, default_value: 5.0e9, log_scale: true },
 ];
 
 const P_NAIL_DIST: usize = 0;
@@ -108,6 +115,12 @@ const P_BODY_Q: usize = 21;
 const P_BODY_HF: usize = 22;
 const P_BODY_RAD: usize = 23;
 const P_ROOM_RT60: usize = 24;
+const P_NAIL_TIP_RAD: usize = 25;
+const P_NAIL_TIP_MASS: usize = 26;
+const P_NAIL_BEVEL: usize = 27;
+const P_NAIL_MU_K: usize = 28;
+const P_NAIL_DELTA_MU: usize = 29;
+const P_NAIL_YOUNGS: usize = 30;
 
 const PIPA_LOW_MODES: [PluckedLowModeSpec; 8] = [
     PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.10, zone_weights: [1.18, 0.0, 0.0], area_m2: 0.050, rad_weight: 2.05 },
@@ -489,6 +502,11 @@ impl Instrument for Pipa {
         let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
             .sqrt()
             .clamp(8.0e-5, 2.0e-3);
+        let tip_radius_m = self.params.get(P_NAIL_TIP_RAD);
+        let mu_k = self.params.get(P_NAIL_MU_K);
+        let mu_s = mu_k + self.params.get(P_NAIL_DELTA_MU);
+        let contact_stiffness_hertz =
+            hertz_contact_stiffness(self.params.get(P_NAIL_YOUNGS), tip_radius_m, string_radius_m);
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -504,13 +522,13 @@ impl Instrument for Pipa {
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
-            slip_width_m: 0.00050,
-            tip_mass_kg: 1.2e-4,
-            friction_mu_static: 0.28,
-            friction_mu_kinetic: 0.18,
-            contact_stiffness_hertz: 1.5e8,
+            slip_width_m: tip_radius_m,
+            tip_mass_kg: self.params.get(P_NAIL_TIP_MASS),
+            friction_mu_static: mu_s,
+            friction_mu_kinetic: mu_k,
+            contact_stiffness_hertz,
             string_radius_m,
-            bevel_angle_rad: 0.60,
+            bevel_angle_rad: self.params.get(P_NAIL_BEVEL),
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.record_external_work_j(fret_work_j + bend_work_j);

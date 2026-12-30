@@ -27,7 +27,8 @@ use super::gpu_tables::ChordophoneGpuBodyTables;
 use super::plucked::engine::couple_mode_paired_polarization;
 use super::plucked::{
     PluckTriggerParams, PluckedMacroMods, PluckedSchurBridge, PluckedString, PluckedStringParams,
-    PluckedStringSpec, RayleighNearfieldFilter, plucked_macro_mods, recommended_string_modes,
+    PluckedStringSpec, RayleighNearfieldFilter, hertz_contact_stiffness, plucked_macro_mods,
+    recommended_string_modes,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -96,6 +97,7 @@ pub struct ClassicalGuitar {
     lossless_audit: bool,
     last_dissipated_j: f64,
     last_external_work_j: f64,
+    pending_external_work_j: f64,
     last_bridge_drive: (f64, f64),
 }
 
@@ -187,6 +189,7 @@ impl ClassicalGuitar {
             lossless_audit: false,
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
+            pending_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0),
         })
     }
@@ -373,7 +376,8 @@ impl ClassicalGuitar {
         }
 
         self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += step_ext_work_j;
+        self.last_external_work_j +=
+            core::mem::take(&mut self.pending_external_work_j) + step_ext_work_j;
 
         let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr, &self.params);
         let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
@@ -384,6 +388,7 @@ impl ClassicalGuitar {
     fn apply_all_params_internal(&mut self) {
         let m = self.macro_modifiers();
         let dist_off_m = m.exciter_pos_delta * 0.08;
+        let mut work_j = 0.0_f64;
         for st in self.strings.iter_mut() {
             let sparams = guitar_string_params(&self.params, st.spec.is_wound);
             let beta = pluck_beta(&self.params, dist_off_m, st.active_length_m);
@@ -391,7 +396,7 @@ impl ClassicalGuitar {
                 .params
                 .pluck_nail_width_m
                 .clamp(0.75 * self.params.pluck_flesh_width_m, self.params.pluck_flesh_width_m);
-            st.tune_fretted(
+            work_j += st.tune_fretted(
                 st.active_midi,
                 &sparams,
                 m.inharm,
@@ -405,6 +410,7 @@ impl ClassicalGuitar {
                 st.apply_release_damping(self.params.string_release_mute_s_inv);
             }
         }
+        self.pending_external_work_j += work_j;
         self.body.apply_params(&self.params, m.size, m.mic_wet);
         self.rayleigh.configure(
             self.params.body_plate_radius_m * m.size,
@@ -455,6 +461,7 @@ impl Instrument for ClassicalGuitar {
         self.expression = 1.0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.pending_external_work_j = 0.0;
         self.last_bridge_drive = (0.0, 0.0);
     }
 
@@ -482,8 +489,17 @@ impl Instrument for ClassicalGuitar {
         let flesh_w = self.params.pluck_flesh_width_m * digit_scale;
         let nail_w = (self.params.pluck_nail_width_m * digit_scale).clamp(0.75 * flesh_w, flesh_w);
         let nail_share = ((0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.08, 0.25);
-        st.tune_fretted(note, &sparams, m.inharm, m.decay, beta, flesh_w, nail_w, nail_share);
-        st.update_tension_bend(0.0, self.pitch_bend_semi);
+        let mut work_j = st.tune_fretted(
+            note,
+            &sparams,
+            m.inharm,
+            m.decay,
+            beta,
+            flesh_w,
+            nail_w,
+            nail_share,
+        );
+        work_j += st.update_tension_bend(0.0, self.pitch_bend_semi);
         let angle = if st.spec.is_wound {
             self.params.pluck_angle_apoyando
         } else {
@@ -493,6 +509,14 @@ impl Instrument for ClassicalGuitar {
         let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
             .sqrt()
             .clamp(8.0e-5, 2.0e-3);
+        let tip_radius_m = self.params.pluck_tip_radius_m;
+        let mu_k = self.params.pluck_friction_mu_kinetic;
+        let mu_s = mu_k + self.params.pluck_friction_delta_mu;
+        let contact_stiffness_hertz = hertz_contact_stiffness(
+            self.params.pluck_youngs_modulus_pa,
+            tip_radius_m,
+            string_radius_m,
+        );
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -508,15 +532,16 @@ impl Instrument for ClassicalGuitar {
             plant_duration_s: 0.0016,
             plant_damp_s_inv: 2_600.0,
             inharm_mod: m.inharm,
-            slip_width_m: 0.0018,
-            tip_mass_kg: 9.0e-4,
-            friction_mu_static: 0.50,
-            friction_mu_kinetic: 0.34,
-            contact_stiffness_hertz: 6.0e6,
+            slip_width_m: tip_radius_m,
+            tip_mass_kg: self.params.pluck_tip_mass_kg,
+            friction_mu_static: mu_s,
+            friction_mu_kinetic: mu_k,
+            contact_stiffness_hertz,
             string_radius_m,
-            bevel_angle_rad: 0.78,
+            bevel_angle_rad: self.params.pluck_bevel_angle_rad,
         };
         st.trigger_pluck(&trigger, self.lossless_audit);
+        self.pending_external_work_j += work_j;
     }
 
     fn note_off(&mut self, note: u8) {
@@ -540,9 +565,11 @@ impl Instrument for ClassicalGuitar {
     fn set_pitch_bend(&mut self, semitones: f64) {
         if semitones.is_finite() {
             self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
+            let mut work_j = 0.0_f64;
             for st in self.strings.iter_mut() {
-                st.update_tension_bend(0.0, self.pitch_bend_semi);
+                work_j += st.update_tension_bend(0.0, self.pitch_bend_semi);
             }
+            self.pending_external_work_j += work_j;
         }
     }
 
@@ -561,7 +588,7 @@ impl Instrument for ClassicalGuitar {
 
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
         self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
+        self.last_external_work_j = core::mem::take(&mut self.pending_external_work_j);
         let frames = out_left.len().min(out_right.len());
         for f in 0..frames {
             let (l, r) = self.step_frame_f64();
@@ -591,7 +618,7 @@ impl Instrument for ClassicalGuitar {
             nonlinear_j,
             wave_j: self.body.fdn_energy_j(),
             dissipated_j: self.last_dissipated_j,
-            external_work_j: self.last_external_work_j,
+            external_work_j: self.last_external_work_j + self.pending_external_work_j,
         }
     }
 
