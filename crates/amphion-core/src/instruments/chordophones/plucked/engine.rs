@@ -423,25 +423,24 @@ impl PluckedEngine {
         }
     }
 
-    /// Applies live pitch bend exclusively to currently held string(s), falling back to the
-    /// most recently plucked string while leaving unbent ringing companion strings untouched.
+    /// Applies live left-hand pitch bend exclusively to the single highest currently held
+    /// melody string (falling back to the most recently plucked string), keeping bass drones
+    /// and companion chord strings strictly unbent as on a real concert Guzheng or Pipa.
     pub fn set_pitch_bend(&mut self, semitones: f64) {
         if !semitones.is_finite() {
             return;
         }
         self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
-        let mut bent_any = false;
-        for st in self.strings.iter_mut() {
-            if st.key_down {
-                st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
-                bent_any = true;
-            }
-        }
-        if !bent_any {
-            let idx = self.last_plucked_string.min(self.strings.len() - 1);
-            let st = &mut self.strings[idx];
-            st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
-        }
+        let target_idx = self
+            .strings
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, st)| st.key_down)
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| self.last_plucked_string.min(self.strings.len() - 1));
+        self.strings[target_idx]
+            .update_tension_bend(self.strings[target_idx].base_press_semi, self.pitch_bend_semi);
     }
 
     /// Updates expression multiplier in `[0, 1]`.

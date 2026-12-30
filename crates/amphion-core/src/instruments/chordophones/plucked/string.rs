@@ -704,7 +704,7 @@ impl PluckedString {
             if self.pluck.engaged {
                 self.last_pluck_force_n = self.last_pluck_force_n.max(f_mag);
                 if !lossless_audit {
-                    let mu_scrape = if self.spec.is_wound { 0.24 } else { 0.12 };
+                    let mu_scrape = if self.spec.is_wound { 0.070 } else { 0.035 };
                     self.pending_axial_bridge_force_n = mu_scrape * f_mag * asp;
                 }
             }
@@ -727,7 +727,7 @@ impl PluckedString {
                 let sav_after = self.horiz_bank.sav_energy_j();
                 ext_work_j += sav_after - sav_before;
                 if !lossless_audit && self.last_pluck_force_n > 0.0 {
-                    self.release_shock_n = 0.22 * self.last_pluck_force_n;
+                    self.release_shock_n = 0.042 * self.last_pluck_force_n;
                     self.pending_axial_bridge_force_n += self.release_shock_n;
                     self.release_shock_n *= (-dt / RELEASE_SHOCK_TAU_S).exp();
                 } else {

@@ -30,8 +30,8 @@ pub const PIPA_TOP_MODES: usize = 128;
 
 const PIPA_VERT_MODES: usize = 48;
 const PIPA_HORIZ_MODES: usize = 24;
-const PIPA_MIC_DISTANCE_M: f64 = 0.85;
-const OUTPUT_GAIN: f64 = 28.0;
+const PIPA_MIC_DISTANCE_M: f64 = 1.35;
+const OUTPUT_GAIN: f64 = 48.0;
 const LUNZHI_WINDOW_S: f64 = 0.145;
 
 /// 5-finger `轮指` digit profile `(pos_shift_m, width_mult, angle_offset_rad)`.
@@ -65,13 +65,13 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0010, max: 0.0060, default_value: 0.0024, log_scale: true },
     PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.62, log_scale: false },
     PhysicalParamBound { name: "nail.lunzhi_damp_s_inv", unit: "1/s", min: 180.0, max: 3_200.0, default_value: 950.0, log_scale: true },
-    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 2.40, max: 14.0, default_value: 5.50, log_scale: true },
-    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 2.20, max: 18.0, default_value: 6.20, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.55, max: 8.00, default_value: 1.80, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 1.40, max: 12.0, default_value: 3.80, log_scale: true },
+    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 1.10, max: 14.0, default_value: 3.60, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.18, max: 6.00, default_value: 0.85, log_scale: true },
     PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.50, max: 48.0, default_value: 12.0, log_scale: true },
     PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0020, default_value: 0.00055, log_scale: true },
     PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.25, default_value: 0.48, log_scale: true },
-    PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0010, max: 0.0055, default_value: 0.0022, log_scale: true },
+    PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0008, max: 0.0032, default_value: 0.0015, log_scale: true },
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
     PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
@@ -215,8 +215,8 @@ impl Pipa {
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), f64::INFINITY, 290.0),
-                baffle_order: 2,
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 210.0),
+                baffle_order: 1,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),
                     h_ratio: 0.28,
@@ -331,7 +331,7 @@ impl Pipa {
         self.engine.apply_body_and_rayleigh(
             &tuning,
             self.params.get(P_BODY_RAD) * m.size,
-            f64::INFINITY,
+            PIPA_MIC_DISTANCE_M,
         );
     }
 }
@@ -342,7 +342,7 @@ impl Instrument for Pipa {
         self.engine.prepare(
             sample_rate_hz,
             self.params.get(P_BODY_RAD) * size,
-            f64::INFINITY,
+            PIPA_MIC_DISTANCE_M,
         )
     }
 
