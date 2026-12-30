@@ -391,10 +391,11 @@ impl Instrument for BronzeGong {
             self.bank.sync_sav_from_state();
             self.pending_ext_work_j += self.bank.hamiltonian_energy_j() - e_bank_before;
         }
-        // Physical SI Weber-Fechner dB-linear strike velocity mapping (matches Marimba).
+        // Physical SI Weber-Fechner dB-linear strike velocity mapping shaped by `velocity_curve`.
         const V_MIN_M_S: f64 = 0.16;
         const V_MAX_M_S: f64 = 3.61;
-        let v_strike = V_MIN_M_S * (V_MAX_M_S / V_MIN_M_S).powf(dyn_norm);
+        let dyn_shaped = dyn_norm.powf(self.params.velocity_curve);
+        let v_strike = V_MIN_M_S * (V_MAX_M_S / V_MIN_M_S).powf(dyn_shaped);
         // Start mallet 1.5 mm clear of shell surface so approach + contact + rebound are physical.
         let e_m_before = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
             + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
