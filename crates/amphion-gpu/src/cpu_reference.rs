@@ -62,11 +62,11 @@ impl ModalBodyCpuRef {
         })
     }
 
-    /// Configures the per-block smooth passive FDN room-mix ramp `[start, end]` in `[0.0, 1.0]`
-    /// (default `(1.0, 1.0)` = full calibrated mix, `(0.0, 0.0)` = true dry bypass with FDN flush).
+    /// Configures the per-block smooth passive FDN room-mix ramp `[start, end]` in `[0.0, 2.0]`
+    /// (default `(1.0, 1.0)` = nominal calibrated mix, `(0.0, 0.0)` = true dry bypass with FDN flush).
     pub fn set_room_mix_ramp(&mut self, start: f64, end: f64) {
-        self.room_mix_start = start.clamp(0.0, 1.0);
-        self.room_mix_end = end.clamp(0.0, 1.0);
+        self.room_mix_start = start.clamp(0.0, 2.0);
+        self.room_mix_end = end.clamp(0.0, 2.0);
     }
 
     /// Resets dynamic state without allocating.
@@ -179,7 +179,9 @@ impl ModalBodyCpuRef {
                         self.fdn_buf[c * fs + self.fdn_ptrs[c]] = 0.0;
                         self.fdn_lp_state[c] = 0.0;
                     } else {
-                        let eff_sin = fsin * mix;
+                        let angle_mix = mix.min(1.5);
+                        let sin_cap = std::f64::consts::FRAC_1_SQRT_2;
+                        let eff_sin = (fsin * angle_mix).clamp(-sin_cap, sin_cap);
                         let eff_cos = (1.0 - eff_sin * eff_sin).max(0.0).sqrt();
                         self.upper_p[c] = eff_cos * vb + eff_sin * wm[c];
                         self.fdn_buf[c * fs + self.fdn_ptrs[c]] =

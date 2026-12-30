@@ -51,7 +51,7 @@ fn build_general_body_tables(
     sample_rate: f64,
     f_min_hz: f64,
 ) -> ModalBodyTables {
-    let fc = mixer.channels() as usize;
+    let fc = mixer.channels();
     let mut upper_soa = vec![0.0_f64; modes * 7];
     for m in 0..modes {
         let u = (m as f64) / ((modes - 1).max(1) as f64);
@@ -431,7 +431,10 @@ fn general_bodies_27hz_bass_sustain_f32_vs_f64_across_backends() {
             (
                 "4,096m + 8-ch Givens (27.5 Hz A0 Bass!)",
                 4_096u32,
-                FdnMixerKind::GivensDiffGfdn8,
+                FdnMixerKind::GivensDiffGfdn8 {
+                    couple_cos: 1.0,
+                    couple_sin: 0.0,
+                },
                 27.5,
             ),
         ] {
@@ -473,7 +476,10 @@ fn general_bodies_27hz_bass_sustain_f32_vs_f64_across_backends() {
             for (i, slot) in p_seed.iter_mut().take(128).enumerate() {
                 *slot = (0.18 * ((i as f64) * PI * 0.37).cos() / (1.0 + 0.04 * (i as f64))) as f32;
             }
-            let (fc, fs) = (mixer.channels() as usize, mixer.default_stride() as usize);
+            let (fc, fs) = (
+                mixer.channels(),
+                amphion_gpu::modal_body::spec::fdn_mixer_default_stride(mixer) as usize,
+            );
             gpu_ll32
                 .seed_state(
                     &vec![0.0_f32; modes as usize],
@@ -670,7 +676,15 @@ fn dump_bass27hz_f32_vs_f64_wavs(dir: &str, runtime: &GpuRuntime, tables: &Modal
         drive[f * 4] = (0.35 * env * s) as f32;
         drive[f * 4 + 1] = (0.12 * env * (TAU * 55.0 * t).cos()) as f32;
     }
-    let cfg32 = ModalBodyConfig::general_body(4_096, FdnMixerKind::GivensDiffGfdn8, 128, false);
+    let cfg32 = ModalBodyConfig::general_body(
+        4_096,
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 1.0,
+            couple_sin: 0.0,
+        },
+        128,
+        false,
+    );
     let mut g32 = ModalBodyGpuEngine::new(runtime.clone(), cfg32, tables).expect("g32 wav");
     let mut g64 = ModalBodyGpuEngine::new(
         runtime.clone(),

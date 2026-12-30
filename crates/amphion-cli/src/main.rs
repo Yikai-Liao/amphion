@@ -11,22 +11,11 @@ use std::{error::Error, fs, path::PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const VALID_INSTRUMENT_FLAGS: &[&str] = &[
-    "concert_piano",
-    "harpsichord",
-    "concert_violin",
-    "bowed_cello",
-    "erhu",
-    "classical_guitar",
-    "guzheng",
-    "pipa",
-    "snare_drum",
-    "snare_membrane",
-    "timpani",
-    "marimba",
-    "bronze_gong",
-    "ensemble",
-];
+fn valid_instrument_list() -> String {
+    let mut slugs: Vec<&'static str> = InstrumentId::all().iter().map(|id| id.slug()).collect();
+    slugs.push("ensemble");
+    slugs.join(", ")
+}
 
 #[derive(Parser)]
 #[command(name = "amphion")]
@@ -58,15 +47,14 @@ struct Render {
     target_lufs: f64,
     #[arg(long, default_value = "auto", value_parser = ["auto", "simd", "gpu", "gpu-async"])]
     backend: String,
-    #[arg(
-        long,
-        alias = "archetype",
-        value_parser = clap::builder::PossibleValuesParser::new(VALID_INSTRUMENT_FLAGS)
-    )]
+    #[arg(long, value_parser = parse_instrument_flag)]
     instrument: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "defaults")]
     preset: Option<PathBuf>,
-    #[arg(long, alias = "patch")]
+    /// Skip calibrated default presets and construct pure SI defaults.
+    #[arg(long, default_value_t = false, conflicts_with = "preset")]
+    defaults: bool,
+    #[arg(long)]
     macros: Option<PathBuf>,
     #[arg(long)]
     room_mix: Option<f64>,
@@ -74,13 +62,36 @@ struct Render {
     telemetry: Option<PathBuf>,
 }
 
-fn parse_cli_instrument(flag: Option<&str>) -> InstrumentId {
-    match flag {
-        // Legacy CLI-edge alias kept strictly outside amphion-core.
-        Some("snare_membrane") => InstrumentId::SnareDrum,
-        Some(slug) => InstrumentId::from_slug(slug).unwrap_or(InstrumentId::ConcertPiano),
-        None => InstrumentId::ConcertPiano,
+fn parse_instrument_flag(raw: &str) -> std::result::Result<String, String> {
+    if raw == "ensemble" || InstrumentId::from_slug(raw).is_some() {
+        Ok(raw.to_string())
+    } else {
+        Err(format!(
+            "unknown instrument '{raw}'; valid values: {}",
+            valid_instrument_list()
+        ))
     }
+}
+
+fn parse_cli_instrument(flag: Option<&str>) -> Result<InstrumentId> {
+    match flag {
+        None => Ok(InstrumentId::ConcertPiano),
+        Some(slug) => InstrumentId::from_slug(slug).ok_or_else(|| {
+            format!(
+                "unknown instrument '{slug}'; valid values: {}",
+                valid_instrument_list()
+            )
+            .into()
+        }),
+    }
+}
+
+fn parse_macros_json(bytes: &[u8]) -> Result<MacroParams> {
+    let macros = serde_json::from_slice::<MacroParams>(bytes)?;
+    if !macros.is_valid() {
+        return Err("macros JSON values must all be finite and within [0.0, 1.0]".into());
+    }
+    Ok(macros)
 }
 
 fn main() {
@@ -127,9 +138,13 @@ fn render(args: Render, midi_command: bool) -> Result<()> {
     let rate = args.sample_rate;
     let ensemble = args.instrument.as_deref() == Some("ensemble")
         || (midi_command && args.instrument.is_none());
-    let instrument_id = parse_cli_instrument(args.instrument.as_deref());
+    let instrument_id = if ensemble {
+        InstrumentId::ConcertPiano
+    } else {
+        parse_cli_instrument(args.instrument.as_deref())?
+    };
     let mut macros = match args.macros {
-        Some(path) => serde_json::from_slice::<MacroParams>(&fs::read(path)?)?,
+        Some(path) => parse_macros_json(&fs::read(path)?)?,
         None => MacroParams::default(),
     };
     if let Some(rm) = args.room_mix {
@@ -148,6 +163,7 @@ fn render(args: Render, midi_command: bool) -> Result<()> {
         instrument_id,
         macros,
         preset_json.as_deref(),
+        !args.defaults,
         ensemble,
         &args.backend,
     )?;
@@ -157,7 +173,9 @@ fn render(args: Render, midi_command: bool) -> Result<()> {
         .map_or(0.0, |event| event.seconds)
         .min(args.max_seconds);
     let frames = ((duration + args.tail_seconds).min(args.max_seconds + args.tail_seconds)
-        * f64::from(rate)) as usize;
+        * f64::from(rate))
+    .round()
+    .max(0.0) as usize;
     let mut left = vec![0.0_f32; frames];
     let mut right = vec![0.0_f32; frames];
     let stats = midi::render(&events, &mut left, &mut right, rate, &mut instruments)?;

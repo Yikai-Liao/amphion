@@ -129,11 +129,15 @@ fn parses_running_status_channel_messages() {
                 .iter()
                 .any(|e| matches!(e.kind, Midi { channel, message: Controller { controller, value } } if channel == 0 && controller == 10 && value == 64))
         );
+}
 
-    let fixture = "/home/lyk/gdrive/10_code/amphion/fixtures/maestro_concert_piano.mid";
-    if Path::new(fixture).exists() {
-        assert!(!parse_file(fixture).unwrap().is_empty());
-    }
+#[test]
+fn rounds_event_sample_timing_without_truncation_drift() {
+    assert_eq!(event_sample_index(0.0, 48_000), 0);
+    assert_eq!(event_sample_index((10.0 - 1e-9) / 48_000.0, 48_000), 10);
+    assert_eq!(event_sample_index(10.4 / 48_000.0, 48_000), 10);
+    assert_eq!(event_sample_index(10.6 / 48_000.0, 48_000), 11);
+    assert_eq!(event_sample_index(-0.5, 48_000), 0);
 }
 
 #[test]

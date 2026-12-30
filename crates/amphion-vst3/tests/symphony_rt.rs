@@ -1,10 +1,10 @@
 //! RTX 2080 Ti Multi-Track Real-Time Symphony VST3 Verification Suite.
 //!
-//! Verifies 20 concurrent [`AmphionPlugin`] instances covering ALL 10 registered
+//! Verifies 20 concurrent [`AmphionPlugin`] instances covering ALL 12 registered
 //! [`InstrumentId`]s (`4x ConcertPiano` batched concurrently on ONE process-wide
 //! [`SharedGpuScheduler`] + `Harpsichord`, `ConcertViolin`, `BowedCello`, `Erhu`,
-//! `ClassicalGuitar`, `SnareDrum`, `Timpani`, `Marimba`, `BronzeGong`) across a real
-//! multi-threaded 4-worker DAW audio graph:
+//! `ClassicalGuitar`, `Guzheng`, `Pipa`, `SnareDrum`, `Timpani`, `Marimba`, `BronzeGong`)
+//! across a real multi-threaded 4-worker DAW audio graph:
 //! - Constant `128`-sample DAW latency phase alignment across CPU and GPU tracks
 //! - Concurrent GPU batching (`max_batch > 1`) across the 4 `ConcertPiano` tracks
 //! - Variable sub-block sizes (`1, 7, 31, 64, 128, 256` frames) & mid-block MIDI events
@@ -86,7 +86,7 @@ fn pct_ms(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
 }
 
 #[test]
-fn rtx_2080_ti_20_track_symphony_all_10_instruments_rt_budget() {
+fn rtx_2080_ti_20_track_symphony_all_12_instruments_rt_budget() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let has_gpu = SharedGpuScheduler::global().is_ok();
     let expected_latency = if has_gpu { GPU_BLOCK_FRAMES as u32 } else { 0 };
@@ -105,7 +105,7 @@ fn rtx_2080_ti_20_track_symphony_all_10_instruments_rt_budget() {
         [
             (InstrumentId::ConcertPiano, 60, 12),
             (InstrumentId::Harpsichord, 67, 16),
-            (InstrumentId::ConcertViolin, 69, 8),
+            (InstrumentId::Guzheng, 62, 8),
             (InstrumentId::Erhu, 69, 14),
             (InstrumentId::Timpani, 48, 6),
         ],
@@ -119,11 +119,21 @@ fn rtx_2080_ti_20_track_symphony_all_10_instruments_rt_budget() {
         [
             (InstrumentId::ConcertPiano, 72, 36),
             (InstrumentId::BowedCello, 48, 10),
-            (InstrumentId::BowedCello, 55, 20),
+            (InstrumentId::Pipa, 64, 20),
             (InstrumentId::ClassicalGuitar, 60, 18),
             (InstrumentId::BronzeGong, 45, 2),
         ],
     ];
+    for &id in InstrumentId::all() {
+        assert!(
+            worker_rosters
+                .iter()
+                .flatten()
+                .any(|&(cand, _, _)| cand == id),
+            "symphony roster missing registered instrument {}",
+            id.slug()
+        );
+    }
 
     let mut worker_tracks: Vec<Vec<TrackSpec>> = Vec::with_capacity(4);
     for roster in worker_rosters {

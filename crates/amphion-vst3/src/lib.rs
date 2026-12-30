@@ -3,7 +3,7 @@
 //! # Design & Invariants
 //! - **Zero Custom GUI**: Exposes a clean 12-macro + 1-instrument-selector generic host UI
 //!   (`exciter.*`, `resonator.*`, `body.*` including `"body.room_mix"`, `perf.damping_pedal`,
-//!   and `"instrument.id"` covering all 10 [`InstrumentId`]s).
+//!   and `"instrument.id"` covering all 12 [`InstrumentId`]s).
 //! - **Constant DAW Latency (`#50 F6`)**: Declares constant `128`-sample latency once in
 //!   [`Plugin::initialize`] when GPU is enabled and available (`0` when disabled/unavailable),
 //!   applying a zero-alloc 128-sample delay ring on `CpuSimdNative` tracks so switching
@@ -183,14 +183,16 @@ parameters! {
     };
 }
 
-/// Headless VST3/CLAP plugin hosting all 10 registered Amphion physical instruments over
+/// Headless VST3/CLAP plugin hosting all 12 registered Amphion physical instruments over
 /// [`amphion_gpu::SharedGpuScheduler`] (`ConcertPiano`) and CPU `fearless_simd` (`CpuSimdNative`).
 pub struct AmphionPlugin {
     params: Arc<AmphionParams>,
     engine: Option<ActiveEngine>,
     switch_client: Option<SwitchClient>,
     target_instrument: InstrumentId,
+    midi_state: MidiChannelState,
     last_macros: Option<MacroParams>,
+    last_switch_error: Option<&'static str>,
     prev_host_instrument: InstrumentId,
     prev_host_macros: MacroParams,
     override_instrument: Option<InstrumentId>,
@@ -200,6 +202,36 @@ pub struct AmphionPlugin {
     gpu_blocks_used: u64,
     cpu_blocks_used: u64,
     deadline_misses: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MidiChannelState {
+    rpn_msb: [u8; 16],
+    rpn_lsb: [u8; 16],
+    bend_semi_msb: [u8; 16],
+    bend_semi_lsb: [u8; 16],
+    bend_range_semi: [f64; 16],
+}
+
+impl Default for MidiChannelState {
+    fn default() -> Self {
+        Self {
+            rpn_msb: [127; 16],
+            rpn_lsb: [127; 16],
+            bend_semi_msb: [2; 16],
+            bend_semi_lsb: [0; 16],
+            bend_range_semi: [2.0; 16],
+        }
+    }
+}
+
+impl MidiChannelState {
+    #[inline]
+    fn update_bend_range(&mut self, ch: usize) {
+        self.bend_range_semi[ch] =
+            (f64::from(self.bend_semi_msb[ch]) + f64::from(self.bend_semi_lsb[ch]) / 100.0)
+                .clamp(0.5, 24.0);
+    }
 }
 
 impl Default for AmphionPlugin {
@@ -218,7 +250,9 @@ impl AmphionPlugin {
             engine: None,
             switch_client: None,
             target_instrument: instrument,
+            midi_state: MidiChannelState::default(),
             last_macros: None,
+            last_switch_error: None,
             prev_host_instrument: instrument,
             prev_host_macros: initial_macros,
             override_instrument: None,
@@ -312,6 +346,12 @@ impl AmphionPlugin {
             .is_some_and(SwitchClient::is_switch_pending)
     }
 
+    /// Returns the most recent off-audio-thread instrument switch or live macro error.
+    #[inline]
+    pub fn last_switch_error(&self) -> Option<&'static str> {
+        self.last_switch_error
+    }
+
     /// Returns the constant latency (in samples) declared to the DAW host in [`Plugin::initialize`].
     #[inline]
     pub fn latency_samples(&self) -> u32 {
@@ -358,16 +398,30 @@ impl AmphionPlugin {
 
         // 1. Poll wait-free off-audio-thread instrument switch completion (retiring old engine
         //    to the background reaper thread so audio thread NEVER drops engines/GPU slots).
-        if let Some(client) = self.switch_client.as_mut()
-            && client.poll_swap(&mut self.engine, &macros)
-        {
-            self.last_macros = Some(macros);
+        let mut pending_error: Option<&'static str> = None;
+        if let Some(client) = self.switch_client.as_mut() {
+            match client.poll_swap(&mut self.engine, &macros) {
+                Ok(true) => {
+                    self.last_macros = Some(macros);
+                    self.last_switch_error = None;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.last_switch_error = Some(err);
+                    pending_error = Some(err);
+                }
+            }
+            if let Some(err) = client.take_switch_error() {
+                self.last_switch_error = Some(err);
+                pending_error = Some(err);
+            }
         }
 
         // 2. Detect host instrument selector changes and request an off-audio-thread rebuild.
         let requested_id = self.resolved_instrument();
         if requested_id != self.target_instrument {
             self.target_instrument = requested_id;
+            self.last_switch_error = None;
             if let Some(client) = self.switch_client.as_ref() {
                 client.request_switch(requested_id);
             }
@@ -381,7 +435,12 @@ impl AmphionPlugin {
 
         // 3. Apply sanitized 12-param macros (including live smooth GPU `body.room_mix`).
         if self.last_macros.as_ref() != Some(&macros) {
-            engine.set_macros(&macros);
+            if let Err(err) = engine.set_macros(&macros) {
+                self.last_switch_error = Some(err);
+                left[..total_frames].fill(0.0);
+                right[..total_frames].fill(0.0);
+                return ProcessStatus::Error(err);
+            }
             self.last_macros = Some(macros);
         }
 
@@ -394,7 +453,7 @@ impl AmphionPlugin {
                 .is_some_and(|e| e.timing() as usize <= cursor)
             {
                 if let Some(ev) = event.take() {
-                    dispatch_midi_event(engine, ev);
+                    dispatch_midi_event(engine, &mut self.midi_state, ev);
                 }
                 event = next_event();
             }
@@ -416,19 +475,31 @@ impl AmphionPlugin {
             .is_some_and(|e| e.timing() as usize <= total_frames)
         {
             if let Some(ev) = event.take() {
-                dispatch_midi_event(engine, ev);
+                dispatch_midi_event(engine, &mut self.midi_state, ev);
             }
             event = next_event();
         }
-        ProcessStatus::KeepAlive
+        if let Some(err) = pending_error {
+            ProcessStatus::Error(err)
+        } else {
+            ProcessStatus::KeepAlive
+        }
     }
 }
 
 #[inline]
-fn dispatch_midi_event(engine: &mut ActiveEngine, event: NoteEvent<()>) {
+fn dispatch_midi_event(
+    engine: &mut ActiveEngine,
+    midi: &mut MidiChannelState,
+    event: NoteEvent<()>,
+) {
     match event {
         NoteEvent::NoteOn { note, velocity, .. } => {
-            engine.note_on(note, f64::from(velocity));
+            if !velocity.is_finite() || velocity <= 0.0 {
+                engine.note_off(note);
+            } else {
+                engine.note_on(note, f64::from(velocity));
+            }
         }
         NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => {
             engine.note_off(note);
@@ -436,10 +507,25 @@ fn dispatch_midi_event(engine: &mut ActiveEngine, event: NoteEvent<()>) {
         NoteEvent::PolyPressure { pressure, .. } => {
             engine.set_expression(f64::from(pressure));
         }
-        NoteEvent::MidiCC { cc, value, .. } => {
-            let v = f64::from(value.clamp(0.0, 1.0));
+        NoteEvent::MidiCC {
+            channel, cc, value, ..
+        } => {
+            let ch = usize::from(channel.min(15));
+            let clamped = value.clamp(0.0, 1.0);
+            let v = f64::from(clamped);
+            let byte = (clamped * 127.0).round() as u8;
             match cc {
-                11 => engine.set_expression(v),
+                101 => midi.rpn_msb[ch] = byte,
+                100 => midi.rpn_lsb[ch] = byte,
+                6 if midi.rpn_msb[ch] == 0 && midi.rpn_lsb[ch] == 0 => {
+                    midi.bend_semi_msb[ch] = byte;
+                    midi.update_bend_range(ch);
+                }
+                38 if midi.rpn_msb[ch] == 0 && midi.rpn_lsb[ch] == 0 => {
+                    midi.bend_semi_lsb[ch] = byte;
+                    midi.update_bend_range(ch);
+                }
+                2 | 11 => engine.set_expression(v),
                 64 => engine.set_pedal(v),
                 66 => engine.set_sostenuto(v),
                 67 => engine.set_una_corda(v),
@@ -452,9 +538,10 @@ fn dispatch_midi_event(engine: &mut ActiveEngine, event: NoteEvent<()>) {
                 _ => {}
             }
         }
-        NoteEvent::MidiPitchBend { value, .. } => {
-            // Standard ±2-semitone MIDI pitch-bend wheel range (0.5 = center).
-            engine.set_pitch_bend((f64::from(value) * 2.0 - 1.0) * 2.0);
+        NoteEvent::MidiPitchBend { channel, value, .. } => {
+            let ch = usize::from(channel.min(15));
+            let norm = f64::from(value.clamp(0.0, 1.0)) * 2.0 - 1.0;
+            engine.set_pitch_bend(norm * midi.bend_range_semi[ch]);
         }
         _ => {}
     }
@@ -498,6 +585,11 @@ impl Plugin for AmphionPlugin {
         else {
             return false;
         };
+        let Ok(switch_client) =
+            SwitchClient::new(id, sample_rate_hz, use_gpu, constant_latency)
+        else {
+            return false;
+        };
 
         let latency = if constant_latency {
             GPU_BLOCK_FRAMES as u32
@@ -507,14 +599,11 @@ impl Plugin for AmphionPlugin {
         context.set_latency_samples(latency);
 
         self.engine = Some(engine);
-        self.switch_client = Some(SwitchClient::new(
-            id,
-            sample_rate_hz,
-            use_gpu,
-            constant_latency,
-        ));
+        self.switch_client = Some(switch_client);
         self.target_instrument = id;
+        self.midi_state = MidiChannelState::default();
         self.last_macros = Some(macros);
+        self.last_switch_error = None;
         self.latency_samples = latency;
         self.gpu_blocks_used = 0;
         self.cpu_blocks_used = 0;

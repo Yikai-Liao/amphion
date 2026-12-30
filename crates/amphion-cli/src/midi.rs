@@ -1,4 +1,5 @@
-//! MIDI tempo conversion, sample-accurate synthesis scheduling, and 24-bit WAV I/O.
+//! MIDI tempo conversion, RPN `(0, 0)` pitch-bend decoding, sample-accurate synthesis
+//! scheduling, and 24-bit WAV I/O.
 
 use crate::Result;
 use crate::audio::{CLI_GPU_BLOCK_FRAMES, CliInstrument};
@@ -13,6 +14,11 @@ use std::{fs, path::Path};
 pub struct Event {
     pub seconds: f64,
     pub kind: Kind<'static>,
+}
+
+#[inline]
+fn event_sample_index(seconds: f64, rate: u32) -> usize {
+    (seconds * f64::from(rate)).round().max(0.0) as usize
 }
 
 pub fn parse_file(path: &str) -> Result<Vec<Event>> {
@@ -108,6 +114,11 @@ pub fn render(
     });
     let single = instruments.len() == 1;
     let mut programs = [None; 16];
+    let mut rpn_msb = [127_u8; 16];
+    let mut rpn_lsb = [127_u8; 16];
+    let mut bend_semi_msb = [2_u8; 16];
+    let mut bend_semi_lsb = [0_u8; 16];
+    let mut bend_range_semi = [2.0_f64; 16];
     let mut pending = events.iter().peekable();
     let mut stats = RenderStats::default();
     let total_frames = left.len().min(right.len());
@@ -119,12 +130,40 @@ pub fn render(
         while cursor < block_end {
             while pending
                 .peek()
-                .is_some_and(|event| (event.seconds * f64::from(rate)) as usize <= cursor)
+                .is_some_and(|event| event_sample_index(event.seconds, rate) <= cursor)
             {
                 if let Midi { channel, message } = pending.next().unwrap().kind {
                     let channel = channel.as_int();
+                    let ch = usize::from(channel.min(15));
                     if let ProgramChange { program } = message {
-                        programs[channel as usize] = Some(program.as_int());
+                        programs[ch] = Some(program.as_int());
+                    }
+                    if let Controller { controller, value } = message {
+                        match controller.as_int() {
+                            101 => {
+                                rpn_msb[ch] = value.as_int();
+                                continue;
+                            }
+                            100 => {
+                                rpn_lsb[ch] = value.as_int();
+                                continue;
+                            }
+                            6 if rpn_msb[ch] == 0 && rpn_lsb[ch] == 0 => {
+                                bend_semi_msb[ch] = value.as_int();
+                                bend_range_semi[ch] = (f64::from(bend_semi_msb[ch])
+                                    + f64::from(bend_semi_lsb[ch]) / 100.0)
+                                    .clamp(0.5, 24.0);
+                                continue;
+                            }
+                            38 if rpn_msb[ch] == 0 && rpn_lsb[ch] == 0 => {
+                                bend_semi_lsb[ch] = value.as_int();
+                                bend_range_semi[ch] = (f64::from(bend_semi_msb[ch])
+                                    + f64::from(bend_semi_lsb[ch]) / 100.0)
+                                    .clamp(0.5, 24.0);
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     for (index, inst) in instruments.iter_mut().enumerate() {
                         let selected =
@@ -143,10 +182,10 @@ pub fn render(
                             Controller { controller, value }
                                 if single || (0..128).any(selected) =>
                             {
-                                inst.control_change(controller.as_int(), value.as_int());
+                                inst.control_change(controller.as_int(), value.as_int())?;
                             }
                             PitchBend { bend } if single || (0..128).any(selected) => {
-                                inst.set_pitch_bend(bend.as_f64() * 2.0);
+                                inst.set_pitch_bend(bend.as_f64() * bend_range_semi[ch]);
                             }
                             _ => {}
                         }
@@ -156,7 +195,7 @@ pub fn render(
 
             let next = pending
                 .peek()
-                .map_or(block_end, |event| (event.seconds * f64::from(rate)) as usize)
+                .map_or(block_end, |event| event_sample_index(event.seconds, rate))
                 .clamp(cursor, block_end);
             if next > cursor {
                 for inst in instruments.iter_mut() {

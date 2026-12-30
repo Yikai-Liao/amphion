@@ -354,7 +354,12 @@ mod generated {
                             fdn_pl = zero;
                             fdn_pr = zero;
                         } else {
-                            let eff_sin = loc_fsin * mix;
+                            // Align with ConcertPiano's room_mix law ([0.0, 2.0] wet, <= 1.5 angle
+                            // scale, |sin(phi)| <= sin(pi/4)) so macro > 0.5 never saturates at 1.0
+                            // while preserving strict passivity (`1 - eff_sin^2 >= 0.5`).
+                            let angle_mix = F::min(mix, F::new(1.5_f32));
+                            let sin_cap = F::new(std::f32::consts::FRAC_1_SQRT_2);
+                            let eff_sin = F::max(F::min(loc_fsin * angle_mix, sin_cap), zero - sin_cap);
                             let eff_cos = F::sqrt(F::max(one - eff_sin * eff_sin, zero));
                             p_reg = eff_cos * vb + eff_sin * wm;
                             fdn_state[inst_fdn_off + tid * fstride + (loc_fptr as usize)] =

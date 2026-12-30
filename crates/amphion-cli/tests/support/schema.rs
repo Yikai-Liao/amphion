@@ -51,14 +51,50 @@ fn clap_preserves_render_flags_and_supports_all_registered_instruments() {
         let Command::Render(args) = cli.command else {
             panic!("expected render");
         };
-        assert_eq!(parse_cli_instrument(args.instrument.as_deref()), *id);
+        assert_eq!(parse_cli_instrument(args.instrument.as_deref()).unwrap(), *id);
     }
+    assert!(parse_cli_instrument(Some("snare_membrane")).is_err());
+    assert!(parse_cli_instrument(Some("unknown_slug")).is_err());
 
+    // --defaults opts out of default presets and conflicts with --preset.
+    let cli = Cli::try_parse_from([
+        "amphion",
+        "render",
+        "--midi",
+        "score.mid",
+        "--out",
+        "audio.wav",
+        "--defaults",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render");
+    };
+    assert!(args.defaults);
+    assert!(
+        Cli::try_parse_from([
+            "amphion",
+            "render",
+            "--midi",
+            "score.mid",
+            "--out",
+            "audio.wav",
+            "--defaults",
+            "--preset",
+            "preset.json",
+        ])
+        .is_err()
+    );
+
+    // Reject removed legacy shims, invalid values, and out-of-bounds --macros JSON.
     for extra in [
         "--unknown",
         "--sample-rate=0",
         "--backend=invalid",
         "--instrument=invalid",
+        "--instrument=snare_membrane",
+        "--archetype=concert_piano",
+        "--patch=macros.json",
     ] {
         assert!(
             Cli::try_parse_from([
@@ -70,7 +106,19 @@ fn clap_preserves_render_flags_and_supports_all_registered_instruments() {
                 "audio.wav",
                 extra
             ])
-            .is_err()
+            .is_err(),
+            "CLI must reject '{extra}'"
         );
     }
+
+    let bad = MacroParams {
+        room_mix: 1.5,
+        ..Default::default()
+    };
+    assert!(parse_macros_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    let good = MacroParams {
+        room_mix: 0.0,
+        ..Default::default()
+    };
+    assert!(parse_macros_json(&serde_json::to_vec(&good).unwrap()).is_ok());
 }

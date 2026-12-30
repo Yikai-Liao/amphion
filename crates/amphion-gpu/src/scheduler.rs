@@ -38,7 +38,8 @@
 //!   strictly and return `Err(...)` without silent clamping; hot-path exchange is infallible.
 
 use crate::modal_body::{
-    ACTIVE_INST_RESET_FLAG, FdnMixerKind, ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables,
+    ACTIVE_INST_RESET_FLAG, ModalBodyConfig, ModalBodyGpuEngine, ModalBodyTables,
+    spec::{fdn_mixer_from_kernel_id, fdn_mixer_kernel_id},
 };
 use crate::{GpuAdapterInfo, GpuBackendKind, GpuPrecision, GpuRuntime};
 use cubecl::bytes::Bytes;
@@ -84,8 +85,11 @@ pub struct ModalBucketKey {
     pub upper_modes: u32,
     /// Optional CPU-coupled core modes (`0` in primary port-only mode).
     pub core_modes: u32,
-    /// Orthogonal FDN mixing matrix family.
-    pub mixer_kind: FdnMixerKind,
+    /// Kernel discriminant of the orthogonal FDN mixing matrix family (`0..=2`).
+    ///
+    /// Runtime `GivensDiffGfdn8` coupling angles reside in per-instance `body_params` tables, so
+    /// instances with distinct angles still coalesce into ONE homogeneous GPU bucket.
+    pub mixer_kind_id: u32,
     /// Coupled FDN channel count (`0`, `8`, `16`, or `64`).
     pub fdn_channels: u32,
     /// Delay-line stride per FDN channel (power-of-two `>= max(fdn_lens)`).
@@ -107,7 +111,7 @@ impl ModalBucketKey {
         Self {
             upper_modes: cfg.upper_modes,
             core_modes: cfg.core_modes,
-            mixer_kind: cfg.mixer_kind,
+            mixer_kind_id: fdn_mixer_kernel_id(cfg.mixer_kind),
             fdn_channels: cfg.fdn_channels,
             fdn_stride: cfg.fdn_stride,
             max_frames: cfg.frames,
@@ -125,7 +129,7 @@ impl ModalBucketKey {
             core_modes: self.core_modes,
             fdn_channels: self.fdn_channels,
             fdn_stride: self.fdn_stride,
-            mixer_kind: self.mixer_kind,
+            mixer_kind: fdn_mixer_from_kernel_id(self.mixer_kind_id),
             frames: self.max_frames,
             instances: 1,
             lossless: self.lossless,
@@ -597,14 +601,6 @@ impl SharedGpuScheduler {
         })
     }
 
-    /// Clean extensibility hook for registering multi-instance `AiryFvk` shallow-shell slots
-    /// once `airy_fvk/` multi-instance batching merges.
-    pub fn register_airy_slot_hook(&self, key: AiryBucketKey) -> Result<(), String> {
-        Err(format!(
-            "BucketKind::AiryFvk({key:?}) hook is reserved for post-gong multi-instance airy_fvk/ integration"
-        ))
-    }
-
     fn send_control_cmd(&self, cmd: ControlCmd) -> Result<(), String> {
         let guard = self.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -698,19 +694,21 @@ impl GpuSlotHandle {
         self.drive_stride
     }
 
-    /// Returns the currently configured live FDN room-mix macro target in `[0.0, 1.0]`.
+    /// Returns the currently configured live FDN room-mix target in `[0.0, 2.0]`.
     #[inline]
     pub fn room_mix(&self) -> f32 {
         self.room_mix
     }
 
-    /// Updates the live passive FDN `room_mix` target in `[0.0, 1.0]` (strictly rejects NaNs
-    /// and out-of-range values). Smoothly ramps across the next submitted audio block inside
-    /// the GPU kernel, flushing FDN delay/LP state cleanly when reaching `0.0`.
+    /// Updates the live passive FDN `room_mix` target in `[0.0, 2.0]` (matching
+    /// `ConcertPiano`'s room-mix law so macro values above `0.5` never saturate at `1.0`;
+    /// strictly rejects NaNs and out-of-range values). Smoothly ramps across the next
+    /// submitted audio block inside the GPU kernel, flushing FDN delay/LP state cleanly
+    /// when reaching `0.0`.
     #[inline]
     pub fn set_room_mix(&mut self, mix: f32) -> Result<(), &'static str> {
-        if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
-            return Err("room_mix must be finite and within [0.0, 1.0]");
+        if !mix.is_finite() || !(0.0..=2.0).contains(&mix) {
+            return Err("room_mix must be finite and within [0.0, 2.0]");
         }
         self.room_mix = mix;
         Ok(())
