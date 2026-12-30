@@ -58,18 +58,18 @@ pub type PipaPhysicalParams = BoundedParams<PIPA_PARAM_COUNT>;
 
 /// Strictly passive pure-SI calibration bounds for [`Pipa`] (zero `GRANDFATHERED_NON_SI` debt).
 pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
-    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.036, max: 0.145, default_value: 0.068, log_scale: false },
+    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.040, max: 0.145, default_value: 0.068, log_scale: false },
     PhysicalParamBound { name: "nail.contact_width_m", unit: "m", min: 0.00035, max: 0.0032, default_value: 0.0009, log_scale: true },
     PhysicalParamBound { name: "nail.force_min_n", unit: "N", min: 0.03, max: 0.30, default_value: 0.10, log_scale: true },
     PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 3.0, max: 18.0, default_value: 7.2, log_scale: true },
     PhysicalParamBound { name: "nail.stiffness_n_m", unit: "N/m", min: 800.0, max: 12_000.0, default_value: 5_200.0, log_scale: true },
     PhysicalParamBound { name: "nail.damping_ns_m", unit: "N*s/m", min: 0.010, max: 0.25, default_value: 0.042, log_scale: true },
-    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0008, max: 0.0032, default_value: 0.0018, log_scale: true },
-    PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.25, max: 0.95, default_value: 0.58, log_scale: false },
+    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0010, max: 0.0042, default_value: 0.0020, log_scale: true },
+    PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.25, max: 1.08, default_value: 0.62, log_scale: false },
     PhysicalParamBound { name: "nail.lunzhi_damp_s_inv", unit: "1/s", min: 180.0, max: 3_200.0, default_value: 950.0, log_scale: true },
-    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 1.80, max: 12.0, default_value: 3.40, log_scale: true },
-    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 1.20, max: 12.0, default_value: 2.80, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.55, max: 6.00, default_value: 1.20, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 1.10, max: 10.0, default_value: 2.40, log_scale: true },
+    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 0.75, max: 12.0, default_value: 2.20, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.22, max: 5.00, default_value: 0.65, log_scale: true },
     PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.50, max: 48.0, default_value: 12.0, log_scale: true },
     PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0020, default_value: 0.00055, log_scale: true },
     PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.25, default_value: 0.48, log_scale: true },
@@ -77,11 +77,11 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
     PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
-    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 420.0, max: 680.0, default_value: 520.0, log_scale: false },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 450.0, max: 740.0, default_value: 560.0, log_scale: false },
     PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.050, max: 0.220, default_value: 0.095, log_scale: true },
     PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 16.0, default_value: 8.5, log_scale: true },
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_000.0, max: 13_000.0, default_value: 6_800.0, log_scale: true },
-    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.055, max: 0.185, default_value: 0.115, log_scale: false },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.060, max: 0.185, default_value: 0.115, log_scale: false },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
 ];
 
@@ -233,7 +233,7 @@ impl Pipa {
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 290.0),
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 380.0),
                 baffle_order: 2,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),

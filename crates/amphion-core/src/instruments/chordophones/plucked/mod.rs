@@ -95,6 +95,18 @@ impl RayleighNearfieldFilter {
         self
     }
 
+    /// Finite-baffle highpass cutoff frequency (`Hz`).
+    #[inline]
+    pub fn dc_hz(&self) -> f64 {
+        self.dc_hz
+    }
+
+    /// Finite-baffle highpass order (`1` or `2`).
+    #[inline]
+    pub fn baffle_order(&self) -> u8 {
+        if self.baffle_2nd_order { 2 } else { 1 }
+    }
+
     /// Recomputes Tustin radiation and DC-zero coefficients without allocating.
     #[inline]
     pub fn configure(&mut self, plate_radius_m: f64, mic_distance_m: f64, sr_hz: f64) {
@@ -162,6 +174,21 @@ impl RayleighNearfieldFilter {
             C_AIR / mic_distance_m.clamp(0.18, 2.5)
         };
         ((w * w + w_r * w_r) / (w * w + w_a * w_a)).sqrt()
+    }
+
+    /// Combined finite-distance Rayleigh near-field efficiency and cascaded finite-baffle
+    /// highpass transfer magnitude (`baffle_order` clamped to `1..=2`).
+    #[inline]
+    pub fn transfer_magnitude(
+        freq_hz: f64,
+        plate_radius_m: f64,
+        mic_distance_m: f64,
+        dc_hz: f64,
+        baffle_order: u8,
+    ) -> f64 {
+        let f = freq_hz.max(0.0);
+        Self::nearfield_efficiency(f, plate_radius_m, mic_distance_m)
+            * (f / f.hypot(dc_hz.max(1.0))).powi(i32::from(baffle_order.clamp(1, 2)))
     }
 }
 

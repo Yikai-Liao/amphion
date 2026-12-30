@@ -143,7 +143,12 @@ impl PluckedEngine {
             )?);
         }
         let mut body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
-        body.set_rayleigh_geometry(cfg.rayleigh_cfg.0, cfg.rayleigh_cfg.1);
+        body.set_rayleigh_geometry(
+            cfg.rayleigh_cfg.0,
+            cfg.rayleigh_cfg.1,
+            cfg.rayleigh_cfg.2,
+            cfg.baffle_order,
+        );
         let rayleigh = RayleighNearfieldFilter::new(
             cfg.rayleigh_cfg.0,
             cfg.rayleigh_cfg.1,
@@ -299,7 +304,12 @@ impl PluckedEngine {
         plate_radius_m: f64,
         mic_distance_m: f64,
     ) {
-        self.body.set_rayleigh_geometry(plate_radius_m, mic_distance_m);
+        self.body.set_rayleigh_geometry(
+            plate_radius_m,
+            mic_distance_m,
+            self.rayleigh.dc_hz(),
+            self.rayleigh.baffle_order(),
+        );
         self.body.apply_tuning(tuning);
         self.rayleigh
             .configure(plate_radius_m, mic_distance_m, self.sample_rate_hz);

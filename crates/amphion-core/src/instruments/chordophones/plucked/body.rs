@@ -222,6 +222,8 @@ pub struct PluckedResonator {
     cav_rad_scale: f64,
     plate_radius_m: f64,
     mic_distance_m: f64,
+    rayleigh_dc_hz: f64,
+    rayleigh_baffle_order: u8,
     last_room_mix: f64,
     sample_rate_hz: f64,
     simd_level: Level,
@@ -340,6 +342,8 @@ impl PluckedResonator {
             cav_rad_scale: 0.0,
             plate_radius_m: 0.15,
             mic_distance_m: tuning.mic_distance_m.clamp(0.25, 2.0),
+            rayleigh_dc_hz: 78.0,
+            rayleigh_baffle_order: 1,
             last_room_mix: tuning.room_mix,
             sample_rate_hz,
             simd_level: Level::new(),
@@ -377,12 +381,21 @@ impl PluckedResonator {
         self.cav_rad_scale
     }
 
-    /// Updates cached Rayleigh near-field geometry `(plate_radius_m, mic_distance_m)` used
-    /// when computing [`Self::body_bptt_baseline`].
+    /// Updates cached Rayleigh near-field and finite-baffle geometry
+    /// `(plate_radius_m, mic_distance_m, dc_hz, baffle_order)` used when computing
+    /// [`Self::body_bptt_baseline`].
     #[inline]
-    pub fn set_rayleigh_geometry(&mut self, plate_radius_m: f64, mic_distance_m: f64) {
+    pub fn set_rayleigh_geometry(
+        &mut self,
+        plate_radius_m: f64,
+        mic_distance_m: f64,
+        dc_hz: f64,
+        baffle_order: u8,
+    ) {
         self.plate_radius_m = plate_radius_m.clamp(0.055, 0.45);
         self.mic_distance_m = mic_distance_m.clamp(0.25, 2.0);
+        self.rayleigh_dc_hz = dc_hz.clamp(15.0, 600.0);
+        self.rayleigh_baffle_order = baffle_order.clamp(1, 2);
     }
 
     /// Number of spatial bridge zones (`1..=3`).
@@ -684,10 +697,12 @@ impl PluckedResonator {
                 bw_v.push((sv * inv_z).sqrt().copysign(if sum_v < 0.0 { -1.0 } else { 1.0 }));
                 bw_h.push((sh * inv_z).sqrt().copysign(if sum_h < 0.0 { -1.0 } else { 1.0 }));
             }
-            let eff = RayleighNearfieldFilter::nearfield_efficiency(
+            let eff = RayleighNearfieldFilter::transfer_magnitude(
                 self.top_bank.freq_hz[k],
                 self.plate_radius_m,
                 self.mic_distance_m,
+                self.rayleigh_dc_hz,
+                self.rayleigh_baffle_order,
             );
             rad_l.push(self.si_base_rad_l[k] * eff);
             rad_r.push(self.si_base_rad_r[k] * eff);

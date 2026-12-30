@@ -281,6 +281,30 @@ fn rayleigh_farfield_differentiator_and_2nd_order_baffle_rolloff() {
         ratio2 < ratio1 * 0.45,
         "expected 2nd-order baffle steeper LF rolloff: ratio2={ratio2:.4} vs ratio1={ratio1:.4}"
     );
+
+    // Exact combined nearfield + finite-baffle transfer_magnitude contract and filter parity.
+    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(0.0, 0.115, 1.45, 380.0, 2), 0.0);
+    let nf_380 = RayleighNearfieldFilter::nearfield_efficiency(380.0, 0.115, 1.45);
+    let tm1 = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 1);
+    let tm2 = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 2);
+    assert!((tm1 - nf_380 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+    assert!((tm2 - nf_380 * 0.5).abs() < 1e-12);
+    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 0), tm1);
+    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 5), tm2);
+    let nf_1 = RayleighNearfieldFilter::nearfield_efficiency(1.0, 0.115, 1.45);
+    let tm_dc_floor = RayleighNearfieldFilter::transfer_magnitude(1.0, 0.115, 1.45, 0.0, 1);
+    assert!((tm_dc_floor - nf_1 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+
+    let mut f_pipa = RayleighNearfieldFilter::new(0.115, 1.45, 380.0, SR_48K).with_baffle_order(2);
+    assert_eq!(f_pipa.dc_hz(), 380.0);
+    assert_eq!(f_pipa.baffle_order(), 2);
+    let meas_ratio = measure_gain(&mut f_pipa, 380.0) / measure_gain(&mut f_pipa, 2_000.0);
+    let ana_ratio = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 2)
+        / RayleighNearfieldFilter::transfer_magnitude(2_000.0, 0.115, 1.45, 380.0, 2);
+    assert!(
+        (meas_ratio - ana_ratio).abs() / ana_ratio < 0.03,
+        "transfer_magnitude mismatched realized RayleighNearfieldFilter: meas={meas_ratio:.5} vs ana={ana_ratio:.5}"
+    );
 }
 
 #[test]

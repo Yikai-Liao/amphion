@@ -15,9 +15,9 @@ const MAX_LIVE_DRAW_SECONDS: f64 = 0.011;
 /// Energy threshold below which an unplucked idle string sleeps in `O(1)` when not in lossless audit.
 const IDLE_SLEEP_ENERGY_J: f64 = 1.0e-22;
 /// Fast/slow decay constants (`s`) for the causal 2-stage alpha-pulse axial slip-release
-/// soundboard shockwave (`f_shock = shock_slow_n - shock_fast_n`, peaking around `1.4 ms`).
-const RELEASE_SHOCK_TAU_FAST_S: f64 = 0.0007;
-const RELEASE_SHOCK_TAU_SLOW_S: f64 = 0.0032;
+/// soundboard shockwave (`f_shock = shock_slow_n - shock_fast_n`, peaking around `1.9 ms`).
+const RELEASE_SHOCK_TAU_FAST_S: f64 = 0.0011;
+const RELEASE_SHOCK_TAU_SLOW_S: f64 = 0.0036;
 /// Minimum active release-shock threshold (`N`) before silencing in `O(1)`.
 const RELEASE_SHOCK_EPS_N: f64 = 1.0e-9;
 
@@ -780,7 +780,7 @@ impl PluckedString {
                 let sav_after = self.horiz_bank.sav_energy_j();
                 ext_work_j += sav_after - sav_before;
                 if !lossless_audit && self.last_pluck_force_n > 0.0 {
-                    let amp = 0.075 * self.last_pluck_force_n;
+                    let amp = 0.032 * self.last_pluck_force_n;
                     self.shock_slow_n += amp;
                     self.shock_fast_n += amp;
                     self.shock_slow_n *= (-dt / RELEASE_SHOCK_TAU_SLOW_S).exp();
