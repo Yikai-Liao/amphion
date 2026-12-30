@@ -3,7 +3,7 @@
   "params": [
     [
       "nail.distance_m",
-      0.044
+      0.04
     ],
     [
       "nail.contact_width_m",
@@ -11,7 +11,7 @@
     ],
     [
       "nail.force_min_n",
-      0.21264126932929683
+      0.21264126932929678
     ],
     [
       "nail.force_max_n",
@@ -19,7 +19,7 @@
     ],
     [
       "nail.stiffness_n_m",
-      10768.063195871144
+      10768.063195871147
     ],
     [
       "nail.damping_ns_m",
@@ -35,7 +35,7 @@
     ],
     [
       "nail.lunzhi_damp_s_inv",
-      410.628261419591
+      365.97695329001994
     ],
     [
       "string.sigma0_s_inv",
@@ -55,11 +55,11 @@
     ],
     [
       "string.pol_detune_ratio",
-      0.0002791532828353986
+      0.00027915328283539863
     ],
     [
       "string.axial_ea_ratio",
-      0.15027260060913405
+      0.13462539833300022
     ],
     [
       "fret.clearance_m",
@@ -71,11 +71,11 @@
     ],
     [
       "bridge.lever_ratio",
-      1.7983652962873122
+      1.9475560719858982
     ],
     [
       "body.cavity_volume_m3",
-      0.00711377316246302
+      0.0067474358142638816
     ],
     [
       "body.t1_freq_hz",
@@ -91,24 +91,24 @@
     ],
     [
       "body.hf_rolloff_hz",
-      4682.859673627278
+      4965.7405847182445
     ],
     [
       "body.plate_radius_m",
-      0.065
+      0.060000000000000005
     ],
     [
       "room.rt60_s",
-      0.18643873678342882
+      0.1741492643085474
     ]
   ],
   "calibration_provenance": {
-    "optimizer": "calibrate:cma_es(gen=18,pop=15,polish=2,sigma=0.280,seed=20261225,max_s=14.00,calib_sr=24000)",
-    "git_rev": "728ecc1978ae",
+    "optimizer": "calibrate:cma_es(gen=18,pop=15,polish=2,sigma=0.260,seed=20261225,max_s=18.00,calib_sr=24000)",
+    "git_rev": "44ca2d16b400",
     "dataset_sha256": "684f94b42f4cfd518302df11baac685ccd1406c01e0d3092d849ed5761935b0b",
-    "loss_before": 145.78414632981972,
-    "loss_after": 90.93348732316666,
+    "loss_before": 87.69116702819672,
+    "loss_after": 84.10636888528536,
     "evaluations": 378,
-    "timestamp_utc": "2026-12-30T06:09:01Z"
+    "timestamp_utc": "2026-12-30T10:05:35Z"
   }
 }
