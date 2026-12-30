@@ -1,0 +1,114 @@
+{
+  "instrument": "guzheng",
+  "params": [
+    [
+      "pick.distance_ratio",
+      0.08968655135948439
+    ],
+    [
+      "pick.contact_width_m",
+      0.0009118492188941929
+    ],
+    [
+      "pick.force_min_n",
+      0.14806705955127167
+    ],
+    [
+      "pick.force_max_n",
+      2.884083171556622
+    ],
+    [
+      "pick.stiffness_n_m",
+      12000.0
+    ],
+    [
+      "pick.damping_ns_m",
+      0.023342094474215716
+    ],
+    [
+      "pick.release_time_s",
+      0.0034780386937085057
+    ],
+    [
+      "pick.angle_rad",
+      0.5990929007167101
+    ],
+    [
+      "pick.yaozhi_damp_s_inv",
+      231.25847312313536
+    ],
+    [
+      "string.sigma0_s_inv",
+      0.7565466536909367
+    ],
+    [
+      "string.sigma1_s_inv_khz",
+      1.4085680808975414
+    ],
+    [
+      "string.hf_loss_s_inv_khz2",
+      0.25
+    ],
+    [
+      "string.release_damp_s_inv",
+      1.575126700653474
+    ],
+    [
+      "string.pol_detune_ratio",
+      0.0008491871727643971
+    ],
+    [
+      "string.axial_ea_ratio",
+      0.11414259075433025
+    ],
+    [
+      "bridge.lever_ratio",
+      0.9523679016828699
+    ],
+    [
+      "bridge.treble_coupling_ratio",
+      1.8438507069961834
+    ],
+    [
+      "body.a0_freq_hz",
+      72.77974344769564
+    ],
+    [
+      "body.t1_freq_hz",
+      165.11335282156736
+    ],
+    [
+      "body.top_mass_kg",
+      0.5152597291987349
+    ],
+    [
+      "body.q_factor",
+      5.5025078615313685
+    ],
+    [
+      "body.hf_rolloff_hz",
+      4381.9120030198055
+    ],
+    [
+      "body.plate_radius_m",
+      0.16794524365123628
+    ],
+    [
+      "body.mic_distance_m",
+      0.9765780319183247
+    ],
+    [
+      "room.rt60_s",
+      0.4469756162636186
+    ]
+  ],
+  "calibration_provenance": {
+    "optimizer": "calibrate:cma_es(gen=14,pop=15,polish=1,sigma=0.280,seed=20261225,max_s=12.00,calib_sr=24000)",
+    "git_rev": "fde302b05c08",
+    "dataset_sha256": "9f28cd9be2edcf7a6cdf3cc2c90bfeddca588342f0b1c1049ae77ee4026fd1a1",
+    "loss_before": 97.21468972448939,
+    "loss_after": 50.155222861532835,
+    "evaluations": 266,
+    "timestamp_utc": "2026-12-30T05:07:56Z"
+  }
+}

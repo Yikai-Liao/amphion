@@ -1,0 +1,114 @@
+{
+  "instrument": "pipa",
+  "params": [
+    [
+      "nail.distance_m",
+      0.08743968044130776
+    ],
+    [
+      "nail.contact_width_m",
+      0.0016072583218308067
+    ],
+    [
+      "nail.force_min_n",
+      0.19681298232546857
+    ],
+    [
+      "nail.force_max_n",
+      3.0
+    ],
+    [
+      "nail.stiffness_n_m",
+      3831.0289785546884
+    ],
+    [
+      "nail.damping_ns_m",
+      0.03509322304124268
+    ],
+    [
+      "nail.release_time_s",
+      0.0029962826817566653
+    ],
+    [
+      "nail.angle_rad",
+      0.15
+    ],
+    [
+      "nail.lunzhi_damp_s_inv",
+      435.42905404402484
+    ],
+    [
+      "string.sigma0_s_inv",
+      1.4
+    ],
+    [
+      "string.sigma1_s_inv_khz",
+      1.1
+    ],
+    [
+      "string.hf_loss_s_inv_khz2",
+      0.18
+    ],
+    [
+      "string.release_damp_s_inv",
+      10.180214430929546
+    ],
+    [
+      "string.pol_detune_ratio",
+      0.0003428437142416611
+    ],
+    [
+      "string.axial_ea_ratio",
+      0.2560959332662154
+    ],
+    [
+      "fret.clearance_m",
+      0.0016148196005616906
+    ],
+    [
+      "fret.stiffness_n_m",
+      13901374.911374701
+    ],
+    [
+      "bridge.lever_ratio",
+      1.5916260401008324
+    ],
+    [
+      "body.cavity_volume_m3",
+      0.004149773248096905
+    ],
+    [
+      "body.t1_freq_hz",
+      820.0
+    ],
+    [
+      "body.top_mass_kg",
+      0.07237057577101513
+    ],
+    [
+      "body.q_factor",
+      6.118209190809787
+    ],
+    [
+      "body.hf_rolloff_hz",
+      3309.92326057817
+    ],
+    [
+      "body.plate_radius_m",
+      0.085
+    ],
+    [
+      "room.rt60_s",
+      0.33994031795527085
+    ]
+  ],
+  "calibration_provenance": {
+    "optimizer": "calibrate:cma_es(gen=18,pop=15,polish=2,sigma=0.280,seed=20261225,max_s=14.00,calib_sr=24000)",
+    "git_rev": "fde302b05c08",
+    "dataset_sha256": "684f94b42f4cfd518302df11baac685ccd1406c01e0d3092d849ed5761935b0b",
+    "loss_before": 189.1691897379525,
+    "loss_after": 117.2980242514895,
+    "evaluations": 378,
+    "timestamp_utc": "2026-12-30T05:28:32Z"
+  }
+}
