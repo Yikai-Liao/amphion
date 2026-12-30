@@ -86,6 +86,8 @@ def is_excluded_stem(stem, all_stems):
 
 def is_excluded_audit_img(fn, all_fns):
     low = fn.lower()
+    if any(tok in low for tok in ("_dry.", "_dry_v3_micro.", "_nobptt", "_no_bptt", "_alt.", "_prev.")):
+        return True
     if "visual_diff_amphion_snare_v" in low:
         return True
     if "visual_diff_amphion_gong_sota_gpu" in low:
@@ -343,19 +345,23 @@ def mean_opt(vals, n=3):
     nums = [float(v) for v in vals if v is not None]
     return round(sum(nums) / len(nums), n) if nums else None
 
+def extract_10band_from_dict(signed):
+    if isinstance(signed, dict):
+        return [round(float(signed[k]), 2) if k in signed and signed[k] is not None else None for k in BAND_KEYS]
+    if isinstance(signed, list) and len(signed) == len(BAND_KEYS):
+        return [round(float(v), 2) if v is not None else None for v in signed]
+    return None
+
 def extract_10band(mjson):
     if not mjson:
         return None
     dist = mjson.get("distance_loudness_matched") or mjson.get("distance_raw") or {}
     oct10 = dist.get("octave_10band") or {}
-    signed = oct10.get("signed_band_err_db")
-    if isinstance(signed, dict):
-        return [round(float(signed[k]), 2) if k in signed and signed[k] is not None else None for k in BAND_KEYS]
-    return None
+    return extract_10band_from_dict(oct10.get("signed_band_err_db"))
 
-def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None, master_dur=None):
+def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None, master_dur=None, afull_newer=False):
     m_out = {}
-    if mjson:
+    if mjson and not (afull and afull_newer):
         s = mjson.get("summary") or {}
         cl = mjson.get("candidate_levels") or {}
         art = mjson.get("artifacts") or {}
@@ -379,21 +385,52 @@ def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None,
             "duration_s": safe_round(cl.get("duration_s", master_dur), 2),
             "dc_gate_pass": s.get("dc_gate_pass", art.get("dc_gate_pass")),
             "ultrasonic_gate_pass": s.get("ultrasonic_gate_pass", art.get("ultrasonic_gate_pass")),
+            "audit_schema_version": afull.get("schema_version") if afull else mjson.get("schema_version"),
+            "hard_pass": afull.get("hard_pass") if afull else None,
+            "hard_failures": afull.get("hard_failures") if (afull and isinstance(afull.get("hard_failures"), list)) else None,
             "rtf": safe_round(mjson.get("rtf"), 4),
         }
+        if afull:
+            a_tr = afull.get("transient_dynamics") or {}
+            a_ld = afull.get("loudness") or {}
+            if m_out.get("onset_recall") is None:
+                rec = a_tr.get("onset_recall")
+                if rec is None:
+                    rec = a_tr.get("midi_onset_recall")
+                if rec is None:
+                    rec = a_tr.get("reference_onset_recall_50ms")
+                m_out["onset_recall"] = safe_round(rec, 3)
+            if m_out.get("onset_timing_mae_ms") is None:
+                m_out["onset_timing_mae_ms"] = safe_round(a_tr.get("onset_timing_mae_ms"), 2)
+            if m_out.get("true_peak_dbtp") is None:
+                m_out["true_peak_dbtp"] = safe_round(a_ld.get("true_peak_dbtp"), 2)
+            if m_out.get("duration_s") is None:
+                m_out["duration_s"] = safe_round(a_ld.get("duration_s"), 2)
     elif afull:
         sp = afull.get("spectral") or {}
         ld = afull.get("loudness") or {}
         pf = afull.get("pitch_fidelity") or {}
+        tr = afull.get("transient_dynamics") or {}
         art = afull.get("artifacts") or {}
+        m_oct10 = safe_round((mjson.get("summary") or {}).get("octave_10_mae_db_matched"), 3) if mjson else None
+        a_oct10 = safe_round(sp.get("octave_10_mae_db"), 3)
+        oct10_signed = extract_10band_from_dict(sp.get("octave_10_signed_db"))
+        # Preserve metrics octave_10_signed_db only when absent in audit_full AND consistent with audit_full MAE (same render).
+        if oct10_signed is None and mjson and m_oct10 is not None and a_oct10 is not None and abs(m_oct10 - a_oct10) <= 0.1:
+            oct10_signed = extract_10band(mjson)
+        rec = tr.get("onset_recall")
+        if rec is None:
+            rec = tr.get("midi_onset_recall")
+        if rec is None:
+            rec = tr.get("reference_onset_recall_50ms")
         m_out = {
             "source": "audit_full",
             "mr_stft_mae_db": safe_round(sp.get("mr_stft_mae_db"), 3),
             "mr_stft_sc": safe_round(sp.get("mr_stft_sc"), 4),
             "erb_24_mae_db": safe_round(sp.get("erb_24_mae_db"), 3),
             "erb_24_active_mae_db": safe_round(sp.get("erb_24_active_mae_db"), 3),
-            "octave_10_mae_db": safe_round(sp.get("octave_10_mae_db"), 3),
-            "octave_10_signed_db": None,
+            "octave_10_mae_db": a_oct10,
+            "octave_10_signed_db": oct10_signed,
             "chroma_cosine": safe_round(
                 pf.get("frame_chroma_cosine_vs_master")
                 if pf.get("frame_chroma_cosine_vs_master") is not None
@@ -414,12 +451,19 @@ def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None,
                 ),
                 2,
             ),
+            "onset_recall": safe_round(rec, 3),
+            "onset_timing_mae_ms": safe_round(tr.get("onset_timing_mae_ms"), 2),
             "candidate_lufs": safe_round(ld.get("candidate_lufs"), 2),
-            "reference_lufs": safe_round(ld.get("reference_lufs", master_lufs), 2),
+            "reference_lufs": safe_round(ld.get("reference_lufs") if ld.get("reference_lufs") is not None else master_lufs, 2),
             "gain_matched_db": safe_round(ld.get("gain_applied_db"), 2),
+            "true_peak_dbtp": safe_round(ld.get("true_peak_dbtp"), 2),
+            "duration_s": safe_round(ld.get("duration_s") if ld.get("duration_s") is not None else master_dur, 2),
             "dc_gate_pass": art.get("dc_gate_pass"),
             "ultrasonic_gate_pass": art.get("ultrasonic_gate_pass"),
-            "rtf": None,
+            "audit_schema_version": afull.get("schema_version"),
+            "hard_pass": afull.get("hard_pass"),
+            "hard_failures": afull.get("hard_failures") if isinstance(afull.get("hard_failures"), list) else None,
+            "rtf": safe_round(mjson.get("rtf"), 4) if mjson else None,
         }
     if tel:
         if m_out.get("rtf") is None:
@@ -595,11 +639,18 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
         if stem.startswith("amphion_") and stem != canonical_amp_stem:
             continue
         mp3_path = os.path.join(stage_dir, "audio", *rel_parts, f"{stem}.mp3")
-        mjson = load_json(os.path.join(piece_dir, "metrics", f"{stem}.json"))
+        m_path = os.path.join(piece_dir, "metrics", f"{stem}.json")
+        a_path = os.path.join(piece_dir, "audit", f"{stem}_full_metrics.json")
+        mjson = load_json(m_path)
         tel = load_json(os.path.join(piece_dir, "metrics", f"{stem}_telemetry.json"))
-        afull = load_json(os.path.join(piece_dir, "audit", f"{stem}_full_metrics.json"))
+        afull = load_json(a_path)
+        afull_newer = (
+            os.path.exists(a_path)
+            and os.path.exists(m_path)
+            and os.path.getmtime(a_path) > os.path.getmtime(m_path)
+        )
         lb = lb_by_id.get(stem, {})
-        m_out = extract_eval_metrics(mjson, tel, afull, lb, master_lufs, master_dur)
+        m_out = extract_eval_metrics(mjson, tel, afull, lb, master_lufs, master_dur, afull_newer=afull_newer)
         if stem == canonical_amp_stem:
             amphion_track = {
                 "id": stem,
@@ -625,47 +676,31 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
     stage_audit_dir = os.path.join(stage_dir, "audit", *rel_parts)
     if os.path.isdir(stage_audit_dir):
         fns = sorted(f for f in os.listdir(stage_audit_dir) if f.lower().endswith((".png", ".webp")))
-        def img_filter_ok(fn):
-            low = fn.lower()
-            if "visual_diff_amphion_snare_v" in low:
-                return False
-            if "visual_diff_amphion_gong_sota_gpu" in low:
-                return False
-            if "visual_diff_amphion_bowed_cello_gpu" in low or "visual_diff_amphion_bowed_cello_simd" in low:
-                return False
-            if low.startswith("visual_diff_amphion_erhu.") and any(f.lower().startswith("visual_diff_amphion_erhu_sota.") for f in fns):
-                return False
-            return True
+        allowed_imgs = {"gate0_alignment.png"}
+        if canonical_amp_stem:
+            allowed_imgs.add(f"visual_diff_{canonical_amp_stem}.png")
+            allowed_imgs.add(f"visual_diff_{canonical_amp_stem}_v3_micro.png")
 
         def img_sort_key(fn):
             if fn.startswith("visual_diff_amphion_") and "_v3_micro" in fn:
                 return (1, fn)
-            if fn.startswith("visual_diff_amphion_") and "sota" in fn:
+            if fn.startswith("visual_diff_amphion_"):
                 return (0, fn)
-            if fn.startswith("visual_diff_"):
+            if fn.startswith("gate0"):
                 return (2, fn)
-            if fn.startswith("gate0"):
-                return (3, fn)
-            return (4, fn)
+            return (3, fn)
 
-        for fn in sorted((f for f in fns if img_filter_ok(f)), key=img_sort_key):
+        for fn in sorted((f for f in fns if f in allowed_imgs), key=img_sort_key):
             full_p = os.path.join(stage_audit_dir, fn)
-            if fn.startswith("gate0"):
+            if fn == "gate0_alignment.png":
                 kind = "gate0"
                 label = "Gate-0 乐谱/音轨对齐核验图"
-            elif fn.startswith("visual_diff_") and "_v3_micro" in fn:
+            elif fn.endswith("_v3_micro.png"):
                 kind = "v3_micro"
-                mid = os.path.splitext(fn)[0].replace("visual_diff_", "").replace("_v3_micro", "")
-                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
-                label = f"v3 微观物理诊断 (HPSS / 0-60ms起音 / f/f0 / MPS) · {disp}"
-            elif fn.startswith("visual_diff_"):
-                kind = "visual_diff"
-                mid = os.path.splitext(fn)[0].replace("visual_diff_", "")
-                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
-                label = f"6-Panel 声谱视觉差值 · {disp}"
+                label = "v3 微观物理诊断 (HPSS / 0-60ms起音 / f/f0 / MPS) · Amphion"
             else:
-                kind = "audit"
-                label = fn
+                kind = "visual_diff"
+                label = "6-Panel 声谱视觉差值 · Amphion"
             audit_images.append({
                 "kind": kind,
                 "filename": fn,
@@ -673,7 +708,8 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
                 "url": f"/audit{url_prefix}/{fn}?v={file_ver(full_p)}",
             })
 
-    gate0_raw = audit_rep.get("gate0") or {}
+    gate0_file = load_json(os.path.join(piece_dir, "audit", "gate0_alignment.json")) or {}
+    gate0_raw = gate0_file if gate0_file.get("verdict") else (audit_rep.get("gate0") or {})
     return {
         "id": piece_id,
         "title": piece_title,

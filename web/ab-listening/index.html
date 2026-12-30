@@ -662,11 +662,6 @@
     function switchTrack(trackId, badgeOverride, titleOverride) {
       const piece = getPiece();
       if (!piece) return;
-      const hasMaster = piece.tracks.some(t => t.role === "master");
-      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
-      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
-      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
-      if (!canBlind) return;
       const t = getTrack(piece, trackId);
       if (!t) return;
       state.trackId = t.id;
@@ -985,11 +980,6 @@
     function renderTrackCards() {
       const piece = getPiece();
       if (!piece) return;
-      const hasMaster = piece.tracks.some(t => t.role === "master");
-      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
-      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
-      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
-      if (!canBlind) return;
       const box = document.getElementById("trackCards");
       box.innerHTML = piece.tracks.map((t, idx) => {
         const active = t.id === state.trackId;
@@ -1032,11 +1022,6 @@
     function renderMetricsTable() {
       const piece = getPiece();
       if (!piece) return;
-      const hasMaster = piece.tracks.some(t => t.role === "master");
-      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
-      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
-      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
-      if (!canBlind) return;
       const rows = piece.tracks.filter(t => t.role !== "master");
       const best = (field, hi) => {
         const vals = rows.map(r => r.metrics && r.metrics[field]).filter(v => typeof v === "number");
@@ -1067,12 +1052,21 @@
         const m = t.metrics || {};
         const st = roleStyle(t.role);
         const active = t.id === state.trackId;
-        const gatesOk = (m.dc_gate_pass !== false) && (m.ultrasonic_gate_pass !== false);
-        const gatesHtml = (m.dc_gate_pass === undefined && m.ultrasonic_gate_pass === undefined)
-          ? `<span class="text-slate-500">—</span>`
-          : (gatesOk
-            ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">PASS</span>`
-            : `<span class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px] font-bold">FAIL</span>`);
+        let gatesHtml;
+        if (m.hard_pass === true) {
+          gatesHtml = `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">PASS</span>`;
+        } else if (m.hard_pass === false) {
+          const nFail = Array.isArray(m.hard_failures) ? m.hard_failures.length : 0;
+          const title = Array.isArray(m.hard_failures) && nFail ? ` title="${escHtml(m.hard_failures.join(", "))}"` : "";
+          const label = nFail > 0 ? `FAIL (${nFail})` : "FAIL";
+          gatesHtml = `<span${title} class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px] font-bold">${label}</span>`;
+        } else if (m.dc_gate_pass === false || m.ultrasonic_gate_pass === false) {
+          gatesHtml = `<span class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px] font-bold">FAIL</span>`;
+        } else if (m.dc_gate_pass === undefined && m.ultrasonic_gate_pass === undefined) {
+          gatesHtml = `<span class="text-slate-500">—</span>`;
+        } else {
+          gatesHtml = `<span class="px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-300 text-[10px] font-bold" title="Legacy v1 metrics (no v4 hard_pass)">LEGACY v1</span>`;
+        }
         return `
           <tr data-tid="${escHtml(t.id)}" class="cursor-pointer transition ${active ? "bg-blue-950/40" : "hover:bg-slate-900/80"}">
             <td class="py-2 px-3">
@@ -1102,11 +1096,6 @@
     function renderBandChart() {
       const piece = getPiece();
       if (!piece) return;
-      const hasMaster = piece.tracks.some(t => t.role === "master");
-      const canBlind = hasMaster && state.abxPairs.length > 0 && piece.tracks.length >= 2;
-      document.getElementById("blindUnavailableBox").classList.toggle("hidden", canBlind);
-      document.getElementById("blindMainCard").classList.toggle("hidden", !canBlind);
-      if (!canBlind) return;
       const canvas = document.getElementById("bandChart");
       const ctx = canvas.getContext("2d");
       if (state.bandChart) {
