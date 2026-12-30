@@ -5,10 +5,6 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::{
-    BowedCello, ClassicalGuitar, ConcertViolin, Guzheng, Pipa,
-};
-use amphion_core::instruments::membranophones::SnareDrum;
 use amphion_core::instruments::{
     DefaultPresetSpec, Instrument, InstrumentId, PassiveBodyBpttPreset, PhysicalCalibrationPreset,
     apply_preset,
@@ -90,102 +86,19 @@ const TARGETS: &[TargetSpec] = &[
     },
 ];
 
-fn apply_preset_strict(
-    spec: &TargetSpec,
-    inst: &mut dyn Instrument,
-    preset: &PhysicalCalibrationPreset,
-) -> Result<(), String> {
-    let slug = spec.id.slug();
-    if preset.instrument != slug && preset.instrument != spec.name {
-        return Err(format!(
-            "preset instrument mismatch: expected '{slug}' (or '{}'), found '{}'",
-            spec.name, preset.instrument
-        ));
-    }
-    let normalized = if preset.instrument == slug {
-        preset.clone()
-    } else {
-        PhysicalCalibrationPreset {
-            instrument: slug.to_string(),
-            params: preset.params.clone(),
-            calibration_provenance: preset.calibration_provenance.clone(),
-        }
-    };
-    apply_preset(spec.id, inst, &normalized).map_err(|e| e.to_string())
-}
-
 fn build_instrument(
     spec: &TargetSpec,
     sr: f64,
     preset: Option<&PhysicalCalibrationPreset>,
     bptt: Option<&PassiveBodyBpttPreset>,
 ) -> Result<Box<dyn Instrument>, String> {
-    let mut inst: Box<dyn Instrument> = match spec.id {
-        InstrumentId::ConcertViolin => {
-            let mut v = ConcertViolin::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut v, p)?;
-            }
-            if let Some(bp) = bptt {
-                v.apply_body_bptt_preset(bp)?;
-            }
-            return Ok(Box::new(v));
-        }
-        InstrumentId::BowedCello => {
-            let mut c = BowedCello::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut c, p)?;
-            }
-            if let Some(bp) = bptt {
-                c.apply_body_bptt_preset(bp)?;
-            }
-            return Ok(Box::new(c));
-        }
-        InstrumentId::ClassicalGuitar => {
-            let mut g = ClassicalGuitar::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut g, p)?;
-            }
-            if let Some(bp) = bptt {
-                g.apply_body_bptt_preset(bp)?;
-            }
-            return Ok(Box::new(g));
-        }
-        InstrumentId::Guzheng => {
-            let mut gz = Guzheng::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut gz, p)?;
-            }
-            if let Some(bp) = bptt {
-                gz.apply_body_bptt_preset(bp)?;
-            }
-            return Ok(Box::new(gz));
-        }
-        InstrumentId::Pipa => {
-            let mut pp = Pipa::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut pp, p)?;
-            }
-            if let Some(bp) = bptt {
-                pp.apply_body_bptt_preset(bp)?;
-            }
-            return Ok(Box::new(pp));
-        }
-        InstrumentId::SnareDrum => {
-            let mut s = SnareDrum::new(sr)?;
-            if let Some(p) = preset {
-                apply_preset_strict(spec, &mut s, p)?;
-            }
-            if let Some(bp) = bptt {
-                s.apply_bptt_preset(Some(bp.clone()))
-                    .map_err(str::to_string)?;
-            }
-            return Ok(Box::new(s));
-        }
-        id => id.create(sr)?,
-    };
+    let mut inst = spec.id.create(sr)?;
     if let Some(p) = preset {
-        apply_preset_strict(spec, inst.as_mut(), p)?;
+        apply_preset(spec.id, inst.as_mut(), p).map_err(|e| e.to_string())?;
+    }
+    if let Some(bp) = bptt {
+        inst.apply_body_bptt_preset(Some(bp))
+            .map_err(str::to_string)?;
     }
     Ok(inst)
 }
@@ -252,35 +165,15 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
     } else {
         None
     };
-    let bptt_rel = spec
-        .id
-        .descriptor()
-        .default_bptt_relpath
-        .map(str::to_string)
-        .or_else(|| {
-            matches!(
-                spec.id,
-                InstrumentId::BowedCello
-                    | InstrumentId::ClassicalGuitar
-                    | InstrumentId::Guzheng
-                    | InstrumentId::Pipa
-                    | InstrumentId::SnareDrum
-            )
-            .then(|| format!("data/presets/{}_bptt.json", spec.name))
-        });
     let bptt_preset = if !opts.skip_preset && !opts.skip_bptt {
-        if let Some(rel) = bptt_rel {
+        if let Some(rel) = spec.id.descriptor().default_bptt_relpath {
             let path = opts.repo_root.join(rel);
-            if path.exists() {
-                let txt = fs::read_to_string(&path)
-                    .map_err(|e| format!("read bptt preset {}: {e}", path.display()))?;
-                Some(
-                    serde_json::from_str::<PassiveBodyBpttPreset>(&txt)
-                        .map_err(|e| format!("parse bptt preset {}: {e}", path.display()))?,
-                )
-            } else {
-                None
-            }
+            let txt = fs::read_to_string(&path)
+                .map_err(|e| format!("read bptt preset {}: {e}", path.display()))?;
+            Some(
+                serde_json::from_str::<PassiveBodyBpttPreset>(&txt)
+                    .map_err(|e| format!("parse bptt preset {}: {e}", path.display()))?,
+            )
         } else {
             None
         }

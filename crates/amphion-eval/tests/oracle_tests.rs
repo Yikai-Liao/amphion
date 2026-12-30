@@ -60,6 +60,7 @@ struct PassivePhsDummy {
     bypass_primitives: bool,
     bypass_phase: f64,
     corrupt_param_out_of_bounds: bool,
+    force_zero_dissip: bool,
 }
 
 impl PassivePhsDummy {
@@ -80,6 +81,7 @@ impl PassivePhsDummy {
             bypass_primitives: false,
             bypass_phase: 0.0,
             corrupt_param_out_of_bounds: false,
+            force_zero_dissip: false,
         };
         inst.prepare(sr, 256).unwrap();
         inst
@@ -182,10 +184,10 @@ impl Instrument for PassivePhsDummy {
             return;
         }
         let dt = 1.0 / self.sr;
-        let e_before = self.energy_ledger().total_j();
+        let mut dissip_j = 0.0_f64;
         for i in 0..n {
-            // 1. Passive Cayley modal step
-            self.bank.step_exact_simd(None);
+            // 1. Passive Cayley modal step with exact analytical damping dissipation
+            dissip_j += self.bank.step_exact_simd_with_dissipation(None);
             if !self.lossless && self.inject_unpassive_gain != 1.0 {
                 for k in 0..16 {
                     self.bank.q[k] *= self.inject_unpassive_gain;
@@ -205,10 +207,11 @@ impl Instrument for PassivePhsDummy {
             );
             self.bank.p[0] = 2.0 * f_mid - f0;
             self.aux_v = 2.0 * v_mid - v0;
-            // 3. Exact unitary 2-way Givens FDN exchange
-            let (fl, fr) = self
+            // 3. Exact unitary 2-way Givens FDN exchange with analytical LP + gain dissipation
+            let ((fl, fr), fdn_diss) = self
                 .fdn
-                .step_coupled_modal(&mut self.bank.p, &self.coupled_modes);
+                .step_coupled_modal_with_dissipation(&mut self.bank.p, &self.coupled_modes);
+            dissip_j += fdn_diss;
 
             let mut modal_out = 0.0_f64;
             for k in 0..8 {
@@ -217,8 +220,11 @@ impl Instrument for PassivePhsDummy {
             out_left[i] = (modal_out + 0.15 * fl) as f32;
             out_right[i] = (modal_out + 0.15 * fr) as f32;
         }
-        let e_after = self.energy_ledger().total_j();
-        self.last_dissipated_j = (e_before - e_after).max(0.0);
+        self.last_dissipated_j = if self.force_zero_dissip {
+            0.0
+        } else {
+            dissip_j
+        };
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {
@@ -268,9 +274,15 @@ impl Instrument for PassivePhsDummy {
         if theta.len() != PASSIVE_PARAM_SPECS.len() {
             return Err("calibration parameter vector length mismatch");
         }
-        self.decay_sigma = PASSIVE_PARAM_SPECS[0].sanitize(theta[0]);
-        self.dirac_alpha = PASSIVE_PARAM_SPECS[1].sanitize(theta[1]);
-        self.fdn_angle = PASSIVE_PARAM_SPECS[2].sanitize(theta[2]);
+        if !PASSIVE_PARAM_SPECS[0].is_valid(theta[0])
+            || !PASSIVE_PARAM_SPECS[1].is_valid(theta[1])
+            || !PASSIVE_PARAM_SPECS[2].is_valid(theta[2])
+        {
+            return Err("calibration parameter out of passive bounds");
+        }
+        self.decay_sigma = theta[0];
+        self.dirac_alpha = theta[1];
+        self.fdn_angle = theta[2];
         let scaled_angle = self.fdn_angle * (48_000.0 / self.sr).sqrt();
         for ch in 0..16 {
             self.fdn.set_port_angle(ch, scaled_angle);
@@ -305,11 +317,14 @@ fn passive_phs_instrument_passes_all_9_gates() {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let clean_room = scan_crate_clean_room(crate_root).expect("scan clean room");
 
+    assert!(
+        OracleConfig::default().enforce_power_balance_residual,
+        "OracleConfig must enforce Gate G3 power-balance residual by default"
+    );
     let cfg = OracleConfig {
         candidate_label: "passive_phs_dummy".into(),
         clean_room,
         required_primitives: RequiredPrimitives::modal_fdn_junction(),
-        enforce_power_balance_residual: true,
         reference_benchmark: Some(ReferenceBenchmark {
             target_audio,
             events,
@@ -396,6 +411,24 @@ fn oracle_rejects_unpassive_bypassed_non_clean_and_oob_instruments() {
         !r_g1.g1_passivity.passed,
         "G1 must reject out-of-bounds param"
     );
+
+    // 5. Zeroed dissipation on a clearly decaying passive run must fail Gate G3
+    //    both under the strict default config and even when residual checking is disabled!
+    let mut zero_diss = PassivePhsDummy::new(48_000.0);
+    zero_diss.force_zero_dissip = true;
+    let r_zd_default = audit_instrument(&mut zero_diss, &cfg);
+    assert!(!r_zd_default.accepted);
+    assert!(
+        !r_zd_default.g3_dissipative.passed,
+        "G3 (default strict) must reject zeroed dissipation on decaying passive run"
+    );
+    let mut no_res_cfg = cfg.clone();
+    no_res_cfg.enforce_power_balance_residual = false;
+    let r_zd_override = audit_instrument(&mut zero_diss, &no_res_cfg);
+    assert!(
+        !r_zd_override.g3_dissipative.passed,
+        "G3 must reject zeroed dissipation on decaying passive run even if enforce_power_balance_residual=false"
+    );
 }
 
 #[test]
@@ -440,15 +473,13 @@ fn self_sustained_power_balance_gate_accepts_exact_and_rejects_inconsistent() {
             let mut d_acc = 0.0_f64;
             let mut w_acc = 0.0_f64;
             for i in 0..n {
-                let e0 = self.bank.hamiltonian_energy_j();
-                self.bank.step_exact_simd(None);
-                let e1 = self.bank.hamiltonian_energy_j();
-                d_acc += (e0 - e1).max(0.0);
+                d_acc += self.bank.step_exact_simd_with_dissipation(None);
                 if !self.bank.lossless_audit && self.expr > 0.0 {
-                    let dp = 0.002 * self.expr * (if self.bank.p[0] >= 0.0 { 1.0 } else { -1.0 });
-                    self.bank.p[0] += dp;
-                    let e2 = self.bank.hamiltonian_energy_j();
-                    w_acc += e2 - e1;
+                    let p_before = self.bank.p[0];
+                    let dp = 0.002 * self.expr * (if p_before >= 0.0 { 1.0 } else { -1.0 });
+                    self.bank.p[0] = p_before + dp;
+                    // Exact analytical mechanical impulse work on unit-mass mode: dp * v_mid.
+                    w_acc += dp * (p_before + 0.5 * dp);
                 }
                 let s = (0.4 * self.bank.p[0]) as f32;
                 out_l[i] = s;

@@ -406,30 +406,6 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     }))
 }
 
-fn apply_preset_strict(
-    spec: &TargetSpec,
-    inst: &mut dyn Instrument,
-    preset: &PhysicalCalibrationPreset,
-) -> Result<(), String> {
-    let slug = spec.id.slug();
-    if preset.instrument != slug && preset.instrument != spec.name {
-        return Err(format!(
-            "preset instrument mismatch: expected '{slug}' (or '{}'), found '{}'",
-            spec.name, preset.instrument
-        ));
-    }
-    let normalized = if preset.instrument == slug {
-        preset.clone()
-    } else {
-        PhysicalCalibrationPreset {
-            instrument: slug.to_string(),
-            params: preset.params.clone(),
-            calibration_provenance: preset.calibration_provenance.clone(),
-        }
-    };
-    apply_preset(spec.id, inst, &normalized).map_err(|e| e.to_string())
-}
-
 fn build_instrument(
     spec: &TargetSpec,
     sr: f64,
@@ -437,7 +413,7 @@ fn build_instrument(
 ) -> Result<Box<dyn Instrument>, String> {
     let mut inst = spec.id.create(sr)?;
     if let Some(p) = warm_preset {
-        apply_preset_strict(spec, inst.as_mut(), p)?;
+        apply_preset(spec.id, inst.as_mut(), p).map_err(|e| e.to_string())?;
     }
     Ok(inst)
 }
@@ -601,7 +577,7 @@ fn capture_bowed_bridge_drive(
         InstrumentId::ConcertViolin => {
             let mut v = ConcertViolin::new(sr_f)?;
             if let Some(p) = preset {
-                apply_preset_strict(spec, &mut v, p)?;
+                apply_preset(spec.id, &mut v, p).map_err(|e| e.to_string())?;
             }
             v.prepare(sr_f, 128)?;
             v.reset();
@@ -635,7 +611,7 @@ fn capture_bowed_bridge_drive(
         InstrumentId::BowedCello => {
             let mut c = BowedCello::new(sr_f)?;
             if let Some(p) = preset {
-                apply_preset_strict(spec, &mut c, p)?;
+                apply_preset(spec.id, &mut c, p).map_err(|e| e.to_string())?;
             }
             c.prepare(sr_f, 128)?;
             c.reset();
@@ -669,7 +645,7 @@ fn capture_bowed_bridge_drive(
         InstrumentId::ClassicalGuitar => {
             let mut g = ClassicalGuitar::new(sr_f)?;
             if let Some(p) = preset {
-                apply_preset_strict(spec, &mut g, p)?;
+                apply_preset(spec.id, &mut g, p).map_err(|e| e.to_string())?;
             }
             g.prepare(sr_f, 128)?;
             g.reset();
@@ -700,7 +676,7 @@ fn capture_bowed_bridge_drive(
         InstrumentId::Guzheng => {
             let mut gz = Guzheng::new(sr_f)?;
             if let Some(p) = preset {
-                apply_preset_strict(spec, &mut gz, p)?;
+                apply_preset(spec.id, &mut gz, p).map_err(|e| e.to_string())?;
             }
             gz.prepare(sr_f, 128)?;
             gz.reset();
@@ -732,7 +708,7 @@ fn capture_bowed_bridge_drive(
         InstrumentId::Pipa => {
             let mut pp = Pipa::new(sr_f)?;
             if let Some(p) = preset {
-                apply_preset_strict(spec, &mut pp, p)?;
+                apply_preset(spec.id, &mut pp, p).map_err(|e| e.to_string())?;
             }
             pp.prepare(sr_f, 128)?;
             pp.reset();
@@ -771,7 +747,7 @@ fn extract_chordophone_gpu_tables(
 ) -> Result<Option<ChordophoneGpuBodyTables>, String> {
     let apply = |inst: &mut dyn Instrument| -> Result<(), String> {
         if let Some(p) = preset {
-            apply_preset_strict(spec, inst, p)?;
+            apply_preset(spec.id, inst, p).map_err(|e| e.to_string())?;
         }
         Ok(())
     };
@@ -810,7 +786,7 @@ fn record_snare_excitation_and_bundle(
     let sr_f = f64::from(sr);
     let mut snare = SnareDrum::new(sr_f)?;
     if let Some(p) = preset {
-        apply_preset_strict(spec, &mut snare, p)?;
+        apply_preset(spec.id, &mut snare, p).map_err(|e| e.to_string())?;
     }
     snare.prepare(sr_f, 128).map_err(str::to_string)?;
     snare.reset();
@@ -1458,7 +1434,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             }
         };
         let init_bptt =
-            PassiveBodyBpttPreset::identity(spec.name, &baseline, n_knots, n_parity, bounds)?;
+            PassiveBodyBpttPreset::identity(spec.id.slug(), &baseline, n_knots, n_parity, bounds)?;
 
         let bptt_cfg = Stage2BpttConfig {
             steps: cli.bptt_steps,
@@ -1611,132 +1587,20 @@ fn run(cli: CliArgs) -> Result<(), String> {
             "[Stage-2 BPTT | {}] surrogate loss {:.5} -> {:.5} ({:.2}s)",
             spec.name, s2_res.initial_loss, s2_res.final_loss, s2_res.wall_time_s
         );
-        if spec.name == "violin" {
-            let mut v_post = ConcertViolin::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut v_post, p)?;
-            }
-            v_post.apply_body_bptt_preset(&s2_res.preset)?;
-            let rendered_s2 = render_instrument_events(&mut v_post, &events, sr, master.len(), 128)?;
-            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
-            println!(
-                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
-                spec.name,
-                brk_s2.total_loss,
-                brk_s2.total_loss - brk.total_loss,
-                brk_s2.erb_mae_db,
-                brk_s2.octave10_mae_db,
-                brk_s2.stft_mae_db,
-                brk_s2.envelope_mae_db,
-                brk_s2.worst_1s_stft_penalty,
-                brk_s2.narrowband_comb_penalty,
-                brk_s2.dynamics_corr_penalty,
-                brk_s2.register_balance_penalty,
-                brk_s2.texture_hnr_penalty,
-            );
-        } else if spec.name == "cello" {
-            let mut c_post = BowedCello::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut c_post, p)?;
-            }
-            c_post.apply_body_bptt_preset(&s2_res.preset)?;
-            let rendered_s2 = render_instrument_events(&mut c_post, &events, sr, master.len(), 128)?;
-            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
-            println!(
-                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2}",
-                spec.name,
-                brk_s2.total_loss,
-                brk_s2.total_loss - brk.total_loss,
-                brk_s2.erb_mae_db,
-                brk_s2.octave10_mae_db,
-                brk_s2.stft_mae_db,
-                brk_s2.envelope_mae_db,
-                brk_s2.worst_1s_stft_penalty,
-                brk_s2.narrowband_comb_penalty,
-                brk_s2.dynamics_corr_penalty,
-                brk_s2.register_balance_penalty,
-                brk_s2.texture_hnr_penalty,
-            );
-        } else if spec.name == "snare" {
-            let mut s_full = SnareDrum::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut s_full, p)?;
-            }
-            s_full
-                .apply_bptt_preset(Some(s2_res.preset.clone()))
+        if matches!(
+            spec.id,
+            InstrumentId::ConcertViolin
+                | InstrumentId::BowedCello
+                | InstrumentId::ClassicalGuitar
+                | InstrumentId::Guzheng
+                | InstrumentId::Pipa
+                | InstrumentId::SnareDrum
+        ) {
+            let mut post = build_instrument(spec, sr_f, active_preset.as_ref())?;
+            post.apply_body_bptt_preset(Some(&s2_res.preset))
                 .map_err(str::to_string)?;
-            let rendered_bptt =
-                render_instrument_events(&mut s_full, &events, sr, master.len(), 128)?;
-            let brk_bptt =
-                evaluate_objective_breakdown(&master, &events, &rendered_bptt.mono, &s1_cfg);
-            println!(
-                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
-                spec.name,
-                brk_bptt.total_loss,
-                brk_bptt.total_loss - brk.total_loss,
-                brk_bptt.erb_mae_db,
-                brk_bptt.octave10_mae_db,
-                brk_bptt.stft_mae_db,
-                brk_bptt.envelope_mae_db,
-                brk_bptt.worst_1s_stft_penalty,
-                brk_bptt.narrowband_comb_penalty,
-                brk_bptt.dynamics_corr_penalty,
-                brk_bptt.register_balance_penalty,
-            );
-        } else if spec.name == "guitar" {
-            let mut g_post = ClassicalGuitar::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut g_post, p)?;
-            }
-            g_post.apply_body_bptt_preset(&s2_res.preset)?;
-            let rendered_s2 = render_instrument_events(&mut g_post, &events, sr, master.len(), 128)?;
-            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
-            println!(
-                "[v2 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2}",
-                spec.name,
-                brk_s2.total_loss,
-                brk_s2.total_loss - brk.total_loss,
-                brk_s2.erb_mae_db,
-                brk_s2.octave10_mae_db,
-                brk_s2.stft_mae_db,
-                brk_s2.envelope_mae_db,
-                brk_s2.worst_1s_stft_penalty,
-                brk_s2.narrowband_comb_penalty,
-                brk_s2.dynamics_corr_penalty,
-                brk_s2.register_balance_penalty,
-            );
-        } else if spec.name == "guzheng" {
-            let mut gz_post = Guzheng::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut gz_post, p)?;
-            }
-            gz_post.apply_body_bptt_preset(&s2_res.preset)?;
-            let rendered_s2 = render_instrument_events(&mut gz_post, &events, sr, master.len(), 128)?;
-            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
-            println!(
-                "[v3 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2} att={:.2} ovt={:.2}",
-                spec.name,
-                brk_s2.total_loss,
-                brk_s2.total_loss - brk.total_loss,
-                brk_s2.erb_mae_db,
-                brk_s2.octave10_mae_db,
-                brk_s2.stft_mae_db,
-                brk_s2.envelope_mae_db,
-                brk_s2.worst_1s_stft_penalty,
-                brk_s2.narrowband_comb_penalty,
-                brk_s2.dynamics_corr_penalty,
-                brk_s2.register_balance_penalty,
-                brk_s2.texture_hnr_penalty,
-                brk_s2.attack_transient_mae_db,
-                brk_s2.overtone_chime_mae_db,
-            );
-        } else if spec.name == "pipa" {
-            let mut pp_post = Pipa::new(sr_f)?;
-            if let Some(ref p) = active_preset {
-                apply_preset_strict(spec, &mut pp_post, p)?;
-            }
-            pp_post.apply_body_bptt_preset(&s2_res.preset)?;
-            let rendered_s2 = render_instrument_events(&mut pp_post, &events, sr, master.len(), 128)?;
+            let rendered_s2 =
+                render_instrument_events(post.as_mut(), &events, sr, master.len(), 128)?;
             let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
             println!(
                 "[v3 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2} att={:.2} ovt={:.2}",

@@ -249,7 +249,8 @@ pub fn audit_g3_dissipative_passivity(inst: &mut dyn Instrument, cfg: &OracleCon
     let (mut l1, mut r1) = ([0.0_f32; 1], [0.0_f32; 1]);
     let mut e_prev = inst.energy_ledger().total_j();
     let mut e_ref = e_prev.max(1e-15);
-    let (mut max_pos_step_rel, mut max_bal_res_rel, mut min_dissip) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut max_pos_step_rel, mut max_bal_res_rel, mut min_dissip, mut total_dissip_j) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
 
     for step in 0..cfg.dissipative_steps {
         l1[0] = 0.0;
@@ -261,12 +262,17 @@ pub fn audit_g3_dissipative_passivity(inst: &mut dyn Instrument, cfg: &OracleCon
         }
         let led = inst.energy_ledger();
         let e_cur = led.total_j();
-        if !e_cur.is_finite() || e_cur < -1e-15 {
-            reasons.push(format!("invalid energy {e_cur:.3e} at step {step}"));
+        if !(e_cur.is_finite() && led.dissipated_j.is_finite() && led.external_work_j.is_finite())
+            || e_cur < -1e-15
+        {
+            reasons.push(format!(
+                "invalid energy ledger {led:?} (total={e_cur:.3e}) at step {step}"
+            ));
             break;
         }
         e_ref = e_ref.max(e_cur);
         min_dissip = min_dissip.min(led.dissipated_j);
+        total_dissip_j += led.dissipated_j;
         max_pos_step_rel = max_pos_step_rel.max((e_cur - e_prev) / e_ref);
         max_bal_res_rel = max_bal_res_rel.max(led.balance_residual_j(e_prev).abs() / e_ref);
         e_prev = e_cur;
@@ -275,7 +281,9 @@ pub fn audit_g3_dissipative_passivity(inst: &mut dyn Instrument, cfg: &OracleCon
     evaluate_g3_thresholds(
         cfg,
         e_ref,
+        e_prev,
         min_dissip,
+        total_dissip_j,
         max_pos_step_rel,
         max_bal_res_rel,
         &mut reasons,
@@ -284,17 +292,20 @@ pub fn audit_g3_dissipative_passivity(inst: &mut dyn Instrument, cfg: &OracleCon
         gate: "G3_dissipative_passivity".into(),
         passed: reasons.is_empty(),
         summary: format!(
-            "steps={}, max_pos_step_rel={max_pos_step_rel:.3e}, max_bal_res_rel={max_bal_res_rel:.3e}",
+            "steps={}, max_pos_step_rel={max_pos_step_rel:.3e}, max_bal_res_rel={max_bal_res_rel:.3e}, total_dissip={total_dissip_j:.3e}",
             cfg.dissipative_steps
         ),
         reasons,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_g3_thresholds(
     cfg: &OracleConfig,
     e_ref: f64,
+    e_final: f64,
     min_dissip: f64,
+    total_dissip_j: f64,
     max_pos_step_rel: f64,
     max_bal_res_rel: f64,
     reasons: &mut Vec<String>,
@@ -309,13 +320,20 @@ fn evaluate_g3_thresholds(
     }
     match cfg.regime {
         InstrumentRegime::UnforcedPassive => {
-            if max_pos_step_rel > cfg.dissipative_step_tol {
+            if !(max_pos_step_rel.is_finite() && max_pos_step_rel <= cfg.dissipative_step_tol) {
                 reasons.push(format!(
                     "unforced per-step positive energy jump {max_pos_step_rel:.3e} exceeded {:.1e}",
                     cfg.dissipative_step_tol
                 ));
             }
-            if cfg.enforce_power_balance_residual && max_bal_res_rel > cfg.dissipative_step_tol {
+            if e_ref > 1e-14 && (e_ref - e_final) > e_ref * 1e-6 && total_dissip_j <= 0.0 {
+                reasons.push(format!(
+                    "unforced decaying passive run reported non-positive total dissipation {total_dissip_j:.3e} J (e_ref={e_ref:.3e} J, e_final={e_final:.3e} J)"
+                ));
+            }
+            if cfg.enforce_power_balance_residual
+                && !(max_bal_res_rel.is_finite() && max_bal_res_rel <= cfg.dissipative_step_tol)
+            {
                 reasons.push(format!(
                     "power-balance residual {max_bal_res_rel:.3e} exceeded {:.1e}",
                     cfg.dissipative_step_tol
@@ -323,7 +341,7 @@ fn evaluate_g3_thresholds(
             }
         }
         InstrumentRegime::SelfSustained => {
-            if max_bal_res_rel > cfg.dissipative_step_tol {
+            if !(max_bal_res_rel.is_finite() && max_bal_res_rel <= cfg.dissipative_step_tol) {
                 reasons.push(format!(
                     "self-sustained power-balance residual {max_bal_res_rel:.3e} exceeded {:.1e}",
                     cfg.dissipative_step_tol
