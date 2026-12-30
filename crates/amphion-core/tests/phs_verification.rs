@@ -1993,3 +1993,270 @@ fn thermal_elasto_plastic_compliant_hair_and_rosin_asperity_passivity_contracts(
         }
     });
 }
+
+#[test]
+fn pluck_exciter_smooth_c2_slip_off_spectrum_and_energy_conservation() {
+    let sr = SR_48K;
+    let dt = 1.0 / sr;
+    let n_modes = 24;
+    let f0 = 196.0_f64;
+    let len_m = 0.65_f64;
+    let mu = 0.0032_f64;
+    let norm = (2.0 / (mu * len_m)).sqrt();
+    let beta = 0.14_f64;
+    let make_string = |detune: f64, lossless: bool| {
+        let mut bank = ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: (1..=n_modes)
+                    .map(|k| f0 * detune * k as f64 * (1.0 + 0.00018 * (k * k) as f64).sqrt())
+                    .collect(),
+                sigma_s_inv: (1..=n_modes).map(|k| 1.2 + 0.25 * k as f64).collect(),
+                inv_mass: vec![1.0; n_modes],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            sr,
+        )
+        .unwrap();
+        bank.set_lossless_audit(lossless);
+        let shapes: Vec<f64> = (1..=n_modes)
+            .map(|k| norm * (PI * k as f64 * beta).sin())
+            .collect();
+        let acc = ModalAccess::from_shapes(&shapes, &bank);
+        (bank, acc)
+    };
+
+    let k_stiff = 1_800.0_f64;
+    let c_damp = 0.08_f64;
+    let f_slip = 4.5_f64;
+    let angle = 0.55_f64;
+    let pull_vel = 1.2_f64;
+
+    // Reference 1-sample cliff pulse (old linear ramp dropping to 0.0 in 1 sample).
+    let (mut cliff_v, cliff_av) = make_string(1.0, true);
+    let (mut cliff_h, cliff_ah) = make_string(1.0008, true);
+    let (sin_a, cos_a) = angle.sin_cos();
+    let mut x_f = 0.0_f64;
+    let mut cliff_forces = Vec::with_capacity(512);
+    let mut cliff_engaged = true;
+    for _ in 0..512 {
+        if !cliff_engaged {
+            cliff_v.step_exact_simd(None);
+            cliff_h.step_exact_simd(None);
+            cliff_forces.push(0.0);
+            continue;
+        }
+        let wv = cliff_v.current_port_displacement(&cliff_av);
+        let wh = cliff_h.current_port_displacement(&cliff_ah);
+        cliff_v.predict_midpoint_simd(dt);
+        cliff_h.predict_midpoint_simd(dt);
+        let vv = cliff_v.gather_port_velocity(&cliff_av);
+        let vh = cliff_h.gather_port_velocity(&cliff_ah);
+        x_f += pull_vel * dt;
+        let f_ax = k_stiff * (x_f - (cos_a * wv + sin_a * wh))
+            + c_damp * (pull_vel - (cos_a * vv + sin_a * vh));
+        if f_ax.abs() >= f_slip {
+            cliff_engaged = false;
+            cliff_v.reflect_state_simd();
+            cliff_h.reflect_state_simd();
+            cliff_forces.push(0.0);
+        } else {
+            cliff_v.scatter_and_reflect_simd(&cliff_av, cos_a * f_ax, dt);
+            cliff_h.scatter_and_reflect_simd(&cliff_ah, sin_a * f_ax, dt);
+            cliff_forces.push(f_ax);
+        }
+    }
+
+    // Smooth C^2 quintic bevel slip-off + exact lossless and dissipative energy balance.
+    for (lossless, pull_v, slip_w) in [
+        (true, pull_vel, 0.0008),
+        (false, pull_vel, 0.0008),
+        (false, -pull_vel, 0.0008),
+        (false, 0.8, 0.00022),
+    ] {
+        let (mut bv, av) = make_string(1.0, lossless);
+        let (mut bh, ah) = make_string(1.0008, lossless);
+        let mut pluck =
+            PluckExciter::new(k_stiff, c_damp, f_slip, angle).with_slip_width_m(slip_w);
+        pluck.lossless_audit = lossless;
+        pluck.trigger(pull_v, angle, f_slip);
+
+        let mut forces = Vec::with_capacity(512);
+        let mut max_rel_err = 0.0_f64;
+        let mut saw_stored_energy = false;
+        let mut peak_abs_f = 0.0_f64;
+        let mut peak_idx = 0_usize;
+
+        let exact_unforced_diss = |bank: &ModalBank| -> f64 {
+            let mut sum = 0.0_f64;
+            for k in 0..bank.active_modes {
+                let sig = bank.sigma_eff[k];
+                if sig > 0.0 {
+                    let w = 0.5 * (-(-2.0 * sig * dt).exp_m1());
+                    sum += w * (bank.q[k] * bank.q[k] + bank.p[k] * bank.p[k]);
+                }
+            }
+            sum
+        };
+
+        for n in 0..512 {
+            let was_engaged = pluck.engaged;
+            let pre_free_diss = if !lossless && !was_engaged {
+                exact_unforced_diss(&bv) + exact_unforced_diss(&bh)
+            } else {
+                0.0
+            };
+            let e_before = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j();
+            let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+            assert!(fv.is_finite() && fh.is_finite());
+            let f_ax = cos_a * fv + sin_a * fh;
+            if f_ax.abs() > peak_abs_f {
+                peak_abs_f = f_ax.abs();
+                peak_idx = n;
+            }
+            if pluck.engaged && pluck.hamiltonian_energy_j() > 0.0 {
+                saw_stored_energy = true;
+            }
+            forces.push(f_ax);
+
+            let vv_mid = bv.gather_port_velocity(&av);
+            let vh_mid = bh.gather_port_velocity(&ah);
+            let w_ext = dt * (fv * vv_mid + fh * vh_mid);
+            let diss = if lossless {
+                0.0
+            } else if was_engaged {
+                bv.midpoint_dissipation_j(dt) + bh.midpoint_dissipation_j(dt)
+            } else {
+                pre_free_diss
+            };
+            let e_after = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j();
+            let scale = e_after.max(e_before).max(w_ext.abs()).max(1e-9);
+            let rel = ((e_after - e_before) + diss - w_ext).abs() / scale;
+            max_rel_err = max_rel_err.max(rel);
+        }
+
+        assert!(saw_stored_energy, "PluckExciter reported zero stored energy during engagement");
+        assert!(!pluck.engaged, "PluckExciter failed to disengage cleanly");
+        assert_eq!(pluck.hamiltonian_energy_j(), 0.0);
+        assert!(
+            max_rel_err < 1e-12,
+            "PluckExciter energy balance err {max_rel_err:.3e} >= 1e-12 (lossless={lossless}, pull_v={pull_v})"
+        );
+        assert!(peak_abs_f > 0.9 * f_slip, "expected force to reach slip threshold");
+
+        if lossless && slip_w == 0.0008 && pull_v > 0.0 {
+            let max_release_jump = forces[peak_idx..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_release_jump < 0.15 * f_slip,
+                "release sample-to-sample jump {max_release_jump:.4} N >= 0.15 * {f_slip:.2} N"
+            );
+
+            // Compare integrated 4-12 kHz force-pulse spectral energy against 1-sample cliff.
+            let band_energy_4_12k = |sig: &[f64]| -> f64 {
+                let mut total = 0.0_f64;
+                for i in 0..80 {
+                    let freq = 4_000.0 + (8_000.0 * i as f64) / 79.0;
+                    let w = TAU * freq * dt;
+                    let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                    for (n, &x) in sig.iter().enumerate() {
+                        let (s, c) = (w * n as f64).sin_cos();
+                        re += x * c;
+                        im -= x * s;
+                    }
+                    total += re * re + im * im;
+                }
+                total
+            };
+            let e_cliff = band_energy_4_12k(&cliff_forces);
+            let e_smooth = band_energy_4_12k(&forces);
+            let drop_db = 10.0 * (e_cliff / e_smooth.max(1e-30)).log10();
+            assert!(
+                drop_db >= 10.0,
+                "4-12 kHz force spectrum drop {drop_db:.2} dB < 10.0 dB (cliff={e_cliff:.3e}, smooth={e_smooth:.3e})"
+            );
+        }
+    }
+
+    // Zero finger velocity forced mid-unload must still finish cleanly (never stuck engaged).
+    let (mut bv, av) = make_string(1.0, false);
+    let (mut bh, ah) = make_string(1.0008, false);
+    let mut pluck_zero_v =
+        PluckExciter::new(k_stiff, c_damp, 0.10, angle).with_slip_width_m(0.0008);
+    pluck_zero_v.trigger(2.0, angle, 0.10);
+    let _ = pluck_zero_v.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+    assert!(pluck_zero_v.engaged);
+    pluck_zero_v.finger_vel_m_s = 0.0;
+    for _ in 0..1_024 {
+        let (fv, fh) = pluck_zero_v.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+        assert!(fv.is_finite() && fh.is_finite());
+    }
+    assert!(!pluck_zero_v.engaged);
+    assert_eq!(pluck_zero_v.hamiltonian_energy_j(), 0.0);
+}
+
+#[test]
+fn modal_bank_set_pitch_ratio_preserves_displacement_continuity() {
+    for disc in [
+        ModalDiscretization::PrewarpedCayley,
+        ModalDiscretization::RationalCayley,
+        ModalDiscretization::ExactZoh,
+    ] {
+        let mut bank = sample_modal_bank(16, disc, SR_48K, None);
+        excite_bank(&mut bank, 0.3);
+        let acc = ModalAccess::from_shapes(
+            &(0..16)
+                .map(|k| 0.5 / (k as f64 + 1.0).sqrt())
+                .collect::<Vec<_>>(),
+            &bank,
+        );
+        for _ in 0..32 {
+            bank.step_exact_simd(None);
+        }
+
+        // Lossless toggle keeps omega identical and leaves q bit-identical.
+        let q_snap = bank.q.clone();
+        bank.set_lossless_audit(true);
+        assert_eq!(bank.q, q_snap);
+
+        for &ratio in &[1.03_f64, 1.059_463, 0.943_874, 1.0, 1.5, 0.75] {
+            let x_modes_before: Vec<f64> = (0..bank.padded_len)
+                .map(|k| {
+                    if disc == ModalDiscretization::ExactZoh {
+                        bank.q[k]
+                    } else if bank.omega_prewarped[k] > 0.0 {
+                        bank.q[k] / bank.omega_prewarped[k]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let w_port_before = bank.current_port_displacement(&acc);
+            bank.set_pitch_ratio(ratio);
+            let w_port_after = bank.current_port_displacement(&acc);
+            let port_scale = w_port_before.abs().max(1.0);
+            assert!(
+                (w_port_after - w_port_before).abs() < 1e-14 * port_scale,
+                "{disc:?} ratio={ratio} port displacement jump {:.3e}",
+                (w_port_after - w_port_before).abs()
+            );
+            for k in 0..bank.padded_len {
+                if bank.omega_prewarped[k] > 0.0 {
+                    let x_after = if disc == ModalDiscretization::ExactZoh {
+                        bank.q[k]
+                    } else {
+                        bank.q[k] / bank.omega_prewarped[k]
+                    };
+                    let err = (x_after - x_modes_before[k]).abs();
+                    let scale = x_modes_before[k].abs().max(1e-12);
+                    assert!(
+                        err < 1e-14 * scale,
+                        "{disc:?} ratio={ratio} mode {k} displacement jump {err:.3e}"
+                    );
+                }
+            }
+        }
+    }
+}

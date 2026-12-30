@@ -513,7 +513,19 @@ impl UnilateralBarrierBedSav {
     }
 }
 
-/// Viscoelastic fingertip/plectrum pluck exciter with continuous tirando/apoyando release angle.
+const DEFAULT_SLIP_WIDTH_M: f64 = 0.0008;
+
+/// Contact phase of [`PluckExciter`] across viscoelastic draw and curved-bevel slip-off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PluckPhase {
+    #[default]
+    Idle,
+    Drawing,
+    Unloading,
+}
+
+/// Viscoelastic fingertip/plectrum pluck exciter with continuous tirando/apoyando release angle
+/// and smooth $C^2$ quintic bevel slip-off solved via implicit midpoint coupling.
 #[derive(Clone, Debug)]
 pub struct PluckExciter {
     /// Fingertip/plectrum compliance stiffness (`N / m`).
@@ -522,6 +534,8 @@ pub struct PluckExciter {
     pub damping_c: f64,
     /// Tangential slip-release threshold force (`N`).
     pub slip_threshold_n: f64,
+    /// Physical curved bevel/nail/flesh rolling slip distance (`m`).
+    pub slip_width_m: f64,
     /// Pluck angle relative to top-plate normal (`0` = apoyando/vertical, `pi/2` = tirando/horizontal).
     pub pluck_angle_rad: f64,
     /// Current fingertip displacement along the pluck axis (`m`).
@@ -534,6 +548,11 @@ pub struct PluckExciter {
     pub lossless_audit: bool,
     /// Step execution counter for Gate G9 verification.
     pub steps_executed: u64,
+    phase: PluckPhase,
+    unload_start_force_n: f64,
+    unload_elastic_force_n: f64,
+    unload_travel_m: f64,
+    stored_energy_j: f64,
 }
 
 impl PluckExciter {
@@ -548,13 +567,30 @@ impl PluckExciter {
             stiffness_k: stiffness_k.max(1.0),
             damping_c: damping_c.max(0.0),
             slip_threshold_n: slip_threshold_n.max(1e-4),
+            slip_width_m: DEFAULT_SLIP_WIDTH_M,
             pluck_angle_rad,
             finger_pos_m: 0.0,
             finger_vel_m_s: 0.0,
             engaged: false,
             lossless_audit: false,
             steps_executed: 0,
+            phase: PluckPhase::Idle,
+            unload_start_force_n: 0.0,
+            unload_elastic_force_n: 0.0,
+            unload_travel_m: 0.0,
+            stored_energy_j: 0.0,
         }
+    }
+
+    /// Builder setting the physical curved bevel/nail/flesh rolling slip distance (`m`).
+    #[inline]
+    pub fn with_slip_width_m(mut self, slip_width_m: f64) -> Self {
+        self.slip_width_m = if slip_width_m.is_finite() {
+            slip_width_m.clamp(5.0e-5, 0.010)
+        } else {
+            DEFAULT_SLIP_WIDTH_M
+        };
+        self
     }
 
     /// Initiates a pluck ramp at velocity `pull_vel_m_s` and angle `pluck_angle_rad`.
@@ -564,6 +600,11 @@ impl PluckExciter {
         self.pluck_angle_rad = pluck_angle_rad;
         self.slip_threshold_n = slip_threshold_n.max(1e-4);
         self.engaged = true;
+        self.phase = PluckPhase::Drawing;
+        self.unload_start_force_n = 0.0;
+        self.unload_elastic_force_n = 0.0;
+        self.unload_travel_m = 0.0;
+        self.stored_energy_j = 0.0;
     }
 
     /// Resets pluck state without allocation.
@@ -571,9 +612,15 @@ impl PluckExciter {
         self.finger_pos_m = 0.0;
         self.finger_vel_m_s = 0.0;
         self.engaged = false;
+        self.phase = PluckPhase::Idle;
+        self.unload_start_force_n = 0.0;
+        self.unload_elastic_force_n = 0.0;
+        self.unload_travel_m = 0.0;
+        self.stored_energy_j = 0.0;
     }
 
-    /// Advances one pluck step against vertical and horizontal string polarizations.
+    /// Advances one implicit-midpoint pluck step against vertical and horizontal string
+    /// polarizations, transitioning smoothly through a $C^2$ quintic bevel slip-off.
     pub fn step_dual_pol(
         &mut self,
         vert_bank: &mut ModalBank,
@@ -583,35 +630,106 @@ impl PluckExciter {
         dt: f64,
     ) -> (f64, f64) {
         self.steps_executed += 1;
-        if !self.engaged {
+        if !self.engaged || self.phase == PluckPhase::Idle {
+            self.engaged = false;
+            self.phase = PluckPhase::Idle;
+            self.unload_start_force_n = 0.0;
+            self.unload_elastic_force_n = 0.0;
+            self.unload_travel_m = 0.0;
+            self.stored_energy_j = 0.0;
             vert_bank.step_exact_simd(None);
             horiz_bank.step_exact_simd(None);
             return (0.0, 0.0);
         }
         let (sin_a, cos_a) = self.pluck_angle_rad.sin_cos();
-        let w_v = vert_bank.current_port_displacement(vert_access);
-        let w_h = horiz_bank.current_port_displacement(horiz_access);
+        let w_v_n = vert_bank.current_port_displacement(vert_access);
+        let w_h_n = horiz_bank.current_port_displacement(horiz_access);
         vert_bank.predict_midpoint_simd(dt);
         horiz_bank.predict_midpoint_simd(dt);
-        let v_v = vert_bank.gather_port_velocity(vert_access);
-        let v_h = horiz_bank.gather_port_velocity(horiz_access);
+        let v_v_free = vert_bank.gather_port_velocity(vert_access);
+        let v_h_free = horiz_bank.gather_port_velocity(horiz_access);
+        let w_v_free = vert_bank.gather_port_displacement(vert_access);
+        let w_h_free = horiz_bank.gather_port_displacement(horiz_access);
+        let y_eff = cos_a * cos_a * vert_bank.port_mobility(vert_access, vert_access)
+            + sin_a * sin_a * horiz_bank.port_mobility(horiz_access, horiz_access);
 
-        self.finger_pos_m += self.finger_vel_m_s * dt;
-        let w_proj = cos_a * w_v + sin_a * w_h;
-        let v_proj = cos_a * v_v + sin_a * v_h;
+        let w_proj_n = cos_a * w_v_n + sin_a * w_h_n;
+        let w_proj_free = cos_a * w_v_free + sin_a * w_h_free;
+        let v_proj_free = cos_a * v_v_free + sin_a * v_h_free;
         let c_eff = if self.lossless_audit {
             0.0
         } else {
             self.damping_c
         };
-        let f_axis = self.stiffness_k * (self.finger_pos_m - w_proj)
-            + c_eff * (self.finger_vel_m_s - v_proj);
-        if f_axis.abs() >= self.slip_threshold_n {
-            self.engaged = false;
-            vert_bank.reflect_state_simd();
-            horiz_bank.reflect_state_simd();
-            return (0.0, 0.0);
-        }
+        let h = 0.5 * dt;
+        let v_rel_free = self.finger_vel_m_s - v_proj_free;
+
+        let f_axis = match self.phase {
+            PluckPhase::Drawing => {
+                let x_f_next = self.finger_pos_m + self.finger_vel_m_s * dt;
+                let x_f_mid = 0.5 * (self.finger_pos_m + x_f_next);
+                self.finger_pos_m = x_f_next;
+                let k = self.stiffness_k.max(1.0);
+                let denom = 1.0 + h * h * k * y_eff + h * c_eff * y_eff;
+                let f_unc = (k * (x_f_mid - w_proj_free) + c_eff * v_rel_free) / denom;
+                let f_applied = if f_unc.abs() >= self.slip_threshold_n {
+                    let f_peak = self.slip_threshold_n.copysign(f_unc);
+                    let v_rel_mid_peak = v_rel_free - h * y_eff * f_peak;
+                    self.phase = PluckPhase::Unloading;
+                    self.unload_start_force_n = f_peak;
+                    // Subtract viscous load at release so u -> 0+ matches f_peak continuously.
+                    self.unload_elastic_force_n = f_peak - c_eff * v_rel_mid_peak;
+                    self.unload_travel_m = 0.0;
+                    f_peak
+                } else {
+                    f_unc
+                };
+                let w_mid = w_proj_free + h * h * y_eff * f_applied;
+                let w_next = 2.0 * w_mid - w_proj_n;
+                let delta_next = x_f_next - w_next;
+                self.stored_energy_j = 0.5 * k * delta_next * delta_next;
+                f_applied
+            }
+            PluckPhase::Unloading => {
+                self.finger_pos_m += self.finger_vel_m_s * dt;
+                let v_rel_mag = v_rel_free
+                    .abs()
+                    .max(self.finger_vel_m_s.abs() * 0.5)
+                    .max(0.05);
+                self.unload_travel_m += v_rel_mag * dt;
+                let slip_w = if self.slip_width_m.is_finite() {
+                    self.slip_width_m.clamp(5.0e-5, 0.010)
+                } else {
+                    DEFAULT_SLIP_WIDTH_M
+                };
+                let u = (self.unload_travel_m / slip_w).min(1.0);
+                if u >= 1.0 {
+                    self.engaged = false;
+                    self.phase = PluckPhase::Idle;
+                    self.unload_start_force_n = 0.0;
+                    self.unload_elastic_force_n = 0.0;
+                    self.unload_travel_m = 0.0;
+                    self.stored_energy_j = 0.0;
+                    vert_bank.reflect_state_simd();
+                    horiz_bank.reflect_state_simd();
+                    return (0.0, 0.0);
+                }
+                let g = 1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
+                let c_g = c_eff * g;
+                let f_raw =
+                    (self.unload_elastic_force_n * g + c_g * v_rel_free) / (1.0 + h * c_g * y_eff);
+                let f_applied = if self.unload_start_force_n >= 0.0 {
+                    f_raw.max(0.0)
+                } else {
+                    f_raw.min(0.0)
+                };
+                self.stored_energy_j =
+                    0.5 * (self.unload_start_force_n * g).powi(2) / self.stiffness_k.max(1.0);
+                f_applied
+            }
+            PluckPhase::Idle => unreachable!("handled above"),
+        };
+
         let fv = cos_a * f_axis;
         let fh = sin_a * f_axis;
         vert_bank.scatter_and_reflect_simd(vert_access, fv, dt);
@@ -619,9 +737,13 @@ impl PluckExciter {
         (fv, fh)
     }
 
-    /// Stored fingertip elastic energy proxy (`0.0` once released).
+    /// Stored fingertip elastic potential energy (`J`; strictly `0.0` once released).
     #[inline]
     pub fn hamiltonian_energy_j(&self) -> f64 {
-        0.0
+        if self.engaged {
+            self.stored_energy_j
+        } else {
+            0.0
+        }
     }
 }
