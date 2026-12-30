@@ -33,6 +33,8 @@ pub mod junction;
 pub mod modal_bank;
 /// Conservative SAV nonlinearities (`QuarticStretching`, `FactoredAiryShell`, r-SAV).
 pub mod modal_sav;
+/// Shared 3D retarded Rayleigh–Sommerfeld multi-mic acoustic radiation.
+pub mod radiation;
 /// 1D lossy viscothermal bores, toneholes, and Levine-Schwinger radiation.
 pub mod waveguide;
 
@@ -46,6 +48,10 @@ pub use exciter::{
 };
 pub use junction::{DiracJunction, SchurPortWorkspace};
 pub use modal_bank::{ModalAccess, ModalBank, ModalBankSpec, ModalNonlinearity};
+pub use radiation::{
+    AirMedium, AperturePort3D, Element3D, MicArrayPreset, MicCapsuleSpec, ModalRayleighArray,
+    PolarPattern, RayleighMicArray,
+};
 pub use waveguide::{
     LevineSchwingerPort, LossyBore1D, NonlinearEulerHorn1D, PistonValveJunction, ToneholeNode,
     VISCOTHERMAL_POLES, Waveguide1D,
@@ -62,6 +68,9 @@ pub const RHO_AIR: f64 = 1.204;
 
 /// Single-authority speed of sound in dry air at 20 °C (`m / s`).
 pub const C_AIR: f64 = 343.2;
+
+/// Single-authority dynamic viscosity of dry air at 20 °C, 1 atm (`Pa * s`, Sutherland's law).
+pub const MU_AIR: f64 = 1.825e-5;
 
 /// Padding granularity (lanes) for adaptive `fearless_simd` loops (AVX2/AVX-512/NEON).
 pub const SIMD_PAD: usize = crate::math::SIMD_PAD_LANES;

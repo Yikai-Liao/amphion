@@ -28,6 +28,8 @@ pub mod math;
 mod params;
 /// Closed 4-primitive Port-Hamiltonian narrow waist (`PLIM-SAV-PH`).
 pub mod phs;
+/// Strictly feed-forward geometric early reflections and multi-band room FDN (outside `phs/`).
+pub mod room;
 
 pub use params::{
     DEFAULT_ROOM_MIX, INSTRUMENT_PARAM_ID, MacroParams, PARAM_METADATA, ParamMetadata,
