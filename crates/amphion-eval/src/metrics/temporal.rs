@@ -313,8 +313,11 @@ fn compute_reference_onsets(cand: &[f64], reference: &[f64], sr: f64) -> Referen
         reference_detected_onsets: on_r.len(),
         candidate_detected_onsets: on_c.len(),
         matched_onsets_50ms: errs_ms.len(),
-        reference_onset_recall_50ms: (!on_r.is_empty())
-            .then(|| errs_ms.len() as f64 / on_r.len() as f64),
+        reference_onset_recall_50ms: if on_r.is_empty() {
+            None
+        } else {
+            Some(errs_ms.len() as f64 / on_r.len() as f64)
+        },
         reference_onset_timing_mae_ms: mean_opt(&errs_ms),
     }
 }
