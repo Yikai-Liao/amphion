@@ -142,6 +142,7 @@ dependencies = [
  "assert_no_alloc",
  "nih_plug",
  "rtrb",
+ "serde_json",
 ]
 
 [[package]]
