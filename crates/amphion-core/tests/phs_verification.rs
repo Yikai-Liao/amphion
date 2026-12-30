@@ -2260,3 +2260,128 @@ fn modal_bank_set_pitch_ratio_preserves_displacement_continuity() {
         }
     }
 }
+
+#[test]
+fn modal_bank_set_pitch_ratio_work_and_sav_resync_are_exact() {
+    let n = 16;
+    let padded = pad_to_simd(n);
+    let gamma: Vec<f64> = (0..padded)
+        .map(|k| ((k + 1) as f64).powi(2) * 0.5)
+        .collect();
+    let shift_c0 = 1.0e-6;
+    let nl = ModalNonlinearity::QuarticStretching {
+        alpha: 2.5e7,
+        shift_c0,
+        drift_lambda: 30.0,
+        gamma: gamma.into_boxed_slice(),
+        g_scratch: vec![0.0; padded].into_boxed_slice(),
+        r_sav: 0.0,
+    };
+    let mut bank = sample_modal_bank(n, ModalDiscretization::PrewarpedCayley, SR_48K, Some(nl));
+    bank.set_lossless_audit(true);
+    excite_bank(&mut bank, 0.25);
+
+    for &ratio in &[1.122_462, 0.890_899, 12.0, 1.0] {
+        let e_before = bank.hamiltonian_energy_j();
+        let work_j = bank.set_pitch_ratio_work_j(ratio);
+        let e_after = bank.hamiltonian_energy_j();
+        let scale = e_before.max(e_after).max(1.0e-9);
+        assert!(
+            ((e_after - e_before) - work_j).abs() < 1.0e-13 * scale,
+            "ratio={ratio} work mismatch: dE={}, work={work_j}",
+            e_after - e_before
+        );
+        // Verify SAV state matches exact modal potential after pitch shift and Nyquist culling.
+        let sav_before_resync = bank.sav_energy_j();
+        bank.sync_sav_from_state();
+        let sav_after_resync = bank.sav_energy_j();
+        assert!(
+            (sav_before_resync - sav_after_resync).abs() < 1.0e-14 * sav_after_resync.max(shift_c0),
+            "ratio={ratio} SAV drift after set_pitch_ratio: {sav_before_resync:.6e} vs {sav_after_resync:.6e}"
+        );
+    }
+}
+
+#[test]
+fn pluck_exciter_cantilever_bevel_width_and_repluck_sync() {
+    let sr = SR_48K;
+    let dt = 1.0 / sr;
+    let n_modes = 24;
+    let f0 = 196.0_f64;
+    let len_m = 0.65_f64;
+    let mu = 0.0032_f64;
+    let norm = (2.0 / (mu * len_m)).sqrt();
+    let beta = 0.14_f64;
+    let angle = 0.55_f64;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let make_pair = || {
+        let mk = |detune: f64| {
+            let bank = ModalBank::from_spec(
+                ModalBankSpec {
+                    freq_hz: (1..=n_modes)
+                        .map(|k| f0 * detune * k as f64 * (1.0 + 0.00018 * (k * k) as f64).sqrt())
+                        .collect(),
+                    sigma_s_inv: (1..=n_modes).map(|k| 1.2 + 0.25 * k as f64).collect(),
+                    inv_mass: vec![1.0; n_modes],
+                    discretization: ModalDiscretization::PrewarpedCayley,
+                    nonlinear: None,
+                },
+                sr,
+            )
+            .unwrap();
+            let shapes: Vec<f64> = (1..=n_modes)
+                .map(|k| norm * (PI * k as f64 * beta).sin())
+                .collect();
+            let acc = ModalAccess::from_shapes(&shapes, &bank);
+            (bank, acc)
+        };
+        (mk(1.0), mk(1.0008))
+    };
+
+    // Larger physical bevel width produces a longer, softer high-frequency release.
+    let hf_energy = |slip_w: f64| -> f64 {
+        let ((mut bv, av), (mut bh, ah)) = make_pair();
+        let mut pluck = PluckExciter::new(1_800.0, 0.08, 4.5, angle).with_slip_width_m(slip_w);
+        pluck.trigger(1.2, angle, 4.5);
+        let mut forces = Vec::with_capacity(512);
+        for _ in 0..512 {
+            let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+            forces.push(cos_a * fv + sin_a * fh);
+        }
+        assert!(!pluck.engaged);
+        let mut total = 0.0_f64;
+        for i in 0..64 {
+            let w = TAU * (4_000.0 + (8_000.0 * i as f64) / 63.0) * dt;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (n, &x) in forces.iter().enumerate() {
+                let (s, c) = (w * n as f64).sin_cos();
+                re += x * c;
+                im -= x * s;
+            }
+            total += re * re + im * im;
+        }
+        total
+    };
+    let e_quill = hf_energy(0.00022);
+    let e_pipa = hf_energy(0.00050);
+    let e_guzheng = hf_energy(0.00140);
+    assert!(
+        e_quill > e_pipa && e_pipa > e_guzheng,
+        "expected monotonic bevel HF energy: quill={e_quill:.3e} > pipa={e_pipa:.3e} > guzheng={e_guzheng:.3e}"
+    );
+
+    // Caller setting `finger_pos_m = w_0` right after `trigger()` must start with zero phantom cantilever energy.
+    let ((mut bv, av), (mut bh, ah)) = make_pair();
+    bv.q[0] = 0.002 * bv.omega_prewarped[0];
+    let w0 = cos_a * bv.current_port_displacement(&av) + sin_a * bh.current_port_displacement(&ah);
+    let mut repluck = PluckExciter::new(1_800.0, 0.08, 4.5, angle).with_slip_width_m(0.0008);
+    repluck.trigger(1.2, angle, 4.5);
+    repluck.finger_pos_m = w0;
+    let (fv, fh) = repluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+    assert!(fv.is_finite() && fh.is_finite());
+    assert!(
+        (cos_a * fv + sin_a * fh).abs() < 0.25 * 4.5,
+        "re-pluck synced at w_0 injected phantom snap force: {}",
+        cos_a * fv + sin_a * fh
+    );
+}

@@ -470,8 +470,9 @@ impl Instrument for Pipa {
         let beta = (raw_dist / fret_len.max(0.14)).clamp(0.06, 0.45);
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
         let edge_share = ((0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.08, 0.25);
-        st.tune_fretted(note, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, edge_share);
-        st.update_tension_bend(0.0, 0.0);
+        let fret_work_j =
+            st.tune_fretted(note, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, edge_share);
+        let bend_work_j = st.update_tension_bend(0.0, 0.0);
 
         let lunzhi_damp = self.params.get(P_NAIL_LUNZHI);
         let (plant_dur, plant_damp, release_scale) = if is_lunzhi {
@@ -499,6 +500,7 @@ impl Instrument for Pipa {
             slip_width_m: 0.00050,
         };
         st.trigger_pluck(&trigger, lossless);
+        self.engine.record_external_work_j(fret_work_j + bend_work_j);
         self.engine.set_pitch_bend(bend);
     }
 

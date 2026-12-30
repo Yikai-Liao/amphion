@@ -10,7 +10,7 @@ use crate::phs::{
 use std::f64::consts::PI;
 
 /// Maximum live compliant pick/nail draw duration (`s`) before guaranteed release.
-const MAX_LIVE_DRAW_SECONDS: f64 = 0.011;
+const MAX_LIVE_DRAW_SECONDS: f64 = 0.028;
 /// Energy threshold below which an unplucked idle string sleeps in `O(1)` when not in lossless audit.
 const IDLE_SLEEP_ENERGY_J: f64 = 1.0e-22;
 /// Physical bridge/saddle crown contact width (`m`) for aperture lowpass filtering.
@@ -340,23 +340,26 @@ impl PluckedString {
         self.plant_steps_remaining > 0 || self.pluck.engaged
     }
 
-    /// Updates tension-press pitch ratio (`2^((base_press + live_bend)/12)`) strictly in place.
+    /// Updates tension-press pitch ratio (`2^((base_press + live_bend)/12)`) strictly in place,
+    /// returning the exact mechanical stretching/stopping work (`J`) performed on ringing modes.
     #[inline]
-    pub fn update_tension_bend(&mut self, base_press_semi: f64, live_bend_semi: f64) {
+    pub fn update_tension_bend(&mut self, base_press_semi: f64, live_bend_semi: f64) -> f64 {
         self.base_press_semi = base_press_semi.clamp(-4.0, 7.0);
         self.live_bend_semi = live_bend_semi.clamp(-12.0, 12.0);
         let ratio = 2.0_f64.powf((self.base_press_semi + self.live_bend_semi) / 12.0);
         let prev_v = self.vert_bank.pitch_ratio;
         let prev_h = self.horiz_bank.pitch_ratio;
-        self.vert_bank.set_pitch_ratio(ratio);
-        self.horiz_bank.set_pitch_ratio(ratio);
+        let work_v = self.vert_bank.set_pitch_ratio_work_j(ratio);
+        let work_h = self.horiz_bank.set_pitch_ratio_work_j(ratio);
         if self.vert_bank.pitch_ratio != prev_v || self.horiz_bank.pitch_ratio != prev_h {
             self.sync_active_caches();
         }
+        work_v + work_h
     }
 
     /// Retunes this string for a fretted MIDI note (`fret = midi - open_midi`) or open string
-    /// (`fret == 0`) strictly in place.
+    /// (`fret == 0`) strictly in place, returning the exact mechanical stopping/fretting work
+    /// (`J`) performed on ringing modes.
     #[allow(clippy::too_many_arguments)]
     pub fn tune_fretted(
         &mut self,
@@ -368,7 +371,8 @@ impl PluckedString {
         primary_width_m: f64,
         edge_width_m: f64,
         edge_share: f64,
-    ) {
+    ) -> f64 {
+        let e_before = self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j();
         let clamped_midi = midi_note.max(self.spec.open_midi);
         let fret = clamped_midi - self.spec.open_midi;
         self.active_midi = clamped_midi;
@@ -430,7 +434,10 @@ impl PluckedString {
         }
         let _ = self.vert_bank.prepare(self.sample_rate_hz);
         let _ = self.horiz_bank.prepare(self.sample_rate_hz);
+        self.vert_bank.sync_sav_from_state();
+        self.horiz_bank.sync_sav_from_state();
         self.rebuild_accesses(beta, b_eff, primary_width_m, edge_width_m, edge_share);
+        (self.vert_bank.hamiltonian_energy_j() + self.horiz_bank.hamiltonian_energy_j()) - e_before
     }
 
     /// Rebuilds un-culled geometric pluck, fret, bridge-slope, and polarization vectors
@@ -649,8 +656,7 @@ impl PluckedString {
         self.pluck.stiffness_k = k_pluck;
         self.pluck.damping_c = c_pluck;
         self.pluck_base_k = k_pluck;
-        // Track 2 wires `self.pluck.slip_width_m = cfg.slip_width_m.clamp(5.0e-5, 0.010);`
-        let _slip_width_m = cfg.slip_width_m.clamp(5.0e-5, 0.010);
+        self.pluck.slip_width_m = cfg.slip_width_m.clamp(5.0e-5, 0.010);
 
         let beta = cfg.beta.clamp(0.05, 0.485);
         let k_string = self.spec.tension_n / (len * beta * (1.0 - beta)).max(1e-3);
