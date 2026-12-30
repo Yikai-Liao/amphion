@@ -10,47 +10,48 @@
 //! - **Failure**: Validation returns `Err(&'static str)` before any GPU allocation.
 
 use crate::GpuPrecision;
+pub use amphion_core::phs::FdnMixerKind;
 use amphion_core::instruments::ModalBodyTableExport;
-use amphion_core::phs::FdnMixerKind as CoreFdnMixerKind;
 
 /// Fixed GPU workgroup thread count (8 NVIDIA warps / 4 AMD wavefronts).
 pub const MODAL_WORKGROUP_THREADS: u32 = 256;
 
-/// Unitary orthogonal mixer family compiled into `amphion_modal_body_fdn_kernel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum FdnMixerKind {
-    /// 64-channel Fast Walsh-Hadamard Transform (`233b249` ConcertPiano room/cavity FDN).
-    Fwht64 = 0,
-    /// 16-channel Fast Walsh-Hadamard Transform (compact instrument cavities).
-    Fwht16 = 1,
-    /// 8-channel 2-group Givens-Householder reflector (DiffGFDN, Das et al. IEEE TASLP 2026).
-    GivensDiffGfdn8 = 2,
+/// Returns the compile-time `amphion_modal_body_fdn_kernel` discriminant for `kind`.
+#[inline]
+pub const fn fdn_mixer_kernel_id(kind: FdnMixerKind) -> u32 {
+    match kind {
+        FdnMixerKind::Fwht64 => 0,
+        FdnMixerKind::Fwht16 => 1,
+        FdnMixerKind::GivensDiffGfdn8 { .. } => 2,
+    }
 }
 
-impl FdnMixerKind {
-    /// Required FDN channel count for this orthogonal mixer.
-    #[inline]
-    pub const fn channels(self) -> u32 {
-        match self {
-            Self::Fwht64 => 64,
-            Self::Fwht16 => 16,
-            Self::GivensDiffGfdn8 => 8,
-        }
+/// Returns the default power-of-two delay-line stride per FDN channel for `kind`.
+#[inline]
+pub const fn fdn_mixer_default_stride(kind: FdnMixerKind) -> u32 {
+    match kind {
+        FdnMixerKind::Fwht64 => 4096,
+        FdnMixerKind::Fwht16 | FdnMixerKind::GivensDiffGfdn8 { .. } => 2048,
     }
+}
 
-    /// Default power-of-two delay-line stride per FDN channel.
-    #[inline]
-    pub const fn default_stride(self) -> u32 {
-        match self {
-            Self::Fwht64 => 4096,
-            Self::Fwht16 | Self::GivensDiffGfdn8 => 2048,
-        }
+/// Reconstructs an [`FdnMixerKind`] tag from its kernel discriminant `0..=2`.
+///
+/// Actual per-instance `GivensDiffGfdn8` coupling angles reside in `ModalBodyTables::fdn_params_soa`.
+#[inline]
+pub(crate) const fn fdn_mixer_from_kernel_id(id: u32) -> FdnMixerKind {
+    match id {
+        0 => FdnMixerKind::Fwht64,
+        1 => FdnMixerKind::Fwht16,
+        _ => FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 1.0,
+            couple_sin: 0.0,
+        },
     }
 }
 
 /// Compile-time and dispatch geometry configuration for `amphion_modal_body_fdn_kernel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModalBodyConfig {
     /// Number of persistent GPU-stepped upper/body modes (`0..=65536`).
     pub upper_modes: u32,
@@ -120,8 +121,8 @@ impl ModalBodyConfig {
         Self {
             upper_modes,
             core_modes: 0,
-            fdn_channels: mixer_kind.channels(),
-            fdn_stride: mixer_kind.default_stride(),
+            fdn_channels: mixer_kind.channels() as u32,
+            fdn_stride: fdn_mixer_default_stride(mixer_kind),
             mixer_kind,
             frames,
             instances: 1,
@@ -139,11 +140,7 @@ impl ModalBodyConfig {
         lossless: bool,
     ) -> Result<Self, &'static str> {
         export.validate()?;
-        let mixer_kind = match export.fdn_mixer {
-            CoreFdnMixerKind::Fwht64 => FdnMixerKind::Fwht64,
-            CoreFdnMixerKind::Fwht16 => FdnMixerKind::Fwht16,
-            CoreFdnMixerKind::GivensDiffGfdn8 { .. } => FdnMixerKind::GivensDiffGfdn8,
-        };
+        let mixer_kind = export.fdn_mixer;
         let fdn_channels = export.fdn_channels as u32;
         let fdn_stride = if fdn_channels > 0 {
             export.required_fdn_stride()
@@ -166,7 +163,7 @@ impl ModalBodyConfig {
     }
 
     /// Computes the smallest power-of-two delay-line stride `>= max(fdn_lens)` and
-    /// `>= mixer.default_stride()`, supporting 96/192 kHz Piano (`5,722`/`11,444`) and
+    /// `>= fdn_mixer_default_stride(mixer)`, supporting 96/192 kHz Piano (`5,722`/`11,444`) and
     /// 48 kHz Snare/Timpani (`3,077`) without failing validation.
     #[inline]
     pub fn required_fdn_stride(mixer: FdnMixerKind, fdn_lens: &[u32]) -> u32 {
@@ -174,7 +171,7 @@ impl ModalBodyConfig {
         max_len
             .checked_next_power_of_two()
             .unwrap_or(max_len)
-            .max(mixer.default_stride())
+            .max(fdn_mixer_default_stride(mixer))
     }
 
     /// Returns a copy of this configuration with an explicit `fdn_stride`.
@@ -235,7 +232,7 @@ impl ModalBodyConfig {
             return Err("frames and instances must be non-zero");
         }
         if self.fdn_channels > 0 {
-            if self.fdn_channels != self.mixer_kind.channels() {
+            if self.fdn_channels != self.mixer_kind.channels() as u32 {
                 return Err("fdn_channels must match mixer_kind channel count");
             }
             if self.fdn_channels > self.upper_modes {
@@ -455,8 +452,8 @@ impl ModalBodyTables {
         }
 
         let (couple_cos, couple_sin) = match export.fdn_mixer {
-            CoreFdnMixerKind::Fwht64 | CoreFdnMixerKind::Fwht16 => (1.0, 0.0),
-            CoreFdnMixerKind::GivensDiffGfdn8 {
+            FdnMixerKind::Fwht64 | FdnMixerKind::Fwht16 => (1.0, 0.0),
+            FdnMixerKind::GivensDiffGfdn8 {
                 couple_cos,
                 couple_sin,
             } => (couple_cos, couple_sin),
@@ -567,7 +564,7 @@ pub fn apply_unitary_mixer_f64(
                 *x *= scale;
             }
         }
-        FdnMixerKind::GivensDiffGfdn8 => {
+        FdnMixerKind::GivensDiffGfdn8 { .. } => {
             let (ca, sa) = (couple_cos, couple_sin);
             let s0 = 0.5 * (v[0] + v[1] + v[2] + v[3]);
             let s1 = 0.5 * (v[4] + v[5] + v[6] + v[7]);

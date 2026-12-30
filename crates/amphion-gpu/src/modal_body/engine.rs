@@ -15,7 +15,7 @@
 use super::kernel::{
     amphion_modal_body_fdn_kernel, reduce_workgroups_stereo_kernel, reset_modal_body_state_kernel,
 };
-use super::spec::{MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables};
+use super::spec::{MODAL_WORKGROUP_THREADS, ModalBodyConfig, ModalBodyTables, fdn_mixer_kernel_id};
 use crate::staging::{
     GpuStagingRing, StagingRingConfig, persistent_tensor_float, persistent_tensor_u32,
     read_tensor_as_f64_into, write_tensor_from_f32, write_tensor_subrange_from_f64,
@@ -352,7 +352,7 @@ impl ModalBodyGpuEngine {
     }
 
     /// Configures per-block smooth passive FDN `room_mix` ramps `[mix_start, mix_end]` in
-    /// `[0.0, 1.0]` for compact batch slots `0..ramps.len()`.
+    /// `[0.0, 2.0]` for compact batch slots `0..ramps.len()`.
     pub fn set_room_mix_ramps(&mut self, ramps: &[(f32, f32)]) -> Result<(), String> {
         self.staging.set_room_mix_ramps(ramps)
     }
@@ -508,7 +508,7 @@ impl ModalBodyGpuEngine {
                     self.config.core_modes,
                     self.config.fdn_channels,
                     self.config.fdn_stride,
-                    self.config.mixer_kind as u32,
+                    fdn_mixer_kernel_id(self.config.mixer_kind),
                     self.config.frames,
                     self.config.lossless,
                     self.has_port3,
@@ -543,7 +543,7 @@ impl ModalBodyGpuEngine {
                     self.config.core_modes,
                     self.config.fdn_channels,
                     self.config.fdn_stride,
-                    self.config.mixer_kind as u32,
+                    fdn_mixer_kernel_id(self.config.mixer_kind),
                     self.config.frames,
                     self.config.lossless,
                     self.has_port3,

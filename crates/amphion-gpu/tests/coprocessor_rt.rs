@@ -22,7 +22,7 @@ static ALLOCATOR: AllocDisabler = AllocDisabler;
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_test_body_tables(modes: usize, mixer: FdnMixerKind) -> ModalBodyTables {
-    let fc = mixer.channels() as usize;
+    let fc = mixer.channels();
     let sr = 48_000.0_f64;
     let mut upper = vec![0.0_f64; modes * 7];
     for m in 0..modes {

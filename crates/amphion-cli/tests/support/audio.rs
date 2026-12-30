@@ -95,8 +95,16 @@ fn end_to_end_midi_renders_piano_gpu_parity_and_cpu_native_instruments() {
     let piano_events = crate::midi::parse(&build_single_note_smf(60)).unwrap();
     let mut simd_l = vec![0.0_f32; frames];
     let mut simd_r = vec![0.0_f32; frames];
-    let mut simd_insts =
-        build_instruments(48_000, InstrumentId::ConcertPiano, macros, None, false, "simd").unwrap();
+    let mut simd_insts = build_instruments(
+        48_000,
+        InstrumentId::ConcertPiano,
+        macros,
+        None,
+        true,
+        false,
+        "simd",
+    )
+    .unwrap();
     let simd_stats =
         crate::midi::render(&piano_events, &mut simd_l, &mut simd_r, 48_000, &mut simd_insts)
             .unwrap();
@@ -111,6 +119,7 @@ fn end_to_end_midi_renders_piano_gpu_parity_and_cpu_native_instruments() {
             InstrumentId::ConcertPiano,
             macros,
             None,
+            true,
             false,
             backend,
         )
@@ -158,11 +167,92 @@ fn end_to_end_midi_renders_piano_gpu_parity_and_cpu_native_instruments() {
         let events = crate::midi::parse(&build_single_note_smf(note)).unwrap();
         let mut l = vec![0.0_f32; frames];
         let mut r = vec![0.0_f32; frames];
-        let mut insts = build_instruments(48_000, id, macros, None, false, "auto").unwrap();
+        let mut insts = build_instruments(48_000, id, macros, None, true, false, "auto").unwrap();
         let stats = crate::midi::render(&events, &mut l, &mut r, 48_000, &mut insts).unwrap();
         assert_eq!(stats.gpu_blocks_used, 0);
         assert!(stats.primitive_steps > 0);
         assert!(l.iter().chain(&r).all(|v| v.is_finite()));
         assert!(l.iter().chain(&r).any(|v| v.abs() > 1e-4));
     }
+}
+
+#[test]
+fn cli_rpn_pitch_bend_cc2_and_simd_piano_sostenuto_work() {
+    let macros = MacroParams::default();
+    let make_smf = |rpn_semi: Option<u8>, cc2: u8, sostenuto: bool| -> Vec<u8> {
+        let mut track = Vec::new();
+        if let Some(semi) = rpn_semi {
+            track.extend_from_slice(&[0x00, 0xB0, 101, 0, 0x00, 0xB0, 100, 0]);
+            track.extend_from_slice(&[0x00, 0xB0, 6, semi, 0x00, 0xB0, 38, 0]);
+        }
+        track.extend_from_slice(&[0x00, 0xB0, 2, cc2]);
+        track.extend_from_slice(&[0x00, 0xE0, 0x7F, 0x7F]); // max up bend
+        track.extend_from_slice(&[0x00, 0x90, 48, 110]);
+        if sostenuto {
+            track.extend_from_slice(&[0x10, 0xB0, 66, 127]);
+        }
+        track.extend_from_slice(&[0x81, 0x40, 0x80, 48, 0]); // NoteOff
+        track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&480u16.to_be_bytes());
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&track);
+        smf
+    };
+
+    let render_simd = |smf: &[u8]| -> (Vec<f32>, Vec<f32>) {
+        let events = crate::midi::parse(smf).unwrap();
+        let mut insts = build_instruments(
+            48_000,
+            InstrumentId::ConcertPiano,
+            macros,
+            None,
+            true,
+            false,
+            "simd",
+        )
+        .unwrap();
+        let mut l = vec![0.0_f32; 24_000];
+        let mut r = vec![0.0_f32; 24_000];
+        crate::midi::render(&events, &mut l, &mut r, 48_000, &mut insts).unwrap();
+        (l, r)
+    };
+
+    // CC 2 = 0 silences output.
+    let (ml, mr) = render_simd(&make_smf(None, 0, false));
+    assert!(ml.iter().chain(&mr).all(|&s| s.abs() < 1e-6));
+
+    // RPN (0, 0) ±12 st differs clearly from ±2 st default.
+    let (bl2, _) = render_simd(&make_smf(None, 127, false));
+    let (bl12, _) = render_simd(&make_smf(Some(12), 127, false));
+    let diff = bl2
+        .iter()
+        .zip(&bl12)
+        .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(diff > 1e-2, "CLI RPN (0, 0) must change pitch bend (diff={diff})");
+
+    // --backend simd Piano honors CC66 sostenuto identically to GPU.
+    let (dl, dr) = render_simd(&make_smf(None, 127, false));
+    let (sl, sr) = render_simd(&make_smf(None, 127, true));
+    let e_dry: f64 = dl[16_000..]
+        .iter()
+        .chain(&dr[16_000..])
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    let e_sost: f64 = sl[16_000..]
+        .iter()
+        .chain(&sr[16_000..])
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    assert!(
+        e_sost > e_dry * 4.0,
+        "CLI simd Piano must honor CC66 sostenuto (e_sost={e_sost:.3e}, e_dry={e_dry:.3e})"
+    );
 }

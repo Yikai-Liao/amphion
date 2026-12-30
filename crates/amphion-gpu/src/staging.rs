@@ -379,7 +379,7 @@ pub struct StagingSlot {
     pub core_qv_dev: TensorHandle,
     /// Per-instance per-frame port drive `[instances * max_frames * drive_stride]` (`2 KiB/inst` for 128f `f32` 2-port).
     pub drive_dev: TensorHandle,
-    /// Per-batch-slot smooth FDN room-mix ramp `[instances * 2]` (`[mix_start, mix_end]` in `[0, 1]`).
+    /// Per-batch-slot smooth FDN room-mix ramp `[instances * 2]` (`[mix_start, mix_end]` in `[0, 2]`).
     pub room_mix_dev: TensorHandle,
     /// Per-workgroup intermediate stereo sums `[instances * wgs_per_instance * max_frames * 2]`.
     pub wg_audio_lr_dev: TensorHandle,
@@ -534,9 +534,9 @@ impl GpuStagingRing {
         }
         let mut changed = false;
         for (i, &(s, e)) in ramps.iter().enumerate() {
-            if !s.is_finite() || !e.is_finite() || !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&e) {
+            if !s.is_finite() || !e.is_finite() || !(0.0..=2.0).contains(&s) || !(0.0..=2.0).contains(&e) {
                 return Err(format!(
-                    "room_mix ramp[{i}] = ({s}, {e}) must be finite and within [0.0, 1.0]"
+                    "room_mix ramp[{i}] = ({s}, {e}) must be finite and within [0.0, 2.0]"
                 ));
             }
             if self.host_room_mix[i * 2] != s || self.host_room_mix[i * 2 + 1] != e {

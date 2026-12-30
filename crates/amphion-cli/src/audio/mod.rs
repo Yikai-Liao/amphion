@@ -1,14 +1,18 @@
 //! Instrument instantiation over [`InstrumentId`] + [`ModalBodyGpuEngine`] /
-//! [`SharedGpuScheduler`] and scalar-only BS.1770-4 loudness normalization.
+//! [`SharedGpuScheduler`], calibrated default-preset loading, and scalar-only BS.1770-4
+//! loudness normalization.
 
 use crate::Result;
 use amphion_core::MacroParams;
-use amphion_core::instruments::keyboard::ConcertPiano;
-use amphion_core::instruments::{Instrument, InstrumentId, parse_and_apply_preset};
+use amphion_core::instruments::keyboard::{CanonicalDiscreteSpec, ConcertPiano};
+use amphion_core::instruments::{
+    DefaultPresetSpec, Instrument, InstrumentId, PassiveBodyBpttPreset, parse_and_apply_preset,
+};
 use amphion_gpu::{
     GpuRuntime, GpuSlotHandle, ModalBodyGpuEngine, ModalBodyTables, SharedGpuScheduler,
 };
 use ebur128_stream::{AnalyzerBuilder, Channel, Mode};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -53,30 +57,43 @@ pub fn condition(left: &mut [f32], right: &mut [f32], rate: u32, target: f64) ->
     measure(left, right, rate)
 }
 
-/// Boxed state for GPU-accelerated Piano variants so [`CliInstrument`] stays compact.
-pub struct PianoGpuSyncState {
-    pub piano: ConcertPiano,
+/// Boxed GPU buffers for synchronous `ModalBodyGpuEngine` Piano execution.
+pub struct PianoGpuSyncBuffers {
     pub gpu: ModalBodyGpuEngine,
     pub drive: [f32; CLI_GPU_BLOCK_FRAMES * 4],
     pub out_l: [f32; CLI_GPU_BLOCK_FRAMES],
     pub out_r: [f32; CLI_GPU_BLOCK_FRAMES],
 }
 
-/// Boxed state for async-scheduled GPU Piano variant.
-pub struct PianoGpuAsyncState {
-    pub piano: ConcertPiano,
+/// Boxed GPU buffers for async-scheduled `SharedGpuScheduler` Piano execution.
+pub struct PianoGpuAsyncBuffers {
     pub slot: GpuSlotHandle,
     pub drive: [f32; CLI_GPU_BLOCK_FRAMES * 4],
     pub out_l: [f32; CLI_GPU_BLOCK_FRAMES],
     pub out_r: [f32; CLI_GPU_BLOCK_FRAMES],
 }
 
-/// Thin concrete CLI execution wrapper over registered Layer-3 instruments and CubeCL GPU.
+/// Backend selected for `CliInstrument::Piano` (controls always route identically).
+pub enum PianoBackend {
+    /// CPU `fearless_simd` execution (`--backend simd` or no hardware GPU under `auto`).
+    Cpu {
+        buf_l: Box<[f32; CLI_GPU_BLOCK_FRAMES]>,
+        buf_r: Box<[f32; CLI_GPU_BLOCK_FRAMES]>,
+    },
+    /// Synchronous `ModalBodyGpuEngine` upper-body execution (0 latency).
+    GpuSync(Box<PianoGpuSyncBuffers>),
+    /// Asynchronous `SharedGpuScheduler` upper-body execution.
+    GpuAsync(Box<PianoGpuAsyncBuffers>),
+}
+
+/// Thin concrete CLI execution wrapper unifying `ConcertPiano` controls across CPU and GPU
+/// backends alongside CPU-native Layer-3 instruments.
 pub enum CliInstrument {
-    /// ConcertPiano upper body accelerated synchronously via [`ModalBodyGpuEngine`] (0 latency).
-    PianoGpuSync(Box<PianoGpuSyncState>),
-    /// ConcertPiano upper body scheduled asynchronously via [`SharedGpuScheduler`].
-    PianoGpuAsync(Box<PianoGpuAsyncState>),
+    /// Single authoritative `ConcertPiano` control path across `Cpu`, `GpuSync`, and `GpuAsync`.
+    Piano {
+        piano: Box<ConcertPiano>,
+        backend: PianoBackend,
+    },
     /// CPU `fearless_simd` Layer-3 instrument execution.
     CpuNative {
         inst: Box<dyn Instrument>,
@@ -96,51 +113,47 @@ pub struct BlockMetrics {
 impl CliInstrument {
     pub fn note_on(&mut self, note: u8, velocity: f64) {
         match self {
-            Self::PianoGpuSync(s) => s.piano.note_on(note, velocity),
-            Self::PianoGpuAsync(s) => s.piano.note_on(note, velocity),
+            Self::Piano { piano, .. } => piano.note_on(note, velocity),
             Self::CpuNative { inst, .. } => inst.note_on(note, velocity),
         }
     }
 
     pub fn note_off(&mut self, note: u8) {
         match self {
-            Self::PianoGpuSync(s) => s.piano.note_off(note),
-            Self::PianoGpuAsync(s) => s.piano.note_off(note),
+            Self::Piano { piano, .. } => piano.note_off(note),
             Self::CpuNative { inst, .. } => inst.note_off(note),
         }
     }
 
-    pub fn control_change(&mut self, cc: u8, value: u8) {
+    pub fn control_change(&mut self, cc: u8, value: u8) -> Result<()> {
         let norm = f64::from(value.min(127)) / 127.0;
         match cc {
-            11 => match self {
-                Self::PianoGpuSync(s) => s.piano.set_expression(norm),
-                Self::PianoGpuAsync(s) => s.piano.set_expression(norm),
+            2 | 11 => match self {
+                Self::Piano { piano, .. } => piano.set_expression(norm),
                 Self::CpuNative { inst, .. } => inst.set_expression(norm),
             },
             64 => match self {
-                Self::PianoGpuSync(s) => s.piano.set_pedal(norm),
-                Self::PianoGpuAsync(s) => s.piano.set_pedal(norm),
+                Self::Piano { piano, .. } => piano.set_pedal(norm),
                 Self::CpuNative { inst, .. } => inst.set_pedal(norm),
             },
-            66 => match self {
-                Self::PianoGpuSync(s) => s.piano.set_sostenuto(norm),
-                Self::PianoGpuAsync(s) => s.piano.set_sostenuto(norm),
-                Self::CpuNative { .. } => {}
-            },
-            67 => match self {
-                Self::PianoGpuSync(s) => s.piano.set_una_corda(norm),
-                Self::PianoGpuAsync(s) => s.piano.set_una_corda(norm),
-                Self::CpuNative { .. } => {}
-            },
-            120 => match self {
-                Self::PianoGpuSync(s) => {
-                    s.piano.reset();
-                    let _ = s.gpu.reset();
+            66 => {
+                if let Self::Piano { piano, .. } = self {
+                    piano.set_sostenuto(norm);
                 }
-                Self::PianoGpuAsync(s) => {
-                    s.piano.reset();
-                    s.slot.reset();
+            }
+            67 => {
+                if let Self::Piano { piano, .. } = self {
+                    piano.set_una_corda(norm);
+                }
+            }
+            120 => match self {
+                Self::Piano { piano, backend } => {
+                    piano.reset();
+                    match backend {
+                        PianoBackend::Cpu { .. } => {}
+                        PianoBackend::GpuSync(s) => s.gpu.reset()?,
+                        PianoBackend::GpuAsync(s) => s.slot.reset(),
+                    }
                 }
                 Self::CpuNative { inst, .. } => inst.reset(),
             },
@@ -151,47 +164,45 @@ impl CliInstrument {
             }
             _ => {}
         }
+        Ok(())
     }
 
     pub fn set_pitch_bend(&mut self, semitones: f64) {
         match self {
-            Self::PianoGpuSync(s) => s.piano.set_pitch_bend(semitones),
-            Self::PianoGpuAsync(s) => s.piano.set_pitch_bend(semitones),
+            Self::Piano { piano, .. } => piano.set_pitch_bend(semitones),
             Self::CpuNative { inst, .. } => inst.set_pitch_bend(semitones),
         }
     }
 
     pub fn total_hamiltonian_energy_j(&self) -> f64 {
         match self {
-            Self::PianoGpuSync(s) => s.piano.energy_ledger().total_j(),
-            Self::PianoGpuAsync(s) => s.piano.energy_ledger().total_j(),
+            Self::Piano { piano, .. } => piano.energy_ledger().total_j(),
             Self::CpuNative { inst, .. } => inst.energy_ledger().total_j(),
         }
     }
 
     pub fn primitive_steps(&self) -> u64 {
         match self {
-            Self::PianoGpuSync(s) => s.piano.primitive_usage().total_steps(),
-            Self::PianoGpuAsync(s) => s.piano.primitive_usage().total_steps(),
+            Self::Piano { piano, .. } => piano.primitive_usage().total_steps(),
             Self::CpuNative { inst, .. } => inst.primitive_usage().total_steps(),
         }
     }
 
-    /// Accumulates one sample of core excitation on GPU-split Piano or renders via CPU.
-    /// For GPU-split Piano, `step_gpu_core_frame` fills `drive[slot_frame]` so sample-accurate
-    /// MIDI events fire at exact offsets within each 128-frame block.
+    /// Accumulates one sample of core excitation on GPU-split Piano.
     pub fn step_gpu_core_frame(&mut self, frame_in_block: usize) {
         let off = frame_in_block * 4;
-        match self {
-            Self::PianoGpuSync(s) => {
-                let d = s.piano.step_core_frame_port_only_for_gpu();
-                s.drive[off..off + 4].copy_from_slice(&d);
+        if let Self::Piano { piano, backend } = self {
+            match backend {
+                PianoBackend::GpuSync(s) => {
+                    let d = piano.step_core_frame_port_only_for_gpu();
+                    s.drive[off..off + 4].copy_from_slice(&d);
+                }
+                PianoBackend::GpuAsync(s) => {
+                    let d = piano.step_core_frame_port_only_for_gpu();
+                    s.drive[off..off + 4].copy_from_slice(&d);
+                }
+                PianoBackend::Cpu { .. } => {}
             }
-            Self::PianoGpuAsync(s) => {
-                let d = s.piano.step_core_frame_port_only_for_gpu();
-                s.drive[off..off + 4].copy_from_slice(&d);
-            }
-            Self::CpuNative { .. } => {}
         }
     }
 
@@ -204,8 +215,11 @@ impl CliInstrument {
         mix_right: &mut [f32],
     ) -> Result<BlockMetrics> {
         let valid = valid_frames.min(CLI_GPU_BLOCK_FRAMES);
-        match self {
-            Self::PianoGpuSync(s) => {
+        let Self::Piano { piano, backend } = self else {
+            return Ok(BlockMetrics::default());
+        };
+        match backend {
+            PianoBackend::GpuSync(s) => {
                 if valid < CLI_GPU_BLOCK_FRAMES {
                     s.drive[valid * 4..].fill(0.0);
                 }
@@ -213,9 +227,7 @@ impl CliInstrument {
                     .gpu
                     .process_block(&[], &[], &s.drive, &mut s.out_l, &mut s.out_r)?;
                 for f in 0..valid {
-                    let y = s
-                        .piano
-                        .finalize_gpu_frame(f64::from(s.out_l[f]), f64::from(s.out_r[f]));
+                    let y = piano.finalize_gpu_frame(f64::from(s.out_l[f]), f64::from(s.out_r[f]));
                     mix_left[f] += y[0];
                     mix_right[f] += y[1];
                 }
@@ -226,11 +238,19 @@ impl CliInstrument {
                     shader_timed_blocks: u64::from(ns > 0),
                 })
             }
-            Self::PianoGpuAsync(s) => {
+            PianoBackend::GpuAsync(s) => {
                 if valid < CLI_GPU_BLOCK_FRAMES {
                     s.drive[valid * 4..].fill(0.0);
                 }
-                let _ = s.slot.submit_block_pipelined(&s.drive);
+                let submitted = s.slot.submit_block_pipelined(&s.drive);
+                if !submitted {
+                    return Ok(BlockMetrics {
+                        gpu_blocks: 0,
+                        deadline_misses: 1,
+                        gpu_shader_ns: 0,
+                        shader_timed_blocks: 0,
+                    });
+                }
                 // Offline CLI waits cleanly for the async scheduler wave before popping once so
                 // rendered WAV matches sync GPU & CPU bit-accurately with zero spurious misses.
                 for _ in 0..400 {
@@ -247,37 +267,165 @@ impl CliInstrument {
                     shader_timed_blocks: u64::from(st.gpu_batch_duration_ns > 0),
                 };
                 for f in 0..valid {
-                    let y = s
-                        .piano
-                        .finalize_gpu_frame(f64::from(s.out_l[f]), f64::from(s.out_r[f]));
+                    let y = piano.finalize_gpu_frame(f64::from(s.out_l[f]), f64::from(s.out_r[f]));
                     mix_left[f] += y[0];
                     mix_right[f] += y[1];
                 }
                 Ok(metrics)
             }
-            Self::CpuNative { .. } => Ok(BlockMetrics::default()),
+            PianoBackend::Cpu { .. } => Ok(BlockMetrics::default()),
         }
     }
 
     pub fn is_gpu_split(&self) -> bool {
-        matches!(self, Self::PianoGpuSync(_) | Self::PianoGpuAsync(_))
+        matches!(
+            self,
+            Self::Piano {
+                backend: PianoBackend::GpuSync(_) | PianoBackend::GpuAsync(_),
+                ..
+            }
+        )
     }
 
     pub fn render_cpu_span(&mut self, mix_left: &mut [f32], mix_right: &mut [f32]) {
-        if let Self::CpuNative { inst, buf_l, buf_r } = self {
-            let total = mix_left.len().min(mix_right.len());
-            let mut off = 0usize;
-            while off < total {
-                let n = (total - off).min(CLI_GPU_BLOCK_FRAMES);
-                inst.process_block(&mut buf_l[..n], &mut buf_r[..n]);
-                for i in 0..n {
-                    mix_left[off + i] += buf_l[i];
-                    mix_right[off + i] += buf_r[i];
+        let (inst, buf_l, buf_r): (&mut dyn Instrument, &mut [f32; CLI_GPU_BLOCK_FRAMES], &mut [f32; CLI_GPU_BLOCK_FRAMES]) =
+            match self {
+                Self::Piano {
+                    piano,
+                    backend: PianoBackend::Cpu { buf_l, buf_r },
+                } => (piano.as_mut(), buf_l.as_mut(), buf_r.as_mut()),
+                Self::CpuNative { inst, buf_l, buf_r } => {
+                    (inst.as_mut(), buf_l.as_mut(), buf_r.as_mut())
                 }
-                off += n;
+                _ => return,
+            };
+        let total = mix_left.len().min(mix_right.len());
+        let mut off = 0usize;
+        while off < total {
+            let n = (total - off).min(CLI_GPU_BLOCK_FRAMES);
+            inst.process_block(&mut buf_l[..n], &mut buf_r[..n]);
+            for i in 0..n {
+                mix_left[off + i] += buf_l[i];
+                mix_right[off + i] += buf_r[i];
+            }
+            off += n;
+        }
+    }
+}
+
+fn embedded_preset_json(relpath: &str) -> Option<&'static str> {
+    match relpath {
+        "data/presets/violin_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/violin_calibrated.json"))
+        }
+        "data/presets/violin_bptt.json" => {
+            Some(include_str!("../../../../data/presets/violin_bptt.json"))
+        }
+        "data/presets/cello_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/cello_calibrated.json"))
+        }
+        "data/presets/cello_bptt.json" => {
+            Some(include_str!("../../../../data/presets/cello_bptt.json"))
+        }
+        "data/presets/erhu_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/erhu_calibrated.json"))
+        }
+        "data/presets/guitar_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/guitar_calibrated.json"))
+        }
+        "data/presets/guitar_bptt.json" => {
+            Some(include_str!("../../../../data/presets/guitar_bptt.json"))
+        }
+        "data/presets/guzheng_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/guzheng_calibrated.json"))
+        }
+        "data/presets/pipa_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/pipa_calibrated.json"))
+        }
+        "data/presets/snare_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/snare_calibrated.json"))
+        }
+        "data/presets/timpani_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/timpani_calibrated.json"))
+        }
+        "data/presets/marimba_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/marimba_calibrated.json"))
+        }
+        "data/presets/gong_calibrated.json" => {
+            Some(include_str!("../../../../data/presets/gong_calibrated.json"))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_preset_json(relpath: &str) -> Result<String> {
+    if let Some(root) = std::env::var_os("AMPHION_REPO_ROOT").filter(|v| !v.is_empty()) {
+        let candidate = Path::new(&root).join(relpath);
+        if candidate.is_file() {
+            return Ok(std::fs::read_to_string(&candidate)?);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            let candidate = ancestor.join(relpath);
+            if candidate.is_file() {
+                return Ok(std::fs::read_to_string(&candidate)?);
             }
         }
     }
+    let workspace_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relpath);
+    if workspace_candidate.is_file() {
+        return Ok(std::fs::read_to_string(&workspace_candidate)?);
+    }
+    embedded_preset_json(relpath)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing calibrated preset asset '{relpath}'").into())
+}
+
+fn apply_default_presets(id: InstrumentId, inst: &mut dyn Instrument) -> Result<()> {
+    let desc = id.descriptor();
+    match desc.default_preset {
+        DefaultPresetSpec::None | DefaultPresetSpec::CanonicalPiano(_) => {}
+        DefaultPresetSpec::Physical(relpath) => {
+            let json = resolve_preset_json(relpath)?;
+            parse_and_apply_preset(id, inst, &json)?;
+        }
+    }
+    if let Some(bptt_rel) = desc.default_bptt_relpath {
+        let json = resolve_preset_json(bptt_rel)?;
+        let bp: PassiveBodyBpttPreset = serde_json::from_str(&json)?;
+        inst.apply_body_bptt_preset(Some(&bp))
+            .map_err(str::to_string)?;
+    }
+    Ok(())
+}
+
+fn build_concert_piano(
+    sr: f64,
+    preset_json: Option<&str>,
+    use_default_preset: bool,
+) -> Result<ConcertPiano> {
+    if let Some(json) = preset_json {
+        let val: serde_json::Value = serde_json::from_str(json)?;
+        let is_canonical = val
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("schema_version"));
+        if is_canonical {
+            let spec = CanonicalDiscreteSpec::from_json_str(json).map_err(str::to_string)?;
+            return ConcertPiano::from_canonical_spec(sr, spec)
+                .map_err(|e| format!("failed to build ConcertPiano canonical preset: {e}").into());
+        }
+        let mut piano = ConcertPiano::new(sr).map_err(str::to_string)?;
+        parse_and_apply_preset(InstrumentId::ConcertPiano, &mut piano, json)?;
+        return Ok(piano);
+    }
+    let mut piano = ConcertPiano::new(sr).map_err(str::to_string)?;
+    if use_default_preset {
+        apply_default_presets(InstrumentId::ConcertPiano, &mut piano)?;
+    }
+    Ok(piano)
 }
 
 pub fn build_instruments(
@@ -285,6 +433,7 @@ pub fn build_instruments(
     instrument_id: InstrumentId,
     macros: MacroParams,
     preset_json: Option<&str>,
+    use_default_preset: bool,
     ensemble: bool,
     backend: &str,
 ) -> Result<Vec<CliInstrument>> {
@@ -302,72 +451,84 @@ pub fn build_instruments(
     let sr = f64::from(rate);
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if id == InstrumentId::ConcertPiano && backend != "simd" {
-            let mut piano = ConcertPiano::new(sr).map_err(str::to_string)?;
-            piano.set_macros(&macros);
-            if let Some(export) = piano.export_gpu_modal_tables() {
-                let (cfg, tables) =
-                    ModalBodyTables::from_export(&export, CLI_GPU_BLOCK_FRAMES as u32, false)
-                        .map_err(str::to_string)?;
-                let gpu_mix = piano.gpu_room_mix();
-                match backend {
-                    "auto" => {
-                        if let Ok(rt) = GpuRuntime::auto_hardware()
-                            && let Ok(mut gpu) = ModalBodyGpuEngine::new(rt, cfg, &tables)
-                        {
+        let explicit_preset = if ensemble { None } else { preset_json };
+        if id == InstrumentId::ConcertPiano {
+            let mut piano = Box::new(build_concert_piano(sr, explicit_preset, use_default_preset)?);
+            if backend != "simd" {
+                piano.set_macros_gpu_split(&macros);
+                if let Some(export) = piano.export_gpu_modal_tables() {
+                    let (cfg, tables) =
+                        ModalBodyTables::from_export(&export, CLI_GPU_BLOCK_FRAMES as u32, false)
+                            .map_err(str::to_string)?;
+                    let gpu_mix = piano.gpu_room_mix();
+                    match backend {
+                        "auto" => {
+                            if let Ok(rt) = GpuRuntime::auto_hardware()
+                                && let Ok(mut gpu) = ModalBodyGpuEngine::new(rt, cfg, &tables)
+                            {
+                                gpu.set_room_mix_ramps(&[(gpu_mix, gpu_mix)])?;
+                                out.push(CliInstrument::Piano {
+                                    piano,
+                                    backend: PianoBackend::GpuSync(Box::new(PianoGpuSyncBuffers {
+                                        gpu,
+                                        drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
+                                        out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                        out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                    })),
+                                });
+                                continue;
+                            }
+                        }
+                        "gpu" => {
+                            let rt = GpuRuntime::auto_hardware()?;
+                            let mut gpu = ModalBodyGpuEngine::new(rt, cfg, &tables)?;
                             gpu.set_room_mix_ramps(&[(gpu_mix, gpu_mix)])?;
-                            out.push(CliInstrument::PianoGpuSync(Box::new(PianoGpuSyncState {
+                            out.push(CliInstrument::Piano {
                                 piano,
-                                gpu,
-                                drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
-                                out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
-                                out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
-                            })));
+                                backend: PianoBackend::GpuSync(Box::new(PianoGpuSyncBuffers {
+                                    gpu,
+                                    drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
+                                    out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                    out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                })),
+                            });
                             continue;
                         }
+                        "gpu-async" => {
+                            let sched = SharedGpuScheduler::global()?;
+                            let mut slot = sched.register_modal_slot(cfg, tables)?;
+                            slot.set_room_mix(gpu_mix).map_err(str::to_string)?;
+                            out.push(CliInstrument::Piano {
+                                piano,
+                                backend: PianoBackend::GpuAsync(Box::new(PianoGpuAsyncBuffers {
+                                    slot,
+                                    drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
+                                    out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                    out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
+                                })),
+                            });
+                            continue;
+                        }
+                        _ => {}
                     }
-                    "gpu" => {
-                        let rt = GpuRuntime::auto_hardware()?;
-                        let mut gpu = ModalBodyGpuEngine::new(rt, cfg, &tables)?;
-                        gpu.set_room_mix_ramps(&[(gpu_mix, gpu_mix)])?;
-                        out.push(CliInstrument::PianoGpuSync(Box::new(PianoGpuSyncState {
-                            piano,
-                            gpu,
-                            drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
-                            out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
-                            out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
-                        })));
-                        continue;
-                    }
-                    "gpu-async" => {
-                        let sched = SharedGpuScheduler::global()?;
-                        let mut slot = sched.register_modal_slot(cfg, tables)?;
-                        slot.set_room_mix(gpu_mix).map_err(str::to_string)?;
-                        out.push(CliInstrument::PianoGpuAsync(Box::new(PianoGpuAsyncState {
-                            piano,
-                            slot,
-                            drive: [0.0; CLI_GPU_BLOCK_FRAMES * 4],
-                            out_l: [0.0; CLI_GPU_BLOCK_FRAMES],
-                            out_r: [0.0; CLI_GPU_BLOCK_FRAMES],
-                        })));
-                        continue;
-                    }
-                    _ => {}
                 }
             }
-            out.push(CliInstrument::CpuNative {
-                inst: Box::new(piano),
-                buf_l: Box::new([0.0; CLI_GPU_BLOCK_FRAMES]),
-                buf_r: Box::new([0.0; CLI_GPU_BLOCK_FRAMES]),
+            piano.set_macros(&macros);
+            out.push(CliInstrument::Piano {
+                piano,
+                backend: PianoBackend::Cpu {
+                    buf_l: Box::new([0.0; CLI_GPU_BLOCK_FRAMES]),
+                    buf_r: Box::new([0.0; CLI_GPU_BLOCK_FRAMES]),
+                },
             });
             continue;
         }
 
         let mut inst = id.create(sr).map_err(str::to_string)?;
-        if !ensemble
-            && let Some(json) = preset_json
-        {
+        if let Some(json) = explicit_preset {
             parse_and_apply_preset(id, inst.as_mut(), json)?;
+        } else if use_default_preset {
+            apply_default_presets(id, inst.as_mut())?;
         }
         inst.set_macros(&macros);
         out.push(CliInstrument::CpuNative {

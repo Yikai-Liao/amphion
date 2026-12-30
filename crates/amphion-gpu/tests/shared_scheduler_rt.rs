@@ -50,7 +50,7 @@ fn build_heterogeneous_tables(
     fdn_coupling_scale: f64,
     fdn_len_scale: u32,
 ) -> ModalBodyTables {
-    let fc = mixer.channels() as usize;
+    let fc = mixer.channels();
     let f_min = 28.0 + 0.32 * (seed_idx as f64);
     let f_max = (10_500.0 + 140.0 * (seed_idx as f64)).min(17_500.0);
     let mut upper_soa = vec![0.0_f64; modes * 7];
@@ -487,7 +487,7 @@ fn in_kernel_fdn_lp_alpha_port3_room_mix_and_dynamic_fdn_stride() {
     let rm_rel_db = 20.0 * ((rm_sq_diff / rm_sq_ref.max(1e-30)).sqrt().max(1e-15)).log10();
     // Strict contract rejects NaN and out-of-bounds ramps
     assert!(gpu_rm.set_room_mix_ramps(&[(f32::NAN, 1.0)]).is_err());
-    assert!(gpu_rm.set_room_mix_ramps(&[(0.0, 1.25)]).is_err());
+    assert!(gpu_rm.set_room_mix_ramps(&[(0.0, 2.25)]).is_err());
     println!(
         "[Live Passive room_mix Ramp + True-Dry Flush ({})] rel_rms={rm_rel_db:.2} dB (< -70 dB)",
         info.backend
@@ -600,14 +600,20 @@ fn shared_scheduler_slabs_eviction_mid_session_add_miss_xfade_and_coalescing() {
         precision: GpuPrecision::F32,
     };
     assert_eq!(BucketKind::AiryFvk(airy_key), BucketKind::AiryFvk(airy_key));
-    assert!(sched.register_airy_slot_hook(airy_key).is_err());
 
     // Register 32 concurrent tracks across 3 homogeneous buckets on ONE scheduler/worker!
     // 28 x Fwht16 -> 1 fixed 32-slot slab; 2 x Fwht64 -> 1 8-slot slab; 2 x Givens8 -> 1 32-slot slab.
     let cfg_512 = ModalBodyConfig::general_body(512, FdnMixerKind::Fwht16, FRAMES as u32, false);
     let cfg_piano = ModalBodyConfig::concert_piano_port_only(FRAMES as u32, 1, false);
-    let cfg_givens =
-        ModalBodyConfig::general_body(256, FdnMixerKind::GivensDiffGfdn8, FRAMES as u32, false);
+    let cfg_givens = ModalBodyConfig::general_body(
+        256,
+        FdnMixerKind::GivensDiffGfdn8 {
+            couple_cos: 1.0,
+            couple_sin: 0.0,
+        },
+        FRAMES as u32,
+        false,
+    );
 
     let mut handles = Vec::with_capacity(32);
     for i in 0..28 {
@@ -622,7 +628,10 @@ fn shared_scheduler_slabs_eviction_mid_session_add_miss_xfade_and_coalescing() {
         let tbl = build_heterogeneous_tables(
             i,
             256,
-            FdnMixerKind::GivensDiffGfdn8,
+            FdnMixerKind::GivensDiffGfdn8 {
+                couple_cos: 1.0,
+                couple_sin: 0.0,
+            },
             None,
             false,
             1.0,
@@ -645,11 +654,12 @@ fn shared_scheduler_slabs_eviction_mid_session_add_miss_xfade_and_coalescing() {
     assert_eq!(st_init.active_buckets, 3);
     assert_eq!(st_init.active_slabs, 3);
 
-    // Strict room_mix validation on GpuSlotHandle
+    // Strict room_mix validation on GpuSlotHandle (matches ConcertPiano [0.0, 2.0] range)
     assert!(handles[0].set_room_mix(f32::NAN).is_err());
     assert!(handles[0].set_room_mix(-0.1).is_err());
-    assert!(handles[0].set_room_mix(1.1).is_err());
+    assert!(handles[0].set_room_mix(2.1).is_err());
     assert!(handles[0].set_room_mix(0.65).is_ok());
+    assert!(handles[0].set_room_mix(1.75).is_ok());
     assert!(handles[0].set_room_mix(1.0).is_ok());
 
     // Pre-allocate drives and outputs outside assert_no_alloc!

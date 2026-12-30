@@ -81,13 +81,13 @@ fn parameter_count_and_metadata_match_core() {
     let mut plugin = AmphionPlugin::default();
     let params = plugin.params();
     let map = params.param_map();
-    assert_eq!(map.len(), 13);
+    assert_eq!(map.len(), PARAM_METADATA.len() + 1);
     for ((id, _, group), metadata) in map.iter().zip(PARAM_METADATA) {
         assert_eq!(id, metadata.slug);
         assert_eq!(group, metadata.group);
     }
     assert_eq!(map[10].0, "body.room_mix");
-    assert_eq!(map[12].0, "instrument.id");
+    assert_eq!(map[PARAM_METADATA.len()].0, "instrument.id");
     assert_eq!(AmphionPlugin::NAME, "Amphion");
     assert_eq!(AmphionPlugin::MIDI_INPUT, MidiConfig::MidiCCs);
     const { assert!(AmphionPlugin::SAMPLE_ACCURATE_AUTOMATION) };
@@ -450,4 +450,167 @@ fn off_audio_thread_instrument_switch_keeps_constant_latency_and_zero_alloc() {
 
     // Host latency callback was called ONCE at initialize() — never during switches.
     assert_eq!(host.latency_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn midi_velocity_zero_rpn_pitch_bend_cc2_and_cpu_piano_pedals_work() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Velocity-zero NoteOn behaves strictly as NoteOff (silent instrument stays silent).
+    let mut plugin = AmphionPlugin::with_instrument(InstrumentId::ConcertPiano);
+    plugin.set_gpu_enabled(false);
+    let (ok, _) = initialize(&mut plugin, 48_000.0);
+    assert!(ok);
+    let mut left = [0.0_f32; 256];
+    let mut right = [0.0_f32; 256];
+    let mut vel0 = Some(NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: None,
+        channel: 0,
+        note: 60,
+        velocity: 0.0,
+    });
+    assert_no_alloc(|| plugin.render(&mut left, &mut right, || vel0.take()));
+    assert!(
+        left.iter().chain(&right).all(|&s| s == 0.0),
+        "NoteOn velocity=0.0 must map strictly to note_off"
+    );
+
+    // 2. CC 2 (breath/expression) == 0 mutes output identically to CC 11 == 0.
+    let mut expr_events = [
+        NoteEvent::MidiCC {
+            timing: 0,
+            channel: 0,
+            cc: 2,
+            value: 0.0,
+        },
+        NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 60,
+            velocity: 0.9,
+        },
+    ]
+    .into_iter();
+    assert_no_alloc(|| plugin.render(&mut left, &mut right, || expr_events.next()));
+    assert!(
+        left.iter().chain(&right).all(|&s| s.abs() < 1e-6),
+        "CC 2 = 0 must silence expression identically to CC 11"
+    );
+
+    // 3. Per-channel RPN (0, 0) sets ±12 st pitch-bend sensitivity (distinct from ±2 st default).
+    let measure_bend_f0 = |rpn_msb_semi: Option<u8>| -> Vec<f32> {
+        let mut p = AmphionPlugin::with_instrument(InstrumentId::ConcertPiano);
+        p.set_gpu_enabled(false);
+        let (ok, _) = initialize(&mut p, 48_000.0);
+        assert!(ok);
+        let mut evs = Vec::new();
+        if let Some(semi) = rpn_msb_semi {
+            evs.push(NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc: 101,
+                value: 0.0,
+            });
+            evs.push(NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc: 100,
+                value: 0.0,
+            });
+            evs.push(NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc: 6,
+                value: f32::from(semi) / 127.0,
+            });
+            evs.push(NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc: 38,
+                value: 0.0,
+            });
+        }
+        evs.push(NoteEvent::MidiPitchBend {
+            timing: 0,
+            channel: 0,
+            value: 1.0,
+        });
+        evs.push(NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 60,
+            velocity: 0.85,
+        });
+        let mut it = evs.into_iter();
+        let mut out_l = vec![0.0_f32; 4_096];
+        let mut out_r = vec![0.0_f32; 4_096];
+        p.render(&mut out_l, &mut out_r, || it.next());
+        out_l
+    };
+    let bend_default = measure_bend_f0(None);
+    let bend_12st = measure_bend_f0(Some(12));
+    let diff: f64 = bend_default
+        .iter()
+        .zip(&bend_12st)
+        .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        diff > 1e-2,
+        "RPN (0, 0) pitch-bend sensitivity must affect rendered pitch (diff={diff})"
+    );
+
+    // 4. Headless CPU ConcertPiano honors CC66 sostenuto identically to GPU mode.
+    let tail_energy = |hold_sostenuto: bool| -> f64 {
+        let mut p = AmphionPlugin::with_instrument(InstrumentId::ConcertPiano);
+        p.set_gpu_enabled(false);
+        let (ok, _) = initialize(&mut p, 48_000.0);
+        assert!(ok);
+        let mut l = vec![0.0_f32; 256];
+        let mut r = vec![0.0_f32; 256];
+        let mut evs = vec![NoteEvent::NoteOn {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 48,
+            velocity: 0.9,
+        }];
+        if hold_sostenuto {
+            evs.push(NoteEvent::MidiCC {
+                timing: 32,
+                channel: 0,
+                cc: 66,
+                value: 1.0,
+            });
+        }
+        let mut it = evs.into_iter();
+        p.render(&mut l, &mut r, || it.next());
+        for _ in 0..8 {
+            p.render(&mut l, &mut r, || None);
+        }
+        let mut off = Some(NoteEvent::NoteOff {
+            timing: 0,
+            voice_id: None,
+            channel: 0,
+            note: 48,
+            velocity: 0.0,
+        });
+        p.render(&mut l, &mut r, || off.take());
+        for _ in 0..80 {
+            p.render(&mut l, &mut r, || None);
+        }
+        l.iter()
+            .chain(&r)
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+    };
+    let e_dry = tail_energy(false);
+    let e_sost = tail_energy(true);
+    assert!(
+        e_sost > e_dry * 4.0,
+        "CPU ConcertPiano must honor CC66 sostenuto (e_sost={e_sost:.3e}, e_dry={e_dry:.3e})"
+    );
 }
