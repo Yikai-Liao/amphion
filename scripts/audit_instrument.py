@@ -2729,6 +2729,7 @@ def is_bowed_or_wind(inst_slug: str) -> bool:
     """True for self-sustained Helmholtz bowed/wind instruments."""
     return inst_slug.lower() in (
         "violin",
+        "concert_violin",
         "bowed_cello",
         "cello",
         "erhu",
@@ -3408,10 +3409,14 @@ def audit_single_candidate(
 
     onset_mae_midi = ea_onsets.get("midi_onsets", {}).get("onset_timing_mae_ms")
     onset_mae_ref = ea_onsets.get("reference_onsets", {}).get("reference_onset_timing_mae_ms")
+    onset_rec_midi = ea_onsets.get("midi_onsets", {}).get("onset_recall_rate")
+    onset_rec_ref = ea_onsets.get("reference_onsets", {}).get("reference_onset_recall_50ms")
     trans_dyn["onset_timing_mae_ms"] = onset_mae_midi if onset_mae_midi is not None else onset_mae_ref
     trans_dyn["onset_timing_mae_vs_midi_ms"] = onset_mae_midi
     trans_dyn["onset_timing_mae_vs_master_ms"] = onset_mae_ref
-    trans_dyn["midi_onset_recall"] = ea_onsets.get("midi_onsets", {}).get("onset_recall_rate")
+    trans_dyn["onset_recall"] = onset_rec_midi if onset_rec_midi is not None else onset_rec_ref
+    trans_dyn["midi_onset_recall"] = onset_rec_midi
+    trans_dyn["reference_onset_recall_50ms"] = onset_rec_ref
 
     f0_comp: dict[str, Any] = {}
     cand_f0_t = np.array([], dtype=np.float64)
@@ -3601,6 +3606,7 @@ def audit_single_candidate(
             "gain_applied_db": round(gain_db, 3),
             "method": gain_method,
             "true_peak_dbtp": cand_levels["true_peak_dbtp"],
+            "duration_s": cand_levels.get("duration_s"),
         },
         "spectral": {
             "mr_stft_mae_db": matched_dist["mr_stft"]["mean_log_magnitude_mae_db"],
@@ -3610,6 +3616,7 @@ def audit_single_candidate(
             "erb_24_active_mae_db": matched_dist["erb_24band"]["erb_active_mae_db"],
             "octave_10_mae_db": matched_dist["octave_10band"]["mae_db"],
             "octave_10_mae_db_raw": raw_dist["octave_10band"]["mae_db"],
+            "octave_10_signed_db": matched_dist["octave_10band"].get("signed_band_err_db"),
             "six_band_signed_bias_db": six_band,
         },
         "texture_harmonicity": {
