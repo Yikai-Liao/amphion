@@ -1,7 +1,7 @@
 //! Shared parameter schema and physical family profiles for 4-string bowed chordophones
 //! (`BowedCello`, `ConcertViolin`).
 
-use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
+use crate::instruments::registry::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
 /// Number of physical strings in the violin/cello family (`4`).
@@ -71,6 +71,8 @@ pub struct BowedLowModeSpec {
 /// from [`super::super::ConcertViolin`] while sharing one exact PHS engine.
 #[derive(Clone, Copy, Debug)]
 pub struct BowedFamilyProfile {
+    /// Canonical registry slug (e.g. `"concert_violin"`, `"bowed_cello"`).
+    pub slug: &'static str,
     /// Four open-string SI specifications from lowest to highest string.
     pub strings: [BowedStringSpec; NUM_BOWED_STRINGS],
     /// Static calibration bounds (length `BOWED_PARAM_COUNT`).
@@ -355,15 +357,17 @@ impl BowedPhysicalParams {
         out[..n].copy_from_slice(&vals[..n]);
     }
 
-    /// Strictly applies a [`PhysicalCalibrationPreset`] validated against `bounds`
-    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
+    /// Strictly applies a [`PhysicalCalibrationPreset`] validated against `expected_slug` and `bounds`
+    /// (rejects wrong slug, unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
     pub fn from_preset_with_bounds(
+        expected_slug: &'static str,
         preset: &PhysicalCalibrationPreset,
         bounds: &[PhysicalParamBound; BOWED_PARAM_COUNT],
     ) -> Result<Self, &'static str> {
         let mut theta = [0.0_f64; BOWED_PARAM_COUNT];
         Self::defaults_from_bounds(bounds).write_slice(&mut theta);
-        merge_strict_preset_into_slice(preset, bounds, &mut theta)?;
+        merge_strict_preset_into_slice(expected_slug, preset, bounds, &mut theta)
+            .map_err(|_| "strict bowed calibration preset validation failed")?;
         Self::from_slice_with_bounds(&theta, bounds)
     }
 }

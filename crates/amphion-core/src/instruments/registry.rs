@@ -32,7 +32,7 @@ use crate::instruments::chordophones::{
 use crate::instruments::idiophones::{BronzeGong, BronzeGongParams, Marimba, MarimbaParams};
 use crate::instruments::keyboard::{ConcertPiano, Harpsichord};
 use crate::instruments::membranophones::{SnareDrum, Timpani};
-use crate::instruments::{Instrument, PhysicalCalibrationPreset};
+use crate::instruments::{Instrument, PhysicalCalibrationPreset, PhysicalParamBound};
 use crate::params::DEFAULT_ROOM_MIX;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -200,7 +200,7 @@ const DESCRIPTORS: [InstrumentDescriptor; 12] = [
         family: InstrumentFamily::Chordophone,
         workload_class: WorkloadClass::CpuSimdNative,
         default_preset: DefaultPresetSpec::Physical("data/presets/cello_calibrated.json"),
-        default_bptt_relpath: None,
+        default_bptt_relpath: Some("data/presets/cello_bptt.json"),
         default_room_mix: DEFAULT_ROOM_MIX,
     },
     InstrumentDescriptor {
@@ -220,7 +220,7 @@ const DESCRIPTORS: [InstrumentDescriptor; 12] = [
         family: InstrumentFamily::Chordophone,
         workload_class: WorkloadClass::CpuSimdNative,
         default_preset: DefaultPresetSpec::Physical("data/presets/guitar_calibrated.json"),
-        default_bptt_relpath: None,
+        default_bptt_relpath: Some("data/presets/guitar_bptt.json"),
         default_room_mix: DEFAULT_ROOM_MIX,
     },
     InstrumentDescriptor {
@@ -448,32 +448,44 @@ pub fn parse_and_apply_preset(
     apply_preset(expected_id, inst, &preset)
 }
 
-/// Single strictly-validating trust-boundary entry point for applying a
-/// [`PhysicalCalibrationPreset`] onto an [`Instrument`] identified by `expected_id`.
-///
-/// Unconditionally checks `preset.instrument == expected_id.slug()` (preventing cross-
-/// instrument preset application when sibling instruments share parameter names) and
-/// rejects unknown parameter keys, duplicate keys, non-finite values (`NaN`/`Inf`), and
-/// out-of-bounds values with a typed [`PresetError`]. Validates all entries into a staging
-/// vector before invoking `inst.apply_physical_params`, so any `Err` leaves `inst` unmodified.
-pub fn apply_preset(
-    expected_id: InstrumentId,
-    inst: &mut dyn Instrument,
+/// Validates that `theta` matches `specs.len()` and every value is finite and inside `[min, max]`.
+pub(crate) fn validate_bounded_params(
+    theta: &[f64],
+    specs: &[PhysicalParamBound],
+    len_err: &'static str,
+) -> Result<(), &'static str> {
+    if theta.len() != specs.len() {
+        return Err(len_err);
+    }
+    for (spec, &val) in specs.iter().zip(theta.iter()) {
+        if !spec.is_valid(val) {
+            return Err("calibration parameter value is non-finite or out of bounds");
+        }
+    }
+    Ok(())
+}
+
+/// Atomically validates `preset.instrument == expected_slug` and merges `preset.params` into
+/// `theta`, returning typed [`PresetError`] on any slug, key, duplicate, NaN/Inf, or bound error.
+pub(crate) fn merge_strict_preset_into_slice(
+    expected_slug: &'static str,
     preset: &PhysicalCalibrationPreset,
+    specs: &[PhysicalParamBound],
+    theta: &mut [f64],
 ) -> Result<(), PresetError> {
-    let expected_slug = expected_id.slug();
     if preset.instrument != expected_slug {
         return Err(PresetError::InstrumentMismatch {
             expected: expected_slug,
             actual: preset.instrument.clone(),
         });
     }
-
-    let specs = inst.physical_param_specs();
-    let mut theta = vec![0.0_f64; specs.len()];
-    inst.get_physical_params(&mut theta);
+    if theta.len() != specs.len() {
+        return Err(PresetError::ApplyFailed(
+            "calibration parameter vector length mismatch",
+        ));
+    }
+    let mut staged = theta.to_vec();
     let mut seen = vec![false; specs.len()];
-
     for (name, val) in &preset.params {
         let val = *val;
         let Some(idx) = specs.iter().position(|s| s.name == name.as_str()) else {
@@ -498,9 +510,29 @@ pub fn apply_preset(
             });
         }
         seen[idx] = true;
-        theta[idx] = val;
+        staged[idx] = val;
     }
+    theta.copy_from_slice(&staged);
+    Ok(())
+}
 
+/// Single strictly-validating trust-boundary entry point for applying a
+/// [`PhysicalCalibrationPreset`] onto an [`Instrument`] identified by `expected_id`.
+///
+/// Unconditionally checks `preset.instrument == expected_id.slug()` (preventing cross-
+/// instrument preset application when sibling instruments share parameter names) and
+/// rejects unknown parameter keys, duplicate keys, non-finite values (`NaN`/`Inf`), and
+/// out-of-bounds values with a typed [`PresetError`]. Validates all entries into a staging
+/// vector before invoking `inst.apply_physical_params`, so any `Err` leaves `inst` unmodified.
+pub fn apply_preset(
+    expected_id: InstrumentId,
+    inst: &mut dyn Instrument,
+    preset: &PhysicalCalibrationPreset,
+) -> Result<(), PresetError> {
+    let specs = inst.physical_param_specs();
+    let mut theta = vec![0.0_f64; specs.len()];
+    inst.get_physical_params(&mut theta);
+    merge_strict_preset_into_slice(expected_id.slug(), preset, specs, &mut theta)?;
     inst.apply_physical_params(&theta)
         .map_err(PresetError::ApplyFailed)
 }

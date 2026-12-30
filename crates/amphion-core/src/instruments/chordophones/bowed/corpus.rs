@@ -428,9 +428,8 @@ impl BowedCorpus {
         }
 
         // Exact dynamic wall-compliance compensation so coupled A_0 lands accurately on `a0_hz`.
-        const RHO_AIR: f64 = 1.204;
-        const C_AIR: f64 = 343.2;
-        let k_air = RHO_AIR * C_AIR * C_AIR / profile.cavity_vol_m3.max(1e-6);
+        let k_air = crate::phs::RHO_AIR * crate::phs::C_AIR * crate::phs::C_AIR
+            / profile.cavity_vol_m3.max(1e-6);
         let wall_compliance_ratio = (k_air * c_plates_dyn).clamp(0.0, 0.85);
         let a0_rigid = a0_hz * (1.0 + wall_compliance_ratio).sqrt();
         let cav_new = build_fhole_cavity(
@@ -670,11 +669,10 @@ fn build_fhole_cavity(
     cavity_q: f64,
     damping_scale: f64,
 ) -> HelmholtzCavityPort {
-    const RHO_AIR: f64 = 1.204;
-    const C_AIR: f64 = 343.2;
     let omega = TAU * a0_rigid_hz.clamp(45.0, 520.0);
-    let l_eff = (C_AIR * C_AIR * area_m2 / (vol_m3 * omega * omega)).clamp(0.008, 0.22);
-    let mass_h = RHO_AIR * l_eff / area_m2.max(1e-6);
+    let l_eff = (crate::phs::C_AIR * crate::phs::C_AIR * area_m2 / (vol_m3 * omega * omega))
+        .clamp(0.008, 0.22);
+    let mass_h = crate::phs::RHO_AIR * l_eff / area_m2.max(1e-6);
     let r_h = (mass_h * omega / cavity_q.max(4.0)) * damping_scale;
     HelmholtzCavityPort::from_geometry(vol_m3, area_m2, l_eff, r_h)
 }

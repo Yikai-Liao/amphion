@@ -160,6 +160,7 @@ pub const PARAM_METADATA: [ParamMetadata; 12] = [
 
 /// Twelve normalized controls for the physical instrument model.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MacroParams {
     /// Exciter hardness from soft to hard.
     pub exciter_hardness: f64,

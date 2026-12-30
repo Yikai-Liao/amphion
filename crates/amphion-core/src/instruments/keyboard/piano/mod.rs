@@ -56,6 +56,7 @@ pub struct ConcertPiano {
     scales: Box<[KeyScale]>,
     voices: Box<[KeyVoice]>,
     pedal_raw: f64,
+    last_pedal_macro: f64,
     pedal_gap_target_m: f64,
     symp_lift: f64,
     una_corda: f64,
@@ -72,6 +73,9 @@ pub struct ConcertPiano {
     dc_blocker: DcBlockerStereo,
     last_net_fv: f64,
     last_net_fh: f64,
+    last_dissipated_j: f64,
+    last_external_work_j: f64,
+    pending_external_work_j: f64,
 }
 
 impl ConcertPiano {
@@ -148,6 +152,7 @@ impl ConcertPiano {
             scales: scales_vec.into_boxed_slice(),
             voices: voices_vec.into_boxed_slice(),
             pedal_raw: 0.0,
+            last_pedal_macro: 0.0,
             pedal_gap_target_m: -init_preload,
             symp_lift: 0.0,
             una_corda: 0.0,
@@ -164,6 +169,9 @@ impl ConcertPiano {
             dc_blocker: DcBlockerStereo::default(),
             last_net_fv: 0.0,
             last_net_fh: 0.0,
+            last_dissipated_j: 0.0,
+            last_external_work_j: 0.0,
+            pending_external_work_j: 0.0,
         })
     }
 
@@ -219,12 +227,20 @@ impl ConcertPiano {
         [y[0] as f32, y[1] as f32]
     }
 
-    /// Returns the normalized `[0.0, 1.0]` live GPU upper-FDN `room_mix` target synchronized
-    /// with `ConcertPiano`'s active `body.room_mix` macro (`0.0` = true dry flush, `0.5` default
-    /// macro -> `1.0` calibrated studio presence).
+    /// Returns the live close-mic room-FDN scale synchronized with `body.room_mix`
+    /// (`0.0` = true dry flush, `1.0` = calibrated studio presence at macro `0.5`,
+    /// up to `2.0` at full concert-room perspective).
+    #[inline]
+    pub fn room_mix(&self) -> f64 {
+        self.room_mix
+    }
+
+    /// Returns the live GPU upper-FDN `room_mix` target synchronized identically with
+    /// [`Self::room_mix`] across the entire `body.room_mix` macro range `[0.0, 1.0]`
+    /// (zero CPU-vs-GPU saturation divergence above macro `0.5`).
     #[inline]
     pub fn gpu_room_mix(&self) -> f32 {
-        self.room_mix.clamp(0.0, 1.0) as f32
+        self.room_mix.clamp(0.0, 2.0) as f32
     }
 
     /// Returns live 560-mode core soundboard displacements and velocities `(q[..560], v[..560])`.
@@ -279,6 +295,12 @@ impl ConcertPiano {
     /// Steps one frame in full `f64` precision (88-key core + 3,536 upper spruce + dual 64-ch FWHT).
     pub fn step_frame_f64(&mut self) -> [f64; 2] {
         let core_fdn_lr = self.step_coupled_core_frame();
+        let upper_diss = if self.lossless_audit {
+            0.0
+        } else {
+            exact_modal_bank_dissipation_j(&self.upper_body.upper_bank, self.dt)
+                + fdn_attenuation_dissipation_j(&self.upper_body.upper_fdn, self.room_mix > 1e-12)
+        };
         let pa = self.upper_body.step_frame(
             &self.core_board.q,
             &self.core_board.p,
@@ -287,6 +309,7 @@ impl ConcertPiano {
             core_fdn_lr,
             &self.macro_mods,
         );
+        self.last_dissipated_j += upper_diss;
         self.apply_dc_and_scale(pa[0], pa[1])
     }
 
@@ -295,6 +318,9 @@ impl ConcertPiano {
         let lossless = self.lossless_audit;
         let damper_slew = 1.0 - (-dt / self.spec.dampers.damper_slew_tau_s).exp();
         let (mut net_fv, mut net_fh) = (0.0_f64, 0.0_f64);
+        let mut step_diss_j = 0.0_f64;
+        let mut step_ext_work_j = self.pending_external_work_j;
+        self.pending_external_work_j = 0.0;
         let mut any_action = false;
         self.ext_core_force.fill(0.0);
 
@@ -319,12 +345,25 @@ impl ConcertPiano {
                 }
             }
         }
+        if !lossless {
+            step_diss_j += exact_modal_bank_dissipation_j(&self.core_board, dt);
+        }
         self.core_board.step_exact_simd(None);
         if any_action {
             for i in 0..SB_MODES {
                 let fe = self.ext_core_force[i];
-                self.core_board.q[i] += self.core_board.zoh_q[i] * fe;
-                self.core_board.p[i] += self.core_board.zoh_v[i] * fe;
+                let q0 = self.core_board.q[i];
+                let p0 = self.core_board.p[i];
+                let dq = self.core_board.zoh_q[i] * fe;
+                let dp = self.core_board.zoh_v[i] * fe;
+                self.core_board.q[i] = q0 + dq;
+                self.core_board.p[i] = p0 + dp;
+                let w_i = self.core_board.omega_prewarped[i];
+                if w_i > 0.0 {
+                    let m_i = 1.0 / self.core_board.inv_mass[i];
+                    step_ext_work_j +=
+                        0.5 * m_i * ((w_i * w_i) * (2.0 * q0 + dq) * dq + (2.0 * p0 + dp) * dp);
+                }
             }
         }
         for (idx, v) in self.voices.iter_mut().enumerate() {
@@ -357,15 +396,23 @@ impl ConcertPiano {
             net_fv += fv;
             net_fh += fh;
         }
+        if !lossless {
+            step_diss_j += exact_modal_bank_dissipation_j(&self.symp_harp.bank, dt);
+        }
         self.step_sympathetic_harp();
         let (fdn_l, fdn_r) = if self.room_mix <= 1e-12 {
             (0.0, 0.0)
         } else {
-            let ((rl, rr), _) = self
+            let ((rl, rr), core_fdn_diss) = self
                 .core_fdn
                 .step_coupled_modal_bank(&mut self.core_board, &self.core_fdn_modes);
+            if !lossless {
+                step_diss_j += core_fdn_diss;
+            }
             (rl * self.room_mix, rr * self.room_mix)
         };
+        self.last_dissipated_j = step_diss_j;
+        self.last_external_work_j = step_ext_work_j;
         self.last_net_fv = net_fv;
         self.last_net_fh = net_fh;
         [fdn_l, fdn_r]
@@ -407,6 +454,7 @@ impl Instrument for ConcertPiano {
             v.reset(sc, &self.spec);
         }
         self.pedal_raw = 0.0;
+        self.last_pedal_macro = 0.0;
         self.pedal_gap_target_m = -self.spec.dampers.damper_preload_bass_m;
         self.symp_lift = 0.0;
         self.una_corda = 0.0;
@@ -414,6 +462,9 @@ impl Instrument for ConcertPiano {
         self.dc_blocker.reset();
         self.last_net_fv = 0.0;
         self.last_net_fh = 0.0;
+        self.last_dissipated_j = 0.0;
+        self.last_external_work_j = 0.0;
+        self.pending_external_work_j = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -425,6 +476,7 @@ impl Instrument for ConcertPiano {
             return;
         }
         let idx = (note - 21) as usize;
+        let (vl0, vnl0) = self.voices[idx].energies();
         self.voices[idx].note_on(
             idx,
             &self.scales[idx],
@@ -433,6 +485,8 @@ impl Instrument for ConcertPiano {
             self.una_corda,
             &self.macro_mods,
         );
+        let (vl1, vnl1) = self.voices[idx].energies();
+        self.pending_external_work_j += (vl1 + vnl1) - (vl0 + vnl0);
     }
 
     fn note_off(&mut self, note: u8) {
@@ -461,11 +515,17 @@ impl Instrument for ConcertPiano {
 
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
         let frames = out_left.len().min(out_right.len());
+        let mut block_diss = 0.0_f64;
+        let mut block_work = 0.0_f64;
         for f in 0..frames {
             let y = self.step_frame_f64();
+            block_diss += self.last_dissipated_j;
+            block_work += self.last_external_work_j;
             out_left[f] = y[0] as f32;
             out_right[f] = y[1] as f32;
         }
+        self.last_dissipated_j = block_diss;
+        self.last_external_work_j = block_work;
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {
@@ -495,8 +555,8 @@ impl Instrument for ConcertPiano {
             linear_j,
             nonlinear_j,
             wave_j,
-            dissipated_j: 0.0,
-            external_work_j: 0.0,
+            dissipated_j: self.last_dissipated_j,
+            external_work_j: self.last_external_work_j,
         }
     }
 
@@ -550,4 +610,46 @@ fn validate_sr(sr: f64) -> Result<(), &'static str> {
         return Err("sample rate must be finite and positive");
     }
     Ok(())
+}
+
+/// Analytical passive modal damping loss `sum_k E_k * (1 - exp(-2 * sigma_k * dt))`.
+fn exact_modal_bank_dissipation_j(bank: &ModalBank, dt: f64) -> f64 {
+    let mut sum = 0.0_f64;
+    if bank.discretization == crate::phs::ModalDiscretization::ExactZoh {
+        for k in 0..bank.padded_len {
+            let w = bank.omega_prewarped[k];
+            if w > 0.0 {
+                let m = 1.0 / bank.inv_mass[k];
+                let e_k = 0.5 * m * ((w * bank.q[k]).powi(2) + bank.p[k] * bank.p[k]);
+                sum += e_k * (-(-2.0 * bank.sigma_s_inv[k].max(0.0) * dt).exp_m1());
+            }
+        }
+    } else {
+        for k in 0..bank.padded_len {
+            if bank.omega_prewarped[k] > 0.0 {
+                let e_k = 0.5 * (bank.q[k] * bank.q[k] + bank.p[k] * bank.p[k]);
+                sum += e_k * (-(-2.0 * bank.sigma_s_inv[k].max(0.0) * dt).exp_m1());
+            }
+        }
+    }
+    sum
+}
+
+/// Analytical per-step FDN feedback attenuation loss `sum_c 0.5 * (1 - gain[c]^2) * y_c^2`.
+fn fdn_attenuation_dissipation_j(fdn: &UnitaryFdnBank, active: bool) -> f64 {
+    if !active {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for ch in 0..fdn.channels {
+        let len = fdn.lens[ch];
+        if len == 0 {
+            continue;
+        }
+        let idx = fdn.offsets[ch] + (fdn.ptrs[ch] % len);
+        let y = fdn.buf[idx];
+        let g = fdn.gain[ch];
+        sum += 0.5 * (1.0 - g * g).max(0.0) * y * y;
+    }
+    sum
 }

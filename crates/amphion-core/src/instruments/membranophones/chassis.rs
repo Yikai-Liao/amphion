@@ -922,7 +922,7 @@ impl CylindricalShellWall {
         depth_m: f64,
         areal_density_kg_m2: f64,
     ) {
-        const C_AIR: f64 = 343.2;
+        use crate::phs::C_AIR;
         let wall_area = TAU * radius_m * depth_m;
         let modal_mass = (0.5 * areal_density_kg_m2 * wall_area).max(1e-4);
         // Physical cylindrical acoustic radiation velocity-to-pressure scaling `(A_wall / R) / sqrt(m_wall)`.
@@ -1190,7 +1190,7 @@ impl ShellCavity {
 
         let n_cyl = spec.cylindrical_mode_count.min(CYLINDRICAL_NEUMANN_ROOTS.len());
         let (mode_bank, pair_top, pair_bottom) = if n_cyl > 0 {
-            const C_AIR: f64 = 343.2;
+            use crate::phs::C_AIR;
             let mut freqs = Vec::with_capacity(n_cyl);
             let mut sigmas = Vec::with_capacity(n_cyl);
             for (idx, &(ap, l)) in CYLINDRICAL_NEUMANN_ROOTS[..n_cyl].iter().enumerate() {

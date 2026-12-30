@@ -4,7 +4,7 @@
 //! seconds, kilograms, hertz, radians) with zero dimensionless curve exponents or static EQ
 //! proxies.
 
-use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
+use crate::instruments::registry::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
 /// Number of classical guitar strings (`E2, A2, D3, G3, B3, E4`).
@@ -507,13 +507,14 @@ impl GuitarPhysicalParams {
         out[..n].copy_from_slice(&vals[..n]);
     }
 
-    /// Strictly applies a [`PhysicalCalibrationPreset`] by parameter name, preserving defaults
-    /// for omitted keys and rejecting unknown keys, duplicate keys, non-finite values, and
-    /// out-of-bounds values without mutating defaults on error.
+    /// Strictly applies a [`PhysicalCalibrationPreset`] by parameter name, validating the
+    /// canonical `"classical_guitar"` slug, preserving defaults for omitted keys, and rejecting
+    /// unknown keys, duplicate keys, non-finite values, and out-of-bounds values atomically.
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut theta = [0.0_f64; GUITAR_PARAM_COUNT];
         Self::default().write_slice(&mut theta);
-        merge_strict_preset_into_slice(preset, &GUITAR_PARAM_BOUNDS, &mut theta)?;
+        merge_strict_preset_into_slice("classical_guitar", preset, &GUITAR_PARAM_BOUNDS, &mut theta)
+            .map_err(|_| "strict classical_guitar preset validation failed")?;
         Self::from_slice(&theta)
     }
 }

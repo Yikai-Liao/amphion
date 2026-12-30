@@ -412,8 +412,7 @@ impl GuitarBody {
     }
 
     fn build_si_baseline_in_place(&mut self, params: &GuitarPhysicalParams, size_scale: f64) {
-        const RHO_AIR: f64 = 1.204;
-        const C_AIR: f64 = 343.2;
+        use crate::phs::{C_AIR, RHO_AIR};
         const CAVITY_VOL_M3: f64 = 0.0155;
 
         let inv_sz = (1.0 / size_scale.clamp(0.75, 1.35)).clamp(0.74, 1.33);
@@ -740,8 +739,7 @@ fn build_guitar_cavity(a0_rigid_hz: f64, damping_scale: f64) -> HelmholtzCavityP
     // Classical guitar internal cavity ~ 15.5 liters, 85 mm diameter circular soundhole.
     // Soundhole air-neck viscous drag scales weakly (sqrt) with player chest-plate damping,
     // keeping A0 crisp (Q ~ 17) near 101 Hz without broadening into B2 (123.5 Hz).
-    const RHO_AIR: f64 = 1.204;
-    const C_AIR: f64 = 343.2;
+    use crate::phs::{C_AIR, RHO_AIR};
     let vol_m3 = 0.0155;
     let area_m2 = PI * 0.0425 * 0.0425;
     let omega = TAU * a0_rigid_hz.clamp(65.0, 165.0);

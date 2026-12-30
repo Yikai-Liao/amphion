@@ -11,7 +11,7 @@
 //!   non-finite values, or out-of-bounds values.
 
 use crate::instruments::PhysicalParamBound;
-use crate::instruments::idiophones::validate_bounded_params;
+use crate::instruments::registry::validate_bounded_params;
 
 /// Number of model-driven calibratable physical SI parameters exposed by [`super::Marimba`].
 pub const MARIMBA_PARAM_COUNT: usize = 28;

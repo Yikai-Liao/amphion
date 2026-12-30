@@ -24,7 +24,7 @@ use crate::instruments::{
     BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
     PhysicalCalibrationPreset, PhysicalParamBound,
 };
-use crate::phs::{DiracJunction, EnergyLedger, ModalAccess, ModalBank, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
 use schur::BowedSchurSolver;
 use std::f64::consts::TAU;
 
@@ -50,6 +50,8 @@ pub struct BowedStringInstrument {
     sample_counter: u64,
     last_dissipated_j: f64,
     last_external_work_j: f64,
+    /// Parametric pitch-retune work booked by control events, flushed into the next frame's ledger.
+    pending_external_work_j: f64,
     last_bridge_drive: (f64, f64, f64),
     last_cavity_rad: f64,
 }
@@ -95,6 +97,7 @@ impl BowedStringInstrument {
             sample_counter: 0,
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
+            pending_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0, 0.0),
             last_cavity_rad: 0.0,
         };
@@ -120,7 +123,11 @@ impl BowedStringInstrument {
         sample_rate_hz: f64,
         preset: &PhysicalCalibrationPreset,
     ) -> Result<Self, &'static str> {
-        let params = BowedPhysicalParams::from_preset_with_bounds(preset, profile.param_bounds)?;
+        let params = BowedPhysicalParams::from_preset_with_bounds(
+            profile.slug,
+            preset,
+            profile.param_bounds,
+        )?;
         Self::with_params(profile, sample_rate_hz, params)
     }
 
@@ -174,11 +181,22 @@ impl BowedStringInstrument {
         &mut self,
         preset: &PassiveBodyBpttPreset,
     ) -> Result<(), &'static str> {
+        if preset.instrument != self.profile.slug {
+            return Err("BPTT preset instrument slug mismatch");
+        }
         let (_, _, _, _, _, size_sc, mic_wet) = self.macro_modifiers();
         self.corpus
             .apply_bptt_preset(self.profile, &self.params, size_sc, mic_wet, preset)?;
         self.refresh_all_caches();
         Ok(())
+    }
+
+    /// Clears any active Stage-2 BPTT overlay and restores pure Stage-1 SI operators.
+    pub fn clear_body_bptt_preset(&mut self) {
+        let (_, _, _, _, _, size_sc, mic_wet) = self.macro_modifiers();
+        self.corpus
+            .clear_bptt_preset(self.profile, &self.params, size_sc, mic_wet);
+        self.refresh_all_caches();
     }
 
     /// Steps one frame and returns `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
@@ -191,6 +209,11 @@ impl BowedStringInstrument {
     pub fn step_frame_with_bridge_drive_3ch(&mut self) -> ((f64, f64), (f64, f64, f64)) {
         let lr = self.step_frame_f64();
         (lr, self.last_bridge_drive)
+    }
+
+    fn string_bank_energy_j(&self, s: usize) -> f64 {
+        let st = &self.strings[s];
+        st.bowed_bank.hamiltonian_energy_j() + st.horiz_bank.hamiltonian_energy_j()
     }
 
     fn dt_sub(&self) -> f64 {
@@ -267,8 +290,15 @@ impl BowedStringInstrument {
             let ratio = 2.0_f64.powf(semi / 12.0).clamp(0.5, 4.0);
             let prev = st.bowed_bank.pitch_ratio;
             if (ratio - prev).abs() > 1e-12 {
+                let e_before = st.bowed_bank.hamiltonian_energy_j()
+                    + st.horiz_bank.hamiltonian_energy_j();
                 st.bowed_bank.set_pitch_ratio(ratio);
+                st.bowed_bank.sync_sav_from_state();
                 st.horiz_bank.set_pitch_ratio(ratio);
+                st.horiz_bank.sync_sav_from_state();
+                let e_after = st.bowed_bank.hamiltonian_energy_j()
+                    + st.horiz_bank.hamiltonian_energy_j();
+                self.pending_external_work_j += e_after - e_before;
                 self.schur
                     .refresh_string_cache(s, st, ratio.sqrt(), dt_sub);
             }
@@ -281,6 +311,8 @@ impl BowedStringInstrument {
         if self.sample_counter & 7 == 0 {
             self.update_live_pitch_and_vibrato();
         }
+        self.last_external_work_j += self.pending_external_work_j;
+        self.pending_external_work_j = 0.0;
         self.sample_counter += 1;
 
         let (_, _, _, beta_offset, bridge_mod, _, _) = self.macro_modifiers();
@@ -376,21 +408,6 @@ impl BowedStringInstrument {
     }
 }
 
-/// Exact zero-work bidirectional 2-way Cayley Dirac velocity-port exchange between two [`ModalBank`]s
-/// (delegates to culled-mode-safe [`DiracJunction::cayley_couple_modal_banks`]).
-#[inline]
-pub(crate) fn couple_banks_cayley_2way(
-    bank_a: &mut ModalBank,
-    acc_a: &ModalAccess,
-    bank_b: &mut ModalBank,
-    acc_b: &ModalAccess,
-    kappa: f64,
-    dt: f64,
-    counters: &mut PrimitiveUsageCounters,
-) {
-    DiracJunction::cayley_couple_modal_banks(bank_a, acc_a, bank_b, acc_b, kappa, dt, counters);
-}
-
 impl Instrument for BowedStringInstrument {
     fn prepare(
         &mut self,
@@ -428,6 +445,7 @@ impl Instrument for BowedStringInstrument {
         self.sample_counter = 0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.pending_external_work_j = 0.0;
         self.last_bridge_drive = (0.0, 0.0, 0.0);
         self.last_cavity_rad = 0.0;
         self.refresh_all_caches();
@@ -451,8 +469,12 @@ impl Instrument for BowedStringInstrument {
         }
         self.active_string = target_s;
         self.active_note = Some(note);
+        let e_tune_before = self.string_bank_energy_j(target_s);
         let st = &mut self.strings[target_s];
         st.tune_to_midi(note, self.profile, &self.params, beta_off);
+        let e_tune_after = st.bowed_bank.hamiltonian_energy_j() + st.horiz_bank.hamiltonian_energy_j();
+        self.pending_external_work_j += e_tune_after - e_tune_before;
+        let st = &mut self.strings[target_s];
         st.engage_bow(
             velocity,
             self.expression,
@@ -502,7 +524,7 @@ impl Instrument for BowedStringInstrument {
     fn set_expression(&mut self, value: f64) {
         if value.is_finite() {
             self.received_expression = true;
-            self.expression = value.clamp(0.0, 1.5);
+            self.expression = value.clamp(0.0, 1.0);
             let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
             let s = self.active_string;
             self.strings[s].update_expression(
@@ -571,6 +593,19 @@ impl Instrument for BowedStringInstrument {
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
         None
+    }
+
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        match preset {
+            Some(p) => Self::apply_body_bptt_preset(self, p),
+            None => {
+                self.clear_body_bptt_preset();
+                Ok(())
+            }
+        }
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

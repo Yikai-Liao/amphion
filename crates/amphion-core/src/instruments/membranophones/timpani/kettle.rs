@@ -43,6 +43,7 @@ pub(crate) struct CopperKettle {
     pub strike_count: usize,
     pub active_strike_slot: usize,
     pub prev_u_h: f64,
+    pub pending_ext_work_j: f64,
 }
 
 impl CopperKettle {
@@ -102,6 +103,7 @@ impl CopperKettle {
             strike_count: 0,
             active_strike_slot: 0,
             prev_u_h: 0.0,
+            pending_ext_work_j: 0.0,
         })
     }
 
@@ -171,7 +173,8 @@ impl CopperKettle {
         self.membrane.prepare(sample_rate_hz)?;
         self.membrane.sync_sav_from_state();
 
-        let k_nom = 1.204 * 343.2 * 343.2 / self.geom.volume_m3;
+        let k_nom = crate::phs::RHO_AIR * crate::phs::C_AIR * crate::phs::C_AIR
+            / self.geom.volume_m3;
         self.cavity.k_air = k_nom * params.kettle_cavity_stiff_scale;
         self.cavity.r_h = params.kettle_vent_resistance;
         self.cavity.prepare(sample_rate_hz)?;
@@ -209,27 +212,44 @@ impl CopperKettle {
 
     /// Launches the felt mallet against this kettle (retuning pedal tension if `note` changed).
     pub fn strike(&mut self, note: u8, velocity: f64, bend_ratio: f64) {
+        if !velocity.is_finite() || velocity <= 0.0 {
+            return;
+        }
         if note != self.current_note {
             self.current_note = note;
             self.pitch_ratio_note = midi_to_hz(note) / self.base_f11_hz;
+            let e_mem_before = self.membrane.hamiltonian_energy_j();
             self.membrane
                 .set_pitch_ratio(self.pitch_ratio_note * bend_ratio);
+            self.membrane.sync_sav_from_state();
+            self.pending_ext_work_j += self.membrane.hamiltonian_energy_j() - e_mem_before;
         }
         let slot = self.strike_count % KETTLE_STRIKE_SLOTS;
         self.strike_count = self.strike_count.wrapping_add(1);
         self.active_strike_slot = slot;
 
-        let vel = velocity.clamp(0.02, 1.0);
+        let vel = velocity.clamp(0.0, 1.0);
         let v_mallet = 0.28 + 5.0 * vel.powf(1.26);
+        let e_m_before = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
+            + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
         let w_curr = self
             .membrane
             .current_port_displacement(&self.strike_accesses[slot]);
         self.mallet
             .strike_surface(w_curr - 2.0e-5, v_mallet, w_curr);
+        let e_m_after = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
+            + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
+        self.pending_ext_work_j += e_m_after - e_m_before;
     }
 
-    /// Advances this kettle by one simultaneous `P <= 3` `PLIM-SAV-PH` Schur step.
-    pub fn step_frame(&mut self, params: &TimpaniPhysicalParams, dt: f64, lossless: bool) -> f64 {
+    /// Advances this kettle by one simultaneous `P <= 3` `PLIM-SAV-PH` Schur step,
+    /// returning `(radiated_sample, analytical_dissipated_j)`.
+    pub fn step_frame(
+        &mut self,
+        params: &TimpaniPhysicalParams,
+        dt: f64,
+        lossless: bool,
+    ) -> (f64, f64) {
         let h = 0.5 * dt;
         let slot = self.active_strike_slot;
 
@@ -291,7 +311,7 @@ impl CopperKettle {
             lossless,
         );
 
-        self.commit_step(
+        let diss_j = self.commit_step(
             slot,
             p_cav_mid,
             r_berger_n,
@@ -300,6 +320,7 @@ impl CopperKettle {
             y_h,
             m_active,
             g_m,
+            r_hc_m,
             f_mallet,
             dt,
             lossless,
@@ -313,7 +334,7 @@ impl CopperKettle {
         let rad_mem = simd::dot_f64(level, &self.rad_weights, &self.membrane.p);
         // Physical far-field acoustic radiation pressure from 10mm kettle pinhole volume acceleration.
         let rad_cav = params.radiation_cavity_mix * vent_accel * 1.5e-3;
-        0.085 * (rad_mem + rad_cav)
+        (0.085 * (rad_mem + rad_cav), diss_j)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -327,10 +348,11 @@ impl CopperKettle {
         y_h: f64,
         m_active: bool,
         g_m: f64,
+        r_hc_m: f64,
         f_mallet: f64,
         dt: f64,
         lossless: bool,
-    ) {
+    ) -> f64 {
         let h = 0.5 * dt;
         self.membrane
             .scatter_midpoint_simd(&self.area_acc, p_cav_mid, dt);
@@ -356,15 +378,22 @@ impl CopperKettle {
         self.membrane.sav_steps_executed += 1;
         self.membrane.reflect_state_simd();
 
-        let modal_diss = self.membrane.midpoint_dissipation_j(dt);
+        let mut total_diss = 0.0_f64;
         if !lossless {
+            let modal_diss = self.membrane.midpoint_dissipation_j(dt);
+            let sav_before = self.membrane.sav_energy_j();
             self.membrane.apply_rsav_relaxation(0.5 * modal_diss);
+            let rsav_diss = sav_before - self.membrane.sav_energy_j();
+            total_diss += modal_diss + rsav_diss;
         }
 
         let u_h_mid = u_h0 - h * y_h * p_cav_mid;
         self.cavity.p_h = 2.0 * self.cavity.mass_h * u_h_mid - self.cavity.p_h;
         self.cavity.q_h += dt * u_h_mid;
         self.cavity.steps_executed += 1;
+        if !lossless {
+            total_diss += self.cavity.neck_dissipation_j(u_h_mid, dt);
+        }
 
         self.mallet.steps_executed += 1;
         if self.mallet.active {
@@ -372,16 +401,24 @@ impl CopperKettle {
             if m_active {
                 let v_s_mid = self.membrane.gather_port_velocity(&self.strike_accesses[slot]);
                 let v_m_mid = self.mallet.vel_m_s - h * inv_m * f_mallet;
-                self.mallet.r_sav += dt * g_m * (v_m_mid - v_s_mid);
+                let w_rel = v_m_mid - v_s_mid;
+                self.mallet.r_sav += dt * g_m * w_rel;
+                if !lossless {
+                    total_diss += dt * r_hc_m * w_rel * w_rel;
+                }
             }
             let v_new = self.mallet.vel_m_s - dt * inv_m * f_mallet;
             self.mallet.pos_m += h * (v_new + self.mallet.vel_m_s);
             self.mallet.vel_m_s = v_new;
             if !lossless && self.mallet.pos_m < -0.025 && self.mallet.vel_m_s < 0.0 {
+                total_diss += 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
+                    + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
                 self.mallet.active = false;
                 self.mallet.vel_m_s = 0.0;
+                self.mallet.r_sav = 0.0;
             }
         }
+        total_diss
     }
 
     /// Returns `(linear_j, nonlinear_j)` stored inside this copper kettle.
@@ -410,6 +447,7 @@ impl CopperKettle {
         self.strike_count = 0;
         self.active_strike_slot = 0;
         self.prev_u_h = 0.0;
+        self.pending_ext_work_j = 0.0;
     }
 
     pub fn set_lossless_audit(&mut self, enabled: bool) {

@@ -401,7 +401,7 @@ impl DiracJunction {
 }
 
 /// Gaussian elimination with partial pivoting on stack-resident `p x p` matrix (`p <= MAX_SCHUR_PORTS`).
-fn solve_dense_small(
+pub(crate) fn solve_dense_small(
     p: usize,
     a: &mut [[f64; MAX_SCHUR_PORTS]; MAX_SCHUR_PORTS],
     b: &mut [f64; MAX_SCHUR_PORTS],

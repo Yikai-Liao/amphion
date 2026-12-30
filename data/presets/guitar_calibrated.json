@@ -1,5 +1,5 @@
 {
-  "instrument": "guitar",
+  "instrument": "classical_guitar",
   "params": [
     [
       "pluck.distance_m",

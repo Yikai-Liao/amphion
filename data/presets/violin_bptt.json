@@ -1,5 +1,5 @@
 {
-  "instrument": "violin",
+  "instrument": "concert_violin",
   "bounds": {
     "f_min_hz": 180.0,
     "f_max_hz": 15000.0,

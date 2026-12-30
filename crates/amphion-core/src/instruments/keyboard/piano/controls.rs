@@ -153,8 +153,8 @@ impl ConcertPiano {
         }
     }
 
-    /// Applies sanitized [`MacroParams`] for GPU-split execution (updates core board, strings,
-    /// core FDN, and `gpu_room_mix()` without touching unused CPU upper-body tables or FDN).
+    /// Applies validated normalized [`MacroParams`] for GPU-split execution (updates core board,
+    /// strings, core FDN, and `gpu_room_mix()` without touching unused CPU upper-body tables or FDN).
     pub fn set_macros_gpu_split(&mut self, params: &MacroParams) {
         self.apply_macro_controls_inner(params, false);
     }
@@ -164,10 +164,14 @@ impl ConcertPiano {
     }
 
     fn apply_macro_controls_inner(&mut self, params: &MacroParams, update_cpu_upper: bool) {
-        let p = params.sanitized();
+        if !params.is_valid() {
+            return;
+        }
+        let p = *params;
         self.macros = p;
         let d = |v: f64| v - 0.5;
-        // Single authoritative room_mix scaling (zero double-scaling across core + upper FDN).
+        // Single authoritative room_mix scaling shared identically between CPU and `gpu_room_mix()`
+        // (`0.0` true dry, `0.5` default -> `1.0` calibrated studio presence, `1.0` -> `2^0.8 <= 2.0`).
         let room_mix = if p.room_mix <= 1e-6 {
             0.0
         } else if p.room_mix < 0.5 {
@@ -208,7 +212,8 @@ impl ConcertPiano {
                 v.apply_decay_scale(sc, decay_scale, self.sample_rate_hz);
             }
         }
-        if (p.perf_damping_pedal - self.pedal_raw).abs() > 1e-12 {
+        if (p.perf_damping_pedal - self.last_pedal_macro).abs() > 1e-12 {
+            self.last_pedal_macro = p.perf_damping_pedal;
             self.apply_sustain_pedal(p.perf_damping_pedal);
         }
     }

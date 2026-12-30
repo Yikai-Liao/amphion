@@ -290,9 +290,12 @@ impl Instrument for Marimba {
     }
 
     fn set_macros(&mut self, params: &MacroParams) {
-        let san = params.sanitized();
-        if san != self.macros {
-            self.macros = san;
+        if !params.is_valid() {
+            return;
+        }
+        let next = *params;
+        if next != self.macros {
+            self.macros = next;
             self.sync_room_acoustics();
         }
     }

@@ -1,6 +1,6 @@
 //! Passive SI physical parameters, kettle geometries, and JSON presets for [`super::Timpani`].
 
-use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
+use crate::instruments::registry::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -344,10 +344,11 @@ impl TimpaniPhysicalParams {
     }
 
     /// Strictly builds a [`TimpaniPhysicalParams`] from a [`PhysicalCalibrationPreset`]
-    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
+    /// (rejects wrong slug, unknown keys, duplicate keys, non-finite values, and OOB values).
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut vals = Self::default().to_array();
-        merge_strict_preset_into_slice(preset, &TIMPANI_PARAM_SPECS, &mut vals)?;
+        merge_strict_preset_into_slice("timpani", preset, &TIMPANI_PARAM_SPECS, &mut vals)
+            .map_err(|_| "strict timpani preset validation failed")?;
         Self::from_slice(&vals)
     }
 
