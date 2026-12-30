@@ -398,6 +398,16 @@ impl PluckedKeyVoice {
         ];
         let pluck_v_acc = build_pluck_access(&main_slots[0], &sc.main);
         let pluck_h_acc = build_pluck_access(&main_slots[1], &sc.main);
+        let wire_radius_m = |choir: &PluckedChoirScale| -> f64 {
+            let mu = 2.0 * choir.m_single_kg / choir.length_m.max(0.05);
+            // Yellow brass bass (< C3 ~ 128 Hz): 8500 kg/m^3; historical iron treble: 7800 kg/m^3.
+            let rho = if choir.part_freqs_hz[0] < 128.0 {
+                8_500.0
+            } else {
+                7_800.0
+            };
+            (mu / (PI * rho)).sqrt().clamp(8.0e-5, 1.5e-3)
+        };
         let main_pluck = PortExciter::PluckExciter(
             PluckExciter::new(
                 sc.main.pluck_stiffness_k,
@@ -405,7 +415,12 @@ impl PluckedKeyVoice {
                 sc.main.pluck_slip_force_n,
                 sc.main.pluck_angle_rad,
             )
-            .with_slip_width_m(0.00022),
+            .with_slip_width_m(0.00022)
+            .with_tip_mass_kg(2.0e-5)
+            .with_string_radius_m(wire_radius_m(&sc.main))
+            .with_friction(0.30, 0.20)
+            .with_contact_stiffness_hertz(1.5e8)
+            .with_bevel_angle_rad(0.55),
         );
         let (octave_slots, oct_diss_w, octave_pluck, oct_v_acc, oct_h_acc) =
             if let Some(ref oc) = sc.octave {
@@ -423,7 +438,12 @@ impl PluckedKeyVoice {
                         oc.pluck_slip_force_n,
                         oc.pluck_angle_rad,
                     )
-                    .with_slip_width_m(0.00018),
+                    .with_slip_width_m(0.00018)
+                    .with_tip_mass_kg(1.5e-5)
+                    .with_string_radius_m(wire_radius_m(oc))
+                    .with_friction(0.30, 0.20)
+                    .with_contact_stiffness_hertz(1.5e8)
+                    .with_bevel_angle_rad(0.55),
                 );
                 (Some(os), Some(odw), Some(op), Some(ov), Some(oh))
             } else {

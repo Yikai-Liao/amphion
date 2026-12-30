@@ -473,6 +473,10 @@ impl Instrument for Guzheng {
         let mag = (self.params.get(P_PICK_ANGLE) + if is_yaozhi { 0.10 * pol } else { 0.0 })
             .clamp(0.12, 1.35);
         let angle_rad = dir * mag;
+        let rho_str = if st.spec.is_wound { 4_200.0 } else { 4_800.0 };
+        let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
+            .sqrt()
+            .clamp(8.0e-5, 2.0e-3);
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -489,6 +493,12 @@ impl Instrument for Guzheng {
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
             slip_width_m: 0.0014,
+            tip_mass_kg: 3.5e-4,
+            friction_mu_static: 0.32,
+            friction_mu_kinetic: 0.20,
+            contact_stiffness_hertz: 2.5e7,
+            string_radius_m,
+            bevel_angle_rad: 0.65,
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.record_external_work_j(bend_work_j);

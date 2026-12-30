@@ -1078,7 +1078,9 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     }
     assert!(gz_pi.strings()[13].pluck.engaged, "guzheng 劈 failed to engage after plant contact");
     let ang_pi = gz_pi.strings()[13].pluck.pluck_angle_rad;
-    for _ in 0..8 {
+    // Step 16 frames (~0.33 ms) so the approaching 劈 nail catches up to the recoiling A4 string
+    // and builds unmistakable positive vertical + negative horizontal draw momentum.
+    for _ in 0..16 {
         let _ = gz_pi.step_frame_f64();
     }
     let st_pi = &gz_pi.strings()[13];

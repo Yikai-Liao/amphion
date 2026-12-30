@@ -2385,3 +2385,125 @@ fn pluck_exciter_cantilever_bevel_width_and_repluck_sync() {
         cos_a * fv + sin_a * fh
     );
 }
+
+#[test]
+fn pluck_exciter_2d_polarization_rotation_and_mirror_symmetry() {
+    let sr = SR_48K;
+    let dt = 1.0 / sr;
+    let n_modes = 24;
+    let f0 = 196.0_f64;
+    let len_m = 0.65_f64;
+    let mu = 0.0032_f64;
+    let norm = (2.0 / (mu * len_m)).sqrt();
+    let beta = 0.14_f64;
+    let make_pair = |lossless: bool| {
+        let mk = |detune: f64| {
+            let mut bank = ModalBank::from_spec(
+                ModalBankSpec {
+                    freq_hz: (1..=n_modes)
+                        .map(|k| f0 * detune * k as f64 * (1.0 + 0.00018 * (k * k) as f64).sqrt())
+                        .collect(),
+                    sigma_s_inv: (1..=n_modes).map(|k| 1.2 + 0.25 * k as f64).collect(),
+                    inv_mass: vec![1.0; n_modes],
+                    discretization: ModalDiscretization::PrewarpedCayley,
+                    nonlinear: None,
+                },
+                sr,
+            )
+            .unwrap();
+            bank.set_lossless_audit(lossless);
+            let shapes: Vec<f64> = (1..=n_modes)
+                .map(|k| norm * (PI * k as f64 * beta).sin())
+                .collect();
+            let acc = ModalAccess::from_shapes(&shapes, &bank);
+            (bank, acc)
+        };
+        (mk(1.0), mk(1.0008))
+    };
+
+    // 1. Dynamic 2D force-angle rotation around the curved nose (no fixed-axis projection!)
+    //    plus zero-energy-jump lossless string + cantilever + SAV balance.
+    let run_trace = |angle: f64, pull_v: f64, lossless: bool| {
+        let ((mut bv, av), (mut bh, ah)) = make_pair(lossless);
+        let mut pluck = PluckExciter::new(1_800.0, 0.08, 4.5, angle)
+            .with_slip_width_m(0.0008)
+            .with_tip_mass_kg(3.5e-4)
+            .with_string_radius_m(0.0004)
+            .with_friction(0.32, 0.20)
+            .with_contact_stiffness_hertz(2.5e7)
+            .with_bevel_angle_rad(0.65);
+        pluck.lossless_audit = lossless;
+        pluck.trigger(pull_v, angle, 4.5);
+
+        let mut angles = Vec::new();
+        let mut first_active = None;
+        let mut max_str_rel = 0.0_f64;
+        for _ in 0..512 {
+            let was_engaged = pluck.engaged;
+            let e_str_before = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j();
+            let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
+            assert!(fv.is_finite() && fh.is_finite());
+            if was_engaged && f64::hypot(fv, fh) > 0.05 {
+                if first_active.is_none() {
+                    first_active = Some((fv, fh));
+                }
+                angles.push(fh.atan2(fv));
+            }
+            let e_str_after = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j();
+            if lossless {
+                let vv_mid = bv.gather_port_velocity(&av);
+                let vh_mid = bh.gather_port_velocity(&ah);
+                let w_ext = dt * (fv * vv_mid + fh * vh_mid);
+                let scale = e_str_after.max(e_str_before).max(w_ext.abs()).max(1e-9);
+                max_str_rel = max_str_rel.max((e_str_after - e_str_before - w_ext).abs() / scale);
+            }
+        }
+        assert!(!pluck.engaged);
+        assert_eq!(pluck.hamiltonian_energy_j(), 0.0);
+        // Unwrap angle trace to measure true continuous rotation span.
+        let mut min_a = f64::INFINITY;
+        let mut max_a = f64::NEG_INFINITY;
+        let mut prev = None;
+        let mut unwrapped = 0.0_f64;
+        for a in angles {
+            if let Some(p) = prev {
+                let mut d = a - p;
+                while d > PI {
+                    d -= TAU;
+                }
+                while d < -PI {
+                    d += TAU;
+                }
+                unwrapped += d;
+            } else {
+                unwrapped = a;
+            }
+            prev = Some(a);
+            min_a = min_a.min(unwrapped);
+            max_a = max_a.max(unwrapped);
+        }
+        (max_a - min_a, first_active.unwrap_or((0.0, 0.0)), max_str_rel)
+    };
+
+    let (span_ll, f0_ll, err_ll) = run_trace(0.55, 1.2, true);
+    let (span_pos, f0_pos, _) = run_trace(0.55, 1.2, false);
+    let (span_neg_ang, f0_neg_ang, _) = run_trace(-0.55, 1.2, false);
+    let (span_neg_vel, f0_neg_vel, _) = run_trace(0.55, -1.2, false);
+
+    assert!(
+        err_ll < 1e-12,
+        "lossless 2D curved-nose string balance error {err_ll:.3e} >= 1e-12"
+    );
+    assert!(
+        span_ll.to_degrees() >= 30.0 && span_pos.to_degrees() >= 30.0,
+        "expected >= 30 deg continuous 2D force-angle rotation: ll={:.1} deg, diss={:.1} deg",
+        span_ll.to_degrees(),
+        span_pos.to_degrees()
+    );
+    assert!(span_neg_ang.to_degrees() >= 30.0 && span_neg_vel.to_degrees() >= 30.0);
+    // Exact mirror symmetry: +angle -> (+fv, +fh), -angle -> (+fv, -fh), -pull_vel -> (-fv, -fh).
+    assert!(f0_ll.0 > 0.0 && f0_ll.1 > 0.0);
+    assert!(f0_pos.0 > 0.0 && f0_pos.1 > 0.0);
+    assert!(f0_neg_ang.0 > 0.0 && f0_neg_ang.1 < 0.0);
+    assert!(f0_neg_vel.0 < 0.0 && f0_neg_vel.1 < 0.0);
+}

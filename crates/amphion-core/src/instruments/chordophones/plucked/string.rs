@@ -97,8 +97,20 @@ pub struct PluckTriggerParams {
     pub plant_damp_s_inv: f64,
     /// Bending inharmonicity multiplier from macro (`1.0` default).
     pub inharm_mod: f64,
-    /// Physical curved bevel/nail/flesh rolling slip distance (`m`) for smooth `C^2` release.
+    /// Physical curved plectrum/nail/fingertip nose radius `R_tip` (`m`).
     pub slip_width_m: f64,
+    /// Effective plectrum/nail/fingertip modal mass (`kg`).
+    pub tip_mass_kg: f64,
+    /// Static Coulomb friction coefficient `mu_s >= mu_k`.
+    pub friction_mu_static: f64,
+    /// Kinetic Coulomb friction coefficient `mu_k >= 0`.
+    pub friction_mu_kinetic: f64,
+    /// Hertzian contact stiffness `K_H = (4/3) E* sqrt(R_eff)` (`N / m^(3/2)`).
+    pub contact_stiffness_hertz: f64,
+    /// Physical string radius `r_s` (`m`).
+    pub string_radius_m: f64,
+    /// Physical bevel/presentation rake angle relative to `e_perp` (`rad`).
+    pub bevel_angle_rad: f64,
 }
 
 /// One coupled 2-polarization pure-SI plucked string with live `PluckExciter` and fret barrier.
@@ -657,6 +669,13 @@ impl PluckedString {
         self.pluck.damping_c = c_pluck;
         self.pluck_base_k = k_pluck;
         self.pluck.slip_width_m = cfg.slip_width_m.clamp(5.0e-5, 0.010);
+        self.pluck.tip_mass_kg = cfg.tip_mass_kg.clamp(1.0e-6, 0.020);
+        let mu_k = cfg.friction_mu_kinetic.clamp(0.0, 2.0);
+        self.pluck.friction_mu_kinetic = mu_k;
+        self.pluck.friction_mu_static = cfg.friction_mu_static.clamp(mu_k, 2.5);
+        self.pluck.contact_stiffness_hertz = cfg.contact_stiffness_hertz.clamp(1.0e4, 1.0e10);
+        self.pluck.string_radius_m = cfg.string_radius_m.clamp(5.0e-5, 0.005);
+        self.pluck.bevel_angle_rad = cfg.bevel_angle_rad.clamp(0.25, 1.25);
 
         let beta = cfg.beta.clamp(0.05, 0.485);
         let k_string = self.spec.tension_n / (len * beta * (1.0 - beta)).max(1e-3);

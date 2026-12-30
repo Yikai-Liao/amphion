@@ -489,6 +489,10 @@ impl Instrument for ClassicalGuitar {
         } else {
             self.params.pluck_angle_tirando
         };
+        let rho_str = if st.spec.is_wound { 5_800.0 } else { 1_140.0 };
+        let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
+            .sqrt()
+            .clamp(8.0e-5, 2.0e-3);
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -505,6 +509,12 @@ impl Instrument for ClassicalGuitar {
             plant_damp_s_inv: 2_600.0,
             inharm_mod: m.inharm,
             slip_width_m: 0.0018,
+            tip_mass_kg: 9.0e-4,
+            friction_mu_static: 0.50,
+            friction_mu_kinetic: 0.34,
+            contact_stiffness_hertz: 6.0e6,
+            string_radius_m,
+            bevel_angle_rad: 0.78,
         };
         st.trigger_pluck(&trigger, self.lossless_audit);
     }
