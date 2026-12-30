@@ -1474,12 +1474,23 @@ fn median_active_hnr_db(
     Some(slice.iter().sum::<f64>() / slice.len() as f64)
 }
 
+/// Strictly clamps a finite value inside `[spec.min, spec.max]` for CMA-ES unit-cube mapping.
+#[inline]
+pub(crate) fn clamp_finite_bound(value: f64, spec: &PhysicalParamBound) -> f64 {
+    assert!(
+        value.is_finite(),
+        "non-finite value {value} for calibrator parameter '{}'",
+        spec.name
+    );
+    value.clamp(spec.min, spec.max)
+}
+
 /// Maps passive SI values to normalized `[0.0, 1.0]^D` search coordinates (respecting `log_scale`).
 pub(crate) fn si_to_unit(si: &[f64], specs: &[PhysicalParamBound]) -> Vec<f64> {
     si.iter()
         .zip(specs)
         .map(|(&v, s)| {
-            let clamped = s.sanitize(v);
+            let clamped = clamp_finite_bound(v, s);
             if s.max <= s.min {
                 0.5
             } else if s.log_scale && s.min > 0.0 {
@@ -1504,7 +1515,7 @@ pub(crate) fn unit_to_si(u: &[f64], specs: &[PhysicalParamBound]) -> Vec<f64> {
             } else {
                 s.min + (s.max - s.min) * uc
             };
-            s.sanitize(raw)
+            clamp_finite_bound(raw, s)
         })
         .collect()
 }

@@ -14,7 +14,7 @@
 //!   calibratable physical parameter bounds.
 
 use super::cma_es::{CmaEs, CmaEsConfig};
-use super::objective::{TargetFeatures, si_to_unit, unit_to_si};
+use super::objective::{TargetFeatures, clamp_finite_bound, si_to_unit, unit_to_si};
 use crate::io::{AudioBuffer, MidiEvent, load_wav, parse_midi_events, render_instrument_events};
 use amphion_core::MacroParams;
 use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset, PhysicalParamBound};
@@ -214,7 +214,13 @@ impl PhysicalCalibrator {
         let mut init_si = vec![0.0_f64; dim];
         probe.get_physical_params(&mut init_si);
         for (val, spec) in init_si.iter_mut().zip(&specs) {
-            *val = spec.sanitize(*val);
+            if !val.is_finite() {
+                return Err(format!(
+                    "instrument '{instrument_name}' returned non-finite initial parameter '{}' = {val}",
+                    spec.name
+                ));
+            }
+            *val = val.clamp(spec.min, spec.max);
         }
         let init_u = si_to_unit(&init_si, &specs);
         let features = TargetFeatures::extract(&target.audio, &target.events);
@@ -233,7 +239,7 @@ impl PhysicalCalibrator {
         let params: Vec<(String, f64)> = specs
             .iter()
             .zip(&best_si)
-            .map(|(s, &v)| (s.name.to_string(), s.sanitize(v)))
+            .map(|(s, &v)| (s.name.to_string(), clamp_finite_bound(v, s)))
             .collect();
         Ok(CalibrationResult {
             preset: PhysicalCalibrationPreset {
@@ -820,8 +826,11 @@ mod tests {
             if theta.len() != 2 {
                 return Err("expected 2 params");
             }
-            self.params[0] = TEST_BOUNDS[0].sanitize(theta[0]);
-            self.params[1] = TEST_BOUNDS[1].sanitize(theta[1]);
+            if !TEST_BOUNDS[0].is_valid(theta[0]) || !TEST_BOUNDS[1].is_valid(theta[1]) {
+                return Err("param out of bounds");
+            }
+            self.params[0] = theta[0];
+            self.params[1] = theta[1];
             Ok(())
         }
     }

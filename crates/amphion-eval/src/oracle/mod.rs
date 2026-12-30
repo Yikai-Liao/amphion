@@ -154,7 +154,7 @@ pub struct OracleConfig {
     pub dissipative_steps: usize,
     /// Tolerance for Gate G3 per-step positive energy jump / residual (default `1e-11`).
     pub dissipative_step_tol: f64,
-    /// Also verify exact power-balance residual on unforced instruments (default `false`).
+    /// Also verify exact power-balance residual on unforced instruments (default `true`).
     pub enforce_power_balance_residual: bool,
     /// Gate G4 clean-room purity metadata.
     pub clean_room: CleanRoomMetadata,
@@ -189,7 +189,7 @@ impl Default for OracleConfig {
             lossless_drift_tol: 1e-11,
             dissipative_steps: 12_800,
             dissipative_step_tol: 1e-11,
-            enforce_power_balance_residual: false,
+            enforce_power_balance_residual: true,
             clean_room: CleanRoomMetadata::default(),
             gpu_parity: None,
             max_sr_pitch_drift_cents: 15.0,
