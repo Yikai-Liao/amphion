@@ -469,9 +469,7 @@ fn build_model_from_bowed_corpus(
     .map_err(str::to_string)
 }
 
-fn build_modal_fdn_model(
-    src_fdn: &UnitaryFdnBank,
-    fdn_modes: &[usize],
+fn build_modal_only_bptt_model(
     baseline: &PassiveBodyBaseline,
     sr_f: f64,
 ) -> Result<ModalFdnBpttModel, String> {
@@ -486,24 +484,6 @@ fn build_modal_fdn_model(
         },
         sr_f,
     )?;
-    let fc = src_fdn.channels;
-    let mut delays = Vec::with_capacity(fc);
-    let mut rt60s = Vec::with_capacity(fc);
-    for ch in 0..fc {
-        let d_s = (src_fdn.lens[ch].max(2) as f64) / sr_f;
-        let g = baseline.fdn_gain[ch].clamp(1e-4, 0.999_95);
-        let rt60 = (-6.907_755_278_982_137 * d_s / g.ln()).clamp(0.02, 20.0);
-        delays.push(d_s);
-        rt60s.push(rt60);
-    }
-    let mut fdn =
-        UnitaryFdnBank::new(src_fdn.mixer, &delays, &rt60s, 0.0, sr_f, sr_f.max(96_000.0))?;
-    for ch in 0..fc {
-        fdn.set_port_angle(ch, baseline.fdn_phi[ch]);
-        fdn.gain[ch] = baseline.fdn_gain[ch];
-        fdn.rad_l[ch] = baseline.fdn_rad_l[ch];
-        fdn.rad_r[ch] = baseline.fdn_rad_r[ch];
-    }
     let modal_rad = baseline.modal_rad_mono();
     ModalFdnBpttModel::new(
         bank,
@@ -512,26 +492,28 @@ fn build_modal_fdn_model(
         baseline.bw_v.clone(),
         baseline.bw_h.clone(),
         modal_rad,
-        Some(fdn),
-        fdn_modes.to_vec(),
+        None,
+        Vec::new(),
     )
     .map_err(str::to_string)
 }
 
 fn build_model_from_guitar_body(
-    body: &GuitarBody,
+    _body: &GuitarBody,
     baseline: &PassiveBodyBaseline,
     sr_f: f64,
 ) -> Result<ModalFdnBpttModel, String> {
-    build_modal_fdn_model(body.fdn(), &body.fdn_modes, baseline, sr_f)
+    // Law 4: GuitarBody uses strictly feed-forward room::FeedForwardRoom (zero 2-way FDN feedback).
+    build_modal_only_bptt_model(baseline, sr_f)
 }
 
 fn build_model_from_plucked_resonator(
-    body: &PluckedResonator,
+    _body: &PluckedResonator,
     baseline: &PassiveBodyBaseline,
     sr_f: f64,
 ) -> Result<ModalFdnBpttModel, String> {
-    build_modal_fdn_model(body.fdn(), &body.fdn_modes, baseline, sr_f)
+    // Law 4: PluckedResonator uses strictly feed-forward room::FeedForwardRoom (zero 2-way FDN feedback).
+    build_modal_only_bptt_model(baseline, sr_f)
 }
 
 fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {

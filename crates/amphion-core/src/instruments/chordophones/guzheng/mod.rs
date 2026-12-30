@@ -13,7 +13,7 @@
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
-    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams, SoundboardShape,
     hertz_contact_stiffness,
 };
 use crate::MacroParams;
@@ -21,6 +21,7 @@ use crate::instruments::{
     BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
     PhysicalCalibrationPreset, PhysicalParamBound,
 };
+use crate::phs::radiation::AperturePort3D;
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
 /// Standard concert 21-string Chinese Guzheng (`D2..D6`, D-major pentatonic).
@@ -33,7 +34,7 @@ pub const GUZHENG_TOP_MODES: usize = 128;
 pub const GUZHENG_BRIDGE_ZONES: usize = 3;
 
 const GUZHENG_CAVITY_VOL_M3: f64 = 0.038;
-const OUTPUT_GAIN: f64 = 16.0;
+const OUTPUT_GAIN: f64 = 0.16;
 const YAOZHI_WINDOW_S: f64 = 0.135;
 
 /// Concert D-major pentatonic open MIDI pitches (`D2, E2, F#2, A2, B2, ..., D6`).
@@ -123,7 +124,6 @@ const P_BODY_T1: usize = 18;
 const P_BODY_MASS: usize = 19;
 const P_BODY_Q: usize = 20;
 const P_BODY_HF: usize = 21;
-const P_BODY_RAD: usize = 22;
 const P_BODY_MIC: usize = 23;
 const P_ROOM_RT60: usize = 24;
 const P_PICK_TIP_RAD: usize = 25;
@@ -134,14 +134,14 @@ const P_PICK_DELTA_MU: usize = 29;
 const P_PICK_YOUNGS: usize = 30;
 
 const GUZHENG_LOW_MODES: [PluckedLowModeSpec; 8] = [
-    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.72, 0.34], area_m2: 0.068, rad_weight: 1.35 },
-    PluckedLowModeSpec { freq_ratio: 1.42, q_rel: 0.96, zone_weights: [0.88, 0.94, 0.48], area_m2: 0.022, rad_weight: 1.55 },
-    PluckedLowModeSpec { freq_ratio: 1.94, q_rel: 0.92, zone_weights: [0.64, 1.02, 0.68], area_m2: 0.014, rad_weight: 1.65 },
-    PluckedLowModeSpec { freq_ratio: 2.48, q_rel: 0.88, zone_weights: [0.58, 0.86, 0.82], area_m2: 0.008, rad_weight: 1.55 },
-    PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.86, zone_weights: [0.52, 0.82, 0.92], area_m2: 0.005, rad_weight: 1.75 },
-    PluckedLowModeSpec { freq_ratio: 3.76, q_rel: 0.84, zone_weights: [0.46, 0.78, 0.98], area_m2: 0.003, rad_weight: 1.85 },
-    PluckedLowModeSpec { freq_ratio: 4.52, q_rel: 0.82, zone_weights: [0.40, 0.74, 1.02], area_m2: 0.002, rad_weight: 1.70 },
-    PluckedLowModeSpec { freq_ratio: 5.40, q_rel: 0.80, zone_weights: [0.36, 0.68, 0.96], area_m2: 0.000, rad_weight: 1.45 },
+    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.55, 0.20], area_m2: 0.068, rad_weight: 1.35 },
+    PluckedLowModeSpec { freq_ratio: 1.42, q_rel: 0.96, zone_weights: [0.95, 0.45, 0.12], area_m2: 0.022, rad_weight: 1.55 },
+    PluckedLowModeSpec { freq_ratio: 1.94, q_rel: 0.92, zone_weights: [0.55, 1.02, 0.55], area_m2: 0.014, rad_weight: 1.65 },
+    PluckedLowModeSpec { freq_ratio: 2.48, q_rel: 0.88, zone_weights: [0.50, 0.86, 0.82], area_m2: 0.008, rad_weight: 1.55 },
+    PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.86, zone_weights: [0.35, 0.82, 0.95], area_m2: 0.005, rad_weight: 1.75 },
+    PluckedLowModeSpec { freq_ratio: 3.76, q_rel: 0.84, zone_weights: [0.30, 0.70, 1.02], area_m2: 0.003, rad_weight: 1.85 },
+    PluckedLowModeSpec { freq_ratio: 4.52, q_rel: 0.82, zone_weights: [0.25, 0.65, 1.05], area_m2: 0.002, rad_weight: 1.70 },
+    PluckedLowModeSpec { freq_ratio: 5.40, q_rel: 0.80, zone_weights: [0.22, 0.55, 1.02], area_m2: 0.000, rad_weight: 1.45 },
 ];
 
 const GUZHENG_CONT_ZONES: [PluckedContinuumZone; GUZHENG_BRIDGE_ZONES] = [
@@ -150,22 +150,32 @@ const GUZHENG_CONT_ZONES: [PluckedContinuumZone; GUZHENG_BRIDGE_ZONES] = [
     PluckedContinuumZone { base: 0.75, slope: 0.45, min_weight: 0.75 },
 ];
 
+const GUZHENG_LOW_MODE_ORDERS: [(usize, usize); 8] = [
+    (1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (4, 1), (3, 2), (5, 1),
+];
+
 const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     top_modes: GUZHENG_TOP_MODES,
     bridge_zones: GUZHENG_BRIDGE_ZONES,
+    soundboard_shape: SoundboardShape::ArchedRectangular {
+        width_x_m: 1.30,
+        height_y_m: 0.28,
+        arch_z_m: 0.022,
+        aperture: Some(AperturePort3D {
+            pos_m: [0.0, -0.04, -0.06],
+            area_m2: 0.016,
+        }),
+        nx: 10,
+        ny: 3,
+    },
     low_modes: &GUZHENG_LOW_MODES,
+    low_mode_orders: &GUZHENG_LOW_MODE_ORDERS,
     continuum_zones: &GUZHENG_CONT_ZONES,
     low_freq_clamp_hz: (60.0, 12_000.0),
     low_q_floor: 8.0,
     low_sigma_clamp: (8.0, 4_500.0),
     bridge_h_ratio_low: 0.28,
     bridge_h_ratio_cont: 0.26,
-    dist_gain_num: 0.60,
-    low_near_field: false,
-    low_pan_num: 0.12,
-    low_pan_max: 0.24,
-    cont_pan_num: 0.21,
-    cont_pan_max: 0.34,
     cont_start_from_last_low: false,
     cont_start_ratio: 5.8,
     cont_start_min_hz: 780.0,
@@ -180,21 +190,11 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_wood_lp_exp: 0.65,
     cont_bridge_lp_hz: 7_800.0,
     cont_bridge_lp_exp: 0.25,
-    cont_coinc_hz: 2_100.0,
-    cont_coinc_exp: 0.17,
-    cont_rad_hf_exp: 0.30,
-    cont_rad_hf_max: 2.2,
     cont_bridge_amp: 0.50,
     cont_rad_amp: 1.35,
     fdn_subspace_modes: 64,
     fdn_port_angle: 0.095,
-    fdn_lp_hz: 5_200.0,
-    fdn_primes_48k: [
-        271.0, 317.0, 373.0, 431.0, 487.0, 547.0, 607.0, 661.0,
-        727.0, 787.0, 853.0, 919.0, 991.0, 1061.0, 1123.0, 1181.0,
-    ],
     fdn_rt60_clamp: (0.08, 0.85),
-    fdn_rad_mult: 4.5,
     cav_q_ratio: 0.65,
     cav_q_clamp: (4.0, 14.0),
     cav_a0_clamp_hz: (55.0, 145.0),
@@ -255,8 +255,6 @@ impl Guzheng {
                 string_params: &st_params,
                 body_profile: &GUZHENG_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), params.get(P_BODY_MIC), 105.0),
-                baffle_order: 1,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.04, 3.0),
                     h_ratio: 0.24,
@@ -395,22 +393,13 @@ impl Guzheng {
         self.engine.record_external_work_j(work_j);
         self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
         let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
-        self.engine.apply_body_and_rayleigh(
-            &tuning,
-            self.params.get(P_BODY_RAD) * m.size,
-            self.params.get(P_BODY_MIC),
-        );
+        self.engine.apply_body_tuning(&tuning);
     }
 }
 
 impl Instrument for Guzheng {
     fn prepare(&mut self, sample_rate_hz: f64, _max_block_frames: usize) -> Result<(), &'static str> {
-        let size = self.engine.macro_modifiers().size;
-        self.engine.prepare(
-            sample_rate_hz,
-            self.params.get(P_BODY_RAD) * size,
-            self.params.get(P_BODY_MIC),
-        )
+        self.engine.prepare(sample_rate_hz)
     }
 
     fn reset(&mut self) {
@@ -568,6 +557,9 @@ impl Instrument for Guzheng {
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params = BoundedParams::from_slice(theta, &GUZHENG_PARAM_BOUNDS)?;
         self.apply_all_params_internal();
+        let size = self.engine.macro_modifiers().size;
+        self.engine
+            .rebuild_body_radiation(self.params.get(P_BODY_MIC), size)?;
         Ok(())
     }
 }

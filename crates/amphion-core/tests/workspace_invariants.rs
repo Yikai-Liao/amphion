@@ -774,16 +774,8 @@ fn agents_md_references_physical_modeling_invariants_doc() {
 #[test]
 fn rayleigh_nearfield_filter_usage_is_strictly_shrink_only() {
     let root = workspace_root();
-    // Shrinking debt: must reach 0 in PR B (migrate to shared 3D retarded `phs::radiation`).
-    let allowlist: BTreeSet<&str> = [
-        "crates/amphion-core/src/instruments/chordophones/plucked/mod.rs",
-        "crates/amphion-core/src/instruments/chordophones/plucked/body.rs",
-        "crates/amphion-core/src/instruments/chordophones/plucked/engine.rs",
-        "crates/amphion-core/src/instruments/chordophones/guitar/mod.rs",
-        "crates/amphion-core/src/instruments/chordophones/guitar/body.rs",
-    ]
-    .into_iter()
-    .collect();
+    // Retired in PR B: strictly 0 allowlist — all radiation uses shared 3D retarded `phs::radiation`.
+    let allowlist: BTreeSet<&str> = BTreeSet::new();
 
     let mut files = Vec::new();
     collect_files(&root.join("crates/amphion-core/src"), &[], &mut files);

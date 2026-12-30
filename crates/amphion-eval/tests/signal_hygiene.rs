@@ -428,3 +428,32 @@ fn plucked_bend_continuity() {
         "Guzheng pitch-bend zipper step: at_step={at_step:.6} vs pre_max_step={pre_max_step:.6}"
     );
 }
+
+#[test]
+fn plucked_stereo_field_hygiene_passes() {
+    for id in [
+        InstrumentId::Guzheng,
+        InstrumentId::Pipa,
+        InstrumentId::ClassicalGuitar,
+    ] {
+        let (left, right) = render_instrument(id, 60, 0.82, 0.75, 0.25);
+        let st = stereo_field_hygiene(&left, &right, SR);
+        eprintln!(
+            "{}: stereo iacc_mid={:.3}, iacc_hi={:.3}, side_over_mid={:.2} dB",
+            id.slug(),
+            st.iacc_mid_0_5_4k,
+            st.iacc_hi_4_12k,
+            st.side_over_mid_db
+        );
+        assert!(
+            st.iacc_hi_4_12k <= 0.85,
+            "{}: stereo IACC_hi too mono: {st:?}",
+            id.slug()
+        );
+        assert!(
+            st.side_over_mid_db >= -14.0,
+            "{}: stereo S/M too narrow: {st:?}",
+            id.slug()
+        );
+    }
+}

@@ -12,10 +12,10 @@
     "end_sec": 50.0,
     "playback_offset_sec": 0.0,
     "midi_shift_sec": 0.35,
-    "notes": 96,
+    "notes": 121,
     "pitchwheel_events": 4720,
     "raw_head_floor_db": -70.8,
-    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration. Expanded the 5 sustained lunzhi notes (orig. MIDI notes 1/6/16/24/32: A4@1.107s, A4@4.725s, B3@10.575s, B3@16.629s, B3@20.375s; stripped keyswitches on DAW export) into 56 repeated note_on/note_off strokes (14+9+11+11+11, IOI 62.5-131.2 ms < 145 ms) matching measured full-band 2 ms RMS pluck-release onsets and GM-curve velocities in master.wav (-11 ms median non-lunzhi onset lag compensated on sub-notes #1..#k). All 40 other notes, 60 CC11 events, and 4720 pitchwheel events preserved at exact original ticks."
+    "provenance_note": "Controlled expert-MIDI virtual-instrument studio render (not live microphone take); paired with live microphone references to prevent overfitting sample-library coloration. Expanded the 5 sustained lunzhi notes (orig. MIDI notes 1/6/16/24/32: A4@1.107s, A4@4.725s, B3@10.575s, B3@16.629s, B3@20.375s; stripped keyswitches on DAW export) into 81 continuous 5-finger strokes (20+13+15+16+17, ~14.3-15.2 Hz, IOI 58-78 ms < 145 ms, 1-tick 1.04 ms legato note_off gap) locked to measured 1.8-10 kHz HF attack transients and local RMS in master.wav (MMA quadratic velocity mapping anchored to non-lunzhi median vel=65 @ -26.7 dB, vel 48-82). All 40 other notes, 60 CC11 events, and 4720 pitchwheel events preserved at exact original ticks."
   },
   "audio": {
     "duration_s": 26.0,

@@ -1,33 +1,38 @@
 //! Unified orthotropic plucked-chordophone soundboard resonator (`PluckedResonator`)
 //! supporting `1..=3` spatial bridge zones, either an open Helmholtz soundhole cavity
 //! ([`PluckedCavityKind::HelmholtzOpen`]) or a sealed hardwood pneumatic air spring
-//! ([`PluckedCavityKind::SealedAirSpring`], zero soundhole), and a close-mic studio
-//! `SubspaceFdnCoupler` (`Fwht16`, strict true-dry decoupling at `room_mix == 0.0`).
+//! ([`PluckedCavityKind::SealedAirSpring`], zero soundhole), 3D retarded Rayleigh-Sommerfeld
+//! stereo radiation (`phs::radiation::ModalRayleighArray` with `StereoORTF`), and strictly
+//! feed-forward room acoustics (`room::FeedForwardRoom`, bit-exact dry passthrough at
+//! `room_mix == 0.0`).
 //!
 //! # Information Hiding & Contract
-//! - **Hides**: Orthotropic low-mode and continuum modal layout, Helmholtz compliance
-//!   compensation vs Rayleigh-Ritz sealed-cavity stiffening (`Delta w^2 = K_air * A_k^2 / m_k`),
-//!   spatial bridge-zone access projection, stereo radiation weights, and studio FDN scaling.
+//! - **Hides**: 3D soundboard surface quadrature, orthotropic flexural mode shapes `(m, n)`,
+//!   Helmholtz compliance compensation vs Rayleigh-Ritz sealed-cavity stiffening
+//!   (`Delta w^2 = K_air * A_k^2 / m_k`), spatial bridge-zone access projection, retarded
+//!   multi-mic radiation, and feed-forward room delay/absorption scaling.
 //! - **Contract**: Callers provide a `'static` [`PluckedBodyProfile`] and pure-SI
 //!   [`PluckedBodyTuning`]. Zero heap allocations occur in `prepare`, `reset`, `apply_tuning`,
-//!   `step_with_diss`, `step_fdn_with_diss`, and `radiate_stereo`.
+//!   `step_with_diss`, and `step_and_radiate_stereo`.
 //! - **Failure semantics**: `new` rejects `bridge_zones` outside `1..=3`, mismatched continuum
 //!   zone tables, insufficient `top_modes`, or invalid sample rates.
 
-use super::RayleighNearfieldFilter;
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::math::simd;
-use crate::phs::{
-    DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
-    ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, SubspaceFdnCoupler,
-    UnitaryFdnBank,
+use crate::phs::radiation::{
+    AirMedium, AperturePort3D, Element3D, MicArrayPreset, MicCapsuleSpec, RayleighMicArray,
 };
+use crate::phs::{
+    DiracJunction, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
+    ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters,
+};
+use crate::room::{FeedForwardRoom, ROOM_FDN_CHANNELS, RoomSpec};
 use fearless_simd::Level;
 use std::f64::consts::{E, PI, TAU};
 
 const RHO_AIR: f64 = 1.204;
 const C_AIR: f64 = 343.2;
-const FDN_CHANNELS: usize = 16;
+const FDN_CHANNELS: usize = ROOM_FDN_CHANNELS;
 
 /// Cavity air-coupling physics for [`PluckedResonator`].
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +43,7 @@ pub enum PluckedCavityKind {
         cavity_vol_m3: f64,
         /// Target coupled Helmholtz resonance frequency `A_0` (`Hz`).
         a0_hz: f64,
-        /// Soundhole monopole radiation ratio relative to primary top-plate mode `T(1,1)`.
+        /// Soundhole monopole radiation ratio relative to unity SI volume velocity `U_h`.
         cav_rad_ratio: f64,
     },
     /// Sealed hardwood shell with zero soundhole: pneumatic stiffening
@@ -47,6 +52,339 @@ pub enum PluckedCavityKind {
         /// Sealed internal air volume (`m^3`, scaled by `size_scale^3`).
         cavity_vol_m3: f64,
     },
+}
+
+/// 3D acoustic soundboard geometry for Rayleigh-Sommerfeld surface quadrature.
+#[derive(Clone, Copy, Debug)]
+pub enum SoundboardShape {
+    /// Arched rectangular soundboard (e.g., 1.63 m Guzheng arched Paulownia top).
+    ArchedRectangular {
+        /// Active radiating board width along `x` (`m`, bass at `-x`, treble at `+x`).
+        width_x_m: f64,
+        /// Active radiating board depth along `y` (`m`).
+        height_y_m: f64,
+        /// Center arch crown height along `+z` (`m`).
+        arch_z_m: f64,
+        /// Quadrature patches along `x`.
+        nx: usize,
+        /// Quadrature patches along `y`.
+        ny: usize,
+        /// Optional Helmholtz soundhole aperture port.
+        aperture: Option<AperturePort3D>,
+    },
+    /// Pear-shaped sealed soundboard (e.g., Pipa Wutong top, zero soundhole).
+    PearShaped {
+        /// Maximum lower-belly width along `x` (`m`).
+        max_width_x_m: f64,
+        /// Soundbox length along `y` (`m`).
+        length_y_m: f64,
+        /// Center arch crown height along `+z` (`m`).
+        arch_z_m: f64,
+        /// Seated playing-posture roll angle in the `x-y` plane (`rad`, `+` tilts neck toward `-x`).
+        tilt_rad: f64,
+        /// Quadrature patches along `x`.
+        nx: usize,
+        /// Quadrature patches along `y`.
+        ny: usize,
+    },
+}
+
+impl SoundboardShape {
+    /// Aspect ratio `L_x / L_y` for ordering orthotropic flexural mode pairs `(m, n)`.
+    #[inline]
+    pub fn aspect_x_over_y(self) -> f64 {
+        match self {
+            Self::ArchedRectangular {
+                width_x_m,
+                height_y_m,
+                ..
+            } => (width_x_m / height_y_m.max(1e-3)).max(0.1),
+            Self::PearShaped {
+                max_width_x_m,
+                length_y_m,
+                ..
+            } => (max_width_x_m / length_y_m.max(1e-3)).max(0.1),
+        }
+    }
+
+    fn build_scaled(self, size_scale: f64) -> SoundboardSurface3D {
+        let s = size_scale.clamp(0.75, 1.35);
+        match self {
+            Self::ArchedRectangular {
+                width_x_m,
+                height_y_m,
+                arch_z_m,
+                nx,
+                ny,
+                aperture,
+            } => {
+                let ap = aperture.map(|a| AperturePort3D {
+                    pos_m: [a.pos_m[0] * s, a.pos_m[1] * s, a.pos_m[2] * s],
+                    area_m2: a.area_m2 * s * s,
+                });
+                build_arched_soundboard_3d(
+                    width_x_m * s,
+                    height_y_m * s,
+                    arch_z_m * s,
+                    nx,
+                    ny,
+                    ap,
+                )
+            }
+            Self::PearShaped {
+                max_width_x_m,
+                length_y_m,
+                arch_z_m,
+                tilt_rad,
+                nx,
+                ny,
+            } => build_pear_soundboard_3d(
+                max_width_x_m * s,
+                length_y_m * s,
+                arch_z_m * s,
+                tilt_rad,
+                nx,
+                ny,
+            ),
+        }
+    }
+}
+
+/// Discretized 3D soundboard surface patch grid and optional soundhole apertures.
+#[derive(Clone, Debug)]
+pub struct SoundboardSurface3D {
+    /// Radiating surface quadrature elements with outward normals and patch areas (`m^2`).
+    pub elements: Vec<Element3D>,
+    /// Normalized local surface coordinates `(u_x, u_y)` in `[0, 1]^2` aligned with `elements`.
+    pub uv: Vec<(f64, f64)>,
+    /// Optional monopole aperture ports (empty for sealed shells).
+    pub apertures: Vec<AperturePort3D>,
+}
+
+/// Builds a 3D arched rectangular soundboard quadrature grid.
+pub fn build_arched_soundboard_3d(
+    width_x_m: f64,
+    height_y_m: f64,
+    arch_z_m: f64,
+    nx: usize,
+    ny: usize,
+    aperture: Option<AperturePort3D>,
+) -> SoundboardSurface3D {
+    let nx = nx.max(2);
+    let ny = ny.max(2);
+    let dx = width_x_m / nx as f64;
+    let dy = height_y_m / ny as f64;
+    let half_y = 0.5 * height_y_m;
+    let mut elements = Vec::with_capacity(nx * ny);
+    let mut uv = Vec::with_capacity(nx * ny);
+    for iy in 0..ny {
+        let u_y = (iy as f64 + 0.5) / ny as f64;
+        let y = (u_y - 0.5) * height_y_m;
+        let yn = y / half_y.max(1e-6);
+        let z = arch_z_m * (1.0 - yn * yn);
+        let dz_dy = -2.0 * arch_z_m * y / (half_y * half_y).max(1e-12);
+        let n_len = (dz_dy * dz_dy + 1.0).sqrt();
+        let normal_unit = [0.0, -dz_dy / n_len, 1.0 / n_len];
+        let area_m2 = dx * dy * n_len;
+        for ix in 0..nx {
+            let u_x = (ix as f64 + 0.5) / nx as f64;
+            let x = (u_x - 0.5) * width_x_m;
+            elements.push(Element3D {
+                pos_m: [x, y, z],
+                normal_unit,
+                area_m2,
+            });
+            uv.push((u_x, u_y));
+        }
+    }
+    SoundboardSurface3D {
+        elements,
+        uv,
+        apertures: aperture.into_iter().collect(),
+    }
+}
+
+/// Builds a 3D pear-shaped sealed soundboard quadrature grid (tapered neck at `+y`, broad belly at `-y`)
+/// rotated in the `x-y` plane by seated playing-posture angle `tilt_rad`.
+pub fn build_pear_soundboard_3d(
+    max_width_x_m: f64,
+    length_y_m: f64,
+    arch_z_m: f64,
+    tilt_rad: f64,
+    nx: usize,
+    ny: usize,
+) -> SoundboardSurface3D {
+    let nx = nx.max(2);
+    let ny = ny.max(2);
+    let dy = length_y_m / ny as f64;
+    let (st, ct) = tilt_rad.sin_cos();
+    let mut elements = Vec::with_capacity(nx * ny);
+    let mut uv = Vec::with_capacity(nx * ny);
+    for iy in 0..ny {
+        let u_y = (iy as f64 + 0.5) / ny as f64;
+        let y0 = (u_y - 0.5) * length_y_m;
+        // Authentic pear profile: wide lower bout (~0.28 from bottom), tapering gracefully to neck.
+        let s_sin = (PI * u_y).sin().max(0.10);
+        let width_frac = (0.28 + 0.72 * (1.0 - u_y).powf(0.55) * s_sin.powf(0.55)).clamp(0.24, 1.0);
+        let row_w = max_width_x_m * width_frac;
+        let dx = row_w / nx as f64;
+        let half_w = 0.5 * row_w;
+        for ix in 0..nx {
+            let u_x = (ix as f64 + 0.5) / nx as f64;
+            let x0 = (u_x - 0.5) * row_w;
+            let xn = x0 / half_w.max(1e-6);
+            let yn = (u_y - 0.5) * 2.0;
+            let z = arch_z_m * (1.0 - xn * xn).max(0.0) * (1.0 - 0.5 * yn * yn).max(0.0);
+            let dz_dx = -2.0 * arch_z_m * x0 / (half_w * half_w).max(1e-12) * (1.0 - 0.5 * yn * yn);
+            let n_len = (dz_dx * dz_dx + 1.0).sqrt();
+            let nx0 = -dz_dx / n_len;
+            let x = ct * x0 - st * y0;
+            let y = st * x0 + ct * y0;
+            elements.push(Element3D {
+                pos_m: [x, y, z],
+                normal_unit: [ct * nx0, st * nx0, 1.0 / n_len],
+                area_m2: dx * dy * n_len,
+            });
+            uv.push((u_x, u_y));
+        }
+    }
+    SoundboardSurface3D {
+        elements,
+        uv,
+        apertures: Vec::new(),
+    }
+}
+
+/// Builds a 3D figure-8 classical guitar spruce top quadrature grid rotated in the `x-y` plane
+/// by seated neck-up playing angle `tilt_rad`, with optional circular soundhole.
+#[allow(clippy::too_many_arguments)]
+pub fn build_figure8_soundboard_3d(
+    lower_bout_m: f64,
+    waist_m: f64,
+    upper_bout_m: f64,
+    length_y_m: f64,
+    tilt_rad: f64,
+    nx: usize,
+    ny: usize,
+    aperture: Option<AperturePort3D>,
+) -> SoundboardSurface3D {
+    let nx = nx.max(2);
+    let ny = ny.max(2);
+    let dy = length_y_m / ny as f64;
+    let (st, ct) = tilt_rad.sin_cos();
+    let hole_r = aperture.map_or(0.0, |a| (a.area_m2 / PI).sqrt());
+    let hole_local = aperture.map_or([0.0, 0.0, 0.0], |a| a.pos_m);
+    let mut elements = Vec::with_capacity(nx * ny);
+    let mut uv = Vec::with_capacity(nx * ny);
+    for iy in 0..ny {
+        let u_y = (iy as f64 + 0.5) / ny as f64;
+        let y0 = (u_y - 0.5) * length_y_m;
+        // Smooth Torres/Hauser bout contour: lower bout (u=0.22), waist (u=0.58), upper bout (u=0.82).
+        let end_taper = (PI * u_y).sin().powf(0.42).max(0.28);
+        let l_bump = (-(u_y - 0.24).powi(2) / (2.0 * 0.19_f64.powi(2))).exp();
+        let u_bump = (-(u_y - 0.80).powi(2) / (2.0 * 0.17_f64.powi(2))).exp();
+        let base_w = waist_m
+            + (lower_bout_m - waist_m) * l_bump
+            + (upper_bout_m - waist_m) * u_bump;
+        let row_w = (base_w * end_taper).clamp(waist_m * 0.65, lower_bout_m);
+        let dx = row_w / nx as f64;
+        for ix in 0..nx {
+            let u_x = (ix as f64 + 0.5) / nx as f64;
+            let x0 = (u_x - 0.5) * row_w;
+            // Exclude patches centered strictly inside the circular soundhole opening.
+            let dist_hole = (x0 - hole_local[0]).hypot(y0 - hole_local[1]);
+            if hole_r > 0.0 && dist_hole < hole_r * 0.92 {
+                continue;
+            }
+            elements.push(Element3D {
+                pos_m: [ct * x0 - st * y0, st * x0 + ct * y0, 0.0],
+                normal_unit: [0.0, 0.0, 1.0],
+                area_m2: dx * dy,
+            });
+            uv.push((u_x, u_y));
+        }
+    }
+    let apertures = aperture
+        .into_iter()
+        .map(|a| AperturePort3D {
+            pos_m: [
+                ct * a.pos_m[0] - st * a.pos_m[1],
+                st * a.pos_m[0] + ct * a.pos_m[1],
+                a.pos_m[2],
+            ],
+            area_m2: a.area_m2,
+        })
+        .collect();
+    SoundboardSurface3D {
+        elements,
+        uv,
+        apertures,
+    }
+}
+
+/// Returns the first `count` orthotropic simply-supported plate mode orders `(m, n)`
+/// sorted deterministically by wavenumber `(m / aspect_x_over_y)^2 + n^2`.
+pub fn ordered_plate_mode_pairs(aspect_x_over_y: f64, count: usize) -> Vec<(usize, usize)> {
+    let asp = aspect_x_over_y.max(0.1);
+    let max_m = 20_usize;
+    let max_n = 12_usize;
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(max_m * max_n);
+    for m in 1..=max_m {
+        for n in 1..=max_n {
+            let k2 = (m as f64 / asp).powi(2) + (n as f64).powi(2);
+            pairs.push((m, n, k2));
+        }
+    }
+    pairs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().take(count).map(|(m, n, _)| (m, n)).collect()
+}
+
+/// Evaluates row-major `[n_modes * n_elems]` flexural mode shapes `Phi_k(x_e, y_e)` across
+/// `surface`, area-RMS-normalized and scaled by `mode_amps[k]`.
+///
+/// When `zone_weights` is `Some`, smoothly modulates each mode's spatial envelope across
+/// `u_x in [0, 1]` using the 3 bridge-zone weights anchored at `[1/6, 1/2, 5/6]`, giving
+/// physically authentic left-to-right stereo localization on wide multi-zone boards (Guzheng).
+pub fn build_modal_shapes_3d(
+    surface: &SoundboardSurface3D,
+    mode_orders: &[(usize, usize)],
+    mode_amps: &[f64],
+    zone_weights: Option<&[[f64; 3]]>,
+) -> Vec<f64> {
+    let n_modes = mode_orders.len().min(mode_amps.len());
+    let n_elems = surface.elements.len();
+    let total_area: f64 = surface.elements.iter().map(|e| e.area_m2).sum::<f64>().max(1e-12);
+    let mut phi = vec![0.0_f64; n_modes * n_elems];
+    for k in 0..n_modes {
+        let (m, n) = mode_orders[k];
+        let mf = m as f64 * PI;
+        let nf = n as f64 * PI;
+        let zw = zone_weights.and_then(|z| z.get(k));
+        let mut sq_sum = 0.0_f64;
+        let row = &mut phi[k * n_elems..(k + 1) * n_elems];
+        for (e, &(u_x, u_y)) in surface.uv.iter().enumerate() {
+            let env = if let Some(&[w0, w1, w2]) = zw {
+                if u_x <= 0.5 {
+                    let t = ((u_x - 1.0 / 6.0) / (1.0 / 3.0)).clamp(0.0, 1.0);
+                    w0 + t * (w1 - w0)
+                } else {
+                    let t = ((u_x - 0.5) / (1.0 / 3.0)).clamp(0.0, 1.0);
+                    w1 + t * (w2 - w1)
+                }
+            } else {
+                1.0
+            };
+            let val = env * (mf * u_x).sin() * (nf * u_y).sin();
+            row[e] = val;
+            sq_sum += surface.elements[e].area_m2 * val * val;
+        }
+        let rms = (sq_sum / total_area).sqrt().max(1e-9);
+        let scale = mode_amps[k] / rms;
+        for slot in row.iter_mut() {
+            *slot *= scale;
+        }
+    }
+    phi
 }
 
 /// Declarative specification for one low-order orthotropic soundboard mode.
@@ -82,8 +420,12 @@ pub struct PluckedBodyProfile {
     pub top_modes: usize,
     /// Number of spatial bridge zones (`1..=3`).
     pub bridge_zones: usize,
+    /// 3D radiating soundboard geometry for `ModalRayleighArray`.
+    pub soundboard_shape: SoundboardShape,
     /// Low-order discrete soundboard modes.
     pub low_modes: &'static [PluckedLowModeSpec],
+    /// Explicit orthotropic `(m, n)` orders for `low_modes` (same length as `low_modes`).
+    pub low_mode_orders: &'static [(usize, usize)],
     /// Continuum bridge-zone profiles (length must equal `bridge_zones`).
     pub continuum_zones: &'static [PluckedContinuumZone],
     /// Frequency clamp `(min_hz, max_hz)` for low-order modes.
@@ -96,18 +438,6 @@ pub struct PluckedBodyProfile {
     pub bridge_h_ratio_low: f64,
     /// Horizontal-to-vertical bridge-rocking coupling ratio on continuum modes.
     pub bridge_h_ratio_cont: f64,
-    /// Numerator `k` in `dist_gain = k / mic_distance_m`.
-    pub dist_gain_num: f64,
-    /// Whether low-order modes apply near-field `(1 + 0.5 / (1 + (kr)^2))^(1/2)` radiation gain.
-    pub low_near_field: bool,
-    /// Stereo pan numerator `p / sqrt(mic_distance_m)` for low-order modes.
-    pub low_pan_num: f64,
-    /// Maximum stereo pan magnitude for low-order modes.
-    pub low_pan_max: f64,
-    /// Stereo pan numerator `p / sqrt(mic_distance_m)` for continuum modes.
-    pub cont_pan_num: f64,
-    /// Maximum stereo pan magnitude for continuum modes.
-    pub cont_pan_max: f64,
     /// If true, continuum starts from `last_low_hz * cont_start_ratio`; else `t1_hz * cont_start_ratio`.
     pub cont_start_from_last_low: bool,
     /// Frequency multiplier anchoring continuum lower edge.
@@ -136,30 +466,16 @@ pub struct PluckedBodyProfile {
     pub cont_bridge_lp_hz: f64,
     /// Bridge admittance lowpass exponent.
     pub cont_bridge_lp_exp: f64,
-    /// Coincidence radiation corner (`Hz`).
-    pub cont_coinc_hz: f64,
-    /// Coincidence radiation exponent.
-    pub cont_coinc_exp: f64,
-    /// Continuum radiation slope exponent `(f / f_start)^exp`.
-    pub cont_rad_hf_exp: f64,
-    /// Maximum continuum radiation boost factor.
-    pub cont_rad_hf_max: f64,
     /// Continuum bridge access scale factor.
     pub cont_bridge_amp: f64,
     /// Continuum radiation scale factor.
     pub cont_rad_amp: f64,
-    /// Number of low soundboard modes coupled into the studio FDN subspace.
+    /// Number of low soundboard modes exported to Stage-2 BPTT metadata.
     pub fdn_subspace_modes: usize,
-    /// Unitary FDN port coupling angle (`rad`).
+    /// Representative port coupling angle (`rad`) exported to Stage-2 BPTT metadata.
     pub fdn_port_angle: f64,
-    /// FDN feedback damping lowpass cutoff (`Hz`).
-    pub fdn_lp_hz: f64,
-    /// Mutually prime delay lengths in samples at 48 kHz (`Fwht16`).
-    pub fdn_primes_48k: [f64; FDN_CHANNELS],
-    /// Studio FDN per-channel RT60 clamp `(min_s, max_s)`.
+    /// Studio room RT60 clamp `(min_s, max_s)`.
     pub fdn_rt60_clamp: (f64, f64),
-    /// FDN radiation scaling factor derived from RMS soundboard radiation weights.
-    pub fdn_rad_mult: f64,
     /// Helmholtz cavity Q factor multiplier relative to `q_factor`.
     pub cav_q_ratio: f64,
     /// Helmholtz cavity Q clamp `(min, max)`.
@@ -187,14 +503,14 @@ pub struct PluckedBodyTuning {
     pub room_rt60_s: f64,
     /// Geometric body-size macro multiplier.
     pub size_scale: f64,
-    /// Normalized room wet coupling (`0.0` = strictly decoupled true dry).
+    /// Normalized room wet mix (`0.0` = bit-exact dry passthrough).
     pub room_mix: f64,
     /// Per-zone bridge coupling multipliers (`0..bridge_zones`).
     pub zone_gains: [f64; 3],
 }
 
 /// Coupled orthotropic soundboard, optional Helmholtz cavity, `1..=3` spatial bridge zones,
-/// and close-mic studio `Fwht16` FDN.
+/// 3D retarded `ModalRayleighArray` stereo radiation, and strictly feed-forward `FeedForwardRoom`.
 #[derive(Clone, Debug)]
 pub struct PluckedResonator {
     profile: &'static PluckedBodyProfile,
@@ -202,8 +518,8 @@ pub struct PluckedResonator {
     pub top_bank: ModalBank,
     /// Optional open-soundhole Helmholtz port (`None` for sealed shells).
     pub cavity: Option<HelmholtzCavityPort>,
-    /// Close-mic studio `Fwht16` FDN with strict true-dry decoupling at `room_mix == 0.0`.
-    pub room: SubspaceFdnCoupler,
+    /// Strictly feed-forward studio chamber room processor (bit-exact dry at `room_mix == 0.0`).
+    pub room: FeedForwardRoom,
     /// Representative soundboard mode indices exported to Stage-2 BPTT.
     pub fdn_modes: [usize; FDN_CHANNELS],
     /// Vertical bridge accesses across `1..=3` spatial soundboard zones.
@@ -215,18 +531,24 @@ pub struct PluckedResonator {
     bridge_v_raw: Box<[Box<[f64]>]>,
     bridge_h_raw: Box<[Box<[f64]>]>,
     top_area_raw: Box<[f64]>,
-    /// Left finite-distance radiation weights across `top_bank`.
-    pub rad_l: Box<[f64]>,
-    /// Right finite-distance radiation weights across `top_bank`.
-    pub rad_r: Box<[f64]>,
-    cav_rad_scale: f64,
-    plate_radius_m: f64,
-    mic_distance_m: f64,
-    rayleigh_dc_hz: f64,
-    rayleigh_baffle_order: u8,
-    last_room_mix: f64,
-    sample_rate_hz: f64,
+    /// 3D retarded Rayleigh-Sommerfeld stereo microphone array (`StereoORTF`, exact `dv/dt`).
+    rad_array: RayleighMicArray,
+    /// Row-major `[n_elems * n_modes]` mode shapes for fast SIMD `v_e = Phi * p` projection.
+    phi_elem_mode: Box<[f64]>,
+    elem_vel_buf: Box<[f64]>,
     simd_level: Level,
+    mode_orders: Box<[(usize, usize)]>,
+    mode_rad_amp: Box<[f64]>,
+    mode_zone_weights: Box<[[f64; 3]]>,
+    base_mic_distance_m: f64,
+    base_top_mass_kg: f64,
+    live_rad_scale: f64,
+    cav_rad_scale: f64,
+    last_room_mix: f64,
+    last_rt60_low_s: f64,
+    sample_rate_hz: f64,
+    // Pre-allocated zero-RT-alloc scratch buffer for scaled/BPTT modal projection.
+    proj_p_buf: Box<[f64]>,
     // Un-attenuated SI baseline operators (independent of live `room_mix` and Stage-2 BPTT overlay).
     si_base_sigma: Box<[f64]>,
     si_base_bv: Box<[Box<[f64]>]>,
@@ -260,8 +582,11 @@ impl PluckedResonator {
         {
             return Err("plucked body bridge_zones must be in 1..=3 and match continuum_zones");
         }
-        if profile.low_modes.is_empty() || profile.top_modes < profile.low_modes.len().max(8) {
-            return Err("plucked body top_modes must cover low_modes and be >= 8");
+        if profile.low_modes.is_empty()
+            || profile.low_mode_orders.len() != profile.low_modes.len()
+            || profile.top_modes < profile.low_modes.len().max(8)
+        {
+            return Err("plucked body top_modes/low_mode_orders mismatch or < 8");
         }
         if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
             return Err("plucked body sample rate must be finite and positive");
@@ -285,22 +610,7 @@ impl PluckedResonator {
             } => Some(build_helmholtz_cavity(profile, cavity_vol_m3, a0_hz, tuning.q_factor)),
             PluckedCavityKind::SealedAirSpring { .. } => None,
         };
-        let fdn = build_studio_fdn(
-            &profile.fdn_primes_48k,
-            tuning.room_rt60_s,
-            profile.fdn_rt60_clamp,
-            profile.fdn_lp_hz,
-            sample_rate_hz,
-        )?;
-        let mut room = SubspaceFdnCoupler::partitioned_zero_mean(
-            fdn,
-            0..profile.fdn_subspace_modes.min(n_modes),
-            top_bank.padded_len,
-            profile.fdn_port_angle,
-            1.0,
-            sample_rate_hz,
-        )?;
-        room.set_room_mix(1.0);
+        let room = build_studio_room(tuning.room_rt60_s, sample_rate_hz)?;
 
         let zt = vec![0.0; n_modes];
         let bridge_v_acc: Vec<ModalAccess> = (0..profile.bridge_zones)
@@ -309,7 +619,6 @@ impl PluckedResonator {
         let bridge_h_acc: Vec<ModalAccess> = (0..profile.bridge_zones)
             .map(|_| ModalAccess::from_normalized(&zt, top_bank.padded_len))
             .collect();
-
         let bridge_v_raw: Vec<Box<[f64]>> = (0..profile.bridge_zones)
             .map(|_| vec![0.0; n_modes].into_boxed_slice())
             .collect();
@@ -322,6 +631,38 @@ impl PluckedResonator {
         let si_base_bh: Vec<Box<[f64]>> = (0..profile.bridge_zones)
             .map(|_| vec![0.0; n_modes].into_boxed_slice())
             .collect();
+
+        let mut mode_orders = Vec::with_capacity(n_modes);
+        mode_orders.extend_from_slice(profile.low_mode_orders);
+        let cont_orders = ordered_plate_mode_pairs(
+            profile.soundboard_shape.aspect_x_over_y(),
+            n_modes,
+        );
+        for pair in cont_orders {
+            if mode_orders.len() >= n_modes {
+                break;
+            }
+            if !profile.low_mode_orders.contains(&pair) {
+                mode_orders.push(pair);
+            }
+        }
+        while mode_orders.len() < n_modes {
+            mode_orders.push((1 + mode_orders.len() % 12, 1 + (mode_orders.len() / 12) % 4));
+        }
+
+        let r_mic = tuning.mic_distance_m.clamp(0.25, 2.0);
+        let init_surface = profile.soundboard_shape.build_scaled(tuning.size_scale);
+        let init_mics = MicArrayPreset::StereoORTF { distance_m: r_mic }.capsules()?;
+        let n_elems = init_surface.elements.len();
+        let rad_array = RayleighMicArray::new_with_max_sample_rate(
+            &init_surface.elements,
+            &init_surface.apertures,
+            &init_mics,
+            AirMedium::standard_20c(),
+            sample_rate_hz,
+            96_000.0_f64.max(sample_rate_hz),
+        )?;
+
         let fdn_modes: [usize; FDN_CHANNELS] =
             core::array::from_fn(|i| (i * 4).min(profile.fdn_subspace_modes.min(n_modes) - 1));
 
@@ -337,16 +678,21 @@ impl PluckedResonator {
             cavity,
             room,
             fdn_modes,
-            rad_l: vec![0.0; n_modes].into_boxed_slice(),
-            rad_r: vec![0.0; n_modes].into_boxed_slice(),
-            cav_rad_scale: 0.0,
-            plate_radius_m: 0.15,
-            mic_distance_m: tuning.mic_distance_m.clamp(0.25, 2.0),
-            rayleigh_dc_hz: 78.0,
-            rayleigh_baffle_order: 1,
-            last_room_mix: tuning.room_mix,
-            sample_rate_hz,
+            rad_array,
+            phi_elem_mode: vec![0.0; n_elems * n_modes].into_boxed_slice(),
+            elem_vel_buf: vec![0.0; n_elems].into_boxed_slice(),
             simd_level: Level::new(),
+            mode_orders: mode_orders.into_boxed_slice(),
+            mode_rad_amp: vec![0.0; n_modes].into_boxed_slice(),
+            mode_zone_weights: vec![[1.0; 3]; n_modes].into_boxed_slice(),
+            base_mic_distance_m: r_mic,
+            base_top_mass_kg: tuning.top_mass_kg.max(0.03),
+            live_rad_scale: 1.0,
+            cav_rad_scale: 0.0,
+            last_room_mix: tuning.room_mix,
+            last_rt60_low_s: tuning.room_rt60_s.clamp(0.05, 20.0),
+            sample_rate_hz,
+            proj_p_buf: vec![0.0; n_modes].into_boxed_slice(),
             si_base_sigma: vec![16.0; n_modes].into_boxed_slice(),
             si_base_bv: si_base_bv.into_boxed_slice(),
             si_base_bh: si_base_bh.into_boxed_slice(),
@@ -366,13 +712,20 @@ impl PluckedResonator {
             bptt_fdn_rad_ratio: [1.0; FDN_CHANNELS],
         };
         body.apply_tuning(tuning);
+        body.rebuild_radiation_array(tuning.mic_distance_m, tuning.size_scale)?;
         Ok(body)
     }
 
-    /// Borrows the underlying [`UnitaryFdnBank`] owned by [`Self::room`].
+    /// Borrows the underlying strictly feed-forward room acoustics processor.
     #[inline]
-    pub fn fdn(&self) -> &UnitaryFdnBank {
-        self.room.fdn()
+    pub fn room(&self) -> &FeedForwardRoom {
+        &self.room
+    }
+
+    /// Active pairwise-coprime odd-prime FDN delay lengths in samples.
+    #[inline]
+    pub fn fdn_delay_lengths(&self) -> &[usize; FDN_CHANNELS] {
+        self.room.delay_lengths_samples()
     }
 
     /// Current soundhole monopole volume-velocity radiation scale (`0.0` for sealed shells).
@@ -381,51 +734,87 @@ impl PluckedResonator {
         self.cav_rad_scale
     }
 
-    /// Updates cached Rayleigh near-field and finite-baffle geometry
-    /// `(plate_radius_m, mic_distance_m, dc_hz, baffle_order)` used when computing
-    /// [`Self::body_bptt_baseline`].
-    #[inline]
-    pub fn set_rayleigh_geometry(
-        &mut self,
-        plate_radius_m: f64,
-        mic_distance_m: f64,
-        dc_hz: f64,
-        baffle_order: u8,
-    ) {
-        self.plate_radius_m = plate_radius_m.clamp(0.055, 0.45);
-        self.mic_distance_m = mic_distance_m.clamp(0.25, 2.0);
-        self.rayleigh_dc_hz = dc_hz.clamp(15.0, 600.0);
-        self.rayleigh_baffle_order = baffle_order.clamp(1, 2);
-    }
-
     /// Number of spatial bridge zones (`1..=3`).
     #[inline]
     pub fn bridge_zones(&self) -> usize {
         self.profile.bridge_zones
     }
 
-    /// Re-discretizes top plate, optional cavity, and studio FDN without heap allocation.
+    /// Re-discretizes top plate, optional cavity, 3D radiation rings, and feed-forward room
+    /// with zero heap allocation.
     pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
         self.top_bank.prepare(sample_rate_hz)?;
         if let Some(cav) = &mut self.cavity {
             cav.prepare(sample_rate_hz)?;
         }
+        self.rad_array.prepare(sample_rate_hz)?;
         self.room.prepare(sample_rate_hz)?;
         self.sample_rate_hz = sample_rate_hz;
         self.sync_active_caches();
         Ok(())
     }
 
-    /// Clears dynamic state across plate, optional cavity, and studio FDN.
+    /// Clears dynamic state across plate, optional cavity, 3D radiation rings, and room.
     pub fn reset(&mut self) {
         self.top_bank.reset();
         if let Some(cav) = &mut self.cavity {
             cav.reset();
         }
+        self.rad_array.reset();
         self.room.reset();
     }
 
-    /// Rebuilds soundboard modes, spatial bridge accesses, cavity air coupling, and studio FDN.
+    /// Rebuilds the 3D retarded [`RayleighMicArray`] geometry off the RT audio thread
+    /// (called during construction and `apply_physical_params`).
+    pub fn rebuild_radiation_array(
+        &mut self,
+        mic_distance_m: f64,
+        size_scale: f64,
+    ) -> Result<(), &'static str> {
+        let r_mic = mic_distance_m.clamp(0.25, 2.0);
+        let surface = self.profile.soundboard_shape.build_scaled(size_scale);
+        let mics = MicArrayPreset::StereoORTF { distance_m: r_mic }.capsules()?;
+        let zone_opt = if self.profile.bridge_zones > 1 {
+            Some(&self.mode_zone_weights[..])
+        } else {
+            None
+        };
+        let phi_me = build_modal_shapes_3d(&surface, &self.mode_orders, &self.mode_rad_amp, zone_opt);
+        let n_modes = self.profile.top_modes;
+        let n_elems = surface.elements.len();
+        let mut phi_em = vec![0.0_f64; n_elems * n_modes];
+        for k in 0..n_modes {
+            for e in 0..n_elems {
+                phi_em[e * n_modes + k] = phi_me[k * n_elems + e];
+            }
+        }
+        self.rad_array = RayleighMicArray::new_with_max_sample_rate(
+            &surface.elements,
+            &surface.apertures,
+            &mics,
+            AirMedium::standard_20c(),
+            self.sample_rate_hz,
+            96_000.0_f64.max(self.sample_rate_hz),
+        )?;
+        self.phi_elem_mode = phi_em.into_boxed_slice();
+        self.elem_vel_buf = vec![0.0_f64; n_elems].into_boxed_slice();
+        self.base_mic_distance_m = r_mic;
+        self.live_rad_scale = 1.0;
+
+        compute_modal_rad_magnitudes(
+            &surface.elements,
+            &mics,
+            &phi_me,
+            &self.top_bank.freq_hz[..n_modes],
+            &mut self.si_base_rad_l,
+            &mut self.si_base_rad_r,
+        );
+        self.sync_fdn_bptt_baseline(self.last_room_mix);
+        Ok(())
+    }
+
+    /// Rebuilds soundboard modes, spatial bridge accesses, cavity air coupling, and room RT60
+    /// strictly without heap allocation (RT-safe for `set_macros`).
     pub fn apply_tuning(&mut self, tuning: &PluckedBodyTuning) {
         let p = self.profile;
         let inv_sz = (1.0 / tuning.size_scale.clamp(0.75, 1.35)).clamp(0.74, 1.33);
@@ -434,10 +823,9 @@ impl PluckedResonator {
         let m_top = tuning.top_mass_kg.max(0.03);
         let inv_sqrt_m = 1.0 / m_top.sqrt();
         let r_mic = tuning.mic_distance_m.clamp(0.25, 2.0);
-        self.mic_distance_m = r_mic;
         self.last_room_mix = tuning.room_mix;
-        let dist_gain = p.dist_gain_num / r_mic;
-        let inv_sqrt_r = 1.0 / r_mic.sqrt();
+        self.live_rad_scale =
+            (self.base_mic_distance_m / r_mic) * (self.base_top_mass_kg / m_top).sqrt();
 
         for z in 0..p.bridge_zones {
             self.bridge_v_acc[z].phi.fill(0.0);
@@ -450,7 +838,10 @@ impl PluckedResonator {
                 cavity_vol_m3,
                 a0_hz,
                 ..
-            } => (RHO_AIR * C_AIR * C_AIR / cavity_vol_m3.max(1e-4), TAU * a0_hz * inv_sz),
+            } => (
+                RHO_AIR * C_AIR * C_AIR / cavity_vol_m3.max(1e-4),
+                TAU * a0_hz * inv_sz,
+            ),
             PluckedCavityKind::SealedAirSpring { .. } => (0.0, 0.0),
         };
         let k_air_sealed = match tuning.cavity {
@@ -486,6 +877,15 @@ impl PluckedResonator {
                 self.bridge_v_acc[z].phi[k] = br_v;
                 self.bridge_h_acc[z].phi[k] = p.bridge_h_ratio_low * br_v * sign_h;
             }
+            self.mode_zone_weights[k] = if p.bridge_zones == 3 {
+                [
+                    mode.zone_weights[0] * tuning.zone_gains[0],
+                    mode.zone_weights[1] * tuning.zone_gains[1],
+                    mode.zone_weights[2] * tuning.zone_gains[2],
+                ]
+            } else {
+                [1.0; 3]
+            };
             if let PluckedCavityKind::HelmholtzOpen { a0_hz, .. } = tuning.cavity {
                 let phi_area = mode.area_m2 * inv_sqrt_m;
                 self.top_area_acc.phi[k] = phi_area;
@@ -494,16 +894,7 @@ impl PluckedResonator {
                     c_plates_dyn += (phi_area * phi_area) / (wk * wk - w_a0_open * w_a0_open);
                 }
             }
-            let near_field = if p.low_near_field {
-                let kr = (TAU * hz / C_AIR) * r_mic;
-                (1.0 + 0.5 / (1.0 + kr * kr)).sqrt()
-            } else {
-                1.0
-            };
-            let rad_amp = dist_gain * near_field * mode.rad_weight * inv_sqrt_m;
-            let pan = (p.low_pan_num * inv_sqrt_r).min(p.low_pan_max) * sign_h;
-            self.rad_l[k] = rad_amp * (1.0 + pan);
-            self.rad_r[k] = rad_amp * (1.0 - pan);
+            self.mode_rad_amp[k] = mode.rad_weight * inv_sqrt_m;
         }
 
         match tuning.cavity {
@@ -512,9 +903,7 @@ impl PluckedResonator {
                 a0_hz,
                 cav_rad_ratio,
             } => {
-                let t1_rad_mono = 0.5 * (self.rad_l[0] + self.rad_r[0]);
-                let t1_area = self.top_area_acc.phi[0].max(1e-4);
-                self.cav_rad_scale = cav_rad_ratio * (t1_rad_mono / t1_area);
+                self.cav_rad_scale = cav_rad_ratio;
                 let wall_ratio = (k_air_open * c_plates_dyn).clamp(0.0, 0.82);
                 let a0_rigid = a0_hz * inv_sz * (1.0 + wall_ratio).sqrt();
                 let cav_new = build_helmholtz_cavity(p, cavity_vol_m3, a0_rigid, q_base);
@@ -541,8 +930,7 @@ impl PluckedResonator {
             &mut self.bridge_v_acc,
             &mut self.bridge_h_acc,
             &mut self.top_area_acc,
-            &mut self.rad_l,
-            &mut self.rad_r,
+            &mut self.mode_rad_amp,
             &ContinuumParams {
                 n_low,
                 n_total: p.top_modes,
@@ -560,57 +948,101 @@ impl PluckedResonator {
                 wood_lp_exp: p.cont_wood_lp_exp,
                 bridge_lp_hz: p.cont_bridge_lp_hz,
                 bridge_lp_exp: p.cont_bridge_lp_exp,
-                coinc_hz: p.cont_coinc_hz,
-                coinc_exp: p.cont_coinc_exp,
-                rad_hf_exp: p.cont_rad_hf_exp,
-                rad_hf_max: p.cont_rad_hf_max,
                 bridge_amp: p.cont_bridge_amp,
                 bridge_h_ratio: p.bridge_h_ratio_cont,
                 rad_amp: p.cont_rad_amp,
                 amp_var_scale: 0.18,
-                dist_gain,
                 inv_sqrt_m,
-                pan_num: p.cont_pan_num,
-                pan_max: p.cont_pan_max,
-                inv_sqrt_r,
                 zones: p.continuum_zones,
                 zone_gains: &tuning.zone_gains,
             },
         );
+        if p.bridge_zones == 3 {
+            let rem = (p.top_modes - n_low) as f64;
+            for idx in n_low..p.top_modes {
+                let u = (idx - n_low) as f64 / (rem - 1.0).max(1.0);
+                // Partition continuum flexural modes across the 3 spatial bridge zones so
+                // bridge admittance and 3D radiating mode shapes share the same spatial region
+                // (bass zone 0 -> left `-x`, mid zone 1 -> center, treble zone 2 -> right `+x`),
+                // while retaining weak cross-board overlap for physical sympathetic resonance.
+                let dom_z = idx % 3;
+                let loc = match dom_z {
+                    0 => [1.00, 0.38, 0.14],
+                    1 => [0.36, 1.00, 0.36],
+                    _ => [0.14, 0.38, 1.00],
+                };
+                // Normalize RMS gain across the 3 zones so aggregate modal density matches `continuum_zones`.
+                let base_w = [
+                    (p.continuum_zones[0].base + p.continuum_zones[0].slope * u)
+                        .max(p.continuum_zones[0].min_weight)
+                        * tuning.zone_gains[0],
+                    (p.continuum_zones[1].base + p.continuum_zones[1].slope * u)
+                        .max(p.continuum_zones[1].min_weight)
+                        * tuning.zone_gains[1],
+                    (p.continuum_zones[2].base + p.continuum_zones[2].slope * u)
+                        .max(p.continuum_zones[2].min_weight)
+                        * tuning.zone_gains[2],
+                ];
+                let loc_norm = 3.0 / (loc[0] + loc[1] + loc[2]);
+                let zw = [
+                    base_w[0] * loc[0] * loc_norm,
+                    base_w[1] * loc[1] * loc_norm,
+                    base_w[2] * loc[2] * loc_norm,
+                ];
+                for z in 0..3 {
+                    let ratio = loc[z] * loc_norm;
+                    self.bridge_v_acc[z].phi[idx] *= ratio;
+                    self.bridge_h_acc[z].phi[idx] *= ratio;
+                }
+                self.mode_zone_weights[idx] = zw;
+            }
+        }
 
         self.fdn_modes =
             core::array::from_fn(|i| (i * 4).min(p.fdn_subspace_modes.min(p.top_modes) - 1));
-        self.si_base_sigma.copy_from_slice(&self.top_bank.sigma_s_inv[..p.top_modes]);
+        self.si_base_sigma
+            .copy_from_slice(&self.top_bank.sigma_s_inv[..p.top_modes]);
         for z in 0..p.bridge_zones {
             self.si_base_bv[z].copy_from_slice(&self.bridge_v_acc[z].phi[..p.top_modes]);
             self.si_base_bh[z].copy_from_slice(&self.bridge_h_acc[z].phi[..p.top_modes]);
         }
-        self.si_base_rad_l.copy_from_slice(&self.rad_l[..p.top_modes]);
-        self.si_base_rad_r.copy_from_slice(&self.rad_r[..p.top_modes]);
         self.si_base_cav_rad_scale = self.cav_rad_scale;
-
-        fill_fdn_radiation_weights(
-            &self.si_base_rad_l,
-            &self.si_base_rad_r,
-            &self.fdn_modes,
-            p.fdn_rad_mult,
-            0.2,
-            1.0,
-            &mut self.si_base_fdn_rad_l,
-            &mut self.si_base_fdn_rad_r,
-        );
         for ch in 0..FDN_CHANNELS {
             self.si_base_fdn_phi[ch] = p.fdn_port_angle;
-            self.si_base_fdn_rt60_s[ch] =
-                (tuning.room_rt60_s * (0.88 + 0.015 * ch as f64))
-                    .clamp(p.fdn_rt60_clamp.0, p.fdn_rt60_clamp.1);
+            self.si_base_fdn_rt60_s[ch] = (tuning.room_rt60_s * (0.88 + 0.015 * ch as f64))
+                .clamp(p.fdn_rt60_clamp.0, p.fdn_rt60_clamp.1);
         }
+        self.sync_fdn_bptt_baseline(tuning.room_mix);
         self.apply_bptt_overlay_and_finalize();
+    }
+
+    fn sync_fdn_bptt_baseline(&mut self, _room_mix: f64) {
+        let mut rad_sq = 0.0_f64;
+        let max_idx = self.si_base_rad_l.len().saturating_sub(1);
+        for &m in &self.fdn_modes {
+            let k = m.min(max_idx);
+            rad_sq += 0.5
+                * (self.si_base_rad_l[k] * self.si_base_rad_l[k]
+                    + self.si_base_rad_r[k] * self.si_base_rad_r[k]);
+        }
+        let scale = rad_sq.sqrt().max(0.2);
+        let norm = 1.0 / (FDN_CHANNELS as f64).sqrt();
+        for ch in 0..FDN_CHANNELS {
+            let sign = if ch % 4 < 2 { 1.0 } else { -1.0 };
+            if ch % 2 == 0 {
+                self.si_base_fdn_rad_l[ch] = norm * sign * scale;
+                self.si_base_fdn_rad_r[ch] = 0.0;
+            } else {
+                self.si_base_fdn_rad_l[ch] = 0.0;
+                self.si_base_fdn_rad_r[ch] = norm * sign * scale;
+            }
+        }
     }
 
     fn apply_bptt_overlay_and_finalize(&mut self) {
         let p = self.profile;
         let n_modes = p.top_modes;
+        let mut avg_rt60 = 0.0_f64;
         if self.bptt_active {
             for k in 0..n_modes {
                 self.top_bank.sigma_s_inv[k] =
@@ -620,32 +1052,14 @@ impl PluckedResonator {
                     self.bridge_v_acc[z].phi[k] = self.si_base_bv[z][k] * adm_r;
                     self.bridge_h_acc[z].phi[k] = self.si_base_bh[z][k] * adm_r;
                 }
-                let rad_r = self.bptt_rad_ratio[k];
-                self.rad_l[k] = self.si_base_rad_l[k] * rad_r;
-                self.rad_r[k] = self.si_base_rad_r[k] * rad_r;
             }
-            let max_rt60 = p.fdn_rt60_clamp.1;
-            let mut fdn_phi = [0.0_f64; FDN_CHANNELS];
-            let mut fdn_rl = [0.0_f64; FDN_CHANNELS];
-            let mut fdn_rr = [0.0_f64; FDN_CHANNELS];
             for ch in 0..FDN_CHANNELS {
-                fdn_phi[ch] =
-                    (self.si_base_fdn_phi[ch] * self.bptt_fdn_phi_ratio[ch]).clamp(0.0, 0.25);
-                let rt60 = (self.si_base_fdn_rt60_s[ch] * self.bptt_fdn_rt60_ratio[ch])
-                    .clamp(0.04, max_rt60);
-                self.room.set_channel_rt60_seconds(ch, rt60);
-                fdn_rl[ch] = self.si_base_fdn_rad_l[ch] * self.bptt_fdn_rad_ratio[ch];
-                fdn_rr[ch] = self.si_base_fdn_rad_r[ch] * self.bptt_fdn_rad_ratio[ch];
+                avg_rt60 += self.si_base_fdn_rt60_s[ch] * self.bptt_fdn_rt60_ratio[ch];
             }
-            self.room.set_port_angles(&fdn_phi);
-            self.room.set_radiation_weights(&fdn_rl, &fdn_rr);
+            avg_rt60 /= FDN_CHANNELS as f64;
             if self.cavity.is_some() {
-                let base_t1 = 0.5 * (self.si_base_rad_l[0] + self.si_base_rad_r[0]);
-                let cur_t1 = 0.5 * (self.rad_l[0] + self.rad_r[0]);
-                if base_t1.abs() > 1e-12 {
-                    self.cav_rad_scale =
-                        self.si_base_cav_rad_scale * (cur_t1 / base_t1).clamp(0.4, 2.5);
-                }
+                self.cav_rad_scale =
+                    self.si_base_cav_rad_scale * self.bptt_rad_ratio[0].clamp(0.4, 2.5);
             }
         } else {
             self.top_bank.sigma_s_inv[..n_modes].copy_from_slice(&self.si_base_sigma);
@@ -653,18 +1067,16 @@ impl PluckedResonator {
                 self.bridge_v_acc[z].phi[..n_modes].copy_from_slice(&self.si_base_bv[z]);
                 self.bridge_h_acc[z].phi[..n_modes].copy_from_slice(&self.si_base_bh[z]);
             }
-            self.rad_l[..n_modes].copy_from_slice(&self.si_base_rad_l);
-            self.rad_r[..n_modes].copy_from_slice(&self.si_base_rad_r);
             self.cav_rad_scale = self.si_base_cav_rad_scale;
-            self.room.set_port_angles(&self.si_base_fdn_phi);
-            for ch in 0..FDN_CHANNELS {
-                self.room
-                    .set_channel_rt60_seconds(ch, self.si_base_fdn_rt60_s[ch]);
-            }
-            self.room
-                .set_radiation_weights(&self.si_base_fdn_rad_l, &self.si_base_fdn_rad_r);
+            avg_rt60 = self.si_base_fdn_rt60_s.iter().sum::<f64>();
+            avg_rt60 /= FDN_CHANNELS as f64;
         }
-        self.room.set_room_mix(self.last_room_mix);
+        let rt_low = avg_rt60.clamp(0.05, p.fdn_rt60_clamp.1.max(0.05));
+        if (rt_low - self.last_rt60_low_s).abs() > 1e-12 {
+            let rt_high = (rt_low * 0.56).clamp(0.05, 20.0);
+            let _ = self.room.set_rt60(rt_low, rt_high, 1_800.0);
+            self.last_rt60_low_s = rt_low;
+        }
         self.finalize_caches();
     }
 
@@ -677,8 +1089,6 @@ impl PluckedResonator {
         let n_zones = p.bridge_zones;
         let mut bw_v = Vec::with_capacity(n_modes);
         let mut bw_h = Vec::with_capacity(n_modes);
-        let mut rad_l = Vec::with_capacity(n_modes);
-        let mut rad_r = Vec::with_capacity(n_modes);
         let inv_z = 1.0 / n_zones as f64;
         for k in 0..n_modes {
             if n_zones == 1 {
@@ -694,24 +1104,23 @@ impl PluckedResonator {
                     sum_v += v;
                     sum_h += h;
                 }
-                bw_v.push((sv * inv_z).sqrt().copysign(if sum_v < 0.0 { -1.0 } else { 1.0 }));
-                bw_h.push((sh * inv_z).sqrt().copysign(if sum_h < 0.0 { -1.0 } else { 1.0 }));
+                bw_v.push(
+                    (sv * inv_z)
+                        .sqrt()
+                        .copysign(if sum_v < 0.0 { -1.0 } else { 1.0 }),
+                );
+                bw_h.push(
+                    (sh * inv_z)
+                        .sqrt()
+                        .copysign(if sum_h < 0.0 { -1.0 } else { 1.0 }),
+                );
             }
-            let eff = RayleighNearfieldFilter::transfer_magnitude(
-                self.top_bank.freq_hz[k],
-                self.plate_radius_m,
-                self.mic_distance_m,
-                self.rayleigh_dc_hz,
-                self.rayleigh_baffle_order,
-            );
-            rad_l.push(self.si_base_rad_l[k] * eff);
-            rad_r.push(self.si_base_rad_r[k] * eff);
         }
         let mut fdn_gain = Vec::with_capacity(FDN_CHANNELS);
         let sr = self.sample_rate_hz.max(1.0);
-        let fdn = self.room.fdn();
+        let lens = self.room.delay_lengths_samples();
         for ch in 0..FDN_CHANNELS {
-            let tau = fdn.lens[ch] as f64 / sr;
+            let tau = lens[ch] as f64 / sr;
             let rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
             let g = (-6.907_755_278_982_137 * tau / rt60)
                 .exp()
@@ -723,8 +1132,8 @@ impl PluckedResonator {
             sigma_s_inv: self.si_base_sigma.to_vec(),
             bw_v,
             bw_h,
-            rad_l,
-            rad_r,
+            rad_l: self.si_base_rad_l.to_vec(),
+            rad_r: self.si_base_rad_r.to_vec(),
             fdn_phi: self.si_base_fdn_phi.to_vec(),
             fdn_gain,
             fdn_rad_l: self.si_base_fdn_rad_l.to_vec(),
@@ -772,13 +1181,13 @@ impl PluckedResonator {
         }
         let max_rt60 = self.profile.fdn_rt60_clamp.1;
         let sr = self.sample_rate_hz.max(1.0);
-        let fdn = self.room.fdn();
+        let lens = self.room.delay_lengths_samples();
         for ch in 0..FDN_CHANNELS {
             if ch < ops.fdn_gain.len() {
                 let base_phi = self.si_base_fdn_phi[ch].max(1e-9);
                 self.bptt_fdn_phi_ratio[ch] = (ops.fdn_phi[ch] / base_phi).clamp(0.0, 20.0);
                 let g = ops.fdn_gain[ch].clamp(1e-6, 0.999_999);
-                let tau = fdn.lens[ch] as f64 / sr;
+                let tau = lens[ch] as f64 / sr;
                 let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_rt60);
                 let base_rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
                 self.bptt_fdn_rt60_ratio[ch] = (rt60 / base_rt60).clamp(0.05, 20.0);
@@ -822,7 +1231,8 @@ impl PluckedResonator {
             self.bridge_v_raw[z].copy_from_slice(&self.bridge_v_acc[z].phi[..n_modes]);
             self.bridge_h_raw[z].copy_from_slice(&self.bridge_h_acc[z].phi[..n_modes]);
         }
-        self.top_area_raw.copy_from_slice(&self.top_area_acc.phi[..n_modes]);
+        self.top_area_raw
+            .copy_from_slice(&self.top_area_acc.phi[..n_modes]);
         let _ = self.top_bank.prepare(self.sample_rate_hz);
         self.sync_active_caches();
     }
@@ -893,30 +1303,69 @@ impl PluckedResonator {
         }
     }
 
-    /// Advances the studio `Fwht16` FDN (strictly bypassed when `room_mix == 0.0`).
+    /// Projects 3D retarded stereo acoustic pressure (`Pa`) from exact surface acceleration
+    /// `dv_e/dt` + optional soundhole monopole (`-u_h_mid`), then superimposes strictly
+    /// feed-forward `FeedForwardRoom`.
+    ///
+    /// Uses `RayleighMicArray` (backward-difference `dv_e/dt`) rather than free-oscillation
+    /// `-w_k^2 x_k` so forced sub-resonance soundboard motion (e.g., 110 Hz on a 560 Hz Pipa top)
+    /// radiates exact physical dipole/monopole pressure without `F_k/m_k` bridge-force inflation.
+    ///
+    /// Returns `((out_l, out_r), room_dissipated_j, room_external_work_j)`.
     #[inline]
-    pub fn step_fdn_with_diss(&mut self) -> ((f64, f64), f64) {
-        self.room.step_modal_bank(&mut self.top_bank)
+    pub fn step_and_radiate_stereo(
+        &mut self,
+        u_h_mid: f64,
+        room_mix: f64,
+        lossless_audit: bool,
+    ) -> ((f64, f64), f64, f64) {
+        let n = self.profile.top_modes;
+        let p_slice: &[f64] = if self.bptt_active {
+            let s = self.live_rad_scale;
+            for k in 0..n {
+                self.proj_p_buf[k] = self.top_bank.p[k] * (s * self.bptt_rad_ratio[k]);
+            }
+            &self.proj_p_buf
+        } else if (self.live_rad_scale - 1.0).abs() > 1e-12 {
+            let s = self.live_rad_scale;
+            for k in 0..n {
+                self.proj_p_buf[k] = self.top_bank.p[k] * s;
+            }
+            &self.proj_p_buf
+        } else {
+            &self.top_bank.p[..n]
+        };
+        let n_elems = self.elem_vel_buf.len();
+        let lvl = self.simd_level;
+        for e in 0..n_elems {
+            let row = &self.phi_elem_mode[e * n..(e + 1) * n];
+            self.elem_vel_buf[e] = simd::dot_f64(lvl, row, p_slice);
+        }
+        let ap_val = [-self.cav_rad_scale * u_h_mid * self.live_rad_scale];
+        let ap_slice: &[f64] = if self.cavity.is_some() {
+            &ap_val
+        } else {
+            &[]
+        };
+        let (p_l, p_r) = self.rad_array.step_stereo(&self.elem_vel_buf, ap_slice);
+        if lossless_audit || room_mix <= 0.0 {
+            let out = self.room.process_stereo(p_l, p_r, 0.0);
+            return (out, 0.0, 0.0);
+        }
+        let out = self.room.process_stereo(p_l, p_r, room_mix);
+        let rled = self.room.last_step_energy();
+        (out, rled.dissipated_j, rled.external_work_j)
     }
 
-    /// Projects stereo soundboard, optional soundhole monopole, and studio FDN radiation.
-    #[inline]
-    pub fn radiate_stereo(&self, u_h_mid: f64, fdn_lr: (f64, f64)) -> (f64, f64) {
-        let p = &self.top_bank.p[..self.profile.top_modes];
-        let cav = -self.cav_rad_scale * u_h_mid;
-        (
-            simd::dot_f64(self.simd_level, &self.rad_l, p) + cav + fdn_lr.0,
-            simd::dot_f64(self.simd_level, &self.rad_r, p) + cav + fdn_lr.1,
-        )
-    }
-
-    /// Enables or disables lossless audit mode across plate, optional cavity, and studio FDN.
+    /// Enables or disables lossless audit mode across plate, optional cavity, and resets room.
     pub fn set_lossless_audit(&mut self, enabled: bool) {
         self.top_bank.set_lossless_audit(enabled);
         if let Some(cav) = &mut self.cavity {
             cav.set_lossless_audit(enabled);
         }
-        self.room.set_lossless_audit(enabled);
+        if enabled {
+            self.room.reset();
+        }
     }
 
     /// Stored linear energy across soundboard and optional Helmholtz cavity (`J`).
@@ -930,10 +1379,10 @@ impl PluckedResonator {
         e
     }
 
-    /// Stored wave energy in the studio FDN (`J`; strictly `0.0` at `room_mix == 0.0`).
+    /// Stored recursive FDN wave energy inside the feed-forward room (`0.0` at `room_mix == 0.0`).
     #[inline]
     pub fn fdn_energy_j(&self) -> f64 {
-        self.room.hamiltonian_energy_j()
+        self.room.fdn_energy_j()
     }
 
     /// Returns Gate G9 narrow-waist primitive usage counters.
@@ -942,7 +1391,6 @@ impl PluckedResonator {
         if let Some(cav) = &self.cavity {
             c.merge(cav.usage_counters());
         }
-        c.merge(self.room.usage_counters());
         c
     }
 }
@@ -1002,32 +1450,16 @@ pub struct ContinuumParams<'a> {
     pub bridge_lp_hz: f64,
     /// Bridge admittance lowpass exponent.
     pub bridge_lp_exp: f64,
-    /// Coincidence radiation corner (`Hz`).
-    pub coinc_hz: f64,
-    /// Coincidence radiation exponent.
-    pub coinc_exp: f64,
-    /// Continuum radiation slope exponent `(f / f_start)^exp`.
-    pub rad_hf_exp: f64,
-    /// Maximum continuum radiation boost.
-    pub rad_hf_max: f64,
     /// Continuum bridge access scale factor.
     pub bridge_amp: f64,
     /// Horizontal-to-vertical bridge-rocking ratio.
     pub bridge_h_ratio: f64,
-    /// Continuum radiation scale factor.
+    /// Continuum radiation amplitude scale factor.
     pub rad_amp: f64,
     /// Mode-to-mode amplitude variation coefficient (`0.88 + amp_var_scale * |cos|`).
     pub amp_var_scale: f64,
-    /// Distance gain factor (`dist_gain_num / r_mic`).
-    pub dist_gain: f64,
     /// Inverse square root of effective top-plate modal mass (`kg^-0.5`).
     pub inv_sqrt_m: f64,
-    /// Stereo pan numerator (`pan_num / sqrt(r_mic)`).
-    pub pan_num: f64,
-    /// Maximum stereo pan magnitude.
-    pub pan_max: f64,
-    /// Inverse square root of microphone distance (`m^-0.5`).
-    pub inv_sqrt_r: f64,
     /// Spatial bridge-zone profiles (`1..=3` zones).
     pub zones: &'a [PluckedContinuumZone],
     /// Per-zone bridge coupling gains.
@@ -1035,15 +1467,13 @@ pub struct ContinuumParams<'a> {
 }
 
 /// Populates the orthotropic high-frequency soundboard continuum across `top_bank`,
-/// bridge-zone accesses, `top_area_acc`, and stereo radiation arrays.
-#[allow(clippy::too_many_arguments)]
+/// bridge-zone accesses, `top_area_acc`, and per-mode radiation amplitudes `mode_rad_amp`.
 pub fn populate_plate_continuum(
     top_bank: &mut ModalBank,
     bridge_v_acc: &mut [ModalAccess],
     bridge_h_acc: &mut [ModalAccess],
     top_area_acc: &mut ModalAccess,
-    rad_l: &mut [f64],
-    rad_r: &mut [f64],
+    mode_rad_amp: &mut [f64],
     c: &ContinuumParams<'_>,
 ) {
     let rem = (c.n_total - c.n_low) as f64;
@@ -1063,14 +1493,8 @@ pub fn populate_plate_continuum(
 
         let wood_lp = 1.0 / (1.0 + (hz / c.hf_fc).powi(2)).powf(c.wood_lp_exp);
         let bridge_lp = 1.0 / (1.0 + (hz / c.bridge_lp_hz).powi(2)).powf(c.bridge_lp_exp);
-        let coinc = (1.0 + (hz / c.coinc_hz).powi(2)).powf(c.coinc_exp);
-        let rad_hf = ((hz / c.f_start).powf(c.rad_hf_exp) * coinc).clamp(1.0, c.rad_hf_max);
 
-        let sgn = if (idx as f64 * 2.399_963_229_7).sin() >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
+        let sgn = if idx % 2 == 0 { 1.0 } else { -1.0 };
         let amp_var = 0.88 + c.amp_var_scale * (idx as f64 * E).cos().abs();
         let h_cos = (idx as f64 * 1.732_050_8).cos();
         for (z, zp) in c.zones.iter().enumerate() {
@@ -1081,66 +1505,61 @@ pub fn populate_plate_continuum(
         }
         top_area_acc.phi[idx] = 0.0;
 
-        let rad_amp =
-            sgn * c.dist_gain * c.rad_amp * dens_norm * rad_hf * wood_lp * amp_var * c.inv_sqrt_m;
-        let pan = (c.pan_num * c.inv_sqrt_r).min(c.pan_max) * (idx as f64 * 1.29).sin();
-        rad_l[idx] = rad_amp * (1.0 + pan);
-        rad_r[idx] = rad_amp * (1.0 - pan);
+        mode_rad_amp[idx] = c.rad_amp * dens_norm * wood_lp * amp_var * c.inv_sqrt_m;
     }
 }
 
-/// Computes balanced stereo `Fwht16` studio FDN radiation weights from representative
-/// soundboard radiation modes.
-#[allow(clippy::too_many_arguments)]
-pub fn fill_fdn_radiation_weights(
-    rad_l: &[f64],
-    rad_r: &[f64],
-    sample_modes: &[usize; FDN_CHANNELS],
-    rad_mult: f64,
-    rms_floor: f64,
-    wet_gain: f64,
-    out_l: &mut [f64; FDN_CHANNELS],
-    out_r: &mut [f64; FDN_CHANNELS],
+/// Computes per-mode retarded acoustic pressure magnitudes (`Pa / sqrt(J)`) at capsules 0 and 1
+/// for Stage-2 BPTT baselines and off-RT GPU table export.
+pub fn compute_modal_rad_magnitudes(
+    elements: &[Element3D],
+    mics: &[MicCapsuleSpec],
+    phi_mode_elem: &[f64],
+    freq_hz: &[f64],
+    out_l: &mut [f64],
+    out_r: &mut [f64],
 ) {
-    let max_idx = rad_l.len().min(rad_r.len()).saturating_sub(1);
-    let mut fdn_rad_sq = 0.0_f64;
-    for &m in sample_modes {
-        let k = m.min(max_idx);
-        fdn_rad_sq += 0.5 * (rad_l[k] * rad_l[k] + rad_r[k] * rad_r[k]);
-    }
-    let scale = wet_gain * rad_mult * fdn_rad_sq.sqrt().max(rms_floor);
-    let norm = 1.0 / (FDN_CHANNELS as f64).sqrt();
-    for ch in 0..FDN_CHANNELS {
-        let sign = if ch % 4 < 2 { 1.0 } else { -1.0 };
-        if ch % 2 == 0 {
-            out_l[ch] = norm * sign * scale;
-            out_r[ch] = 0.0;
-        } else {
-            out_l[ch] = 0.0;
-            out_r[ch] = norm * sign * scale;
+    let air = AirMedium::standard_20c();
+    let n_elems = elements.len();
+    let n_modes = freq_hz.len().min(out_l.len()).min(out_r.len());
+    for (m_idx, out) in [(0_usize, out_l), (1_usize, out_r)] {
+        let mic = mics[m_idx];
+        for k in 0..n_modes {
+            let w = TAU * freq_hz[k].max(0.0);
+            let row = &phi_mode_elem[k * n_elems..(k + 1) * n_elems];
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (e, elem) in elements.iter().enumerate() {
+                let dx = mic.pos_m[0] - elem.pos_m[0];
+                let dy = mic.pos_m[1] - elem.pos_m[1];
+                let dz = mic.pos_m[2] - elem.pos_m[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                let ux = dx / dist;
+                let uy = dy / dist;
+                let uz = dz / dist;
+                let cos_phi = (elem.normal_unit[0] * ux
+                    + elem.normal_unit[1] * uy
+                    + elem.normal_unit[2] * uz)
+                    .max(0.0);
+                let cos_theta =
+                    -(mic.aim_unit[0] * ux + mic.aim_unit[1] * uy + mic.aim_unit[2] * uz);
+                let dir = mic.pattern.gain(cos_theta);
+                let coeff = (air.rho_air * elem.area_m2 / (2.0 * PI * dist)) * dir * cos_phi;
+                let (sn, cs) = (-w * dist / air.c_air).sin_cos();
+                let amp = coeff * row[e];
+                re += amp * cs;
+                im += amp * sn;
+            }
+            out[k] = w * re.hypot(im);
         }
     }
 }
 
-/// Builds a close-mic studio 16-channel `Fwht16` [`UnitaryFdnBank`] with prime delays
-/// scaled from 48 kHz and passive 1-pole HF absorption.
-pub fn build_studio_fdn(
-    primes_48k: &[f64; FDN_CHANNELS],
-    rt60_s: f64,
-    rt60_clamp: (f64, f64),
-    lp_hz: f64,
-    sr_hz: f64,
-) -> Result<UnitaryFdnBank, &'static str> {
-    let delays: Vec<f64> = primes_48k.iter().map(|&s| s / 48_000.0).collect();
-    let rt60s: Vec<f64> = (0..FDN_CHANNELS)
-        .map(|ch| (rt60_s * (0.88 + 0.015 * ch as f64)).clamp(rt60_clamp.0, rt60_clamp.1))
-        .collect();
-    UnitaryFdnBank::new(
-        FdnMixerKind::Fwht16,
-        &delays,
-        &rt60s,
-        lp_hz,
-        sr_hz,
-        96_000.0_f64.max(sr_hz),
-    )
+/// Builds a strictly feed-forward studio chamber [`FeedForwardRoom`] scaled to `rt60_s`.
+pub fn build_studio_room(rt60_s: f64, sr_hz: f64) -> Result<FeedForwardRoom, &'static str> {
+    let mut spec = RoomSpec::studio_chamber();
+    let rt_low = rt60_s.clamp(0.05, 20.0);
+    spec.rt60_low_s = rt_low;
+    spec.rt60_high_s = (rt_low * 0.56).clamp(0.05, 20.0);
+    spec.crossover_hz = 1_800.0;
+    FeedForwardRoom::new(spec, sr_hz, 96_000.0_f64.max(sr_hz))
 }

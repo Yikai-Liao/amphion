@@ -1,23 +1,22 @@
 //! Shared real-time multiphysics engine ([`PluckedEngine`]) uniting plucked strings,
-//! conservative multi-zone Schur bridge coupling, [`PluckedResonator`], and causal 3D
-//! Rayleigh radiation for thin concrete chordophones (e.g., [`super::super::Guzheng`],
-//! [`super::super::Pipa`]).
+//! conservative multi-zone Schur bridge coupling, [`PluckedResonator`], 3D retarded
+//! `ModalRayleighArray` stereo radiation, and strictly feed-forward `FeedForwardRoom` for
+//! thin concrete chordophones (e.g., [`super::super::Guzheng`], [`super::super::Pipa`]).
 //!
 //! # Information Hiding & Contract
 //! - **Hides**: Frame-stepping orchestration, saddle polarization exchange, multi-zone
 //!   Schur bridge slicing, macro normalization, analytical energy ledger bookkeeping,
-//!   true-dry FDN state clearing, and zero-alloc `prepare`/`reset`/`process_block`.
+//!   bit-exact dry room clearing, and zero-alloc `prepare`/`reset`/`process_block`.
 //! - **Zero instrument branches**: Instrument-specific fingering, fretting, and picking
 //!   techniques (`按音`/`摇指` for Guzheng, `6相24品`/5-finger `轮指` for Pipa) stay
 //!   exclusively inside each concrete instrument module.
 
-use super::RayleighNearfieldFilter;
 use super::body::{PluckedBodyProfile, PluckedBodyTuning, PluckedResonator};
 use super::schur::PluckedSchurBridge;
 use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
 use crate::MacroParams;
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
-use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 use fearless_simd::{Level, dispatch, prelude::*};
 use fearless_simd_macros::simd;
 
@@ -122,7 +121,7 @@ pub struct PluckedMacroMods {
     pub bridge: f64,
     /// Soundbox geometric scale multiplier (`0.85..1.15`).
     pub size: f64,
-    /// Normalized studio room wet factor (`0.0` at true dry, `1.0` at default `0.5`).
+    /// Normalized studio room wet mix (`0.0` = bit-exact dry, `1.0` = full room mix).
     pub mic_wet: f64,
 }
 
@@ -136,7 +135,7 @@ pub fn plucked_macro_mods(m: &MacroParams) -> PluckedMacroMods {
         decay: 1.0 / (0.60 + 0.80 * m.resonator_decay_time),
         bridge: 0.50 + 1.00 * m.body_coupling,
         size: 0.85 + 0.30 * m.body_size,
-        mic_wet: 2.0 * m.room_mix,
+        mic_wet: m.room_mix.clamp(0.0, 1.0),
     }
 }
 
@@ -162,15 +161,11 @@ pub struct PluckedEngineConfig<'a> {
     pub body_profile: &'static PluckedBodyProfile,
     /// Initial soundbox tuning.
     pub body_tuning: &'a PluckedBodyTuning,
-    /// Initial Rayleigh radiation parameters `(plate_radius_m, mic_distance_m, dc_hz)`.
-    pub rayleigh_cfg: (f64, f64, f64),
-    /// Finite-baffle highpass order (`1` default, `>= 2` for small sealed bodies such as Pipa).
-    pub baffle_order: u8,
     /// Bridge and saddle coupling ratios.
     pub bridge_coupling: PluckedBridgeCoupling,
     /// Default fallback string index for isolated pitch bend after reset.
     pub default_last_string: usize,
-    /// Nominal close-mic output gain scaling.
+    /// Nominal close-mic output gain scaling (converting physical Pascals to digital FS).
     pub output_gain: f64,
     /// Passively wake unplucked open strings via reciprocal Schur bridge velocity (`|v| > 1e-6 m/s`).
     pub sympathetic_bridge_coupling: bool,
@@ -184,7 +179,6 @@ pub struct PluckedEngine {
     strings: Box<[PluckedString]>,
     body: PluckedResonator,
     bridge: PluckedSchurBridge,
-    rayleigh: RayleighNearfieldFilter,
     bridge_coupling: PluckedBridgeCoupling,
     c_bridge_v_base: f64,
     default_last_string: usize,
@@ -229,20 +223,7 @@ impl PluckedEngine {
                 sample_rate_hz,
             )?);
         }
-        let mut body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
-        body.set_rayleigh_geometry(
-            cfg.rayleigh_cfg.0,
-            cfg.rayleigh_cfg.1,
-            cfg.rayleigh_cfg.2,
-            cfg.baffle_order,
-        );
-        let rayleigh = RayleighNearfieldFilter::new(
-            cfg.rayleigh_cfg.0,
-            cfg.rayleigh_cfg.1,
-            cfg.rayleigh_cfg.2,
-            sample_rate_hz,
-        )
-        .with_baffle_order(cfg.baffle_order);
+        let body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
         let default_last = cfg.default_last_string.min(n_str - 1);
         Ok(Self {
             sample_rate_hz,
@@ -251,7 +232,6 @@ impl PluckedEngine {
             body,
             bridge: PluckedSchurBridge::new()
                 .with_sympathetic_coupling(cfg.sympathetic_bridge_coupling),
-            rayleigh,
             bridge_coupling: cfg.bridge_coupling,
             c_bridge_v_base: 1.0,
             default_last_string: default_last,
@@ -353,7 +333,7 @@ impl PluckedEngine {
         self.last_bridge_drive
     }
 
-    /// Returns the most recent per-frame Helmholtz soundhole monopole radiation contribution
+    /// Returns the most recent per-frame Helmholtz soundhole monopole volume-velocity contribution
     /// (`0.0` for sealed shells).
     #[inline]
     pub fn last_cavity_rad(&self) -> f64 {
@@ -397,22 +377,18 @@ impl PluckedEngine {
         self.c_bridge_v_base = lever;
     }
 
-    /// Reconfigures soundbox tuning and causal 3D Rayleigh near-field radiation in place.
-    pub fn apply_body_and_rayleigh(
-        &mut self,
-        tuning: &PluckedBodyTuning,
-        plate_radius_m: f64,
-        mic_distance_m: f64,
-    ) {
-        self.body.set_rayleigh_geometry(
-            plate_radius_m,
-            mic_distance_m,
-            self.rayleigh.dc_hz(),
-            self.rayleigh.baffle_order(),
-        );
+    /// Reconfigures soundbox tuning in place (strictly zero heap allocation, RT-safe).
+    pub fn apply_body_tuning(&mut self, tuning: &PluckedBodyTuning) {
         self.body.apply_tuning(tuning);
-        self.rayleigh
-            .configure(plate_radius_m, mic_distance_m, self.sample_rate_hz);
+    }
+
+    /// Rebuilds the 3D retarded `ModalRayleighArray` geometry off the RT audio thread.
+    pub fn rebuild_body_radiation(
+        &mut self,
+        mic_distance_m: f64,
+        size_scale: f64,
+    ) -> Result<(), &'static str> {
+        self.body.rebuild_radiation_array(mic_distance_m, size_scale)
     }
 
     /// Computes normalized macro modifiers from the active [`MacroParams`].
@@ -422,10 +398,12 @@ impl PluckedEngine {
     }
 
     /// Steps one frame in `f64` precision across all strings, `1..=3` Schur bridge zones,
-    /// soundboard + optional Helmholtz cavity, studio FDN, and 3D Rayleigh radiation.
+    /// soundboard + optional Helmholtz cavity, 3D retarded `ModalRayleighArray`, and
+    /// strictly feed-forward `FeedForwardRoom`.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         let dt = self.dt;
-        let bridge_mod = self.macro_modifiers().bridge;
+        let mods = self.macro_modifiers();
+        let bridge_mod = mods.bridge;
         let bc = self.bridge_coupling;
         let c_bridge_v = (self.c_bridge_v_base * bridge_mod).clamp(bc.v_clamp.0, bc.v_clamp.1);
         let c_bridge_h = bc.h_ratio * c_bridge_v;
@@ -488,42 +466,37 @@ impl PluckedEngine {
         if !self.lossless_audit {
             step_diss_j += bc_diss;
         }
-        let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
+        let ((p_l, p_r), room_diss, room_ext) =
+            self.body
+                .step_and_radiate_stereo(u_h_mid, mods.mic_wet, self.lossless_audit);
         if !self.lossless_audit {
-            step_diss_j += fdn_diss;
+            step_diss_j += room_diss;
+            step_ext_work_j += room_ext;
         }
 
         self.sample_counter += 1;
         self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += core::mem::take(&mut self.pending_external_work_j) + step_ext_work_j;
+        self.last_external_work_j +=
+            core::mem::take(&mut self.pending_external_work_j) + step_ext_work_j;
 
-        let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr);
-        let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
         let gain = self.output_gain * (0.70 + 0.60 * self.macros.resonator_brightness);
         (p_l * gain, p_r * gain)
     }
 
-    /// Re-discretizes all strings, soundbox, and Rayleigh filter for `sample_rate_hz`.
-    pub fn prepare(
-        &mut self,
-        sample_rate_hz: f64,
-        plate_radius_m: f64,
-        mic_distance_m: f64,
-    ) -> Result<(), &'static str> {
+    /// Re-discretizes all strings, soundbox, 3D radiation rings, and room for `sample_rate_hz`.
+    pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
         if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
             return Err("plucked engine sample rate must be finite and positive");
         }
         self.sample_rate_hz = sample_rate_hz;
         self.dt = 1.0 / sample_rate_hz;
-        self.rayleigh
-            .configure(plate_radius_m, mic_distance_m, sample_rate_hz);
         for st in self.strings.iter_mut() {
             st.prepare(sample_rate_hz)?;
         }
         self.body.prepare(sample_rate_hz)
     }
 
-    /// Resets dynamic state across all strings, soundbox, Rayleigh filter, and control state.
+    /// Resets dynamic state across all strings, soundbox, 3D radiation, room, and controls.
     pub fn reset(
         &mut self,
         string_params: &PluckedStringParams,
@@ -540,7 +513,6 @@ impl PluckedEngine {
             }
         }
         self.body.reset();
-        self.rayleigh.reset();
         self.sample_counter = 0;
         self.pluck_seq = 0;
         self.last_plucked_string = self.default_last_string;
@@ -610,7 +582,7 @@ impl PluckedEngine {
         }
     }
 
-    /// Validates and updates [`MacroParams`], clearing studio FDN memory on dry/wet transitions.
+    /// Validates and updates [`MacroParams`], clearing feed-forward room memory on dry/wet transitions.
     /// Returns `true` when the caller should refresh instrument parameter caches.
     pub fn set_macros(&mut self, params: &MacroParams) -> bool {
         if !params.is_valid() {
@@ -619,7 +591,7 @@ impl PluckedEngine {
         let was_dry = self.macros.room_mix <= 1e-6;
         let now_dry = params.room_mix <= 1e-6;
         self.macros = *params;
-        if was_dry != now_dry {
+        if was_dry != now_dry || now_dry {
             self.body.room.reset();
         }
         true
