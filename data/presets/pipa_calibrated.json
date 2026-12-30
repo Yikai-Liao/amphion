@@ -3,51 +3,51 @@
   "params": [
     [
       "nail.distance_m",
-      0.044
+      0.036
     ],
     [
       "nail.contact_width_m",
-      0.0006134424949338842
+      0.0006024585373814815
     ],
     [
       "nail.force_min_n",
-      0.21264126932929683
+      0.2337877111140322
     ],
     [
       "nail.force_max_n",
-      6.2149730352285495
+      3.0
     ],
     [
       "nail.stiffness_n_m",
-      10768.063195871144
+      11415.38289884873
     ],
     [
       "nail.damping_ns_m",
-      0.01
+      0.08947101183654053
     ],
     [
       "nail.release_time_s",
-      0.003520516413834202
+      0.0022443984595687905
     ],
     [
       "nail.angle_rad",
-      0.7417351016862803
+      0.306
     ],
     [
       "nail.lunzhi_damp_s_inv",
-      410.628261419591
+      201.9610426041053
     ],
     [
       "string.sigma0_s_inv",
-      0.980852341838051
+      1.8336984126597966
     ],
     [
       "string.sigma1_s_inv_khz",
-      0.6
+      1.2
     ],
     [
       "string.hf_loss_s_inv_khz2",
-      0.1
+      0.55
     ],
     [
       "string.release_damp_s_inv",
@@ -55,60 +55,60 @@
     ],
     [
       "string.pol_detune_ratio",
-      0.0002791532828353986
+      0.0008312179177378775
     ],
     [
       "string.axial_ea_ratio",
-      0.15027260060913405
+      0.15965169560618553
     ],
     [
       "fret.clearance_m",
-      0.0008528044520063028
+      0.0028303511900043227
     ],
     [
       "fret.stiffness_n_m",
-      1257912.1864565283
+      3089249.7347070593
     ],
     [
       "bridge.lever_ratio",
-      1.7983652962873122
+      1.8758519830706146
     ],
     [
       "body.cavity_volume_m3",
-      0.00711377316246302
+      0.0054869259403967675
     ],
     [
       "body.t1_freq_hz",
-      881.5999999999999
+      605.5432936187038
     ],
     [
       "body.top_mass_kg",
-      0.05906945138978051
+      0.18492951921571282
     ],
     [
       "body.q_factor",
-      4.9341696053434765
+      5.192223046605256
     ],
     [
       "body.hf_rolloff_hz",
-      4682.859673627278
+      3815.825195233457
     ],
     [
       "body.plate_radius_m",
-      0.065
+      0.055
     ],
     [
       "room.rt60_s",
-      0.18643873678342882
+      0.20958815642823617
     ]
   ],
   "calibration_provenance": {
-    "optimizer": "calibrate:cma_es(gen=18,pop=15,polish=2,sigma=0.280,seed=20261225,max_s=14.00,calib_sr=24000)",
-    "git_rev": "728ecc1978ae",
+    "optimizer": "calibrate:cma_es(gen=18,pop=15,polish=2,sigma=0.280,seed=20261225,max_s=18.00,calib_sr=24000)",
+    "git_rev": "63ff168f810c",
     "dataset_sha256": "684f94b42f4cfd518302df11baac685ccd1406c01e0d3092d849ed5761935b0b",
-    "loss_before": 145.78414632981972,
-    "loss_after": 90.93348732316666,
+    "loss_before": 192.7933408124763,
+    "loss_after": 112.81969837407868,
     "evaluations": 378,
-    "timestamp_utc": "2026-12-30T06:09:01Z"
+    "timestamp_utc": "2026-12-30T08:31:28Z"
   }
 }

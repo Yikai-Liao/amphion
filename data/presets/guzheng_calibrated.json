@@ -3,112 +3,112 @@
   "params": [
     [
       "pick.distance_ratio",
-      0.08968655135948439
+      0.17576249503837943
     ],
     [
       "pick.contact_width_m",
-      0.0009118492188941929
+      0.004985310159322752
     ],
     [
       "pick.force_min_n",
-      0.14806705955127167
+      0.1327538591158924
     ],
     [
       "pick.force_max_n",
-      2.884083171556622
+      2.900928472388232
     ],
     [
       "pick.stiffness_n_m",
-      12000.0
+      11302.139050596332
     ],
     [
       "pick.damping_ns_m",
-      0.023342094474215716
+      0.01424419459305876
     ],
     [
       "pick.release_time_s",
-      0.0034780386937085057
+      0.0061575446916330365
     ],
     [
       "pick.angle_rad",
-      0.5990929007167101
+      1.0144895858905754
     ],
     [
       "pick.yaozhi_damp_s_inv",
-      231.25847312313536
+      213.55641097951343
     ],
     [
       "string.sigma0_s_inv",
-      0.7565466536909367
+      1.25
     ],
     [
       "string.sigma1_s_inv_khz",
-      1.4085680808975414
+      1.1
     ],
     [
       "string.hf_loss_s_inv_khz2",
-      0.25
+      0.85
     ],
     [
       "string.release_damp_s_inv",
-      1.575126700653474
+      0.3048642991016412
     ],
     [
       "string.pol_detune_ratio",
-      0.0008491871727643971
+      0.0002412360098776571
     ],
     [
       "string.axial_ea_ratio",
-      0.11414259075433025
+      0.25960147367555103
     ],
     [
       "bridge.lever_ratio",
-      0.9523679016828699
+      1.0579189638779285
     ],
     [
       "bridge.treble_coupling_ratio",
-      1.8438507069961834
+      1.3840326772559937
     ],
     [
       "body.a0_freq_hz",
-      72.77974344769564
+      104.97620503480697
     ],
     [
       "body.t1_freq_hz",
-      165.11335282156736
+      259.7684940572343
     ],
     [
       "body.top_mass_kg",
-      0.5152597291987349
+      0.14284180634459356
     ],
     [
       "body.q_factor",
-      5.5025078615313685
+      5.302138881804533
     ],
     [
       "body.hf_rolloff_hz",
-      4381.9120030198055
+      3402.8487945456013
     ],
     [
       "body.plate_radius_m",
-      0.16794524365123628
+      0.12
     ],
     [
       "body.mic_distance_m",
-      0.9765780319183247
+      0.5287903600527067
     ],
     [
       "room.rt60_s",
-      0.4469756162636186
+      0.35121320252566196
     ]
   ],
   "calibration_provenance": {
-    "optimizer": "calibrate:cma_es(gen=14,pop=15,polish=1,sigma=0.280,seed=20261225,max_s=12.00,calib_sr=24000)",
-    "git_rev": "fde302b05c08",
+    "optimizer": "calibrate:cma_es(gen=16,pop=15,polish=2,sigma=0.280,seed=20261225,max_s=16.00,calib_sr=24000)",
+    "git_rev": "63ff168f810c",
     "dataset_sha256": "9f28cd9be2edcf7a6cdf3cc2c90bfeddca588342f0b1c1049ae77ee4026fd1a1",
-    "loss_before": 97.21468972448939,
-    "loss_after": 50.155222861532835,
-    "evaluations": 266,
-    "timestamp_utc": "2026-12-30T05:07:56Z"
+    "loss_before": 110.35254798228205,
+    "loss_after": 63.110488254597755,
+    "evaluations": 348,
+    "timestamp_utc": "2026-12-30T08:43:25Z"
   }
 }
