@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::plucked::RayleighNearfieldFilter;
 use amphion_core::instruments::chordophones::{Guzheng, Pipa};
 use amphion_core::instruments::{Instrument, PassiveBodyBpttBounds, PassiveBodyBpttPreset};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
@@ -242,69 +241,55 @@ fn guzheng_and_pipa_zero_alloc_across_four_canonical_sample_rates() {
 }
 
 #[test]
-fn rayleigh_farfield_differentiator_and_2nd_order_baffle_rolloff() {
-    let mut f1 = RayleighNearfieldFilter::new(0.125, f64::INFINITY, 290.0, SR_48K);
-    let mut f2 = RayleighNearfieldFilter::new(0.125, f64::INFINITY, 290.0, SR_48K)
-        .with_baffle_order(2);
-    // Exact DC zero (hr == 0.0 -> zero DC shelf).
-    for _ in 0..4_800 {
-        let _ = f1.process_stereo(1.0, 1.0);
-        let _ = f2.process_stereo(1.0, 1.0);
-    }
-    let (dc1, _) = f1.process_stereo(1.0, 1.0);
-    let (dc2, _) = f2.process_stereo(1.0, 1.0);
-    assert!(dc1.abs() < 1e-9 && dc2.abs() < 1e-9, "DC leak: f1={dc1:.3e}, f2={dc2:.3e}");
-
-    // Infinite-range efficiency matches pure differentiator w / sqrt(w^2 + w_a^2).
-    let eff_dc = RayleighNearfieldFilter::nearfield_efficiency(0.0, 0.125, f64::INFINITY);
-    let eff_437 = RayleighNearfieldFilter::nearfield_efficiency(436.976, 0.125, f64::INFINITY);
-    assert!(eff_dc == 0.0);
-    assert!((eff_437 - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3);
-
-    // 2nd-order baffle attenuates 100 Hz relative to 2 kHz significantly more than 1st-order.
-    let measure_gain = |f: &mut RayleighNearfieldFilter, hz: f64| -> f64 {
-        f.reset();
-        let mut sq = 0.0_f64;
-        let n = 4_800_usize;
-        for i in 0..n {
-            let x = (TAU * hz * i as f64 / SR_48K).sin();
-            let (y, _) = f.process_stereo(x, x);
-            if i >= 2_400 {
-                sq += y * y;
+fn modal_rayleigh_3d_spatial_imaging_guzheng_and_pipa_sealed_array() {
+    let measure_lr = |inst: &mut dyn Instrument, note: u8, room_mix: f64| -> (f64, f64) {
+        inst.reset();
+        inst.set_macros(&MacroParams {
+            room_mix,
+            ..MacroParams::default()
+        });
+        inst.note_on(note, 0.85);
+        let mut l = [0.0_f32; 128];
+        let mut r = [0.0_f32; 128];
+        let (mut sl, mut sr) = (0.0_f64, 0.0_f64);
+        for _ in 0..100 {
+            inst.process_block(&mut l, &mut r);
+            for (&lv, &rv) in l.iter().zip(&r) {
+                sl += f64::from(lv).powi(2);
+                sr += f64::from(rv).powi(2);
             }
         }
-        (sq / 2_400.0).sqrt()
+        (sl.sqrt(), sr.sqrt())
     };
-    let ratio1 = measure_gain(&mut f1, 100.0) / measure_gain(&mut f1, 2_000.0);
-    let ratio2 = measure_gain(&mut f2, 100.0) / measure_gain(&mut f2, 2_000.0);
+
+    // Guzheng 1.30 m arched soundboard with 3 spatial bridge zones:
+    // bass D2 (zone 0, -x) localizes LEFT; treble D5 (zone 2, +x) localizes RIGHT.
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    let (bass_l, bass_r) = measure_lr(&mut gz, 38, 0.0);
+    let (treb_l, treb_r) = measure_lr(&mut gz, 74, 0.0);
+    eprintln!(
+        "guzheng 3D ORTF imaging: D2 L/R={:.3}, D5 R/L={:.3}",
+        bass_l / bass_r.max(1e-12),
+        treb_r / treb_l.max(1e-12)
+    );
     assert!(
-        ratio2 < ratio1 * 0.45,
-        "expected 2nd-order baffle steeper LF rolloff: ratio2={ratio2:.4} vs ratio1={ratio1:.4}"
+        bass_l > bass_r,
+        "guzheng bass D2 should localize left: L={bass_l:.4}, R={bass_r:.4}"
+    );
+    assert!(
+        treb_r > treb_l,
+        "guzheng treble D5 should localize right: L={treb_l:.4}, R={treb_r:.4}"
     );
 
-    // Exact combined nearfield + finite-baffle transfer_magnitude contract and filter parity.
-    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(0.0, 0.115, 1.45, 380.0, 2), 0.0);
-    let nf_380 = RayleighNearfieldFilter::nearfield_efficiency(380.0, 0.115, 1.45);
-    let tm1 = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 1);
-    let tm2 = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 2);
-    assert!((tm1 - nf_380 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
-    assert!((tm2 - nf_380 * 0.5).abs() < 1e-12);
-    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 0), tm1);
-    assert_eq!(RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 5), tm2);
-    let nf_1 = RayleighNearfieldFilter::nearfield_efficiency(1.0, 0.115, 1.45);
-    let tm_dc_floor = RayleighNearfieldFilter::transfer_magnitude(1.0, 0.115, 1.45, 0.0, 1);
-    assert!((tm_dc_floor - nf_1 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
-
-    let mut f_pipa = RayleighNearfieldFilter::new(0.115, 1.45, 380.0, SR_48K).with_baffle_order(2);
-    assert_eq!(f_pipa.dc_hz(), 380.0);
-    assert_eq!(f_pipa.baffle_order(), 2);
-    let meas_ratio = measure_gain(&mut f_pipa, 380.0) / measure_gain(&mut f_pipa, 2_000.0);
-    let ana_ratio = RayleighNearfieldFilter::transfer_magnitude(380.0, 0.115, 1.45, 380.0, 2)
-        / RayleighNearfieldFilter::transfer_magnitude(2_000.0, 0.115, 1.45, 380.0, 2);
-    assert!(
-        (meas_ratio - ana_ratio).abs() / ana_ratio < 0.03,
-        "transfer_magnitude mismatched realized RayleighNearfieldFilter: meas={meas_ratio:.5} vs ana={ana_ratio:.5}"
-    );
+    // Pipa sealed pear-shaped Wutong soundboard: zero soundhole aperture flow.
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa");
+    pp.note_on(57, 0.85);
+    for _ in 0..256 {
+        let _ = pp.step_frame_f64();
+        assert_eq!(pp.last_cavity_rad(), 0.0, "sealed Pipa emitted soundhole cavity radiation");
+    }
+    let (pl, pr) = measure_lr(&mut pp, 60, 0.25);
+    assert!(pl > 1e-4 && pr > 1e-4 && pl.is_finite() && pr.is_finite());
 }
 
 #[test]
@@ -1360,17 +1345,60 @@ fn plucked_zero_external_work_after_release() {
         ("guzheng_D3", Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>, 50_u8),
         ("pipa_A2", Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>, 45_u8),
     ] {
+        // 1. Dry mode: strictly zero post-release external work and zero feed-forward room wave energy.
+        inst.set_macros(&MacroParams {
+            room_mix: 0.0,
+            ..MacroParams::default()
+        });
         inst.note_on(note, 0.90);
         for _ in 0..8 {
             inst.process_block(&mut l, &mut r);
         }
+        let mut prev_e = inst.energy_ledger().total_j();
         for blk in 0..200 {
             inst.process_block(&mut l, &mut r);
-            let work = inst.energy_ledger().external_work_j;
+            let led = inst.energy_ledger();
             assert_eq!(
-                work, 0.0,
-                "{label}: nonzero post-release external work {work:.3e} J at block {blk}"
+                led.external_work_j, 0.0,
+                "{label} (dry): nonzero post-release external work {:.3e} J at block {blk}",
+                led.external_work_j
             );
+            assert_eq!(led.wave_j, 0.0);
+            let e = led.total_j();
+            assert!(
+                e <= prev_e + 1e-11 * prev_e.max(1e-12),
+                "{label} (dry): passive energy grew at block {blk}: {prev_e:.6e} -> {e:.6e}"
+            );
+            prev_e = e;
+        }
+
+        // 2. Wet mode (feed-forward room): instrument mechanical energy decays monotonically
+        //    while full ledger (instrument + room FDN) balances analytically (< 1e-12).
+        inst.reset();
+        inst.set_macros(&MacroParams::default());
+        inst.note_on(note, 0.90);
+        for _ in 0..8 {
+            inst.process_block(&mut l, &mut r);
+        }
+        let mut prev_inst_e = {
+            let led = inst.energy_ledger();
+            led.linear_j + led.nonlinear_j
+        };
+        let mut prev_tot = inst.energy_ledger().total_j();
+        for blk in 0..64 {
+            inst.process_block(&mut l, &mut r);
+            let led = inst.energy_ledger();
+            let inst_e = led.linear_j + led.nonlinear_j;
+            assert!(
+                inst_e <= prev_inst_e + 1e-11 * prev_inst_e.max(1e-12),
+                "{label} (wet): instrument energy grew at block {blk}: {prev_inst_e:.6e} -> {inst_e:.6e}"
+            );
+            let tot = led.total_j();
+            let scale = prev_tot.max(tot).max(led.external_work_j.abs()).max(1e-12);
+            let rel = (tot - prev_tot + led.dissipated_j - led.external_work_j).abs() / scale;
+            assert!(rel < 1e-12, "{label} (wet): ledger residual {rel:.3e} >= 1e-12");
+            prev_inst_e = inst_e;
+            prev_tot = tot;
         }
     }
 }

@@ -6,9 +6,10 @@
 //! barriers, simultaneous 7-port conservative `DiracJunction::solve_schur_ports` bridge-slope
 //! saddle coupling (`F = -T dy/dx`), orthotropic fan-braced spruce top plate + rosewood back
 //! plate + rank-1 pneumatic `HelmholtzCavityPort` (`A_0 ~ 98 Hz`, `T(1,1) ~ 210 Hz`,
-//! `B(1,1) ~ 256 Hz`), causal finite-distance 3D Rayleigh radiation, close-mic studio
-//! `SubspaceFdnCoupler` with true dry `room_mix == 0.0`, and zero-alloc Stage-2
-//! `PassiveBodyBpttPreset` support.
+//! B(1,1) ~ 256 Hz`), 3D retarded Rayleigh-Sommerfeld stereo radiation
+//! (`phs::radiation::ModalRayleighArray` with `StereoORTF` + true soundhole monopole
+//! `AperturePort3D`), strictly feed-forward `room::FeedForwardRoom` (bit-exact dry at
+//! `room_mix == 0.0`), and zero-alloc Stage-2 `PassiveBodyBpttPreset` support.
 
 /// Coupled spruce top plate, rosewood back plate, Helmholtz soundhole cavity, and studio FDN.
 pub mod body;
@@ -27,8 +28,7 @@ use super::gpu_tables::ChordophoneGpuBodyTables;
 use super::plucked::engine::couple_mode_paired_polarization;
 use super::plucked::{
     PluckTriggerParams, PluckedMacroMods, PluckedSchurBridge, PluckedString, PluckedStringParams,
-    PluckedStringSpec, RayleighNearfieldFilter, hertz_contact_stiffness, plucked_macro_mods,
-    recommended_string_modes,
+    PluckedStringSpec, hertz_contact_stiffness, plucked_macro_mods, recommended_string_modes,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -37,8 +37,8 @@ use crate::instruments::{
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
-/// Nominal concert output level scaling (headroom-preserving close-mic VST3 output ~ -18 LUFS).
-const OUTPUT_GAIN: f64 = 18.0;
+/// Nominal concert output level scaling (physical Pascals to normalized studio FS).
+const OUTPUT_GAIN: f64 = 0.55;
 
 fn to_plucked_spec(s: GuitarStringSpec) -> PluckedStringSpec {
     PluckedStringSpec {
@@ -88,7 +88,6 @@ pub struct ClassicalGuitar {
     strings: Box<[PluckedString]>,
     body: GuitarBody,
     bridge: PluckedSchurBridge,
-    rayleigh: RayleighNearfieldFilter,
     pluck_seq: u64,
     pedal: f64,
     pitch_bend_semi: f64,
@@ -167,12 +166,6 @@ impl ClassicalGuitar {
             strings_vec.push(st);
         }
         let body = GuitarBody::new(&params, sample_rate_hz)?;
-        let rayleigh = RayleighNearfieldFilter::new(
-            params.body_plate_radius_m,
-            params.body_mic_distance_m,
-            42.0,
-            sample_rate_hz,
-        );
         Ok(Self {
             sample_rate_hz,
             dt: 1.0 / sample_rate_hz,
@@ -180,7 +173,6 @@ impl ClassicalGuitar {
             strings: strings_vec.into_boxed_slice(),
             body,
             bridge: PluckedSchurBridge::new(),
-            rayleigh,
             pluck_seq: 0,
             pedal: 0.0,
             pitch_bend_semi: 0.0,
@@ -327,10 +319,12 @@ impl ClassicalGuitar {
     }
 
     /// Steps one frame in `f64` precision across all 6 strings, bridge Schur junctions,
-    /// spruce/back plates, Helmholtz soundhole cavity, and studio `SubspaceFdnCoupler`.
+    /// spruce/back plates, Helmholtz soundhole cavity, 3D retarded `ModalRayleighArray`,
+    /// and strictly feed-forward `FeedForwardRoom`.
     pub fn step_frame_f64(&mut self) -> (f64, f64) {
         let dt = self.dt;
-        let bridge_mod = self.macro_modifiers().bridge;
+        let mods = self.macro_modifiers();
+        let bridge_mod = mods.bridge;
         let c_bridge_v = (self.params.bridge_lever_ratio * bridge_mod).clamp(0.02, 3.0);
         let c_bridge_h = 0.24 * c_bridge_v;
         let kappa_vh = 1.8 * c_bridge_v;
@@ -370,17 +364,18 @@ impl ClassicalGuitar {
         if !self.lossless_audit {
             step_diss_j += bc_diss;
         }
-        let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
+        let ((p_l, p_r), room_diss, room_ext) =
+            self.body
+                .step_and_radiate_stereo(u_h_mid, &self.params, mods.mic_wet, self.lossless_audit);
         if !self.lossless_audit {
-            step_diss_j += fdn_diss;
+            step_diss_j += room_diss;
+            step_ext_work_j += room_ext;
         }
 
         self.last_dissipated_j += step_diss_j;
         self.last_external_work_j +=
             core::mem::take(&mut self.pending_external_work_j) + step_ext_work_j;
 
-        let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr, &self.params);
-        let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
         let gain = OUTPUT_GAIN * (0.70 + 0.60 * self.macros.resonator_brightness);
         (p_l * gain, p_r * gain)
     }
@@ -412,11 +407,6 @@ impl ClassicalGuitar {
         }
         self.pending_external_work_j += work_j;
         self.body.apply_params(&self.params, m.size, m.mic_wet);
-        self.rayleigh.configure(
-            self.params.body_plate_radius_m * m.size,
-            self.params.body_mic_distance_m,
-            self.sample_rate_hz,
-        );
     }
 }
 
@@ -431,12 +421,6 @@ impl Instrument for ClassicalGuitar {
         }
         self.sample_rate_hz = sample_rate_hz;
         self.dt = 1.0 / sample_rate_hz;
-        let size = self.macro_modifiers().size;
-        self.rayleigh.configure(
-            self.params.body_plate_radius_m * size,
-            self.params.body_mic_distance_m,
-            sample_rate_hz,
-        );
         for st in self.strings.iter_mut() {
             st.prepare(sample_rate_hz)?;
         }
@@ -454,7 +438,6 @@ impl Instrument for ClassicalGuitar {
             }
         }
         self.body.reset();
-        self.rayleigh.reset();
         self.pluck_seq = 0;
         self.pedal = 0.0;
         self.pitch_bend_semi = 0.0;
@@ -659,6 +642,8 @@ impl Instrument for ClassicalGuitar {
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params = GuitarPhysicalParams::from_slice(theta)?;
         self.apply_all_params_internal();
+        let size = self.macro_modifiers().size;
+        self.body.rebuild_radiation_array(&self.params, size)?;
         Ok(())
     }
 }

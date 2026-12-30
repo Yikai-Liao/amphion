@@ -13,7 +13,7 @@
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
-    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams, SoundboardShape,
     hertz_contact_stiffness,
 };
 use crate::MacroParams;
@@ -30,8 +30,8 @@ pub const PIPA_PARAM_COUNT: usize = 31;
 /// Orthotropic Wutong soundboard modes (SIMD-aligned multiple of 8).
 pub const PIPA_TOP_MODES: usize = 128;
 
-const PIPA_MIC_DISTANCE_M: f64 = 1.45;
-const OUTPUT_GAIN: f64 = 22.0;
+const PIPA_MIC_DISTANCE_M: f64 = 0.48;
+const OUTPUT_GAIN: f64 = 0.12;
 const LUNZHI_WINDOW_S: f64 = 0.145;
 
 /// 5-finger `轮指` digit profile `(pos_shift_m, width_mult, angle_offset_rad, dir_sign)`
@@ -113,7 +113,6 @@ const P_BODY_T1: usize = 19;
 const P_BODY_MASS: usize = 20;
 const P_BODY_Q: usize = 21;
 const P_BODY_HF: usize = 22;
-const P_BODY_RAD: usize = 23;
 const P_ROOM_RT60: usize = 24;
 const P_NAIL_TIP_RAD: usize = 25;
 const P_NAIL_TIP_MASS: usize = 26;
@@ -137,23 +136,29 @@ const PIPA_CONT_ZONES: [PluckedContinuumZone; 1] = [
     PluckedContinuumZone { base: 1.0, slope: 0.0, min_weight: 1.0 },
 ];
 
+const PIPA_LOW_MODE_ORDERS: [(usize, usize); 8] = [
+    (1, 1), (1, 2), (2, 1), (1, 3), (2, 2), (3, 1), (2, 3), (1, 4),
+];
+
 const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     top_modes: PIPA_TOP_MODES,
     bridge_zones: 1,
+    soundboard_shape: SoundboardShape::PearShaped {
+        max_width_x_m: 0.32,
+        length_y_m: 0.58,
+        arch_z_m: 0.015,
+        tilt_rad: 34.0_f64.to_radians(),
+        nx: 5,
+        ny: 5,
+    },
     low_modes: &PIPA_LOW_MODES,
+    low_mode_orders: &PIPA_LOW_MODE_ORDERS,
     continuum_zones: &PIPA_CONT_ZONES,
     low_freq_clamp_hz: (220.0, 14_000.0),
     low_q_floor: 8.0,
     low_sigma_clamp: (16.0, 6_000.0),
     bridge_h_ratio_low: 0.34,
     bridge_h_ratio_cont: 0.32,
-    dist_gain_num: 0.65,
-    low_near_field: false,
-    // Pear-shell stereo pan: 0.18 / 0.28 at PIPA_MIC_DISTANCE_M = 1.45 m.
-    low_pan_num: 0.216_748_702_4,
-    low_pan_max: 0.18,
-    cont_pan_num: 0.337_164_648_2,
-    cont_pan_max: 0.28,
     cont_start_from_last_low: true,
     cont_start_ratio: 1.12,
     cont_start_min_hz: 1_350.0,
@@ -168,21 +173,11 @@ const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_wood_lp_exp: 0.58,
     cont_bridge_lp_hz: 9_000.0,
     cont_bridge_lp_exp: 0.22,
-    cont_coinc_hz: 2_400.0,
-    cont_coinc_exp: 0.18,
-    cont_rad_hf_exp: 0.32,
-    cont_rad_hf_max: 2.8,
     cont_bridge_amp: 0.56,
     cont_rad_amp: 1.65,
     fdn_subspace_modes: 64,
     fdn_port_angle: 0.088,
-    fdn_lp_hz: 5_800.0,
-    fdn_primes_48k: [
-        263.0, 311.0, 367.0, 421.0, 479.0, 541.0, 599.0, 653.0,
-        719.0, 773.0, 839.0, 907.0, 977.0, 1049.0, 1117.0, 1171.0,
-    ],
     fdn_rt60_clamp: (0.06, 0.70),
-    fdn_rad_mult: 4.2,
     cav_q_ratio: 0.65,
     cav_q_clamp: (4.0, 14.0),
     cav_a0_clamp_hz: (55.0, 145.0),
@@ -242,8 +237,6 @@ impl Pipa {
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 210.0),
-                baffle_order: 1,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),
                     h_ratio: 0.28,
@@ -405,22 +398,13 @@ impl Pipa {
         self.engine.record_external_work_j(work_j);
         self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
         let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
-        self.engine.apply_body_and_rayleigh(
-            &tuning,
-            self.params.get(P_BODY_RAD) * m.size,
-            PIPA_MIC_DISTANCE_M,
-        );
+        self.engine.apply_body_tuning(&tuning);
     }
 }
 
 impl Instrument for Pipa {
     fn prepare(&mut self, sample_rate_hz: f64, _max_block_frames: usize) -> Result<(), &'static str> {
-        let size = self.engine.macro_modifiers().size;
-        self.engine.prepare(
-            sample_rate_hz,
-            self.params.get(P_BODY_RAD) * size,
-            PIPA_MIC_DISTANCE_M,
-        )
+        self.engine.prepare(sample_rate_hz)
     }
 
     fn reset(&mut self) {
@@ -495,7 +479,7 @@ impl Instrument for Pipa {
 
         let lunzhi_damp = self.params.get(P_NAIL_LUNZHI);
         let (plant_dur, plant_damp, release_scale) = if is_lunzhi {
-            (0.000_20, (lunzhi_damp * 0.50).max(90.0), 0.75)
+            (0.000_10, (lunzhi_damp * 0.18).max(25.0), 0.72)
         } else if is_saofu {
             (0.0, 0.0, 0.78)
         } else {
@@ -540,8 +524,16 @@ impl Instrument for Pipa {
 
     fn note_off(&mut self, note: u8) {
         let base_rel = self.params.get(P_STR_REL);
+        let now = self.engine.sample_counter();
+        let dt = self.engine.dt();
         self.engine.note_off(note, |st| {
-            base_rel * if st.active_fret == 0 { 0.42 } else { 1.0 }
+            let dt_since_pluck = now.saturating_sub(st.last_pluck_sample) as f64 * dt;
+            if dt_since_pluck < LUNZHI_WINDOW_S {
+                // Consecutive rapid lunzhi strokes connect legato without harsh mute chop.
+                0.0
+            } else {
+                base_rel * if st.active_fret == 0 { 0.42 } else { 1.0 }
+            }
         });
     }
 
@@ -577,6 +569,9 @@ impl Instrument for Pipa {
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params = BoundedParams::from_slice(theta, &PIPA_PARAM_BOUNDS)?;
         self.apply_all_params_internal();
+        let size = self.engine.macro_modifiers().size;
+        self.engine
+            .rebuild_body_radiation(PIPA_MIC_DISTANCE_M, size)?;
         Ok(())
     }
 }
