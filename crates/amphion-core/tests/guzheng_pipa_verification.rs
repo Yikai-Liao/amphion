@@ -89,18 +89,19 @@ fn guzheng_lossless_conservation_power_balance_and_isolated_left_hand_bend() {
         prev_e = e;
     }
 
-    // Per-string left-hand tension-press isolation: open D3 (146.83 Hz) stays unbent while
+    // Per-string left-hand tension-press isolation: open E3 (164.81 Hz) stays unbent while
     // newly held A4 (440 Hz) bends +2 semitones to B4 (493.88 Hz)!
+    // (E3 avoids D3's 3rd-harmonic collision at 3 * 146.832 = 440.50 Hz = A4.)
     gz.reset();
     gz.set_macros(&MacroParams {
         room_mix: 0.0,
         ..MacroParams::default()
     });
-    gz.note_on(50, 0.85); // Open D3
+    gz.note_on(52, 0.85); // Open E3
     for _ in 0..20 {
         gz.process_block(&mut l, &mut r);
     }
-    gz.note_off(50);
+    gz.note_off(52);
     gz.note_on(69, 0.85); // Active A4
     gz.set_pitch_bend(2.0); // Left hand presses A4 up +2 semitones to B4
     let mut tail = Vec::with_capacity(16_384);
@@ -110,13 +111,13 @@ fn guzheng_lossless_conservation_power_balance_and_isolated_left_hand_bend() {
             tail.extend_from_slice(&l);
         }
     }
-    let mag_d3_open = goertzel_mag(&tail, 146.832, SR_48K);
-    let mag_d3_bent = goertzel_mag(&tail, 164.814, SR_48K);
+    let mag_e3_open = goertzel_mag(&tail, 164.814, SR_48K);
+    let mag_e3_bent = goertzel_mag(&tail, 184.997, SR_48K);
     let mag_b4_bent = goertzel_mag(&tail, 493.883, SR_48K);
     let mag_a4_unbent = goertzel_mag(&tail, 440.0, SR_48K);
     assert!(
-        mag_d3_open > mag_d3_bent * 2.5,
-        "guzheng open ringing D3 was erroneously bent: open={mag_d3_open:.3e} vs bent={mag_d3_bent:.3e}"
+        mag_e3_open > mag_e3_bent * 2.5,
+        "guzheng open ringing E3 was erroneously bent: open={mag_e3_open:.3e} vs bent={mag_e3_bent:.3e}"
     );
     assert!(
         mag_b4_bent > mag_a4_unbent * 2.5,

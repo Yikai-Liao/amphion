@@ -1,48 +1,40 @@
 //! Multiphysics 4-string Chinese **Pipa** (`Pipa`, 琵琶) built on Amphion's Layer-2.5
-//! [`super::plucked`] chassis and 4-primitive Port-Hamiltonian narrow waist:
-//! - 4 steel-core nylon-wound strings (`A2, D3, E3, A3`, `L = 0.750 m`) with 2-polarization
-//!   stiff `ModalBank`s, DAFx25 drift-regulated `QuarticStretching` SAV, and active tall-fret
-//!   (`6相24品`) unilateral [`crate::phs::UnilateralBarrierBedSav`] snap/buzz barriers.
-//! - 5-finger bidirectional false-nail (`假指甲`) live viscoelastic `PluckExciter` supporting
-//!   alternating `弹挑` and sparkling cyclic 5-digit `轮指` tremolos plus per-string `推拉弦`
-//!   left-hand pitch bends.
-//! - Sealed pear-shaped solid hardwood back + air-stiffened Wutong (`梧桐`) soundboard
-//!   (`128` modes, `CpuSimdNative`, zero soundhole), simultaneous 5-port conservative
-//!   `DiracJunction::solve_schur_ports` `复手` bridge coupling, causal Kinsler & Frey
-//!   3D Rayleigh radiation, and strict dry `room_mix == 0.0`.
+//! [`super::plucked`] substrate and 4-primitive Port-Hamiltonian narrow waist.
+//!
+//! - 4 steel-core nylon-wound strings (`A2, D3, E3, A3`, `L = 0.750 m`), 2-polarization
+//!   stiff `ModalBank`s with DAFx25 `QuarticStretching` SAV, and tall-fret (`6相24品`)
+//!   unilateral `UnilateralBarrierBedSav` snap/buzz barriers.
+//! - 5-finger bidirectional false-nail (`假指甲`) live `PluckExciter` supporting alternating
+//!   `弹挑`, cyclic 5-digit `轮指` tremolos, and isolated per-string `推拉弦` bends.
+//! - Sealed pear-wood shell + Wutong soundboard (`128` modes, zero soundhole) stiffened by
+//!   closed-cavity pneumatic air spring (`Delta w^2 = K_air * A_k^2 / m_k`) and 5-port
+//!   simultaneous conservative `复手` Schur bridge coupling.
 
-/// Sealed pear-wood cavity + Wutong soundboard and close-mic studio FDN.
-pub mod body;
-/// Pure-SI physical parameters, passive bounds, and 4-string concert Pipa specs.
-pub mod params;
-
-pub use body::{PIPA_TOP_MODES, PipaBody};
-pub use params::{
-    NUM_PIPA_STRINGS, PIPA_PARAM_BOUNDS, PIPA_PARAM_COUNT, PIPA_STRING_SPECS, PipaPhysicalParams,
-};
-
-use super::bowed::couple_banks_cayley_2way;
 use super::plucked::{
-    PluckTriggerParams, PluckedSchurBridge, PluckedString, PluckedStringParams,
-    RayleighNearfieldFilter,
+    BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
+    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec,
+    PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
     BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
 };
-use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
-/// Vertical modes per Pipa string (SIMD-aligned multiple of 8).
+/// Standard 4-string Chinese concert Pipa (`A2=45, D3=50, E3=52, A3=57`).
+pub const NUM_PIPA_STRINGS: usize = 4;
+/// Number of pure-SI calibratable physical parameters for [`Pipa`].
+pub const PIPA_PARAM_COUNT: usize = 25;
+/// Orthotropic Wutong soundboard modes (SIMD-aligned multiple of 8).
+pub const PIPA_TOP_MODES: usize = 128;
+
 const PIPA_VERT_MODES: usize = 48;
-/// Horizontal modes per Pipa string carrying DAFx25 SAV (SIMD-aligned multiple of 8).
 const PIPA_HORIZ_MODES: usize = 24;
-/// Nominal close-mic studio output scaling (~ -18 LUFS).
+const PIPA_MIC_DISTANCE_M: f64 = 0.52;
 const OUTPUT_GAIN: f64 = 18.0;
-/// Inter-onset threshold (`s`) below which rapid repeated plucks engage 5-finger `轮指` rotation.
 const LUNZHI_WINDOW_S: f64 = 0.145;
 
-/// 5-finger `轮指` physical digit profile `(position_shift_m, width_mult, angle_offset_rad)`
-/// cycling across thumb/index/middle/ring/little false nails (`大/食/中/名/小`).
+/// 5-finger `轮指` digit profile `(pos_shift_m, width_mult, angle_offset_rad)`.
 const LUNZHI_DIGITS: [(f64, f64, f64); 5] = [
     (-0.0055, 1.12, -0.18), // thumb (挑 inward)
     (0.0020, 0.96, 0.14),   // index (弹 outward)
@@ -51,34 +43,150 @@ const LUNZHI_DIGITS: [(f64, f64, f64); 5] = [
     (-0.0020, 0.84, 0.04),  // little
 ];
 
+/// Concert Pipa open string specifications (`L = 0.750 m`, steel-core nylon-wound strings).
+pub const PIPA_STRING_SPECS: [PluckedStringSpec; NUM_PIPA_STRINGS] = [
+    PluckedStringSpec { open_midi: 45, open_freq_hz: 110.000_000, open_length_m: 0.750, linear_mass_kg_m: 2.497e-3, tension_n: 68.0, inharm_b: 1.8e-5, axial_ea_n: 3_800.0, is_wound: true },
+    PluckedStringSpec { open_midi: 50, open_freq_hz: 146.832_384, open_length_m: 0.750, linear_mass_kg_m: 1.278e-3, tension_n: 62.0, inharm_b: 2.3e-5, axial_ea_n: 3_300.0, is_wound: true },
+    PluckedStringSpec { open_midi: 52, open_freq_hz: 164.813_778, open_length_m: 0.750, linear_mass_kg_m: 0.916e-3, tension_n: 56.0, inharm_b: 2.8e-5, axial_ea_n: 2_900.0, is_wound: true },
+    PluckedStringSpec { open_midi: 57, open_freq_hz: 220.000_000, open_length_m: 0.750, linear_mass_kg_m: 0.478e-3, tension_n: 52.0, inharm_b: 3.4e-5, axial_ea_n: 2_500.0, is_wound: false },
+];
+
+/// Compact validated pure-SI physical parameter storage for [`Pipa`].
+pub type PipaPhysicalParams = BoundedParams<PIPA_PARAM_COUNT>;
+
+/// Strictly passive pure-SI calibration bounds for [`Pipa`] (zero `GRANDFATHERED_NON_SI` debt).
+pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
+    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.055, max: 0.190, default_value: 0.105, log_scale: false },
+    PhysicalParamBound { name: "nail.contact_width_m", unit: "m", min: 0.0006, max: 0.0045, default_value: 0.0015, log_scale: true },
+    PhysicalParamBound { name: "nail.force_min_n", unit: "N", min: 0.06, max: 0.35, default_value: 0.15, log_scale: true },
+    PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 2.0, max: 10.5, default_value: 5.4, log_scale: true },
+    PhysicalParamBound { name: "nail.stiffness_n_m", unit: "N/m", min: 800.0, max: 9_500.0, default_value: 3_400.0, log_scale: true },
+    PhysicalParamBound { name: "nail.damping_ns_m", unit: "N*s/m", min: 0.012, max: 0.25, default_value: 0.052, log_scale: true },
+    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0006, max: 0.0045, default_value: 0.0013, log_scale: true },
+    PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.62, log_scale: false },
+    PhysicalParamBound { name: "nail.lunzhi_damp_s_inv", unit: "1/s", min: 180.0, max: 3_200.0, default_value: 950.0, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.45, max: 6.50, default_value: 1.85, log_scale: true },
+    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 0.30, max: 8.00, default_value: 2.20, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.05, max: 4.00, default_value: 0.45, log_scale: true },
+    PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.50, max: 48.0, default_value: 12.0, log_scale: true },
+    PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0020, default_value: 0.00055, log_scale: true },
+    PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.25, default_value: 0.48, log_scale: true },
+    PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0010, max: 0.0055, default_value: 0.0022, log_scale: true },
+    PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
+    PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
+    PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.2e-3, max: 8.5e-3, default_value: 4.2e-3, log_scale: true },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 340.0, max: 580.0, default_value: 440.0, log_scale: false },
+    PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.055, max: 0.240, default_value: 0.105, log_scale: true },
+    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 3.5, max: 16.0, default_value: 6.8, log_scale: true },
+    PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 2_200.0, max: 11_000.0, default_value: 5_200.0, log_scale: true },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.095, max: 0.210, default_value: 0.145, log_scale: false },
+    PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
+];
+
+const P_NAIL_DIST: usize = 0;
+const P_NAIL_WIDTH: usize = 1;
+const P_NAIL_FMIN: usize = 2;
+const P_NAIL_FMAX: usize = 3;
+const P_NAIL_K: usize = 4;
+const P_NAIL_C: usize = 5;
+const P_NAIL_TAU: usize = 6;
+const P_NAIL_ANGLE: usize = 7;
+const P_NAIL_LUNZHI: usize = 8;
+const P_STR_S0: usize = 9;
+const P_STR_S1: usize = 10;
+const P_STR_S2: usize = 11;
+const P_STR_REL: usize = 12;
+const P_STR_DET: usize = 13;
+const P_STR_EA: usize = 14;
+const P_FRET_CLR: usize = 15;
+const P_FRET_K: usize = 16;
+const P_BR_LEVER: usize = 17;
+const P_BODY_VOL: usize = 18;
+const P_BODY_T1: usize = 19;
+const P_BODY_MASS: usize = 20;
+const P_BODY_Q: usize = 21;
+const P_BODY_HF: usize = 22;
+const P_BODY_RAD: usize = 23;
+const P_ROOM_RT60: usize = 24;
+
+const PIPA_LOW_MODES: [PluckedLowModeSpec; 8] = [
+    PluckedLowModeSpec { freq_ratio: 0.86, q_rel: 1.00, zone_weights: [1.04, 0.0, 0.0], area_m2: 0.022, rad_weight: 1.35 },
+    PluckedLowModeSpec { freq_ratio: 1.18, q_rel: 0.94, zone_weights: [0.90, 0.0, 0.0], area_m2: 0.008, rad_weight: 1.65 },
+    PluckedLowModeSpec { freq_ratio: 1.48, q_rel: 0.90, zone_weights: [0.84, 0.0, 0.0], area_m2: 0.004, rad_weight: 1.72 },
+    PluckedLowModeSpec { freq_ratio: 1.82, q_rel: 0.86, zone_weights: [0.78, 0.0, 0.0], area_m2: 0.002, rad_weight: 1.60 },
+    PluckedLowModeSpec { freq_ratio: 2.20, q_rel: 0.84, zone_weights: [0.72, 0.0, 0.0], area_m2: 0.001, rad_weight: 1.48 },
+    PluckedLowModeSpec { freq_ratio: 2.62, q_rel: 0.82, zone_weights: [0.66, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.42 },
+    PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.80, zone_weights: [0.60, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.32 },
+    PluckedLowModeSpec { freq_ratio: 3.60, q_rel: 0.78, zone_weights: [0.54, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.20 },
+];
+
+const PIPA_CONT_ZONES: [PluckedContinuumZone; 1] = [
+    PluckedContinuumZone { base: 1.0, slope: 0.0, min_weight: 1.0 },
+];
+
+const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
+    top_modes: PIPA_TOP_MODES,
+    bridge_zones: 1,
+    low_modes: &PIPA_LOW_MODES,
+    continuum_zones: &PIPA_CONT_ZONES,
+    low_freq_clamp_hz: (220.0, 14_000.0),
+    low_q_floor: 2.8,
+    low_sigma_clamp: (16.0, 6_000.0),
+    bridge_h_ratio_low: 0.34,
+    bridge_h_ratio_cont: 0.32,
+    dist_gain_num: 0.65,
+    low_near_field: false,
+    // Fixed-distance pear-shell stereo pan: 0.07 / 0.14 at r_mic = 0.52 m.
+    low_pan_num: 0.050_477_717_9,
+    low_pan_max: 0.07,
+    cont_pan_num: 0.100_955_435_7,
+    cont_pan_max: 0.14,
+    cont_start_from_last_low: true,
+    cont_start_ratio: 1.12,
+    cont_start_min_hz: 1_350.0,
+    cont_end_hz: 14_500.0,
+    cont_max_hz: 15_200.0,
+    cont_jitter: 0.015,
+    cont_q_scale: 0.90,
+    cont_q_hf_drop: 0.25,
+    cont_q_ref_hz: 3_000.0,
+    cont_q_floor: 3.5,
+    cont_sigma_clamp: (35.0, 11_000.0),
+    cont_wood_lp_exp: 0.58,
+    cont_bridge_lp_hz: 9_000.0,
+    cont_bridge_lp_exp: 0.22,
+    cont_coinc_hz: 2_400.0,
+    cont_coinc_exp: 0.42,
+    cont_rad_hf_exp: 0.72,
+    cont_rad_hf_max: 22.0,
+    cont_bridge_amp: 0.56,
+    cont_rad_amp: 1.48,
+    fdn_subspace_modes: 64,
+    fdn_port_angle: 0.030,
+    fdn_lp_hz: 5_800.0,
+    fdn_primes_48k: [
+        263.0, 311.0, 367.0, 421.0, 479.0, 541.0, 599.0, 653.0,
+        719.0, 773.0, 839.0, 907.0, 977.0, 1049.0, 1117.0, 1171.0,
+    ],
+    fdn_rt60_clamp: (0.06, 0.70),
+    fdn_rad_mult: 1.4,
+    cav_q_ratio: 0.65,
+    cav_q_clamp: (4.0, 14.0),
+    cav_a0_clamp_hz: (55.0, 145.0),
+};
+
 /// Multiphysics 4-string Chinese Concert Pipa implementing [`Instrument`].
 #[derive(Clone, Debug)]
 pub struct Pipa {
-    sample_rate_hz: f64,
-    dt: f64,
     params: PipaPhysicalParams,
-    strings: Box<[PluckedString]>,
-    body: PipaBody,
-    bridge: PluckedSchurBridge,
-    rayleigh: RayleighNearfieldFilter,
-    sample_counter: u64,
-    pluck_seq: u64,
+    engine: PluckedEngine,
     lunzhi_digit: usize,
-    last_plucked_string: usize,
-    pedal: f64,
-    pitch_bend_semi: f64,
-    expression: f64,
-    macros: MacroParams,
-    lossless_audit: bool,
-    dirac_counters: PrimitiveUsageCounters,
-    last_dissipated_j: f64,
-    last_external_work_j: f64,
 }
 
 impl Pipa {
     /// Constructs a concert 4-string Pipa with default pure-SI parameters.
     pub fn new(sample_rate_hz: f64) -> Result<Self, &'static str> {
-        Self::with_params(sample_rate_hz, PipaPhysicalParams::default())
+        Self::with_params(sample_rate_hz, BoundedParams::defaults(&PIPA_PARAM_BOUNDS))
     }
 
     /// Constructs a [`Pipa`] from a strictly validated [`PhysicalCalibrationPreset`].
@@ -86,8 +194,10 @@ impl Pipa {
         sample_rate_hz: f64,
         preset: &PhysicalCalibrationPreset,
     ) -> Result<Self, &'static str> {
-        let params = PipaPhysicalParams::from_preset(preset)?;
-        Self::with_params(sample_rate_hz, params)
+        Self::with_params(
+            sample_rate_hz,
+            BoundedParams::from_preset(preset, "pipa", &PIPA_PARAM_BOUNDS)?,
+        )
     }
 
     /// Constructs a [`Pipa`] from explicit [`PipaPhysicalParams`].
@@ -95,44 +205,31 @@ impl Pipa {
         sample_rate_hz: f64,
         params: PipaPhysicalParams,
     ) -> Result<Self, &'static str> {
-        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-            return Err("pipa sample rate must be finite and positive");
-        }
-        let st_params = Self::to_string_params(&params);
-        let mut strings_vec = Vec::with_capacity(NUM_PIPA_STRINGS);
-        for spec in PIPA_STRING_SPECS {
-            strings_vec.push(PluckedString::new(
-                spec,
-                &st_params,
-                PIPA_VERT_MODES,
-                PIPA_HORIZ_MODES,
-                sample_rate_hz,
-            )?);
-        }
-        let body = PipaBody::new(&params, sample_rate_hz)?;
-        // Sealed pear-shaped small Wutong plate has a higher finite-baffle low-frequency rolloff (~85 Hz).
-        let rayleigh =
-            RayleighNearfieldFilter::new(params.body_plate_radius_m, 0.52, 85.0, sample_rate_hz);
-        let mut p = Self {
+        let st_params = Self::string_params(&params);
+        let body_tuning = Self::body_tuning(&params, 1.0, 1.0);
+        let engine = PluckedEngine::new(
+            PluckedEngineConfig {
+                string_specs: &PIPA_STRING_SPECS,
+                n_vert: PIPA_VERT_MODES,
+                n_horiz: PIPA_HORIZ_MODES,
+                string_params: &st_params,
+                body_profile: &PIPA_BODY_PROFILE,
+                body_tuning: &body_tuning,
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 85.0),
+                bridge_coupling: PluckedBridgeCoupling {
+                    v_clamp: (0.05, 3.2),
+                    h_ratio: 0.28,
+                    pol_ratio: 1.8,
+                },
+                default_last_string: 3,
+                output_gain: OUTPUT_GAIN,
+            },
             sample_rate_hz,
-            dt: 1.0 / sample_rate_hz,
+        )?;
+        let mut p = Self {
             params,
-            strings: strings_vec.into_boxed_slice(),
-            body,
-            bridge: PluckedSchurBridge::new(),
-            rayleigh,
-            sample_counter: 0,
-            pluck_seq: 0,
+            engine,
             lunzhi_digit: 0,
-            last_plucked_string: 3,
-            pedal: 0.0,
-            pitch_bend_semi: 0.0,
-            expression: 1.0,
-            macros: MacroParams::default(),
-            lossless_audit: false,
-            dirac_counters: PrimitiveUsageCounters::default(),
-            last_dissipated_j: 0.0,
-            last_external_work_j: 0.0,
         };
         p.apply_all_params_internal();
         Ok(p)
@@ -143,33 +240,51 @@ impl Pipa {
         &self.params
     }
 
-    fn to_string_params(p: &PipaPhysicalParams) -> PluckedStringParams {
+    /// Steps one frame in `f64` precision.
+    pub fn step_frame_f64(&mut self) -> (f64, f64) {
+        self.engine.step_frame_f64()
+    }
+
+    fn string_params(p: &PipaPhysicalParams) -> PluckedStringParams {
         PluckedStringParams {
-            sigma0_s_inv: p.string_sigma0_s_inv,
-            sigma1_s_inv_khz: p.string_sigma1_s_inv_khz,
-            hf_loss_s_inv_khz2: p.string_hf_loss_s_inv_khz2,
-            release_damp_s_inv: p.string_release_damp_s_inv,
-            pol_detune_ratio: p.string_pol_detune_ratio,
-            axial_ea_ratio: p.string_axial_ea_ratio,
+            sigma0_s_inv: p.get(P_STR_S0),
+            sigma1_s_inv_khz: p.get(P_STR_S1),
+            hf_loss_s_inv_khz2: p.get(P_STR_S2),
+            release_damp_s_inv: p.get(P_STR_REL),
+            pol_detune_ratio: p.get(P_STR_DET),
+            axial_ea_ratio: p.get(P_STR_EA),
             horiz_damp_ratio: 0.70,
-            // Active tall-fret (相/品) unilateral barrier ~5.5% downstream of stopped fret.
-            fret_barrier: Some((p.fret_clearance_m, p.fret_stiffness_n_m, 0.055)),
+            fret_barrier: Some((p.get(P_FRET_CLR), p.get(P_FRET_K), 0.055)),
         }
     }
 
-    /// Ergonomic 4-string concert Pipa fingering allocator across `6相24品` (`0..=24` frets):
-    /// - Re-plucks exact matching open or active string (crucial for continuous `轮指`!).
-    /// - Prefers the bright lead 1st (`A3`) / 2nd (`E3`) strings for melody while preserving
-    ///   open bass drone/pedal strings (`A2`, `D3`).
+    fn body_tuning(p: &PipaPhysicalParams, size: f64, room_mix: f64) -> PluckedBodyTuning {
+        PluckedBodyTuning {
+            cavity: PluckedCavityKind::SealedAirSpring {
+                cavity_vol_m3: p.get(P_BODY_VOL),
+            },
+            t1_freq_hz: p.get(P_BODY_T1),
+            top_mass_kg: p.get(P_BODY_MASS),
+            q_factor: p.get(P_BODY_Q),
+            hf_rolloff_hz: p.get(P_BODY_HF),
+            mic_distance_m: PIPA_MIC_DISTANCE_M,
+            room_rt60_s: p.get(P_ROOM_RT60),
+            size_scale: size,
+            room_mix,
+            zone_gains: [1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Ergonomic 4-string concert Pipa fingering allocator across `6相24品` (`0..=24` frets).
     fn allocate_string_for_note(&self, midi: u8) -> usize {
-        for (idx, st) in self.strings.iter().enumerate() {
+        for (idx, st) in self.engine.strings().iter().enumerate() {
             if st.spec.open_midi == midi {
                 return idx;
             }
         }
         let mut best_idx = 0_usize;
         let mut best_cost = f64::INFINITY;
-        for (idx, st) in self.strings.iter().enumerate() {
+        for (idx, st) in self.engine.strings().iter().enumerate() {
             if midi < st.spec.open_midi {
                 continue;
             }
@@ -177,19 +292,9 @@ impl Pipa {
             if fret > 24 {
                 continue;
             }
-            let same_note_bonus = if st.active_midi == midi && st.last_pluck_seq > 0 {
-                -5.5
-            } else {
-                0.0
-            };
-            let busy_penalty = if st.key_down && st.active_midi != midi {
-                4.5
-            } else {
-                0.0
-            };
-            // Prefer higher (1st/2nd) strings slightly for melody clarity and comfortable hand position.
-            let fret_cost = f64::from(fret) * 0.85 - (idx as f64) * 0.35;
-            let cost = fret_cost + busy_penalty + same_note_bonus;
+            let same_bonus = if st.active_midi == midi && st.last_pluck_seq > 0 { -5.5 } else { 0.0 };
+            let busy = if st.key_down && st.active_midi != midi { 4.5 } else { 0.0 };
+            let cost = f64::from(fret) * 0.85 - (idx as f64) * 0.35 + busy + same_bonus;
             if cost < best_cost {
                 best_cost = cost;
                 best_idx = idx;
@@ -204,147 +309,52 @@ impl Pipa {
         }
     }
 
-    fn macro_modifiers(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
-        let m = &self.macros;
-        let hardness = 0.65 + 0.70 * m.exciter_hardness;
-        let dist_off_m = (m.exciter_position - 0.5) * 0.05;
-        let inharm = 0.50 + 1.00 * m.resonator_inharmonicity;
-        let decay = 1.0 / (0.60 + 0.80 * m.resonator_decay_time);
-        let bridge = 0.50 + 1.00 * m.body_coupling;
-        let size = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 2.0 * m.room_mix;
-        (hardness, dist_off_m, inharm, decay, bridge, size, mic_wet)
-    }
-
     fn apply_all_params_internal(&mut self) {
-        let (_, dist_off_m, inharm, decay, _, size, mic_wet) = self.macro_modifiers();
-        let st_params = Self::to_string_params(&self.params);
-        let w_prim = self.params.nail_contact_width_m;
+        let m = self.engine.macro_modifiers();
+        let st_params = Self::string_params(&self.params);
+        let lossless = self.engine.lossless_audit();
+        let w_prim = self.params.get(P_NAIL_WIDTH);
         let w_edge = (0.45 * w_prim).max(0.0004);
-        for st in self.strings.iter_mut() {
-            let midi = st.active_midi;
-            let beta = ((self.params.nail_distance_m + dist_off_m) / st.active_length_m)
+        let nail_dist = self.params.get(P_NAIL_DIST);
+        let release_damp = self.params.get(P_STR_REL);
+        for st in self.engine.strings_mut() {
+            let beta = ((nail_dist + m.exciter_pos_delta * 0.05) / st.active_length_m)
                 .clamp(0.06, 0.44);
-            st.tune_fretted(midi, &st_params, inharm, decay, beta, w_prim, w_edge, 0.65);
-            if !st.key_down && !self.lossless_audit {
-                st.apply_release_damping(self.params.string_release_damp_s_inv);
+            st.tune_fretted(st.active_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.65);
+            if !st.key_down && !lossless {
+                st.apply_release_damping(release_damp);
             }
         }
-        self.body.apply_params(&self.params, size, mic_wet);
-        self.rayleigh
-            .configure(self.params.body_plate_radius_m * size, 0.52, self.sample_rate_hz);
-    }
-
-    /// Steps one frame across all 4 strings, tall-fret barriers, 5-port `复手` Schur bridge,
-    /// air-stiffened Wutong soundboard, close-mic studio FDN, and 3D Rayleigh radiation.
-    pub fn step_frame_f64(&mut self) -> (f64, f64) {
-        let dt = self.dt;
-        let (_, _, _, _, bridge_mod, _, _) = self.macro_modifiers();
-        let c_bridge_v = (self.params.bridge_lever_ratio * bridge_mod).clamp(0.05, 3.2);
-        let c_bridge_h = 0.28 * c_bridge_v;
-        let kappa_vh = 1.8 * c_bridge_v;
-
-        let mut step_diss_j = 0.0_f64;
-        let mut step_ext_work_j = 0.0_f64;
-
-        for st in self.strings.iter_mut() {
-            let (d, w) = st.step_local(dt, self.lossless_audit);
-            step_diss_j += d;
-            step_ext_work_j += w;
-        }
-
-        for st in self.strings.iter_mut() {
-            if self.lossless_audit || st.is_active() {
-                couple_banks_cayley_2way(
-                    &mut st.vert_bank,
-                    &st.pol_v_acc,
-                    &mut st.horiz_bank,
-                    &st.pol_h_acc,
-                    kappa_vh,
-                    dt,
-                    &mut self.dirac_counters,
-                );
-            }
-        }
-        self.bridge.couple_vertical_slice(
-            &mut self.strings,
-            &mut self.body.top_bank,
-            &self.body.bridge_v_acc,
-            c_bridge_v,
-            dt,
-            self.lossless_audit,
+        self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
+        let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
+        self.engine.apply_body_and_rayleigh(
+            &tuning,
+            self.params.get(P_BODY_RAD) * m.size,
+            PIPA_MIC_DISTANCE_M,
         );
-        self.bridge.couple_horizontal_slice(
-            &mut self.strings,
-            &mut self.body.top_bank,
-            &self.body.bridge_h_acc,
-            c_bridge_h,
-            dt,
-            self.lossless_audit,
-        );
-
-        let plate_diss = self.body.step_plate_with_diss();
-        if !self.lossless_audit {
-            step_diss_j += plate_diss;
-        }
-        let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
-        if !self.lossless_audit {
-            step_diss_j += fdn_diss;
-        }
-
-        self.sample_counter += 1;
-        self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += step_ext_work_j;
-
-        let (rad_l, rad_r) = self.body.radiate_stereo(fdn_lr);
-        let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
-        let bright_scale = 0.70 + 0.60 * self.macros.resonator_brightness;
-        let gain = OUTPUT_GAIN * bright_scale;
-        (p_l * gain, p_r * gain)
     }
 }
 
 impl Instrument for Pipa {
-    fn prepare(
-        &mut self,
-        sample_rate_hz: f64,
-        _max_block_frames: usize,
-    ) -> Result<(), &'static str> {
-        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-            return Err("pipa sample rate must be finite and positive");
-        }
-        self.sample_rate_hz = sample_rate_hz;
-        self.dt = 1.0 / sample_rate_hz;
-        let (_, _, _, _, _, size, _) = self.macro_modifiers();
-        self.rayleigh
-            .configure(self.params.body_plate_radius_m * size, 0.52, sample_rate_hz);
-        for st in self.strings.iter_mut() {
-            st.prepare(sample_rate_hz)?;
-        }
-        self.body.prepare(sample_rate_hz)?;
-        Ok(())
+    fn prepare(&mut self, sample_rate_hz: f64, _max_block_frames: usize) -> Result<(), &'static str> {
+        let size = self.engine.macro_modifiers().size;
+        self.engine.prepare(
+            sample_rate_hz,
+            self.params.get(P_BODY_RAD) * size,
+            PIPA_MIC_DISTANCE_M,
+        )
     }
 
     fn reset(&mut self) {
-        let st_params = Self::to_string_params(&self.params);
-        for st in self.strings.iter_mut() {
-            let beta = (self.params.nail_distance_m / st.spec.open_length_m).clamp(0.06, 0.42);
-            st.reset(&st_params, beta);
-            if !self.lossless_audit {
-                st.apply_release_damping(self.params.string_release_damp_s_inv);
-            }
-        }
-        self.body.reset();
-        self.rayleigh.reset();
-        self.sample_counter = 0;
-        self.pluck_seq = 0;
+        let st_params = Self::string_params(&self.params);
+        let nail_dist = self.params.get(P_NAIL_DIST);
+        let rel = self.params.get(P_STR_REL);
+        self.engine.reset(
+            &st_params,
+            |st| (nail_dist / st.spec.open_length_m).clamp(0.06, 0.42),
+            Some(rel),
+        );
         self.lunzhi_digit = 0;
-        self.last_plucked_string = 3;
-        self.pedal = 0.0;
-        self.pitch_bend_semi = 0.0;
-        self.expression = 1.0;
-        self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -353,175 +363,94 @@ impl Instrument for Pipa {
             return;
         }
         let s_idx = self.allocate_string_for_note(note);
-        let (hardness, dist_off_m, inharm, decay, _, _, _) = self.macro_modifiers();
-        let st_params = Self::to_string_params(&self.params);
-        self.pluck_seq += 1;
+        let m = self.engine.macro_modifiers();
+        let st_params = Self::string_params(&self.params);
+        let seq = self.engine.next_pluck_seq();
+        let now = self.engine.sample_counter();
+        let dt = self.engine.dt();
+        let expr = self.engine.expression();
+        let bend = self.engine.pitch_bend_semi();
+        let lossless = self.engine.lossless_audit();
 
-        let st = &mut self.strings[s_idx];
-        let dt_since_same =
-            self.sample_counter.saturating_sub(st.last_pluck_sample) as f64 * self.dt;
-        let is_lunzhi =
-            st.last_pluck_seq > 0 && st.active_midi == note && dt_since_same < LUNZHI_WINDOW_S;
-        if is_lunzhi {
-            self.lunzhi_digit = (self.lunzhi_digit + 1) % LUNZHI_DIGITS.len();
+        let is_lunzhi = {
+            let st = &self.engine.strings()[s_idx];
+            let dt_same = now.saturating_sub(st.last_pluck_sample) as f64 * dt;
+            st.last_pluck_seq > 0 && st.active_midi == note && dt_same < LUNZHI_WINDOW_S
+        };
+        self.lunzhi_digit = if is_lunzhi {
+            (self.lunzhi_digit + 1) % LUNZHI_DIGITS.len()
         } else {
-            // Alternate `弹` (index) and `挑` (thumb) on regular single strokes.
-            self.lunzhi_digit = usize::from(self.pluck_seq % 2 == 0);
-        }
+            usize::from(seq % 2 == 0)
+        };
         let (pos_shift, w_mult, ang_off) = LUNZHI_DIGITS[self.lunzhi_digit];
+        self.engine.set_last_plucked_string(s_idx);
 
-        st.last_pluck_seq = self.pluck_seq;
-        st.last_pluck_sample = self.sample_counter;
-        let w_prim = self.params.nail_contact_width_m * w_mult;
+        let st = &mut self.engine.strings_mut()[s_idx];
+        st.last_pluck_seq = seq;
+        st.last_pluck_sample = now;
+        let w_prim = self.params.get(P_NAIL_WIDTH) * w_mult;
         let w_edge = (0.42 * w_prim).max(0.0004);
-        let raw_dist = (self.params.nail_distance_m + dist_off_m + pos_shift).clamp(0.035, 0.24);
+        let raw_dist =
+            (self.params.get(P_NAIL_DIST) + m.exciter_pos_delta * 0.05 + pos_shift).clamp(0.035, 0.24);
         let fret_len = st.spec.open_length_m
             * 2.0_f64.powf(-f64::from(note.saturating_sub(st.spec.open_midi)) / 12.0);
         let beta = (raw_dist / fret_len.max(0.14)).clamp(0.06, 0.45);
-        st.tune_fretted(note, &st_params, inharm, decay, beta, w_prim, w_edge, 0.68);
-        st.update_tension_bend(0.0, self.pitch_bend_semi);
-        self.last_plucked_string = s_idx;
+        st.tune_fretted(note, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.68);
+        st.update_tension_bend(0.0, bend);
 
-        let vel_eff = (velocity * self.expression.clamp(0.25, 1.35)).clamp(0.05, 1.0);
+        let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
+        let lunzhi_damp = self.params.get(P_NAIL_LUNZHI);
         let (plant_dur, plant_damp) = if is_lunzhi {
-            (0.000_45, self.params.nail_lunzhi_damp_s_inv)
+            (0.000_45, lunzhi_damp)
         } else {
-            (0.000_90, (self.params.nail_lunzhi_damp_s_inv * 1.9).min(4_000.0))
+            (0.000_90, (lunzhi_damp * 1.9).min(4_000.0))
         };
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
             primary_width_m: w_prim,
             edge_width_m: w_edge,
-            edge_share: ((0.52 + 0.34 * vel_eff) * hardness.clamp(0.5, 1.8)).clamp(0.28, 0.88),
-            force_min_n: self.params.nail_force_min_n,
-            force_max_n: self.params.nail_force_max_n,
-            stiffness_n_m: self.params.nail_stiffness_n_m * hardness,
-            damping_ns_m: self.params.nail_damping_ns_m,
-            release_time_s: self.params.nail_release_time_s,
-            angle_rad: (self.params.nail_angle_rad + ang_off).clamp(0.12, 1.35),
+            edge_share: ((0.52 + 0.34 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.28, 0.88),
+            force_min_n: self.params.get(P_NAIL_FMIN),
+            force_max_n: self.params.get(P_NAIL_FMAX),
+            stiffness_n_m: self.params.get(P_NAIL_K) * m.hardness,
+            damping_ns_m: self.params.get(P_NAIL_C),
+            release_time_s: self.params.get(P_NAIL_TAU),
+            angle_rad: (self.params.get(P_NAIL_ANGLE) + ang_off).clamp(0.12, 1.35),
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
-            inharm_mod: inharm,
+            inharm_mod: m.inharm,
             asperity_depth: if st.spec.is_wound { 0.20 } else { 0.14 },
         };
-        st.trigger_pluck(&trigger, self.lossless_audit);
+        st.trigger_pluck(&trigger, lossless);
     }
 
     fn note_off(&mut self, note: u8) {
-        for st in self.strings.iter_mut() {
-            if st.key_down && st.active_midi == note {
-                st.key_down = false;
-                if self.pedal < 0.5 && !self.lossless_audit {
-                    let mult = if st.active_fret == 0 { 0.42 } else { 1.0 };
-                    st.apply_release_damping(self.params.string_release_damp_s_inv * mult);
-                }
-            }
-        }
+        let base_rel = self.params.get(P_STR_REL);
+        self.engine.note_off(note, |st| {
+            base_rel * if st.active_fret == 0 { 0.42 } else { 1.0 }
+        });
     }
 
-    fn set_pedal(&mut self, pedal: f64) {
-        if pedal.is_finite() {
-            self.pedal = pedal.clamp(0.0, 1.0);
-        }
-    }
-
-    fn set_pitch_bend(&mut self, semitones: f64) {
-        if !semitones.is_finite() {
-            return;
-        }
-        self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
-        let mut bent_any = false;
-        for st in self.strings.iter_mut() {
-            if st.key_down {
-                st.update_tension_bend(0.0, self.pitch_bend_semi);
-                bent_any = true;
-            }
-        }
-        if !bent_any {
-            let idx = self.last_plucked_string.min(NUM_PIPA_STRINGS - 1);
-            self.strings[idx].update_tension_bend(0.0, self.pitch_bend_semi);
-        }
-    }
-
-    fn set_expression(&mut self, value: f64) {
-        if value.is_finite() {
-            self.expression = value.clamp(0.0, 1.0);
-        }
-    }
-
+    fn set_pedal(&mut self, pedal: f64) { self.engine.set_pedal(pedal); }
+    fn set_pitch_bend(&mut self, semitones: f64) { self.engine.set_pitch_bend(semitones); }
+    fn set_expression(&mut self, value: f64) { self.engine.set_expression(value); }
     fn set_macros(&mut self, params: &MacroParams) {
-        if params.is_valid() {
-            let was_dry = self.macros.room_mix <= 1e-6;
-            let now_dry = params.room_mix <= 1e-6;
-            self.macros = *params;
-            if was_dry != now_dry {
-                self.body.room.reset();
-            }
+        if self.engine.set_macros(params) {
             self.apply_all_params_internal();
         }
     }
-
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
-        self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
-        let frames = out_left.len().min(out_right.len());
-        for f in 0..frames {
-            let (l, r) = self.step_frame_f64();
-            out_left[f] = l as f32;
-            out_right[f] = r as f32;
-        }
+        self.engine.process_block(out_left, out_right);
     }
-
-    fn set_lossless_audit(&mut self, enabled: bool) {
-        self.lossless_audit = enabled;
-        for st in self.strings.iter_mut() {
-            st.set_lossless_audit(enabled);
-        }
-        self.body.set_lossless_audit(enabled);
-    }
-
-    fn energy_ledger(&self) -> EnergyLedger {
-        let mut linear_j = self.body.plate_energy_j();
-        let mut nonlinear_j = 0.0_f64;
-        for st in self.strings.iter() {
-            let (sl, snl) = st.energies_j();
-            linear_j += sl;
-            nonlinear_j += snl;
-        }
-        EnergyLedger {
-            linear_j,
-            nonlinear_j,
-            wave_j: self.body.fdn_energy_j(),
-            dissipated_j: self.last_dissipated_j,
-            external_work_j: self.last_external_work_j,
-        }
-    }
-
-    fn primitive_usage(&self) -> PrimitiveUsageCounters {
-        let mut total = self.dirac_counters;
-        total.merge(self.bridge.usage_counters());
-        total.merge(self.body.usage_counters());
-        for st in self.strings.iter() {
-            total.merge(st.usage_counters());
-        }
-        total
-    }
-
-    fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        None
-    }
-
-    fn physical_param_specs(&self) -> &[PhysicalParamBound] {
-        &PIPA_PARAM_BOUNDS
-    }
-
-    fn get_physical_params(&self, out: &mut [f64]) {
-        self.params.write_slice(out);
-    }
-
+    fn set_lossless_audit(&mut self, enabled: bool) { self.engine.set_lossless_audit(enabled); }
+    fn energy_ledger(&self) -> EnergyLedger { self.engine.energy_ledger() }
+    fn primitive_usage(&self) -> PrimitiveUsageCounters { self.engine.primitive_usage() }
+    fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { None }
+    fn physical_param_specs(&self) -> &[PhysicalParamBound] { &PIPA_PARAM_BOUNDS }
+    fn get_physical_params(&self, out: &mut [f64]) { self.params.write_slice(out); }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
-        self.params = PipaPhysicalParams::from_slice(theta)?;
+        self.params = BoundedParams::from_slice(theta, &PIPA_PARAM_BOUNDS)?;
         self.apply_all_params_internal();
         Ok(())
     }

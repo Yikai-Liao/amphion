@@ -1,5 +1,5 @@
 //! Shared Layer-2.5 plucked-chordophone multiphysics substrate powering
-//! [`super::Guzheng`], [`super::Pipa`], and shared acoustic radiation/asperity helpers
+//! [`super::Guzheng`], [`super::Pipa`], and shared string/bridge/radiation primitives
 //! for [`super::ClassicalGuitar`], strictly built on Amphion's closed 4-primitive
 //! Port-Hamiltonian narrow waist (`crate::phs::*`).
 //!
@@ -8,17 +8,34 @@
 //!   drift-regulated `QuarticStretching` SAV, live real-time viscoelastic `PluckExciter` draw &
 //!   passive preparation planting, deterministic `C^1` keratin/tortoiseshell micro-asperity,
 //!   Cauchy-Schwarz clear-skip `UnilateralBarrierBedSav` fret barriers, stack-resident
-//!   conservative `DiracJunction::solve_schur_ports` bridge-slope coupling, and causal
-//!   Kinsler & Frey finite-distance 3D spherical-wave Rayleigh radiation.
+//!   conservative `DiracJunction::solve_schur_ports` bridge-slope coupling, unified open-Helmholtz
+//!   vs sealed-air-spring soundbox physics (`PluckedResonator`), strict pure-SI bounded parameter
+//!   validation (`BoundedParams`), and causal Kinsler & Frey 3D spherical-wave Rayleigh radiation.
 //! - **Contract**: Zero heap allocations in RT audio stepping (`step_local`, `couple_*`,
-//!   `process_stereo`); exact Theorem 1 lossless conservation (`< 1e-10`) and Theorem 2
-//!   analytical power balance (zero back-solving of `external_work_j`).
+//!   `step_frame_f64`, `process_stereo`); exact Theorem 1 lossless conservation (`< 1e-10`)
+//!   and Theorem 2 analytical power balance (zero back-solving of `external_work_j`).
 
+/// Unified orthotropic soundboard resonator (open Helmholtz or sealed pneumatic air spring).
+pub mod body;
+/// Complete real-time engine orchestrating strings, bridge zones, soundbox, and Rayleigh radiation.
+pub mod engine;
+/// Strict pure-SI bounded parameter validation and compact indexed storage.
+pub mod params;
 /// Conservative multi-string-to-soundboard bridge-slope Schur coupler (`P <= MAX_SCHUR_PORTS`).
 pub mod schur;
 /// Pure-SI 2-polarization stiff plucked string with DAFx25 SAV, live `PluckExciter`, and fret barrier.
 pub mod string;
 
+pub use body::{
+    ContinuumParams, PluckedBodyProfile, PluckedBodyTuning, PluckedCavityKind,
+    PluckedContinuumZone, PluckedLowModeSpec, PluckedResonator, build_studio_fdn,
+    fill_fdn_radiation_weights, populate_plate_continuum,
+};
+pub use engine::{
+    PluckedBridgeCoupling, PluckedEngine, PluckedEngineConfig, PluckedMacroMods,
+    plucked_macro_mods,
+};
+pub use params::{BoundedParams, default_param_array, parse_bounded_preset, validate_param_slice};
 pub use schur::PluckedSchurBridge;
 pub use string::{PluckTriggerParams, PluckedString, PluckedStringParams, PluckedStringSpec};
 
@@ -102,6 +119,17 @@ impl RayleighNearfieldFilter {
         self.dc_l += self.dc_alpha * (y_l - self.dc_l);
         self.dc_r += self.dc_alpha * (y_r - self.dc_r);
         (y_l - self.dc_l, y_r - self.dc_r)
+    }
+
+    /// Exact finite-distance 3D spherical-wave Rayleigh radiation efficiency magnitude
+    /// `|(j w + c_air / r_mic) / (j w + c_air / a_eff)|` (Kinsler & Frey Ch. 7).
+    #[inline]
+    pub fn nearfield_efficiency(freq_hz: f64, plate_radius_m: f64, mic_distance_m: f64) -> f64 {
+        const C_AIR: f64 = 343.2;
+        let w = TAU * freq_hz.max(0.0);
+        let w_a = C_AIR / plate_radius_m.clamp(0.06, 0.45);
+        let w_r = C_AIR / mic_distance_m.clamp(0.18, 2.5);
+        ((w * w + w_r * w_r) / (w * w + w_a * w_a)).sqrt()
     }
 }
 

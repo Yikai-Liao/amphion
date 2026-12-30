@@ -1,77 +1,205 @@
 //! Multiphysics 21-string Chinese **Guzheng** (`Guzheng`, 古筝) built on Amphion's
-//! Layer-2.5 [`super::plucked`] chassis and 4-primitive Port-Hamiltonian narrow waist:
-//! - 21 steel-core nylon-wound strings (`D2..D6`, D-major pentatonic) with 2-polarization
-//!   stiff `ModalBank`s and DAFx25 drift-regulated `QuarticStretching` SAV.
-//! - Live real-time tortoiseshell/keratin pick (`义甲`) `PluckExciter` with automatic rapid
-//!   `摇指` alternating-stroke detection and 19+ simultaneous string `刮奏` arpeggio washes.
-//! - Authentic **per-string left-hand tension-press pitch bend (`按音 / 滑音 / 颤音`)**:
-//!   chromatic notes automatically pre-press the nearest lower pentatonic string, and live
-//!   MIDI pitch bend stretches ONLY the active pressed string(s) while open companion strings
-//!   continue ringing unbent!
-//! - 3 spatial `雁柱` bridge zones (7 strings + 1 zone Paulownia soundboard access = 8-port
-//!   simultaneous conservative `DiracJunction::solve_schur_ports` coupling) on an arched
-//!   1.63 m Paulownia (`泡桐`) soundboard (`128` modes, `CpuSimdNative`) with coupled bottom
-//!   Helmholtz soundholes, causal Kinsler & Frey 3D Rayleigh radiation, and strict dry `room_mix`.
+//! Layer-2.5 [`super::plucked`] substrate and 4-primitive Port-Hamiltonian narrow waist.
+//!
+//! - 21 steel-core nylon-wound strings (`D2..D6`, D-major pentatonic), 2-polarization
+//!   stiff `ModalBank`s with DAFx25 `QuarticStretching` SAV, and live `PluckExciter` with
+//!   automatic rapid `摇指` alternation.
+//! - Per-string left-hand tension-press pitch bend (`按音 / 滑音 / 颤音`): chromatic notes
+//!   pre-press the nearest lower pentatonic string, and live MIDI pitch bend bends only
+//!   currently held / most recently plucked string(s).
+//! - 3 spatial `雁柱` bridge zones (7 strings each, 8-port Schur coupling) on a 1.63 m
+//!   arched Paulownia soundboard (`128` modes) with coupled bottom Helmholtz soundholes.
 
-/// Arched Paulownia soundboard, bottom Helmholtz soundholes, 3 bridge zones, and studio FDN.
-pub mod body;
-/// Pure-SI physical parameters, passive bounds, and 21-string concert D-major pentatonic specs.
-pub mod params;
-
-pub use body::{GUZHENG_BRIDGE_ZONES, GUZHENG_TOP_MODES, GuzhengBody};
-pub use params::{
-    GUZHENG_OPEN_MIDIS, GUZHENG_PARAM_BOUNDS, GUZHENG_PARAM_COUNT, GuzhengPhysicalParams,
-    NUM_GUZHENG_STRINGS, build_guzheng_string_specs,
-};
-
-use super::bowed::couple_banks_cayley_2way;
 use super::plucked::{
-    PluckTriggerParams, PluckedSchurBridge, PluckedString, PluckedStringParams,
-    RayleighNearfieldFilter,
+    BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
+    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec,
+    PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
     BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
 };
-use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
-/// Vertical modes per Guzheng string (SIMD-aligned multiple of 8).
+/// Standard concert 21-string Chinese Guzheng (`D2..D6`, D-major pentatonic).
+pub const NUM_GUZHENG_STRINGS: usize = 21;
+/// Number of pure-SI calibratable physical parameters for [`Guzheng`].
+pub const GUZHENG_PARAM_COUNT: usize = 25;
+/// Orthotropic arched Paulownia soundboard modes (SIMD-aligned multiple of 8).
+pub const GUZHENG_TOP_MODES: usize = 128;
+/// Spatial `雁柱` bridge zones along the 1.63 m soundboard (7 strings per zone -> 8-port Schur).
+pub const GUZHENG_BRIDGE_ZONES: usize = 3;
+
 const GUZHENG_VERT_MODES: usize = 32;
-/// Horizontal modes per Guzheng string carrying DAFx25 SAV (SIMD-aligned multiple of 8).
 const GUZHENG_HORIZ_MODES: usize = 16;
-/// Nominal studio output scaling (~ -18 LUFS headroom-preserving close-mic output).
+const GUZHENG_CAVITY_VOL_M3: f64 = 0.038;
 const OUTPUT_GAIN: f64 = 16.0;
-/// Inter-onset threshold (`s`) below which re-plucking the same string engages `摇指` alternation.
 const YAOZHI_WINDOW_S: f64 = 0.135;
+
+/// Concert D-major pentatonic open MIDI pitches (`D2, E2, F#2, A2, B2, ..., D6`).
+pub const GUZHENG_OPEN_MIDIS: [u8; NUM_GUZHENG_STRINGS] = [
+    38, 40, 42, 45, 47, 50, 52, 54, 57, 59, 62, 64, 66, 69, 71, 74, 76, 78, 81, 83, 86,
+];
+
+/// Compact validated pure-SI physical parameter storage for [`Guzheng`].
+pub type GuzhengPhysicalParams = BoundedParams<GUZHENG_PARAM_COUNT>;
+
+/// Builds verified SI string specs for a 1.63 m S-curved 21-string concert Guzheng.
+pub fn build_guzheng_string_specs() -> [PluckedStringSpec; NUM_GUZHENG_STRINGS] {
+    core::array::from_fn(|i| {
+        let u = i as f64 / (NUM_GUZHENG_STRINGS - 1) as f64;
+        let open_midi = GUZHENG_OPEN_MIDIS[i];
+        let open_freq_hz = 440.0 * 2.0_f64.powf((f64::from(open_midi) - 69.0) / 12.0);
+        let open_length_m = 1.18 * (0.24 / 1.18_f64).powf(u.powf(1.06));
+        let tension_n = 112.0 - 54.0 * u;
+        let c_wave = 2.0 * open_length_m * open_freq_hz;
+        PluckedStringSpec {
+            open_midi,
+            open_freq_hz,
+            open_length_m,
+            linear_mass_kg_m: tension_n / (c_wave * c_wave),
+            tension_n,
+            inharm_b: 1.2e-5 * (5.2_f64).powf(u),
+            axial_ea_n: 4_400.0 - 2_550.0 * u,
+            is_wound: i < 14,
+        }
+    })
+}
+
+/// Strictly passive pure-SI calibration bounds for [`Guzheng`] (zero `GRANDFATHERED_NON_SI` debt).
+pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
+    PhysicalParamBound { name: "pick.distance_ratio", unit: "ratio", min: 0.08, max: 0.28, default_value: 0.145, log_scale: false },
+    PhysicalParamBound { name: "pick.contact_width_m", unit: "m", min: 0.0008, max: 0.0065, default_value: 0.0022, log_scale: true },
+    PhysicalParamBound { name: "pick.force_min_n", unit: "N", min: 0.06, max: 0.35, default_value: 0.14, log_scale: true },
+    PhysicalParamBound { name: "pick.force_max_n", unit: "N", min: 2.0, max: 11.0, default_value: 5.2, log_scale: true },
+    PhysicalParamBound { name: "pick.stiffness_n_m", unit: "N/m", min: 600.0, max: 7_500.0, default_value: 2_400.0, log_scale: true },
+    PhysicalParamBound { name: "pick.damping_ns_m", unit: "N*s/m", min: 0.015, max: 0.30, default_value: 0.065, log_scale: true },
+    PhysicalParamBound { name: "pick.release_time_s", unit: "s", min: 0.0008, max: 0.0055, default_value: 0.0018, log_scale: true },
+    PhysicalParamBound { name: "pick.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.58, log_scale: false },
+    PhysicalParamBound { name: "pick.yaozhi_damp_s_inv", unit: "1/s", min: 120.0, max: 2_400.0, default_value: 620.0, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.18, max: 2.20, default_value: 0.52, log_scale: true },
+    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 0.15, max: 4.50, default_value: 0.95, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.03, max: 2.40, default_value: 0.24, log_scale: true },
+    PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.05, max: 12.0, default_value: 0.85, log_scale: true },
+    PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0018, default_value: 0.00045, log_scale: true },
+    PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.20, default_value: 0.42, log_scale: true },
+    PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.25, max: 1.80, default_value: 0.82, log_scale: true },
+    PhysicalParamBound { name: "bridge.treble_coupling_ratio", unit: "ratio", min: 0.45, max: 2.20, default_value: 1.15, log_scale: false },
+    PhysicalParamBound { name: "body.a0_freq_hz", unit: "Hz", min: 72.0, max: 118.0, default_value: 88.0, log_scale: false },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 110.0, max: 220.0, default_value: 148.0, log_scale: false },
+    PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.14, max: 0.65, default_value: 0.26, log_scale: true },
+    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 22.0, default_value: 9.5, log_scale: true },
+    PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 1_800.0, max: 10_000.0, default_value: 4_400.0, log_scale: true },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.12, max: 0.34, default_value: 0.21, log_scale: false },
+    PhysicalParamBound { name: "body.mic_distance_m", unit: "m", min: 0.28, max: 1.50, default_value: 0.62, log_scale: true },
+    PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.14, max: 0.65, default_value: 0.36, log_scale: true },
+];
+
+const P_PICK_DIST: usize = 0;
+const P_PICK_WIDTH: usize = 1;
+const P_PICK_FMIN: usize = 2;
+const P_PICK_FMAX: usize = 3;
+const P_PICK_K: usize = 4;
+const P_PICK_C: usize = 5;
+const P_PICK_TAU: usize = 6;
+const P_PICK_ANGLE: usize = 7;
+const P_PICK_YAOZHI: usize = 8;
+const P_STR_S0: usize = 9;
+const P_STR_S1: usize = 10;
+const P_STR_S2: usize = 11;
+const P_STR_REL: usize = 12;
+const P_STR_DET: usize = 13;
+const P_STR_EA: usize = 14;
+const P_BR_LEVER: usize = 15;
+const P_BR_TREB: usize = 16;
+const P_BODY_A0: usize = 17;
+const P_BODY_T1: usize = 18;
+const P_BODY_MASS: usize = 19;
+const P_BODY_Q: usize = 20;
+const P_BODY_HF: usize = 21;
+const P_BODY_RAD: usize = 22;
+const P_BODY_MIC: usize = 23;
+const P_ROOM_RT60: usize = 24;
+
+const GUZHENG_LOW_MODES: [PluckedLowModeSpec; 8] = [
+    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.72, 0.34], area_m2: 0.068, rad_weight: 0.58 },
+    PluckedLowModeSpec { freq_ratio: 1.42, q_rel: 0.96, zone_weights: [0.88, 0.94, 0.48], area_m2: 0.022, rad_weight: 0.95 },
+    PluckedLowModeSpec { freq_ratio: 1.94, q_rel: 0.92, zone_weights: [0.64, 1.02, 0.68], area_m2: 0.014, rad_weight: 1.35 },
+    PluckedLowModeSpec { freq_ratio: 2.48, q_rel: 0.88, zone_weights: [0.58, 0.86, 0.82], area_m2: 0.008, rad_weight: 1.55 },
+    PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.86, zone_weights: [0.52, 0.82, 0.92], area_m2: 0.005, rad_weight: 1.75 },
+    PluckedLowModeSpec { freq_ratio: 3.76, q_rel: 0.84, zone_weights: [0.46, 0.78, 0.98], area_m2: 0.003, rad_weight: 1.85 },
+    PluckedLowModeSpec { freq_ratio: 4.52, q_rel: 0.82, zone_weights: [0.40, 0.74, 1.02], area_m2: 0.002, rad_weight: 1.70 },
+    PluckedLowModeSpec { freq_ratio: 5.40, q_rel: 0.80, zone_weights: [0.36, 0.68, 0.96], area_m2: 0.000, rad_weight: 1.45 },
+];
+
+const GUZHENG_CONT_ZONES: [PluckedContinuumZone; GUZHENG_BRIDGE_ZONES] = [
+    PluckedContinuumZone { base: 0.95, slope: -0.35, min_weight: 0.45 },
+    PluckedContinuumZone { base: 0.85, slope: 0.00, min_weight: 0.85 },
+    PluckedContinuumZone { base: 0.75, slope: 0.45, min_weight: 0.75 },
+];
+
+const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
+    top_modes: GUZHENG_TOP_MODES,
+    bridge_zones: GUZHENG_BRIDGE_ZONES,
+    low_modes: &GUZHENG_LOW_MODES,
+    continuum_zones: &GUZHENG_CONT_ZONES,
+    low_freq_clamp_hz: (60.0, 12_000.0),
+    low_q_floor: 3.5,
+    low_sigma_clamp: (8.0, 4_500.0),
+    bridge_h_ratio_low: 0.28,
+    bridge_h_ratio_cont: 0.26,
+    dist_gain_num: 0.60,
+    low_near_field: true,
+    low_pan_num: 0.08,
+    low_pan_max: 0.16,
+    cont_pan_num: 0.16,
+    cont_pan_max: 0.26,
+    cont_start_from_last_low: false,
+    cont_start_ratio: 5.8,
+    cont_start_min_hz: 780.0,
+    cont_end_hz: 13_500.0,
+    cont_max_hz: 14_200.0,
+    cont_jitter: 0.013,
+    cont_q_scale: 0.92,
+    cont_q_hf_drop: 0.28,
+    cont_q_ref_hz: 2_400.0,
+    cont_q_floor: 4.0,
+    cont_sigma_clamp: (28.0, 9_500.0),
+    cont_wood_lp_exp: 0.65,
+    cont_bridge_lp_hz: 7_800.0,
+    cont_bridge_lp_exp: 0.25,
+    cont_coinc_hz: 2_100.0,
+    cont_coinc_exp: 0.38,
+    cont_rad_hf_exp: 0.75,
+    cont_rad_hf_max: 20.0,
+    cont_bridge_amp: 0.50,
+    cont_rad_amp: 1.35,
+    fdn_subspace_modes: 64,
+    fdn_port_angle: 0.032,
+    fdn_lp_hz: 5_200.0,
+    fdn_primes_48k: [
+        271.0, 317.0, 373.0, 431.0, 487.0, 547.0, 607.0, 661.0,
+        727.0, 787.0, 853.0, 919.0, 991.0, 1061.0, 1123.0, 1181.0,
+    ],
+    fdn_rt60_clamp: (0.08, 0.85),
+    fdn_rad_mult: 1.6,
+    cav_q_ratio: 0.65,
+    cav_q_clamp: (4.0, 14.0),
+    cav_a0_clamp_hz: (55.0, 145.0),
+};
 
 /// Multiphysics 21-string Chinese Concert Guzheng implementing [`Instrument`].
 #[derive(Clone, Debug)]
 pub struct Guzheng {
-    sample_rate_hz: f64,
-    dt: f64,
     params: GuzhengPhysicalParams,
-    strings: Box<[PluckedString]>,
-    body: GuzhengBody,
-    bridge: PluckedSchurBridge,
-    rayleigh: RayleighNearfieldFilter,
-    sample_counter: u64,
-    pluck_seq: u64,
-    last_plucked_string: usize,
+    engine: PluckedEngine,
     yaozhi_polarity: f64,
-    pedal: f64,
-    pitch_bend_semi: f64,
-    expression: f64,
-    macros: MacroParams,
-    lossless_audit: bool,
-    dirac_counters: PrimitiveUsageCounters,
-    last_dissipated_j: f64,
-    last_external_work_j: f64,
 }
 
 impl Guzheng {
     /// Constructs a concert 21-string Guzheng with default pure-SI parameters.
     pub fn new(sample_rate_hz: f64) -> Result<Self, &'static str> {
-        Self::with_params(sample_rate_hz, GuzhengPhysicalParams::default())
+        Self::with_params(sample_rate_hz, BoundedParams::defaults(&GUZHENG_PARAM_BOUNDS))
     }
 
     /// Constructs a [`Guzheng`] from a strictly validated [`PhysicalCalibrationPreset`].
@@ -79,8 +207,10 @@ impl Guzheng {
         sample_rate_hz: f64,
         preset: &PhysicalCalibrationPreset,
     ) -> Result<Self, &'static str> {
-        let params = GuzhengPhysicalParams::from_preset(preset)?;
-        Self::with_params(sample_rate_hz, params)
+        Self::with_params(
+            sample_rate_hz,
+            BoundedParams::from_preset(preset, "guzheng", &GUZHENG_PARAM_BOUNDS)?,
+        )
     }
 
     /// Constructs a [`Guzheng`] from explicit [`GuzhengPhysicalParams`].
@@ -88,51 +218,35 @@ impl Guzheng {
         sample_rate_hz: f64,
         params: GuzhengPhysicalParams,
     ) -> Result<Self, &'static str> {
-        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-            return Err("guzheng sample rate must be finite and positive");
-        }
         let specs = build_guzheng_string_specs();
-        let st_params = Self::to_string_params(&params);
-        let mut strings_vec = Vec::with_capacity(NUM_GUZHENG_STRINGS);
-        for spec in specs {
-            strings_vec.push(PluckedString::new(
-                spec,
-                &st_params,
-                GUZHENG_VERT_MODES,
-                GUZHENG_HORIZ_MODES,
-                sample_rate_hz,
-            )?);
-        }
-        let body = GuzhengBody::new(&params, sample_rate_hz)?;
-        let rayleigh = RayleighNearfieldFilter::new(
-            params.body_plate_radius_m,
-            params.body_mic_distance_m,
-            34.0,
+        let st_params = Self::string_params(&params);
+        let body_tuning = Self::body_tuning(&params, 1.0, 1.0);
+        let engine = PluckedEngine::new(
+            PluckedEngineConfig {
+                string_specs: &specs,
+                n_vert: GUZHENG_VERT_MODES,
+                n_horiz: GUZHENG_HORIZ_MODES,
+                string_params: &st_params,
+                body_profile: &GUZHENG_BODY_PROFILE,
+                body_tuning: &body_tuning,
+                rayleigh_cfg: (params.get(P_BODY_RAD), params.get(P_BODY_MIC), 34.0),
+                bridge_coupling: PluckedBridgeCoupling {
+                    v_clamp: (0.04, 3.0),
+                    h_ratio: 0.24,
+                    pol_ratio: 1.6,
+                },
+                default_last_string: 10,
+                output_gain: OUTPUT_GAIN,
+            },
             sample_rate_hz,
-        );
-        let mut g = Self {
-            sample_rate_hz,
-            dt: 1.0 / sample_rate_hz,
+        )?;
+        let mut gz = Self {
             params,
-            strings: strings_vec.into_boxed_slice(),
-            body,
-            bridge: PluckedSchurBridge::new(),
-            rayleigh,
-            sample_counter: 0,
-            pluck_seq: 0,
-            last_plucked_string: 10,
+            engine,
             yaozhi_polarity: 1.0,
-            pedal: 0.0,
-            pitch_bend_semi: 0.0,
-            expression: 1.0,
-            macros: MacroParams::default(),
-            lossless_audit: false,
-            dirac_counters: PrimitiveUsageCounters::default(),
-            last_dissipated_j: 0.0,
-            last_external_work_j: 0.0,
         };
-        g.apply_all_params_internal();
-        Ok(g)
+        gz.apply_all_params_internal();
+        Ok(gz)
     }
 
     /// Borrows the active pure-SI physical parameters.
@@ -140,189 +254,91 @@ impl Guzheng {
         &self.params
     }
 
-    fn to_string_params(p: &GuzhengPhysicalParams) -> PluckedStringParams {
+    /// Steps one frame in `f64` precision.
+    pub fn step_frame_f64(&mut self) -> (f64, f64) {
+        self.engine.step_frame_f64()
+    }
+
+    fn string_params(p: &GuzhengPhysicalParams) -> PluckedStringParams {
         PluckedStringParams {
-            sigma0_s_inv: p.string_sigma0_s_inv,
-            sigma1_s_inv_khz: p.string_sigma1_s_inv_khz,
-            hf_loss_s_inv_khz2: p.string_hf_loss_s_inv_khz2,
-            release_damp_s_inv: p.string_release_damp_s_inv,
-            pol_detune_ratio: p.string_pol_detune_ratio,
-            axial_ea_ratio: p.string_axial_ea_ratio,
+            sigma0_s_inv: p.get(P_STR_S0),
+            sigma1_s_inv_khz: p.get(P_STR_S1),
+            hf_loss_s_inv_khz2: p.get(P_STR_S2),
+            release_damp_s_inv: p.get(P_STR_REL),
+            pol_detune_ratio: p.get(P_STR_DET),
+            axial_ea_ratio: p.get(P_STR_EA),
             horiz_damp_ratio: 0.62,
             fret_barrier: None,
         }
     }
 
-    /// Maps an arbitrary MIDI pitch to `(string_index, left_hand_press_semitones)`:
-    /// - Exact D-major pentatonic notes map 1-to-1 to their dedicated open string (`press = 0.0`).
-    /// - Non-pentatonic pitches (e.g., G = F# + 1, C = B + 1) press the nearest lower pentatonic
-    ///   string via left-hand tension stretching (`按音`, authentic concert Guzheng technique).
+    fn body_tuning(p: &GuzhengPhysicalParams, size: f64, room_mix: f64) -> PluckedBodyTuning {
+        PluckedBodyTuning {
+            cavity: PluckedCavityKind::HelmholtzOpen {
+                cavity_vol_m3: GUZHENG_CAVITY_VOL_M3,
+                a0_hz: p.get(P_BODY_A0),
+                cav_rad_ratio: 0.85,
+            },
+            t1_freq_hz: p.get(P_BODY_T1),
+            top_mass_kg: p.get(P_BODY_MASS),
+            q_factor: p.get(P_BODY_Q),
+            hf_rolloff_hz: p.get(P_BODY_HF),
+            mic_distance_m: p.get(P_BODY_MIC),
+            room_rt60_s: p.get(P_ROOM_RT60),
+            size_scale: size,
+            room_mix,
+            zone_gains: [1.0, 1.0, p.get(P_BR_TREB)],
+        }
+    }
+
+    /// Maps a MIDI pitch to `(string_index, left_hand_press_semitones)` (`按音`).
     fn allocate_string_and_press(midi: u8) -> (usize, f64) {
         if midi <= GUZHENG_OPEN_MIDIS[0] {
             return (0, f64::from(midi as i16 - GUZHENG_OPEN_MIDIS[0] as i16));
         }
         for i in (0..NUM_GUZHENG_STRINGS).rev() {
             if midi >= GUZHENG_OPEN_MIDIS[i] {
-                let press = f64::from(midi - GUZHENG_OPEN_MIDIS[i]);
-                return (i, press.min(5.0));
+                return (i, f64::from(midi - GUZHENG_OPEN_MIDIS[i]).min(5.0));
             }
         }
         (0, 0.0)
     }
 
-    fn macro_modifiers(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
-        let m = &self.macros;
-        let hardness = 0.65 + 0.70 * m.exciter_hardness;
-        let beta_off = (m.exciter_position - 0.5) * 0.08;
-        let inharm = 0.50 + 1.00 * m.resonator_inharmonicity;
-        let decay = 1.0 / (0.60 + 0.80 * m.resonator_decay_time);
-        let bridge = 0.50 + 1.00 * m.body_coupling;
-        let size = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 2.0 * m.room_mix;
-        (hardness, beta_off, inharm, decay, bridge, size, mic_wet)
-    }
-
     fn apply_all_params_internal(&mut self) {
-        let (_, beta_off, inharm, decay, _, size, mic_wet) = self.macro_modifiers();
-        let st_params = Self::to_string_params(&self.params);
-        let beta = (self.params.pick_distance_ratio + beta_off).clamp(0.06, 0.42);
-        let w_prim = self.params.pick_contact_width_m;
+        let m = self.engine.macro_modifiers();
+        let st_params = Self::string_params(&self.params);
+        let beta = (self.params.get(P_PICK_DIST) + m.exciter_pos_delta * 0.08).clamp(0.06, 0.42);
+        let w_prim = self.params.get(P_PICK_WIDTH);
         let w_edge = (0.45 * w_prim).max(0.0004);
-        for st in self.strings.iter_mut() {
-            let open = st.spec.open_midi;
-            st.tune_fretted(open, &st_params, inharm, decay, beta, w_prim, w_edge, 0.55);
+        for st in self.engine.strings_mut() {
+            st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.55);
             st.update_tension_bend(st.base_press_semi, st.live_bend_semi);
         }
-        self.body.apply_params(&self.params, size, mic_wet);
-        self.rayleigh.configure(
-            self.params.body_plate_radius_m * size,
-            self.params.body_mic_distance_m,
-            self.sample_rate_hz,
+        self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
+        let tuning = Self::body_tuning(&self.params, m.size, m.mic_wet);
+        self.engine.apply_body_and_rayleigh(
+            &tuning,
+            self.params.get(P_BODY_RAD) * m.size,
+            self.params.get(P_BODY_MIC),
         );
-    }
-
-    /// Steps one frame across all 21 strings, 3 spatial `雁柱` bridge Schur zones, Paulownia
-    /// top plate, bottom Helmholtz soundholes, close-mic studio FDN, and 3D Rayleigh radiation.
-    pub fn step_frame_f64(&mut self) -> (f64, f64) {
-        let dt = self.dt;
-        let (_, _, _, _, bridge_mod, _, _) = self.macro_modifiers();
-        let c_bridge_v = (self.params.bridge_lever_ratio * bridge_mod).clamp(0.04, 3.0);
-        let c_bridge_h = 0.24 * c_bridge_v;
-        let kappa_vh = 1.6 * c_bridge_v;
-
-        let mut step_diss_j = 0.0_f64;
-        let mut step_ext_work_j = 0.0_f64;
-
-        // 1. Local 2-polarization string evolution (O(1) sleep for silent unplucked strings).
-        for st in self.strings.iter_mut() {
-            let (d, w) = st.step_local(dt, self.lossless_audit);
-            step_diss_j += d;
-            step_ext_work_j += w;
-        }
-
-        // 2. Conservative saddle polarization exchange on active strings + 3 spatial 8-port
-        //    simultaneous Schur bridge zones (`7 strings + 1 Paulownia zone access`).
-        for st in self.strings.iter_mut() {
-            if self.lossless_audit || st.is_active() {
-                couple_banks_cayley_2way(
-                    &mut st.vert_bank,
-                    &st.pol_v_acc,
-                    &mut st.horiz_bank,
-                    &st.pol_h_acc,
-                    kappa_vh,
-                    dt,
-                    &mut self.dirac_counters,
-                );
-            }
-        }
-        const ZONE_SIZE: usize = NUM_GUZHENG_STRINGS / GUZHENG_BRIDGE_ZONES;
-        for z in 0..GUZHENG_BRIDGE_ZONES {
-            let lo = z * ZONE_SIZE;
-            let hi = lo + ZONE_SIZE;
-            let slice = &mut self.strings[lo..hi];
-            self.bridge.couple_vertical_slice(
-                slice,
-                &mut self.body.top_bank,
-                &self.body.bridge_v_acc[z],
-                c_bridge_v,
-                dt,
-                self.lossless_audit,
-            );
-            self.bridge.couple_horizontal_slice(
-                slice,
-                &mut self.body.top_bank,
-                &self.body.bridge_h_acc[z],
-                c_bridge_h,
-                dt,
-                self.lossless_audit,
-            );
-        }
-
-        // 3. Coupled Paulownia soundboard + bottom Helmholtz soundholes.
-        let (u_h_mid, bc_diss) = self.body.step_plate_and_cavity_with_diss(dt);
-        if !self.lossless_audit {
-            step_diss_j += bc_diss;
-        }
-
-        // 4. Close-mic studio FDN (strictly decoupled at `room_mix == 0.0`).
-        let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
-        if !self.lossless_audit {
-            step_diss_j += fdn_diss;
-        }
-
-        self.sample_counter += 1;
-        self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += step_ext_work_j;
-
-        let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr);
-        let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
-        let bright_scale = 0.70 + 0.60 * self.macros.resonator_brightness;
-        let gain = OUTPUT_GAIN * bright_scale;
-        (p_l * gain, p_r * gain)
     }
 }
 
 impl Instrument for Guzheng {
-    fn prepare(
-        &mut self,
-        sample_rate_hz: f64,
-        _max_block_frames: usize,
-    ) -> Result<(), &'static str> {
-        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-            return Err("guzheng sample rate must be finite and positive");
-        }
-        self.sample_rate_hz = sample_rate_hz;
-        self.dt = 1.0 / sample_rate_hz;
-        let (_, _, _, _, _, size, _) = self.macro_modifiers();
-        self.rayleigh.configure(
-            self.params.body_plate_radius_m * size,
-            self.params.body_mic_distance_m,
+    fn prepare(&mut self, sample_rate_hz: f64, _max_block_frames: usize) -> Result<(), &'static str> {
+        let size = self.engine.macro_modifiers().size;
+        self.engine.prepare(
             sample_rate_hz,
-        );
-        for st in self.strings.iter_mut() {
-            st.prepare(sample_rate_hz)?;
-        }
-        self.body.prepare(sample_rate_hz)?;
-        Ok(())
+            self.params.get(P_BODY_RAD) * size,
+            self.params.get(P_BODY_MIC),
+        )
     }
 
     fn reset(&mut self) {
-        let st_params = Self::to_string_params(&self.params);
-        let beta = self.params.pick_distance_ratio;
-        for st in self.strings.iter_mut() {
-            st.reset(&st_params, beta);
-        }
-        self.body.reset();
-        self.rayleigh.reset();
-        self.sample_counter = 0;
-        self.pluck_seq = 0;
-        self.last_plucked_string = 10;
+        let st_params = Self::string_params(&self.params);
+        let beta = self.params.get(P_PICK_DIST);
+        self.engine.reset(&st_params, |_| beta, None);
         self.yaozhi_polarity = 1.0;
-        self.pedal = 0.0;
-        self.pitch_bend_semi = 0.0;
-        self.expression = 1.0;
-        self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -331,194 +347,88 @@ impl Instrument for Guzheng {
             return;
         }
         let (s_idx, base_press) = Self::allocate_string_and_press(note);
-        let (hardness, beta_off, inharm, _, _, _, _) = self.macro_modifiers();
-        self.pluck_seq += 1;
+        let m = self.engine.macro_modifiers();
+        let seq = self.engine.next_pluck_seq();
+        let now = self.engine.sample_counter();
+        let dt = self.engine.dt();
+        let expr = self.engine.expression();
+        let bend = self.engine.pitch_bend_semi();
+        let lossless = self.engine.lossless_audit();
 
-        let st = &mut self.strings[s_idx];
-        let dt_since_same =
-            self.sample_counter.saturating_sub(st.last_pluck_sample) as f64 * self.dt;
-        let is_yaozhi = st.last_pluck_seq > 0 && dt_since_same < YAOZHI_WINDOW_S;
-        if is_yaozhi {
-            self.yaozhi_polarity = -self.yaozhi_polarity;
-        } else {
-            self.yaozhi_polarity = 1.0;
-        }
-        st.last_pluck_seq = self.pluck_seq;
-        st.last_pluck_sample = self.sample_counter;
+        let (is_yaozhi, pol) = {
+            let st = &self.engine.strings()[s_idx];
+            let dt_same = now.saturating_sub(st.last_pluck_sample) as f64 * dt;
+            let yaozhi = st.last_pluck_seq > 0 && dt_same < YAOZHI_WINDOW_S;
+            (yaozhi, if yaozhi { -self.yaozhi_polarity } else { 1.0 })
+        };
+        self.yaozhi_polarity = pol;
+        self.engine.set_last_plucked_string(s_idx);
+
+        let st = &mut self.engine.strings_mut()[s_idx];
+        st.last_pluck_seq = seq;
+        st.last_pluck_sample = now;
         st.active_midi = note;
-        // Apply current live left-hand bend ONLY to this newly plucked active string.
-        st.update_tension_bend(base_press, self.pitch_bend_semi);
-        self.last_plucked_string = s_idx;
+        st.update_tension_bend(base_press, bend);
 
-        let vel_eff = (velocity * self.expression.clamp(0.25, 1.35)).clamp(0.05, 1.0);
-        let yaozhi_beta_jitter = if is_yaozhi {
-            0.012 * self.yaozhi_polarity
-        } else {
-            0.0
-        };
-        let beta = (self.params.pick_distance_ratio + beta_off + yaozhi_beta_jitter)
-            .clamp(0.06, 0.42);
-        let w_prim = self.params.pick_contact_width_m * if st.spec.is_wound { 1.18 } else { 0.92 };
-        let w_edge = (0.42 * w_prim).max(0.0004);
-        let angle = (self.params.pick_angle_rad
-            + if is_yaozhi {
-                0.14 * self.yaozhi_polarity
-            } else {
-                0.0
-            })
-        .clamp(0.10, 1.35);
-
-        // During rapid `摇指`, keep pick touch ultra-brief & gentle so the string blooms smoothly.
+        let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
+        let beta = (self.params.get(P_PICK_DIST)
+            + m.exciter_pos_delta * 0.08
+            + if is_yaozhi { 0.012 * pol } else { 0.0 })
+        .clamp(0.06, 0.42);
+        let w_prim = self.params.get(P_PICK_WIDTH) * if st.spec.is_wound { 1.18 } else { 0.92 };
+        let yaozhi_damp = self.params.get(P_PICK_YAOZHI);
         let (plant_dur, plant_damp) = if is_yaozhi {
-            (0.000_45, self.params.pick_yaozhi_damp_s_inv)
+            (0.000_45, yaozhi_damp)
         } else {
-            (0.001_10, (self.params.pick_yaozhi_damp_s_inv * 1.8).min(3_200.0))
+            (0.001_10, (yaozhi_damp * 1.8).min(3_200.0))
         };
-
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
             primary_width_m: w_prim,
-            edge_width_m: w_edge,
-            edge_share: ((0.42 + 0.36 * vel_eff) * hardness.clamp(0.5, 1.8)).clamp(0.22, 0.84),
-            force_min_n: self.params.pick_force_min_n,
-            force_max_n: self.params.pick_force_max_n,
-            stiffness_n_m: self.params.pick_stiffness_n_m * hardness,
-            damping_ns_m: self.params.pick_damping_ns_m,
-            release_time_s: self.params.pick_release_time_s,
-            angle_rad: angle,
+            edge_width_m: (0.42 * w_prim).max(0.0004),
+            edge_share: ((0.42 + 0.36 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.22, 0.84),
+            force_min_n: self.params.get(P_PICK_FMIN),
+            force_max_n: self.params.get(P_PICK_FMAX),
+            stiffness_n_m: self.params.get(P_PICK_K) * m.hardness,
+            damping_ns_m: self.params.get(P_PICK_C),
+            release_time_s: self.params.get(P_PICK_TAU),
+            angle_rad: (self.params.get(P_PICK_ANGLE) + if is_yaozhi { 0.14 * pol } else { 0.0 })
+                .clamp(0.10, 1.35),
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
-            inharm_mod: inharm,
+            inharm_mod: m.inharm,
             asperity_depth: if st.spec.is_wound { 0.16 } else { 0.10 },
         };
-        st.trigger_pluck(&trigger, self.lossless_audit);
+        st.trigger_pluck(&trigger, lossless);
     }
 
     fn note_off(&mut self, note: u8) {
-        for st in self.strings.iter_mut() {
-            if st.key_down && st.active_midi == note {
-                st.key_down = false;
-                if self.pedal < 0.5 && !self.lossless_audit {
-                    // Open pentatonic Guzheng strings ring freely (*let vibrare*) with very light
-                    // natural air/bridge decay; pressed chromatic strings damp slightly faster as
-                    // the left hand lifts off the tail side.
-                    let mult = if st.base_press_semi.abs() > 0.05 {
-                        1.0
-                    } else {
-                        0.28
-                    };
-                    st.apply_release_damping(self.params.string_release_damp_s_inv * mult);
-                }
-            }
-        }
+        let base_rel = self.params.get(P_STR_REL);
+        self.engine.note_off(note, |st| {
+            base_rel * if st.base_press_semi.abs() > 0.05 { 1.0 } else { 0.28 }
+        });
     }
 
-    fn set_pedal(&mut self, pedal: f64) {
-        if pedal.is_finite() {
-            self.pedal = pedal.clamp(0.0, 1.0);
-        }
-    }
-
-    fn set_pitch_bend(&mut self, semitones: f64) {
-        if !semitones.is_finite() {
-            return;
-        }
-        self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
-        // Authentic Guzheng left-hand press: bend ONLY currently held / most recently plucked
-        // string(s), leaving earlier ringing open pentatonic strings completely unbent!
-        let mut bent_any = false;
-        for st in self.strings.iter_mut() {
-            if st.key_down {
-                st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
-                bent_any = true;
-            }
-        }
-        if !bent_any {
-            let idx = self.last_plucked_string.min(NUM_GUZHENG_STRINGS - 1);
-            let st = &mut self.strings[idx];
-            st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
-        }
-    }
-
-    fn set_expression(&mut self, value: f64) {
-        if value.is_finite() {
-            self.expression = value.clamp(0.0, 1.0);
-        }
-    }
-
+    fn set_pedal(&mut self, pedal: f64) { self.engine.set_pedal(pedal); }
+    fn set_pitch_bend(&mut self, semitones: f64) { self.engine.set_pitch_bend(semitones); }
+    fn set_expression(&mut self, value: f64) { self.engine.set_expression(value); }
     fn set_macros(&mut self, params: &MacroParams) {
-        if params.is_valid() {
-            let was_dry = self.macros.room_mix <= 1e-6;
-            let now_dry = params.room_mix <= 1e-6;
-            self.macros = *params;
-            if was_dry != now_dry {
-                self.body.room.reset();
-            }
+        if self.engine.set_macros(params) {
             self.apply_all_params_internal();
         }
     }
-
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
-        self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
-        let frames = out_left.len().min(out_right.len());
-        for f in 0..frames {
-            let (l, r) = self.step_frame_f64();
-            out_left[f] = l as f32;
-            out_right[f] = r as f32;
-        }
+        self.engine.process_block(out_left, out_right);
     }
-
-    fn set_lossless_audit(&mut self, enabled: bool) {
-        self.lossless_audit = enabled;
-        for st in self.strings.iter_mut() {
-            st.set_lossless_audit(enabled);
-        }
-        self.body.set_lossless_audit(enabled);
-    }
-
-    fn energy_ledger(&self) -> EnergyLedger {
-        let mut linear_j = self.body.plate_and_cavity_energy_j();
-        let mut nonlinear_j = 0.0_f64;
-        for st in self.strings.iter() {
-            let (sl, snl) = st.energies_j();
-            linear_j += sl;
-            nonlinear_j += snl;
-        }
-        EnergyLedger {
-            linear_j,
-            nonlinear_j,
-            wave_j: self.body.fdn_energy_j(),
-            dissipated_j: self.last_dissipated_j,
-            external_work_j: self.last_external_work_j,
-        }
-    }
-
-    fn primitive_usage(&self) -> PrimitiveUsageCounters {
-        let mut total = self.dirac_counters;
-        total.merge(self.bridge.usage_counters());
-        total.merge(self.body.usage_counters());
-        for st in self.strings.iter() {
-            total.merge(st.usage_counters());
-        }
-        total
-    }
-
-    fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
-        None
-    }
-
-    fn physical_param_specs(&self) -> &[PhysicalParamBound] {
-        &GUZHENG_PARAM_BOUNDS
-    }
-
-    fn get_physical_params(&self, out: &mut [f64]) {
-        self.params.write_slice(out);
-    }
-
+    fn set_lossless_audit(&mut self, enabled: bool) { self.engine.set_lossless_audit(enabled); }
+    fn energy_ledger(&self) -> EnergyLedger { self.engine.energy_ledger() }
+    fn primitive_usage(&self) -> PrimitiveUsageCounters { self.engine.primitive_usage() }
+    fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { None }
+    fn physical_param_specs(&self) -> &[PhysicalParamBound] { &GUZHENG_PARAM_BOUNDS }
+    fn get_physical_params(&self, out: &mut [f64]) { self.params.write_slice(out); }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
-        self.params = GuzhengPhysicalParams::from_slice(theta)?;
+        self.params = BoundedParams::from_slice(theta, &GUZHENG_PARAM_BOUNDS)?;
         self.apply_all_params_internal();
         Ok(())
     }

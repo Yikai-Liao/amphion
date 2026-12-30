@@ -14,6 +14,12 @@ use crate::phs::{
 };
 use fearless_simd::Level;
 
+#[derive(Clone, Copy)]
+enum BridgePol {
+    Vertical,
+    Horizontal,
+}
+
 /// Stack-resident passive bridge-slope Schur solver for plucked chordophones.
 #[derive(Clone, Debug)]
 pub struct PluckedSchurBridge {
@@ -49,67 +55,15 @@ impl PluckedSchurBridge {
         dt: f64,
         lossless_audit: bool,
     ) -> f64 {
-        let n_str = strings.len().min(MAX_SCHUR_PORTS - 1);
-        if n_str == 0 || c_bridge <= 0.0 {
-            return 0.0;
-        }
-        let y_b = body_acc.eff_inv_mass;
-        if y_b <= 0.0 {
-            return 0.0;
-        }
-        let lvl = self.simd_level;
-        let cn = body_bank.padded_len;
-        let v_b0 = simd::dot_f64(lvl, &body_acc.phi[..cn], &body_bank.p[..cn]);
-        if !lossless_audit
-            && v_b0.abs() <= 1e-18
-            && strings.iter().take(n_str).all(|s| !s.is_active())
-        {
-            return 0.0;
-        }
-
-        let ports = n_str + 1;
-        self.ws.clear(ports);
-        for (s, st) in strings.iter().enumerate().take(n_str) {
-            let pr = st.vert_bank.pitch_ratio;
-            let scale = pr.sqrt();
-            let n = st.n_vert.min(st.vert_bank.padded_len);
-            let f0 = scale * simd::dot_f64(lvl, &st.bridge_v_beta[..n], &st.vert_bank.q[..n]);
-            self.ws.w0[s] = f0;
-            self.ws.y_port[s][s] = st.bridge_v_y * pr;
-            self.ws.add_skew_coupling(n_str, s, c_bridge);
-        }
-        self.ws.w0[n_str] = v_b0;
-        self.ws.y_port[n_str][n_str] = y_b;
-
-        DiracJunction::solve_schur_ports(&mut self.ws, dt);
-
-        for (s, st) in strings.iter_mut().enumerate().take(n_str) {
-            let lam_s = self.ws.lambda[s];
-            if lam_s != 0.0 {
-                if lam_s.abs() > 1e-15 {
-                    st.wake();
-                }
-                let scale = st.vert_bank.pitch_ratio.sqrt() * dt * lam_s;
-                let n = st.n_vert.min(st.vert_bank.padded_len);
-                let q = &mut st.vert_bank.q[..n];
-                let beta = &st.bridge_v_beta[..n];
-                for k in 0..n {
-                    q[k] += scale * beta[k];
-                }
-            }
-        }
-        let lam_b = self.ws.lambda[n_str];
-        if lam_b != 0.0 {
-            let dt_lam = dt * lam_b;
-            let p = &mut body_bank.p[..cn];
-            let phi = &body_acc.phi[..cn];
-            for m in 0..cn {
-                p[m] += dt_lam * phi[m];
-            }
-            dt_lam
-        } else {
-            0.0
-        }
+        self.couple_slice(
+            strings,
+            body_bank,
+            body_acc,
+            c_bridge,
+            dt,
+            lossless_audit,
+            BridgePol::Vertical,
+        )
     }
 
     /// Exact zero-work conservative midpoint horizontal bridge-slope coupling between
@@ -125,12 +79,31 @@ impl PluckedSchurBridge {
         dt: f64,
         lossless_audit: bool,
     ) -> f64 {
+        self.couple_slice(
+            strings,
+            body_bank,
+            body_acc,
+            c_horiz,
+            dt,
+            lossless_audit,
+            BridgePol::Horizontal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn couple_slice(
+        &mut self,
+        strings: &mut [PluckedString],
+        body_bank: &mut ModalBank,
+        body_acc: &ModalAccess,
+        c_bridge: f64,
+        dt: f64,
+        lossless_audit: bool,
+        pol: BridgePol,
+    ) -> f64 {
         let n_str = strings.len().min(MAX_SCHUR_PORTS - 1);
-        if n_str == 0 || c_horiz <= 0.0 {
-            return 0.0;
-        }
         let y_b = body_acc.eff_inv_mass;
-        if y_b <= 0.0 {
+        if n_str == 0 || c_bridge <= 0.0 || y_b <= 0.0 {
             return 0.0;
         }
         let lvl = self.simd_level;
@@ -146,13 +119,17 @@ impl PluckedSchurBridge {
         let ports = n_str + 1;
         self.ws.clear(ports);
         for (s, st) in strings.iter().enumerate().take(n_str) {
-            let pr = st.horiz_bank.pitch_ratio;
-            let scale = pr.sqrt();
-            let n = st.n_horiz.min(st.horiz_bank.padded_len);
-            let f0 = scale * simd::dot_f64(lvl, &st.bridge_h_beta[..n], &st.horiz_bank.q[..n]);
-            self.ws.w0[s] = f0;
-            self.ws.y_port[s][s] = st.bridge_h_y * pr;
-            self.ws.add_skew_coupling(n_str, s, c_horiz);
+            let (bank, beta, y_raw, n_modes) = match pol {
+                BridgePol::Vertical => (&st.vert_bank, &st.bridge_v_beta, st.bridge_v_y, st.n_vert),
+                BridgePol::Horizontal => {
+                    (&st.horiz_bank, &st.bridge_h_beta, st.bridge_h_y, st.n_horiz)
+                }
+            };
+            let pr = bank.pitch_ratio;
+            let n = n_modes.min(bank.padded_len);
+            self.ws.w0[s] = pr.sqrt() * simd::dot_f64(lvl, &beta[..n], &bank.q[..n]);
+            self.ws.y_port[s][s] = y_raw * pr;
+            self.ws.add_skew_coupling(n_str, s, c_bridge);
         }
         self.ws.w0[n_str] = v_b0;
         self.ws.y_port[n_str][n_str] = y_b;
@@ -165,27 +142,29 @@ impl PluckedSchurBridge {
                 if lam_s.abs() > 1e-15 {
                     st.wake();
                 }
-                let scale = st.horiz_bank.pitch_ratio.sqrt() * dt * lam_s;
-                let n = st.n_horiz.min(st.horiz_bank.padded_len);
-                let q = &mut st.horiz_bank.q[..n];
-                let beta = &st.bridge_h_beta[..n];
+                let (bank, beta, n_modes) = match pol {
+                    BridgePol::Vertical => (&mut st.vert_bank, &st.bridge_v_beta, st.n_vert),
+                    BridgePol::Horizontal => (&mut st.horiz_bank, &st.bridge_h_beta, st.n_horiz),
+                };
+                let scale = bank.pitch_ratio.sqrt() * dt * lam_s;
+                let n = n_modes.min(bank.padded_len);
+                let q = &mut bank.q[..n];
                 for k in 0..n {
                     q[k] += scale * beta[k];
                 }
             }
         }
         let lam_b = self.ws.lambda[n_str];
-        if lam_b != 0.0 {
-            let dt_lam = dt * lam_b;
-            let p = &mut body_bank.p[..cn];
-            let phi = &body_acc.phi[..cn];
-            for m in 0..cn {
-                p[m] += dt_lam * phi[m];
-            }
-            dt_lam
-        } else {
-            0.0
+        if lam_b == 0.0 {
+            return 0.0;
         }
+        let dt_lam = dt * lam_b;
+        let p = &mut body_bank.p[..cn];
+        let phi = &body_acc.phi[..cn];
+        for m in 0..cn {
+            p[m] += dt_lam * phi[m];
+        }
+        dt_lam
     }
 }
 

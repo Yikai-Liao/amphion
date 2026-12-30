@@ -5,15 +5,19 @@
 
 use super::params::GuitarPhysicalParams;
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
+use crate::instruments::chordophones::plucked::{
+    ContinuumParams, PluckedContinuumZone, RayleighNearfieldFilter, build_studio_fdn,
+    fill_fdn_radiation_weights, populate_plate_continuum,
+};
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::math::simd;
 use crate::phs::{
-    DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
+    DiracJunction, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
     ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, SubspaceFdnCoupler,
     UnitaryFdnBank,
 };
 use fearless_simd::Level;
-use std::f64::consts::{E, PI, TAU};
+use std::f64::consts::{PI, TAU};
 
 /// Number of orthotropic fan-braced spruce top-plate modes (multiple of `SIMD_PAD = 8`).
 pub const GUITAR_TOP_MODES: usize = 128;
@@ -121,7 +125,13 @@ impl GuitarBody {
             sample_rate_hz,
         )?;
         let cavity = build_guitar_cavity(params.body_a0_freq_hz, params.body_damping_scale);
-        let fdn = build_studio_fdn(params.room_fdn_rt60_s, sample_rate_hz)?;
+        let fdn = build_studio_fdn(
+            &GUITAR_FDN_PRIMES_48K,
+            params.room_fdn_rt60_s,
+            (0.02, 2.0),
+            GUITAR_FDN_LP_HZ,
+            sample_rate_hz,
+        )?;
         let mut room = SubspaceFdnCoupler::partitioned_zero_mean(
             fdn,
             0..GUITAR_FDN_SUBSPACE_MODES,
@@ -284,7 +294,7 @@ impl GuitarBody {
         let rad_l: Vec<f64> = (0..GUITAR_TOP_MODES)
             .map(|k| {
                 self.si_base_rad_l[k]
-                    * rayleigh_nearfield_eff(
+                    * RayleighNearfieldFilter::nearfield_efficiency(
                         self.top_bank.freq_hz[k],
                         self.plate_radius_m,
                         self.mic_distance_m,
@@ -294,7 +304,7 @@ impl GuitarBody {
         let rad_r: Vec<f64> = (0..GUITAR_TOP_MODES)
             .map(|k| {
                 self.si_base_rad_r[k]
-                    * rayleigh_nearfield_eff(
+                    * RayleighNearfieldFilter::nearfield_efficiency(
                         self.top_bank.freq_hz[k],
                         self.plate_radius_m,
                         self.mic_distance_m,
@@ -520,57 +530,49 @@ impl GuitarBody {
         self.cavity.r_h = cav_new.r_h;
 
         // 3. Continuous orthotropic spruce top-plate Skudrzyk continuum (720 Hz .. 14.0 kHz).
-        let f_start = (t1_hz * 3.65).max(720.0);
-        let f_end = 14_000.0_f64;
-        let rem = (GUITAR_TOP_MODES - LOW_TOP_MODES) as f64;
-        let log_step = (f_end / f_start).ln() / (rem - 1.0).max(1.0);
-        let dens_norm = log_step.powf(0.25);
-        let hf_fc = params.body_hf_rolloff_hz.max(1_200.0);
-
-        for idx in LOW_TOP_MODES..GUITAR_TOP_MODES {
-            let u = (idx - LOW_TOP_MODES) as f64 / (rem - 1.0).max(1.0);
-            let jitter = 1.0 + 0.014 * ((idx as f64 * 1.618_033_988_7) * PI).sin();
-            let hz = (f_start * (f_end / f_start).powf(u) * jitter).min(14_600.0);
-            self.top_bank.freq_hz[idx] = hz;
-
-            // Orthotropic Sitka spruce hysteretic Q (~9.5..6.0 across 0.7..14 kHz -> smooth modal overlap).
-            let q_wood = (9.5 / (1.0 + 0.30 * (hz / 2_500.0).powf(0.55))).max(4.5);
-            let sigma = (PI * hz / q_wood) * params.body_damping_scale;
-            self.top_bank.sigma_s_inv[idx] = sigma.clamp(36.0, 9_500.0);
-
-            // Physical bridge-mass loading (`m_bridge ~ 22 g` rosewood bridge + bone saddle)
-            // keeps continuum bridge mobility `br_v` compact (preventing high-frequency Schur
-            // admittance clamping) while Sitka spruce treble bridge-bar radiation coincidence
-            // (`~1.8-6 kHz`, Meyer 1983) projects authentic concert fingernail presence & air.
-            let wood_lp = 1.0 / (1.0 + (hz / hf_fc).powi(2)).powf(0.60);
-            let bridge_lp = 1.0 / (1.0 + (hz / 8_500.0).powi(2)).powf(0.25);
-            let treble_coinc = (1.0 + (hz / 1_850.0).powi(2)).powf(0.46);
-            let rad_hf_proj = ((hz / f_start).powf(0.87) * treble_coinc).clamp(1.0, 26.0);
-
-            let sgn_b = if (idx as f64 * 2.399_963_229_7).sin() >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
-            let amp_var = 0.88 + 0.20 * (idx as f64 * E).cos().abs();
-
-            let br_v = sgn_b * 0.56 * dens_norm * bridge_lp * amp_var * inv_sqrt_m;
-            self.bridge_v_acc.phi[idx] = br_v;
-            self.bridge_h_acc.phi[idx] = 0.30 * br_v * (idx as f64 * 1.732_050_8).cos();
-            self.top_area_acc.phi[idx] = 0.0;
-
-            let rad_amp = sgn_b
-                * dist_gain
-                * 1.62
-                * dens_norm
-                * rad_hf_proj
-                * wood_lp
-                * amp_var
-                * inv_sqrt_m;
-            let pan = (0.14 / r_mic.sqrt()).min(0.24) * (idx as f64 * 1.29).sin();
-            self.rad_l[idx] = rad_amp * (1.0 + pan);
-            self.rad_r[idx] = rad_amp * (1.0 - pan);
-        }
+        const GUITAR_CONT_ZONES: [PluckedContinuumZone; 1] =
+            [PluckedContinuumZone { base: 1.0, slope: 0.0, min_weight: 1.0 }];
+        populate_plate_continuum(
+            &mut self.top_bank,
+            core::slice::from_mut(&mut self.bridge_v_acc),
+            core::slice::from_mut(&mut self.bridge_h_acc),
+            &mut self.top_area_acc,
+            &mut self.rad_l,
+            &mut self.rad_r,
+            &ContinuumParams {
+                n_low: LOW_TOP_MODES,
+                n_total: GUITAR_TOP_MODES,
+                f_start: (t1_hz * 3.65).max(720.0),
+                f_end: 14_000.0,
+                f_max: 14_600.0,
+                jitter: 0.014,
+                q_base: 9.5,
+                q_hf_drop: 0.30,
+                q_ref_hz: 2_500.0,
+                q_floor: 4.5,
+                sigma_scale: params.body_damping_scale,
+                sigma_clamp: (36.0, 9_500.0),
+                hf_fc: params.body_hf_rolloff_hz.max(1_200.0),
+                wood_lp_exp: 0.60,
+                bridge_lp_hz: 8_500.0,
+                bridge_lp_exp: 0.25,
+                coinc_hz: 1_850.0,
+                coinc_exp: 0.46,
+                rad_hf_exp: 0.87,
+                rad_hf_max: 26.0,
+                bridge_amp: 0.56,
+                bridge_h_ratio: 0.30,
+                rad_amp: 1.62,
+                amp_var_scale: 0.20,
+                dist_gain,
+                inv_sqrt_m,
+                pan_num: 0.14,
+                pan_max: 0.24,
+                inv_sqrt_r: 1.0 / r_mic.sqrt(),
+                zones: &GUITAR_CONT_ZONES,
+                zone_gains: &[1.0],
+            },
+        );
 
         for k in 0..GUITAR_TOP_MODES {
             self.si_base_sigma[k] = self.top_bank.sigma_s_inv[k];
@@ -581,25 +583,19 @@ impl GuitarBody {
         }
 
         // Physical radiation-impedance scaling for clean close-mic studio FDN presence.
-        let mut fdn_rad_sq = 0.0_f64;
-        for &m in &self.fdn_modes {
-            let k = m.min(GUITAR_TOP_MODES - 1);
-            fdn_rad_sq += 0.5 * (self.rad_l[k] * self.rad_l[k] + self.rad_r[k] * self.rad_r[k]);
-        }
-        let fdn_rad_scale = 20.0 * fdn_rad_sq.sqrt().max(0.5);
-        let norm = 1.0 / (GUITAR_FDN_CH as f64).sqrt();
-        let rad_gain = params.room_fdn_wet * fdn_rad_scale;
+        fill_fdn_radiation_weights(
+            &self.rad_l,
+            &self.rad_r,
+            &self.fdn_modes,
+            20.0,
+            0.5,
+            params.room_fdn_wet,
+            &mut self.si_base_fdn_rad_l,
+            &mut self.si_base_fdn_rad_r,
+        );
         for ch in 0..GUITAR_FDN_CH {
             self.si_base_fdn_phi[ch] = BASE_FDN_PORT_ANGLE;
             self.si_base_fdn_rt60_s[ch] = params.room_fdn_rt60_s * (0.88 + 0.015 * ch as f64);
-            let sign = if ch % 4 < 2 { 1.0 } else { -1.0 };
-            if ch % 2 == 0 {
-                self.si_base_fdn_rad_l[ch] = norm * sign * rad_gain;
-                self.si_base_fdn_rad_r[ch] = 0.0;
-            } else {
-                self.si_base_fdn_rad_l[ch] = 0.0;
-                self.si_base_fdn_rad_r[ch] = norm * sign * rad_gain;
-            }
         }
     }
 
@@ -709,7 +705,7 @@ impl GuitarBody {
         let rad_l_eff: Vec<f64> = (0..GUITAR_TOP_MODES)
             .map(|k| {
                 self.rad_l[k]
-                    * rayleigh_nearfield_eff(
+                    * RayleighNearfieldFilter::nearfield_efficiency(
                         self.top_bank.freq_hz[k],
                         self.plate_radius_m,
                         self.mic_distance_m,
@@ -719,7 +715,7 @@ impl GuitarBody {
         let rad_r_eff: Vec<f64> = (0..GUITAR_TOP_MODES)
             .map(|k| {
                 self.rad_r[k]
-                    * rayleigh_nearfield_eff(
+                    * RayleighNearfieldFilter::nearfield_efficiency(
                         self.top_bank.freq_hz[k],
                         self.plate_radius_m,
                         self.mic_distance_m,
@@ -740,17 +736,6 @@ impl GuitarBody {
     }
 }
 
-/// Exact finite-distance 3D spherical-wave Rayleigh radiation efficiency
-/// `|(j w + c / r_mic) / (j w + c / a_eff)|` (Kinsler & Frey Ch. 7).
-#[inline]
-fn rayleigh_nearfield_eff(freq_hz: f64, plate_radius_m: f64, mic_distance_m: f64) -> f64 {
-    const C_AIR: f64 = 343.2;
-    let w = TAU * freq_hz.max(0.0);
-    let w_a = C_AIR / plate_radius_m.clamp(0.10, 0.28);
-    let w_r = C_AIR / mic_distance_m.clamp(0.20, 2.0);
-    ((w * w + w_r * w_r) / (w * w + w_a * w_a)).sqrt()
-}
-
 fn build_guitar_cavity(a0_rigid_hz: f64, damping_scale: f64) -> HelmholtzCavityPort {
     // Classical guitar internal cavity ~ 15.5 liters, 85 mm diameter circular soundhole.
     // Soundhole air-neck viscous drag scales weakly (sqrt) with player chest-plate damping,
@@ -765,19 +750,4 @@ fn build_guitar_cavity(a0_rigid_hz: f64, damping_scale: f64) -> HelmholtzCavityP
     // Authentic Fletcher & Rossing / Christensen-Vistisen classical guitar A0 Q (~14..20).
     let r_h = (mass_h * omega / 22.0) * damping_scale.max(0.25).sqrt();
     HelmholtzCavityPort::from_geometry(vol_m3, area_m2, l_eff, r_h)
-}
-
-fn build_studio_fdn(rt60_s: f64, sr: f64) -> Result<UnitaryFdnBank, &'static str> {
-    let delays: Vec<f64> = GUITAR_FDN_PRIMES_48K.iter().map(|&p| p / 48_000.0).collect();
-    let rt60s: Vec<f64> = (0..GUITAR_FDN_CH)
-        .map(|c| rt60_s * (0.88 + 0.015 * c as f64))
-        .collect();
-    UnitaryFdnBank::new(
-        FdnMixerKind::Fwht16,
-        &delays,
-        &rt60s,
-        GUITAR_FDN_LP_HZ,
-        sr,
-        96_000.0,
-    )
 }

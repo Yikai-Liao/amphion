@@ -1,0 +1,490 @@
+//! Shared real-time multiphysics engine ([`PluckedEngine`]) uniting plucked strings,
+//! conservative multi-zone Schur bridge coupling, [`PluckedResonator`], and causal 3D
+//! Rayleigh radiation for thin concrete chordophones (e.g., [`super::super::Guzheng`],
+//! [`super::super::Pipa`]).
+//!
+//! # Information Hiding & Contract
+//! - **Hides**: Frame-stepping orchestration, saddle polarization exchange, multi-zone
+//!   Schur bridge slicing, macro normalization, analytical energy ledger bookkeeping,
+//!   true-dry FDN state clearing, and zero-alloc `prepare`/`reset`/`process_block`.
+//! - **Zero instrument branches**: Instrument-specific fingering, fretting, and picking
+//!   techniques (`按音`/`摇指` for Guzheng, `6相24品`/5-finger `轮指` for Pipa) stay
+//!   exclusively inside each concrete instrument module.
+
+use super::RayleighNearfieldFilter;
+use super::body::{PluckedBodyProfile, PluckedBodyTuning, PluckedResonator};
+use super::schur::PluckedSchurBridge;
+use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
+use crate::MacroParams;
+use crate::instruments::chordophones::bowed::couple_banks_cayley_2way;
+use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+
+/// Normalized macro modifiers computed from [`MacroParams`].
+#[derive(Clone, Copy, Debug)]
+pub struct PluckedMacroMods {
+    /// Exciter stiffness/edge hardness multiplier (`0.65..1.35`).
+    pub hardness: f64,
+    /// Centered normalized exciter position offset (`m.exciter_position - 0.5`).
+    pub exciter_pos_delta: f64,
+    /// String bending inharmonicity multiplier (`0.50..1.50`).
+    pub inharm: f64,
+    /// String damping rate multiplier (`1 / (0.60 + 0.80 * decay_time)`).
+    pub decay: f64,
+    /// Bridge coupling multiplier (`0.50..1.50`).
+    pub bridge: f64,
+    /// Soundbox geometric scale multiplier (`0.85..1.15`).
+    pub size: f64,
+    /// Normalized studio room wet factor (`0.0` at true dry, `1.0` at default `0.5`).
+    pub mic_wet: f64,
+}
+
+/// Computes shared normalized macro modifiers for any plucked chordophone.
+#[inline]
+pub fn plucked_macro_mods(m: &MacroParams) -> PluckedMacroMods {
+    PluckedMacroMods {
+        hardness: 0.65 + 0.70 * m.exciter_hardness,
+        exciter_pos_delta: m.exciter_position - 0.5,
+        inharm: 0.50 + 1.00 * m.resonator_inharmonicity,
+        decay: 1.0 / (0.60 + 0.80 * m.resonator_decay_time),
+        bridge: 0.50 + 1.00 * m.body_coupling,
+        size: 0.85 + 0.30 * m.body_size,
+        mic_wet: 2.0 * m.room_mix,
+    }
+}
+
+/// Bridge and saddle coupling constants for one plucked chordophone frame step.
+#[derive(Clone, Copy, Debug)]
+pub struct PluckedBridgeCoupling {
+    /// Clamped vertical bridge-slope coupling range `(min, max)`.
+    pub v_clamp: (f64, f64),
+    /// Horizontal-to-vertical bridge coupling ratio.
+    pub h_ratio: f64,
+    /// Saddle vertical-to-horizontal polarization exchange ratio.
+    pub pol_ratio: f64,
+}
+
+/// Construction configuration for [`PluckedEngine`].
+#[derive(Clone, Copy, Debug)]
+pub struct PluckedEngineConfig<'a> {
+    /// Static open-string specifications (length must be divisible by `body_profile.bridge_zones`).
+    pub string_specs: &'a [PluckedStringSpec],
+    /// Vertical modes per string (SIMD-aligned multiple of 8).
+    pub n_vert: usize,
+    /// Horizontal modes per string carrying DAFx25 SAV (SIMD-aligned multiple of 8).
+    pub n_horiz: usize,
+    /// Initial pure-SI string parameters.
+    pub string_params: &'a PluckedStringParams,
+    /// Declarative soundbox profile.
+    pub body_profile: &'static PluckedBodyProfile,
+    /// Initial soundbox tuning.
+    pub body_tuning: &'a PluckedBodyTuning,
+    /// Initial Rayleigh radiation parameters `(plate_radius_m, mic_distance_m, dc_hz)`.
+    pub rayleigh_cfg: (f64, f64, f64),
+    /// Bridge and saddle coupling ratios.
+    pub bridge_coupling: PluckedBridgeCoupling,
+    /// Default fallback string index for isolated pitch bend after reset.
+    pub default_last_string: usize,
+    /// Nominal close-mic output gain scaling.
+    pub output_gain: f64,
+}
+
+/// Complete real-time Port-Hamiltonian engine for multi-string plucked chordophones.
+#[derive(Clone, Debug)]
+pub struct PluckedEngine {
+    sample_rate_hz: f64,
+    dt: f64,
+    strings: Box<[PluckedString]>,
+    body: PluckedResonator,
+    bridge: PluckedSchurBridge,
+    rayleigh: RayleighNearfieldFilter,
+    bridge_coupling: PluckedBridgeCoupling,
+    c_bridge_v_base: f64,
+    default_last_string: usize,
+    output_gain: f64,
+    sample_counter: u64,
+    pluck_seq: u64,
+    last_plucked_string: usize,
+    pedal: f64,
+    pitch_bend_semi: f64,
+    expression: f64,
+    macros: MacroParams,
+    lossless_audit: bool,
+    dirac_counters: PrimitiveUsageCounters,
+    last_dissipated_j: f64,
+    last_external_work_j: f64,
+}
+
+impl PluckedEngine {
+    /// Constructs a [`PluckedEngine`] from `cfg` at `sample_rate_hz`.
+    pub fn new(cfg: PluckedEngineConfig<'_>, sample_rate_hz: f64) -> Result<Self, &'static str> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+            return Err("plucked engine sample rate must be finite and positive");
+        }
+        let n_str = cfg.string_specs.len();
+        if n_str == 0 || n_str % cfg.body_profile.bridge_zones != 0 {
+            return Err("plucked string count must be positive and divisible by bridge_zones");
+        }
+        let mut strings_vec = Vec::with_capacity(n_str);
+        for &spec in cfg.string_specs {
+            strings_vec.push(PluckedString::new(
+                spec,
+                cfg.string_params,
+                cfg.n_vert,
+                cfg.n_horiz,
+                sample_rate_hz,
+            )?);
+        }
+        let body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
+        let rayleigh = RayleighNearfieldFilter::new(
+            cfg.rayleigh_cfg.0,
+            cfg.rayleigh_cfg.1,
+            cfg.rayleigh_cfg.2,
+            sample_rate_hz,
+        );
+        let default_last = cfg.default_last_string.min(n_str - 1);
+        Ok(Self {
+            sample_rate_hz,
+            dt: 1.0 / sample_rate_hz,
+            strings: strings_vec.into_boxed_slice(),
+            body,
+            bridge: PluckedSchurBridge::new(),
+            rayleigh,
+            bridge_coupling: cfg.bridge_coupling,
+            c_bridge_v_base: 1.0,
+            default_last_string: default_last,
+            output_gain: cfg.output_gain,
+            sample_counter: 0,
+            pluck_seq: 0,
+            last_plucked_string: default_last,
+            pedal: 0.0,
+            pitch_bend_semi: 0.0,
+            expression: 1.0,
+            macros: MacroParams::default(),
+            lossless_audit: false,
+            dirac_counters: PrimitiveUsageCounters::default(),
+            last_dissipated_j: 0.0,
+            last_external_work_j: 0.0,
+        })
+    }
+
+    /// Active sample rate (`Hz`).
+    #[inline]
+    pub fn sample_rate_hz(&self) -> f64 {
+        self.sample_rate_hz
+    }
+
+    /// Active sample period (`s`).
+    #[inline]
+    pub fn dt(&self) -> f64 {
+        self.dt
+    }
+
+    /// Monotonic frame counter.
+    #[inline]
+    pub fn sample_counter(&self) -> u64 {
+        self.sample_counter
+    }
+
+    /// Advances and returns the monotonic pluck sequence counter.
+    #[inline]
+    pub fn next_pluck_seq(&mut self) -> u64 {
+        self.pluck_seq += 1;
+        self.pluck_seq
+    }
+
+    /// Sets the most recently plucked string index (fallback for isolated pitch bend).
+    #[inline]
+    pub fn set_last_plucked_string(&mut self, idx: usize) {
+        self.last_plucked_string = idx.min(self.strings.len() - 1);
+    }
+
+    /// Active expression multiplier (`[0, 1]`).
+    #[inline]
+    pub fn expression(&self) -> f64 {
+        self.expression
+    }
+
+    /// Active live pitch bend in semitones (`[-12, 12]`).
+    #[inline]
+    pub fn pitch_bend_semi(&self) -> f64 {
+        self.pitch_bend_semi
+    }
+
+    /// Whether Gate G2 lossless Hamiltonian audit mode is active.
+    #[inline]
+    pub fn lossless_audit(&self) -> bool {
+        self.lossless_audit
+    }
+
+    /// Borrows all physical strings.
+    #[inline]
+    pub fn strings(&self) -> &[PluckedString] {
+        &self.strings
+    }
+
+    /// Mutably borrows all physical strings.
+    #[inline]
+    pub fn strings_mut(&mut self) -> &mut [PluckedString] {
+        &mut self.strings
+    }
+
+    /// Updates base vertical bridge-slope lever coupling ratio.
+    #[inline]
+    pub fn set_bridge_lever_ratio(&mut self, lever: f64) {
+        self.c_bridge_v_base = lever;
+    }
+
+    /// Reconfigures soundbox tuning and causal 3D Rayleigh near-field radiation in place.
+    pub fn apply_body_and_rayleigh(
+        &mut self,
+        tuning: &PluckedBodyTuning,
+        plate_radius_m: f64,
+        mic_distance_m: f64,
+    ) {
+        self.body.apply_tuning(tuning);
+        self.rayleigh
+            .configure(plate_radius_m, mic_distance_m, self.sample_rate_hz);
+    }
+
+    /// Computes normalized macro modifiers from the active [`MacroParams`].
+    #[inline]
+    pub fn macro_modifiers(&self) -> PluckedMacroMods {
+        plucked_macro_mods(&self.macros)
+    }
+
+    /// Steps one frame in `f64` precision across all strings, `1..=3` Schur bridge zones,
+    /// soundboard + optional Helmholtz cavity, studio FDN, and 3D Rayleigh radiation.
+    pub fn step_frame_f64(&mut self) -> (f64, f64) {
+        let dt = self.dt;
+        let bridge_mod = self.macro_modifiers().bridge;
+        let bc = self.bridge_coupling;
+        let c_bridge_v = (self.c_bridge_v_base * bridge_mod).clamp(bc.v_clamp.0, bc.v_clamp.1);
+        let c_bridge_h = bc.h_ratio * c_bridge_v;
+        let kappa_vh = bc.pol_ratio * c_bridge_v;
+
+        let mut step_diss_j = 0.0_f64;
+        let mut step_ext_work_j = 0.0_f64;
+
+        for st in self.strings.iter_mut() {
+            let (d, w) = st.step_local(dt, self.lossless_audit);
+            step_diss_j += d;
+            step_ext_work_j += w;
+        }
+        for st in self.strings.iter_mut() {
+            if self.lossless_audit || st.is_active() {
+                couple_banks_cayley_2way(
+                    &mut st.vert_bank,
+                    &st.pol_v_acc,
+                    &mut st.horiz_bank,
+                    &st.pol_h_acc,
+                    kappa_vh,
+                    dt,
+                    &mut self.dirac_counters,
+                );
+            }
+        }
+        let n_zones = self.body.bridge_zones();
+        let zone_size = self.strings.len() / n_zones;
+        for z in 0..n_zones {
+            let lo = z * zone_size;
+            let slice = &mut self.strings[lo..lo + zone_size];
+            self.bridge.couple_vertical_slice(
+                slice,
+                &mut self.body.top_bank,
+                &self.body.bridge_v_acc[z],
+                c_bridge_v,
+                dt,
+                self.lossless_audit,
+            );
+            self.bridge.couple_horizontal_slice(
+                slice,
+                &mut self.body.top_bank,
+                &self.body.bridge_h_acc[z],
+                c_bridge_h,
+                dt,
+                self.lossless_audit,
+            );
+        }
+
+        let (u_h_mid, bc_diss) = self.body.step_with_diss(dt);
+        if !self.lossless_audit {
+            step_diss_j += bc_diss;
+        }
+        let (fdn_lr, fdn_diss) = self.body.step_fdn_with_diss();
+        if !self.lossless_audit {
+            step_diss_j += fdn_diss;
+        }
+
+        self.sample_counter += 1;
+        self.last_dissipated_j += step_diss_j;
+        self.last_external_work_j += step_ext_work_j;
+
+        let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr);
+        let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
+        let gain = self.output_gain * (0.70 + 0.60 * self.macros.resonator_brightness);
+        (p_l * gain, p_r * gain)
+    }
+
+    /// Re-discretizes all strings, soundbox, and Rayleigh filter for `sample_rate_hz`.
+    pub fn prepare(
+        &mut self,
+        sample_rate_hz: f64,
+        plate_radius_m: f64,
+        mic_distance_m: f64,
+    ) -> Result<(), &'static str> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+            return Err("plucked engine sample rate must be finite and positive");
+        }
+        self.sample_rate_hz = sample_rate_hz;
+        self.dt = 1.0 / sample_rate_hz;
+        self.rayleigh
+            .configure(plate_radius_m, mic_distance_m, sample_rate_hz);
+        for st in self.strings.iter_mut() {
+            st.prepare(sample_rate_hz)?;
+        }
+        self.body.prepare(sample_rate_hz)
+    }
+
+    /// Resets dynamic state across all strings, soundbox, Rayleigh filter, and control state.
+    pub fn reset(
+        &mut self,
+        string_params: &PluckedStringParams,
+        mut beta_for: impl FnMut(&PluckedString) -> f64,
+        idle_mute_s_inv: Option<f64>,
+    ) {
+        for st in self.strings.iter_mut() {
+            let beta = beta_for(st);
+            st.reset(string_params, beta);
+            if let Some(rate) = idle_mute_s_inv
+                && !self.lossless_audit
+            {
+                st.apply_release_damping(rate);
+            }
+        }
+        self.body.reset();
+        self.rayleigh.reset();
+        self.sample_counter = 0;
+        self.pluck_seq = 0;
+        self.last_plucked_string = self.default_last_string;
+        self.pedal = 0.0;
+        self.pitch_bend_semi = 0.0;
+        self.expression = 1.0;
+        self.last_dissipated_j = 0.0;
+        self.last_external_work_j = 0.0;
+    }
+
+    /// Releases held string(s) matching `note`, applying per-string passive damping rate.
+    pub fn note_off(&mut self, note: u8, mut damp_rate_for: impl FnMut(&PluckedString) -> f64) {
+        for st in self.strings.iter_mut() {
+            if st.key_down && st.active_midi == note {
+                st.key_down = false;
+                if self.pedal < 0.5 && !self.lossless_audit {
+                    let rate = damp_rate_for(st);
+                    st.apply_release_damping(rate);
+                }
+            }
+        }
+    }
+
+    /// Updates sustain pedal state in `[0, 1]`.
+    #[inline]
+    pub fn set_pedal(&mut self, pedal: f64) {
+        if pedal.is_finite() {
+            self.pedal = pedal.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Applies live pitch bend exclusively to currently held string(s), falling back to the
+    /// most recently plucked string while leaving unbent ringing companion strings untouched.
+    pub fn set_pitch_bend(&mut self, semitones: f64) {
+        if !semitones.is_finite() {
+            return;
+        }
+        self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
+        let mut bent_any = false;
+        for st in self.strings.iter_mut() {
+            if st.key_down {
+                st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
+                bent_any = true;
+            }
+        }
+        if !bent_any {
+            let idx = self.last_plucked_string.min(self.strings.len() - 1);
+            let st = &mut self.strings[idx];
+            st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
+        }
+    }
+
+    /// Updates expression multiplier in `[0, 1]`.
+    #[inline]
+    pub fn set_expression(&mut self, value: f64) {
+        if value.is_finite() {
+            self.expression = value.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Validates and updates [`MacroParams`], clearing studio FDN memory on dry/wet transitions.
+    /// Returns `true` when the caller should refresh instrument parameter caches.
+    pub fn set_macros(&mut self, params: &MacroParams) -> bool {
+        if !params.is_valid() {
+            return false;
+        }
+        let was_dry = self.macros.room_mix <= 1e-6;
+        let now_dry = params.room_mix <= 1e-6;
+        self.macros = *params;
+        if was_dry != now_dry {
+            self.body.room.reset();
+        }
+        true
+    }
+
+    /// Renders a stereo block in `f32`, resetting per-block dissipation and work ledgers.
+    pub fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
+        self.last_dissipated_j = 0.0;
+        self.last_external_work_j = 0.0;
+        let frames = out_left.len().min(out_right.len());
+        for f in 0..frames {
+            let (l, r) = self.step_frame_f64();
+            out_left[f] = l as f32;
+            out_right[f] = r as f32;
+        }
+    }
+
+    /// Enables or disables Gate G2 lossless Hamiltonian audit mode across all primitives.
+    pub fn set_lossless_audit(&mut self, enabled: bool) {
+        self.lossless_audit = enabled;
+        for st in self.strings.iter_mut() {
+            st.set_lossless_audit(enabled);
+        }
+        self.body.set_lossless_audit(enabled);
+    }
+
+    /// Returns the instantaneous Port-Hamiltonian energy ledger.
+    pub fn energy_ledger(&self) -> EnergyLedger {
+        let mut linear_j = self.body.plate_and_cavity_energy_j();
+        let mut nonlinear_j = 0.0_f64;
+        for st in self.strings.iter() {
+            let (sl, snl) = st.energies_j();
+            linear_j += sl;
+            nonlinear_j += snl;
+        }
+        EnergyLedger {
+            linear_j,
+            nonlinear_j,
+            wave_j: self.body.fdn_energy_j(),
+            dissipated_j: self.last_dissipated_j,
+            external_work_j: self.last_external_work_j,
+        }
+    }
+
+    /// Returns aggregated Gate G9 narrow-waist primitive execution counters.
+    pub fn primitive_usage(&self) -> PrimitiveUsageCounters {
+        let mut total = self.dirac_counters;
+        total.merge(self.bridge.usage_counters());
+        total.merge(self.body.usage_counters());
+        for st in self.strings.iter() {
+            total.merge(st.usage_counters());
+        }
+        total
+    }
+}

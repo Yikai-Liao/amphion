@@ -15,7 +15,8 @@ pub mod guitar;
 pub mod guzheng;
 /// Plucked 4-string Chinese concert Pipa (`Pipa`, 琵琶).
 pub mod pipa;
-/// Shared Layer-2.5 plucked chordophone multiphysics substrate (`PluckedString`, `PluckedSchurBridge`).
+/// Shared Layer-2.5 plucked chordophone multiphysics substrate (`PluckedEngine`,
+/// `PluckedResonator`, `PluckedString`, `PluckedSchurBridge`, `BoundedParams`).
 pub mod plucked;
 /// Bowed 4-string Stradivarius concert violin (`ConcertViolin`).
 pub mod violin;
