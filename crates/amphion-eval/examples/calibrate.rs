@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::instruments::chordophones::{
-    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
+    BowedCello, ClassicalGuitar, ConcertViolin, Guzheng, Pipa,
 };
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
 use amphion_core::instruments::chordophones::guitar::GuitarBody;
@@ -23,11 +23,12 @@ use amphion_core::instruments::{
     DefaultPresetSpec, Instrument, InstrumentId, PhysicalCalibrationPreset, apply_preset,
 };
 use amphion_core::phs::{
-    FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
+    ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
 use amphion_eval::calibrator::bptt_modal::Stage2BpttWindow;
+use amphion_eval::io::dispatch_midi_event;
 use amphion_eval::{
-    AudioBuffer, CalibrationConfig, CalibrationTarget, MidiEvent, MidiEventKind, ModalFdnBpttModel,
+    AudioBuffer, CalibrationConfig, CalibrationTarget, MidiEvent, ModalFdnBpttModel,
     PassiveBodyBaseline, PassiveBodyBpttBounds, PassiveBodyBpttPreset, PhysicalCalibrator,
     Stage2BodyBpttCalibrator, Stage2BpttConfig, build_calibration_provenance,
     evaluate_objective_breakdown, load_wav, parse_midi_events, render_instrument_events,
@@ -154,7 +155,6 @@ struct CliArgs {
     bptt_lr: f64,
     bptt_knots: Option<usize>,
     bptt_parity_knots: Option<usize>,
-    bptt_modes: usize,
     bptt_seconds: f64,
     bptt_start: f64,
     bptt_l2: f64,
@@ -229,7 +229,6 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut bptt_lr = 0.025_f64;
     let mut bptt_knots = None;
     let mut bptt_parity_knots = None;
-    let mut bptt_modes = 128_usize;
     let mut bptt_seconds = 1.5_f64;
     let mut bptt_start = -1.0_f64;
     let mut bptt_l2 = 5e-4_f64;
@@ -314,7 +313,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 );
             }
             "--bptt-modes" => {
-                bptt_modes = next_val(&mut i, a)?
+                let _parsed: usize = next_val(&mut i, a)?
                     .parse()
                     .map_err(|e| format!("invalid --bptt-modes: {e}"))?;
             }
@@ -346,8 +345,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 calib_sr = next_val(&mut i, a)?
                     .parse()
                     .map_err(|e| format!("invalid --calib-sr: {e}"))?;
-                if calib_sr != 0 && calib_sr < 16_000 {
-                    return Err("--calib-sr must be 0 (native) or >= 16000".into());
+                if calib_sr != 0 && calib_sr < 48_000 {
+                    return Err("--calib-sr must be 0 (native) or >= 48000".into());
                 }
             }
             "--threads" => {
@@ -388,7 +387,6 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         bptt_lr,
         bptt_knots,
         bptt_parity_knots,
-        bptt_modes,
         bptt_seconds,
         bptt_start,
         bptt_l2,
@@ -532,23 +530,6 @@ fn build_model_from_plucked_resonator(
     sr_f: f64,
 ) -> Result<ModalFdnBpttModel, String> {
     build_modal_fdn_model(body.fdn(), &body.fdn_modes, baseline, sr_f)
-}
-
-fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {
-    match ev.kind {
-        MidiEventKind::NoteOn { note, velocity } => {
-            inst.note_on(note, f64::from(velocity) / 127.0);
-        }
-        MidiEventKind::NoteOff { note } => inst.note_off(note),
-        MidiEventKind::Pedal { value } => inst.set_pedal(value),
-        MidiEventKind::Expression { value } => inst.set_expression(value),
-        MidiEventKind::PitchBend { semitones } => inst.set_pitch_bend(semitones),
-        MidiEventKind::AllNotesOff => {
-            for note in 0..128_u8 {
-                inst.note_off(note);
-            }
-        }
-    }
 }
 
 struct BowedBridgeCapture {
@@ -740,42 +721,6 @@ fn capture_bowed_bridge_drive(
     }
 }
 
-fn extract_chordophone_gpu_tables(
-    spec: &TargetSpec,
-    sr: f64,
-    preset: Option<&PhysicalCalibrationPreset>,
-) -> Result<Option<ChordophoneGpuBodyTables>, String> {
-    let apply = |inst: &mut dyn Instrument| -> Result<(), String> {
-        if let Some(p) = preset {
-            apply_preset(spec.id, inst, p).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    };
-    match spec.id {
-        InstrumentId::ConcertViolin => {
-            let mut v = ConcertViolin::new(sr)?;
-            apply(&mut v)?;
-            Ok(Some(v.gpu_body_tables()))
-        }
-        InstrumentId::BowedCello => {
-            let mut c = BowedCello::new(sr)?;
-            apply(&mut c)?;
-            Ok(Some(c.gpu_body_tables()))
-        }
-        InstrumentId::Erhu => {
-            let mut e = Erhu::new(sr)?;
-            apply(&mut e)?;
-            Ok(Some(e.gpu_body_tables()))
-        }
-        InstrumentId::ClassicalGuitar => {
-            let mut g = ClassicalGuitar::new(sr)?;
-            apply(&mut g)?;
-            Ok(Some(g.gpu_body_tables()))
-        }
-        _ => Ok(None),
-    }
-}
-
 fn record_snare_excitation_and_bundle(
     spec: &TargetSpec,
     sr: u32,
@@ -827,60 +772,6 @@ fn record_snare_excitation_and_bundle(
         *v *= dt;
     }
     Ok((drive_v, drive_h, bundle))
-}
-
-fn build_generic_modal_body(
-    spec: &TargetSpec,
-    n_modes: usize,
-    sr: f64,
-) -> Result<(ModalFdnBpttModel, PassiveBodyBaseline), String> {
-    let nm = n_modes.max(32);
-    let mut freqs = Vec::with_capacity(nm);
-    let mut sigmas = Vec::with_capacity(nm);
-    let mut bw_v = Vec::with_capacity(nm);
-    let mut bw_h = Vec::with_capacity(nm);
-    let mut rad_l = Vec::with_capacity(nm);
-    let mut rad_r = Vec::with_capacity(nm);
-    for m in 0..nm {
-        let u = m as f64 / (nm - 1) as f64;
-        let f = spec.body_f_min_hz * (spec.body_f_max_hz / spec.body_f_min_hz).powf(u);
-        freqs.push(f);
-        sigmas.push((6.0 + 0.015 * f).clamp(4.0, 2_500.0));
-        let sgn = if m % 2 == 0 { 1.0 } else { -1.0 };
-        bw_v.push(0.20 * sgn / (nm as f64).sqrt());
-        bw_h.push(0.08 * (-sgn) / (nm as f64).sqrt());
-        rad_l.push(0.35 * sgn / (nm as f64).sqrt());
-        rad_r.push(0.35 * sgn / (nm as f64).sqrt());
-    }
-    let bank = ModalBank::from_spec(
-        ModalBankSpec {
-            freq_hz: freqs,
-            sigma_s_inv: sigmas,
-            inv_mass: vec![1.0; nm],
-            discretization: ModalDiscretization::PrewarpedCayley,
-            nonlinear: None,
-        },
-        sr,
-    )?;
-    let delays: Vec<f64> = (0..16).map(|c| (211 + 29 * c) as f64 / 48_000.0).collect();
-    let mut fdn =
-        UnitaryFdnBank::new(FdnMixerKind::Fwht16, &delays, &[0.45; 16], 0.0, sr, sr.max(96_000.0))?;
-    for ch in 0..16 {
-        fdn.set_port_angle(ch, 0.045);
-    }
-    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
-        &bank,
-        nm,
-        &bw_v,
-        &bw_h,
-        &rad_l,
-        &rad_r,
-        Some(&fdn),
-    )?;
-    let modal_rad = baseline.modal_rad_mono();
-    let coupled: Vec<usize> = (0..16).map(|c| (c * nm) / 16).collect();
-    let model = ModalFdnBpttModel::new(bank, nm, sr, bw_v, bw_h, modal_rad, Some(fdn), coupled)?;
-    Ok((model, baseline))
 }
 
 fn find_active_window_start(signal: &[f64], win_len: usize) -> usize {
@@ -983,11 +874,29 @@ fn eval_native_loss(
     Ok(evaluate_objective_breakdown(master, events, &rendered.mono, cfg).total_loss)
 }
 
+fn supports_stage2_body_bptt(id: InstrumentId) -> bool {
+    matches!(
+        id,
+        InstrumentId::ConcertViolin
+            | InstrumentId::BowedCello
+            | InstrumentId::ClassicalGuitar
+            | InstrumentId::Guzheng
+            | InstrumentId::Pipa
+            | InstrumentId::SnareDrum
+    )
+}
+
 fn run(cli: CliArgs) -> Result<(), String> {
     let spec = TARGETS
         .iter()
         .find(|t| t.name == cli.target_name)
         .ok_or_else(|| format!("unknown instrument target '{}'", cli.target_name))?;
+    if cli.run_stage2 && !supports_stage2_body_bptt(spec.id) {
+        return Err(format!(
+            "instrument '{}' does not implement Stage-2 apply_body_bptt_preset; pass --stage1-only",
+            spec.name
+        ));
+    }
     let repo_root = resolve_repo_root(cli.repo_root.as_deref())?;
 
     let bench_dir = match cli.bench_dir_override {
@@ -1001,9 +910,9 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let events_full = parse_midi_events(&score_mid_path)?;
     let sr = master_full.sample_rate_hz;
     let sr_f = f64::from(sr);
-    if cli.calib_sr != 0 && (cli.calib_sr < 16_000 || cli.calib_sr >= sr) {
+    if cli.calib_sr != 0 && (cli.calib_sr < 48_000 || cli.calib_sr >= sr) {
         return Err(format!(
-            "--calib-sr ({}) must be 0 (native) or in [16000, {})",
+            "--calib-sr ({}) must be 0 (native) or in [48000, {})",
             cli.calib_sr, sr
         ));
     }
@@ -1307,47 +1216,11 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 Vec::new(),
                 "genuine_stick_and_wire_tap",
             )
-        } else if let Some(tbl) =
-            extract_chordophone_gpu_tables(spec, sr_f, active_preset.as_ref())?
-        {
-            let (m, b) =
-                ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
-            let dh: Vec<f64> = rendered
-                .left
-                .iter()
-                .zip(&rendered.right)
-                .map(|(&l, &r)| 0.5 * (l - r))
-                .collect();
-            (
-                m,
-                b,
-                None,
-                "chordophone_gpu_tables",
-                rendered.mono.clone(),
-                dh,
-                Vec::new(),
-                Vec::new(),
-                "proxy_rendered_mid_side",
-            )
         } else {
-            let (m, b) = build_generic_modal_body(spec, cli.bptt_modes, sr_f)?;
-            let dh: Vec<f64> = rendered
-                .left
-                .iter()
-                .zip(&rendered.right)
-                .map(|(&l, &r)| 0.5 * (l - r))
-                .collect();
-            (
-                m,
-                b,
-                None,
-                "generic_modal_surrogate",
-                rendered.mono.clone(),
-                dh,
-                Vec::new(),
-                Vec::new(),
-                "proxy_rendered_mid_side",
-            )
+            return Err(format!(
+                "instrument '{}' does not implement Stage-2 apply_body_bptt_preset; pass --stage1-only",
+                spec.name
+            ));
         };
 
         let n_knots = cli.bptt_knots.unwrap_or(spec.default_bptt_knots).max(1);
@@ -1587,15 +1460,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             "[Stage-2 BPTT | {}] surrogate loss {:.5} -> {:.5} ({:.2}s)",
             spec.name, s2_res.initial_loss, s2_res.final_loss, s2_res.wall_time_s
         );
-        if matches!(
-            spec.id,
-            InstrumentId::ConcertViolin
-                | InstrumentId::BowedCello
-                | InstrumentId::ClassicalGuitar
-                | InstrumentId::Guzheng
-                | InstrumentId::Pipa
-                | InstrumentId::SnareDrum
-        ) {
+        if supports_stage2_body_bptt(spec.id) {
             let mut post = build_instrument(spec, sr_f, active_preset.as_ref())?;
             post.apply_body_bptt_preset(Some(&s2_res.preset))
                 .map_err(str::to_string)?;

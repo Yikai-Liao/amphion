@@ -129,14 +129,35 @@ pub trait Instrument: Send {
     /// Triggers a MIDI note (`0..=127`) with normalized velocity in `[0.0, 1.0]`.
     fn note_on(&mut self, note: u8, velocity: f64);
 
+    /// Triggers a MIDI note on a specific MIDI channel (`0..=15`) for MPE-aware engines.
+    fn note_on_channel(&mut self, _channel: u8, note: u8, velocity: f64) {
+        self.note_on(note, velocity);
+    }
+
     /// Releases a MIDI note (`0..=127`), respecting pedal state where applicable.
     fn note_off(&mut self, note: u8);
+
+    /// Releases a MIDI note on a specific MIDI channel (`0..=15`) for MPE-aware engines.
+    fn note_off_channel(&mut self, _channel: u8, note: u8) {
+        self.note_off(note);
+    }
 
     /// Sets continuous sustain/damping pedal position in `[0.0, 1.0]`.
     fn set_pedal(&mut self, pedal: f64);
 
+    /// Sets continuous sostenuto pedal position (CC66) in `[0.0, 1.0]`.
+    fn set_sostenuto(&mut self, _value: f64) {}
+
+    /// Sets continuous una corda / soft pedal position (CC67) in `[0.0, 1.0]`.
+    fn set_una_corda(&mut self, _value: f64) {}
+
     /// Sets continuous pitch bend in semitones (supports fretless portamento/vibrato and slides).
     fn set_pitch_bend(&mut self, semitones: f64);
+
+    /// Sets continuous pitch bend in semitones on a specific MIDI channel (`0..=15`) for MPE.
+    fn set_channel_pitch_bend(&mut self, _channel: u8, semitones: f64) {
+        self.set_pitch_bend(semitones);
+    }
 
     /// Sets continuous MIDI expression / breath / bow-pressure modulation uniformly in `[0.0, 1.0]`.
     ///

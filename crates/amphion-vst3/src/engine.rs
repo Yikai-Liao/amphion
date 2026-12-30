@@ -209,18 +209,18 @@ impl ActiveEngine {
     }
 
     #[inline]
-    pub(crate) fn note_on(&mut self, note: u8, velocity: f64) {
+    pub(crate) fn note_on_channel(&mut self, channel: u8, note: u8, velocity: f64) {
         match self {
-            Self::Piano { piano, .. } => piano.note_on(note, velocity),
-            Self::CpuNative { inst, .. } => inst.note_on(note, velocity),
+            Self::Piano { piano, .. } => piano.note_on_channel(channel, note, velocity),
+            Self::CpuNative { inst, .. } => inst.note_on_channel(channel, note, velocity),
         }
     }
 
     #[inline]
-    pub(crate) fn note_off(&mut self, note: u8) {
+    pub(crate) fn note_off_channel(&mut self, channel: u8, note: u8) {
         match self {
-            Self::Piano { piano, .. } => piano.note_off(note),
-            Self::CpuNative { inst, .. } => inst.note_off(note),
+            Self::Piano { piano, .. } => piano.note_off_channel(channel, note),
+            Self::CpuNative { inst, .. } => inst.note_off_channel(channel, note),
         }
     }
 
@@ -234,15 +234,17 @@ impl ActiveEngine {
 
     #[inline]
     pub(crate) fn set_sostenuto(&mut self, val: f64) {
-        if let Self::Piano { piano, .. } = self {
-            piano.set_sostenuto(val);
+        match self {
+            Self::Piano { piano, .. } => piano.set_sostenuto(val),
+            Self::CpuNative { inst, .. } => inst.set_sostenuto(val),
         }
     }
 
     #[inline]
     pub(crate) fn set_una_corda(&mut self, val: f64) {
-        if let Self::Piano { piano, .. } = self {
-            piano.set_una_corda(val);
+        match self {
+            Self::Piano { piano, .. } => piano.set_una_corda(val),
+            Self::CpuNative { inst, .. } => inst.set_una_corda(val),
         }
     }
 
@@ -255,10 +257,10 @@ impl ActiveEngine {
     }
 
     #[inline]
-    pub(crate) fn set_pitch_bend(&mut self, semitones: f64) {
+    pub(crate) fn set_channel_pitch_bend(&mut self, channel: u8, semitones: f64) {
         match self {
-            Self::Piano { piano, .. } => piano.set_pitch_bend(semitones),
-            Self::CpuNative { inst, .. } => inst.set_pitch_bend(semitones),
+            Self::Piano { piano, .. } => piano.set_channel_pitch_bend(channel, semitones),
+            Self::CpuNative { inst, .. } => inst.set_channel_pitch_bend(channel, semitones),
         }
     }
 
@@ -847,29 +849,28 @@ impl SwitchClient {
         current: &mut Option<ActiveEngine>,
         latest_macros: &MacroParams,
     ) -> Result<bool, &'static str> {
-        if self.ready_rx.is_empty() || self.retire_tx.is_full() {
+        if self.ready_rx.is_empty() {
             return Ok(false);
         }
+        // Reserve the retire ring slot before popping `next` or replacing `current`,
+        // statically guaranteeing zero audio-thread `Drop` with no rollback branch.
+        let Ok(retire_slot) = self.retire_tx.write_chunk_uninit(1) else {
+            return Ok(false);
+        };
         let Ok(mut next) = self.ready_rx.pop() else {
             return Ok(false);
         };
         if let Err(err) = next.set_macros(latest_macros) {
-            if self.retire_tx.push(next).is_ok() {
-                self.signal.retire_pending.store(true, Ordering::Release);
-                self.daemon.wake();
-            }
+            retire_slot.fill_from_iter(core::iter::once(next));
+            self.signal.retire_pending.store(true, Ordering::Release);
+            self.daemon.wake();
             return Err(err);
         }
-        let old = current.replace(next);
-        if let Some(old_engine) = old
-            && let Err(rtrb::PushError::Full(unsent_old)) = self.retire_tx.push(old_engine)
-        {
-            // Defensive rollback without dropping either engine on the audio thread.
-            let _ = current.replace(unsent_old);
-            return Err("instrument switch failed: retire queue full");
+        if let Some(old_engine) = current.replace(next) {
+            retire_slot.fill_from_iter(core::iter::once(old_engine));
+            self.signal.retire_pending.store(true, Ordering::Release);
+            self.daemon.wake();
         }
-        self.signal.retire_pending.store(true, Ordering::Release);
-        self.daemon.wake();
         Ok(true)
     }
 }

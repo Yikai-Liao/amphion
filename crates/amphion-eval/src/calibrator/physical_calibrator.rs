@@ -95,6 +95,9 @@ pub struct CalibrationConfig {
     /// Weight on aligned `0..60 ms` `f/f0` overtone-ratio (`2..=10`) partial chime loss (`audit_instrument.py` v3).
     #[serde(default = "default_weight_overtone_chime")]
     pub weight_overtone_chime: f64,
+    /// Weight on presence/air spectral flatness + inter-harmonic texture + HNR match penalty.
+    #[serde(default = "default_weight_texture_hnr")]
+    pub weight_texture_hnr: f64,
 }
 
 const fn default_weight_worst_1s_stft() -> f64 {
@@ -114,6 +117,9 @@ const fn default_weight_attack_transient() -> f64 {
 }
 const fn default_weight_overtone_chime() -> f64 {
     0.55
+}
+const fn default_weight_texture_hnr() -> f64 {
+    1.28
 }
 
 impl Default for CalibrationConfig {
@@ -137,6 +143,7 @@ impl Default for CalibrationConfig {
             weight_register_balance: default_weight_register_balance(),
             weight_attack_transient: default_weight_attack_transient(),
             weight_overtone_chime: default_weight_overtone_chime(),
+            weight_texture_hnr: default_weight_texture_hnr(),
         }
     }
 }

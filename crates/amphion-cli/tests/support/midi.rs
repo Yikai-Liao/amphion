@@ -194,3 +194,71 @@ fn writes_stereo_24_bit_pcm_with_clamping() {
     assert_eq!(read_wav(&path).unwrap().0, [0.0, 0.0]);
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn render_distinguishes_cc120_reset_from_cc123_and_honors_cc66_sostenuto() {
+    use amphion_core::MacroParams;
+    use amphion_core::instruments::InstrumentId;
+    use midly::num::{u4, u7};
+
+    let render_cc = |hold_cc: u8, stop_cc: u8| -> f64 {
+        let mut insts = crate::audio::build_instruments(
+            48_000,
+            InstrumentId::ConcertPiano,
+            MacroParams::default(),
+            None,
+            false,
+            false,
+            "simd",
+        )
+        .unwrap();
+        let events = vec![
+            Event {
+                seconds: 0.0,
+                kind: Midi {
+                    channel: u4::new(0),
+                    message: NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(115),
+                    },
+                },
+            },
+            Event {
+                seconds: 0.01,
+                kind: Midi {
+                    channel: u4::new(0),
+                    message: Controller {
+                        controller: u7::new(hold_cc),
+                        value: u7::new(127),
+                    },
+                },
+            },
+            Event {
+                seconds: 0.05,
+                kind: Midi {
+                    channel: u4::new(0),
+                    message: Controller {
+                        controller: u7::new(stop_cc),
+                        value: u7::new(0),
+                    },
+                },
+            },
+        ];
+        let total = 4_800_usize;
+        let mut left = vec![0.0_f32; total];
+        let mut right = vec![0.0_f32; total];
+        render(&events, &mut left, &mut right, 48_000, &mut insts).unwrap();
+        let tail_start = (0.055 * 48_000.0) as usize;
+        left[tail_start..]
+            .iter()
+            .chain(&right[tail_start..])
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+    };
+    let e_120 = render_cc(64, 120);
+    let e_123 = render_cc(64, 123);
+    let e_sost = render_cc(66, 123);
+    assert!(e_120 < 1e-12, "CLI CC120 must reset engine silently, got e={e_120:.3e}");
+    assert!(e_123 > 1e-4, "CLI CC123 must keep CC64 sustained tail alive, got e={e_123:.3e}");
+    assert!(e_sost > 1e-4, "CLI CC123 must keep CC66 sostenuto tail alive, got e={e_sost:.3e}");
+}
