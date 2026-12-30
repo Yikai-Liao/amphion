@@ -11,7 +11,7 @@ use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 pub const NUM_GUITAR_STRINGS: usize = 6;
 
 /// Number of calibratable SI physical parameters for [`super::ClassicalGuitar`].
-pub const GUITAR_PARAM_COUNT: usize = 30;
+pub const GUITAR_PARAM_COUNT: usize = 36;
 
 /// Open classical guitar string SI specification (concert Pro-Arte nylon + silver-wound bass).
 #[derive(Clone, Copy, Debug)]
@@ -344,6 +344,54 @@ pub const GUITAR_PARAM_BOUNDS: [PhysicalParamBound; GUITAR_PARAM_COUNT] = [
         default_value: 0.045,
         log_scale: false,
     },
+    PhysicalParamBound {
+        name: "pluck.tip_radius_m",
+        unit: "m",
+        min: 1.5e-4,
+        max: 2.2e-3,
+        default_value: 6.5e-4,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.tip_mass_kg",
+        unit: "kg",
+        min: 1.5e-4,
+        max: 3.0e-3,
+        default_value: 9.0e-4,
+        log_scale: true,
+    },
+    PhysicalParamBound {
+        name: "pluck.bevel_angle_rad",
+        unit: "rad",
+        min: 0.35,
+        max: 1.15,
+        default_value: 0.78,
+        log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "pluck.friction_mu_kinetic",
+        unit: "ratio",
+        min: 0.08,
+        max: 0.70,
+        default_value: 0.34,
+        log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "pluck.friction_delta_mu",
+        unit: "ratio",
+        min: 0.0,
+        max: 0.45,
+        default_value: 0.16,
+        log_scale: false,
+    },
+    PhysicalParamBound {
+        name: "pluck.youngs_modulus_pa",
+        unit: "Pa",
+        min: 3.0e7,
+        max: 5.0e9,
+        default_value: 4.0e8,
+        log_scale: true,
+    },
 ];
 
 /// Calibratable physical SI parameters for [`super::ClassicalGuitar`].
@@ -409,6 +457,18 @@ pub struct GuitarPhysicalParams {
     pub room_fdn_rt60_s: f64,
     /// Close-mic studio stereo FDN wet radiation weight.
     pub room_fdn_wet: f64,
+    /// Physical curved fingertip/nail cross-sectional nose radius `R_tip` (`m`).
+    pub pluck_tip_radius_m: f64,
+    /// Effective fingertip/nail modal mass (`kg`).
+    pub pluck_tip_mass_kg: f64,
+    /// Physical nail bevel/presentation rake angle relative to `e_perp` (`rad`).
+    pub pluck_bevel_angle_rad: f64,
+    /// Kinetic Coulomb friction coefficient `mu_k`.
+    pub pluck_friction_mu_kinetic: f64,
+    /// Static-minus-kinetic Stribeck friction excess `mu_s - mu_k >= 0`.
+    pub pluck_friction_delta_mu: f64,
+    /// Effective fingertip/nail Young's modulus `E` (`Pa`) for Hertzian contact stiffness.
+    pub pluck_youngs_modulus_pa: f64,
 }
 
 impl Default for GuitarPhysicalParams {
@@ -466,6 +526,12 @@ impl GuitarPhysicalParams {
             cavity_rad_mix: theta[27],
             room_fdn_rt60_s: theta[28],
             room_fdn_wet: theta[29],
+            pluck_tip_radius_m: theta[30],
+            pluck_tip_mass_kg: theta[31],
+            pluck_bevel_angle_rad: theta[32],
+            pluck_friction_mu_kinetic: theta[33],
+            pluck_friction_delta_mu: theta[34],
+            pluck_youngs_modulus_pa: theta[35],
         })
     }
 
@@ -502,6 +568,12 @@ impl GuitarPhysicalParams {
             self.cavity_rad_mix,
             self.room_fdn_rt60_s,
             self.room_fdn_wet,
+            self.pluck_tip_radius_m,
+            self.pluck_tip_mass_kg,
+            self.pluck_bevel_angle_rad,
+            self.pluck_friction_mu_kinetic,
+            self.pluck_friction_delta_mu,
+            self.pluck_youngs_modulus_pa,
         ];
         let n = out.len().min(GUITAR_PARAM_COUNT);
         out[..n].copy_from_slice(&vals[..n]);

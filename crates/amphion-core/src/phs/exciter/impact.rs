@@ -606,6 +606,8 @@ pub struct PluckExciter {
     tip_vh: f64,
     r_sav: f64,
     stall_time_s: f64,
+    last_step_dissipated_j: f64,
+    last_step_base_work_j: f64,
 }
 
 impl PluckExciter {
@@ -650,6 +652,8 @@ impl PluckExciter {
             tip_vh: 0.0,
             r_sav: (2.0 * CONTACT_SAV_SHIFT_C0).sqrt(),
             stall_time_s: 0.0,
+            last_step_dissipated_j: 0.0,
+            last_step_base_work_j: 0.0,
         }
     }
 
@@ -753,7 +757,17 @@ impl PluckExciter {
         self.finger_pos_m = 0.0;
         self.finger_vel_m_s = 0.0;
         self.engaged = false;
+        self.last_step_dissipated_j = 0.0;
+        self.last_step_base_work_j = 0.0;
         self.clear_active_state();
+    }
+
+    /// Returns `(dissipated_j, base_work_j)` recorded on the most recent [`Self::step_dual_pol`]
+    /// call (cantilever viscoelastic + Hertzian Hunt–Crossley + tangential friction dissipation,
+    /// and base-hand pull work; excludes string modal bank dissipation).
+    #[inline]
+    pub fn last_step_energy_terms(&self) -> (f64, f64) {
+        (self.last_step_dissipated_j, self.last_step_base_work_j)
     }
 
     #[inline]
@@ -855,23 +869,72 @@ impl PluckExciter {
 
         let r_eff = self.effective_radius_m();
         let k_hertz = self.clamped_hertz_k();
-        // Exact static balance along the bevel face yielding peak pull force `F_parallel == slip_threshold_n`.
-        let slope_ratio = ((sp - mu_k * cp) / (cp + mu_k * sp).max(1.0e-6)).max(0.08);
-        let f_n_est = self.slip_threshold_n / (cp + mu_k * sp).max(1.0e-6);
-        let delta_h = (f_n_est / k_hertz).powf(2.0 / 3.0);
-        let d_perp_raw = c_perp_tot * self.slip_threshold_n * slope_ratio - (r_eff - delta_h) * sp;
-        let (d_perp_0, d_par_0) = if d_perp_raw >= 0.0 {
-            (d_perp_raw, -(r_eff + d_perp_raw * sp) / cp)
-        } else {
-            // Shallow pluck grazing the rounded nose: C^1-continuous transition at `d_perp = -R_eff * sin(psi)`.
-            let overlap = (c_perp_tot * self.slip_threshold_n + delta_h).clamp(1.0e-6, 0.99 * r_eff);
-            let d_perp = -(r_eff - overlap);
-            let d_par = if d_perp >= -r_eff * sp {
-                -(r_eff + d_perp * sp) / cp
+        let inv_k_hertz_23 = k_hertz.powf(-2.0 / 3.0);
+        let target_f_par = self.slip_threshold_n.max(1.0e-4);
+
+        // Exact continuous static peak parallel draw force over the bevel + circular nose profile
+        // `theta in [psi, pi/2)` including transverse compliance `c_perp_tot` and Hertzian `delta_h`.
+        let theta_max = core::f64::consts::FRAC_PI_2 - 1.0e-4;
+        let max_f_par = |d_perp: f64| -> f64 {
+            const N_THETA: usize = 32;
+            let mut best = 0.0_f64;
+            for i in 0..=N_THETA {
+                let theta = psi + (theta_max - psi) * (i as f64 / N_THETA as f64);
+                let (st, ct) = theta.sin_cos();
+                let rhs = d_perp + r_eff * st;
+                if rhs <= 0.0 {
+                    continue;
+                }
+                let a = c_perp_tot * (st - mu_k * ct).max(0.0);
+                let b = st * inv_k_hertz_23;
+                let x = if a <= 1.0e-30 {
+                    (rhs / b).sqrt()
+                } else {
+                    // Convex strictly increasing cubic `a * x^3 + b * x^2 - rhs = 0` for `x = f_n^(1/3) > 0`.
+                    let mut x = (rhs / a).cbrt().min((rhs / b).sqrt());
+                    for _ in 0..6 {
+                        let x2 = x * x;
+                        let f = a * x2 * x + b * x2 - rhs;
+                        let df = (3.0 * a * x + 2.0 * b) * x;
+                        if df <= 0.0 {
+                            break;
+                        }
+                        let dx = f / df;
+                        x = (x - dx).max(0.0);
+                        if dx.abs() <= 1.0e-12 * x.max(1.0e-12) {
+                            break;
+                        }
+                    }
+                    x
+                };
+                let f_n = x * x * x;
+                let f_par = f_n * (ct + mu_k * st);
+                if f_par > best {
+                    best = f_par;
+                }
+            }
+            best
+        };
+
+        let mut d_lo = -r_eff;
+        let mut d_hi = r_eff.max(c_perp_tot * target_f_par * 2.0 + 1.0e-4);
+        while max_f_par(d_hi) < target_f_par && d_hi < 1.0 {
+            d_hi = d_hi * 2.0 + r_eff;
+        }
+        for _ in 0..24 {
+            let d_mid = 0.5 * (d_lo + d_hi);
+            if max_f_par(d_mid) < target_f_par {
+                d_lo = d_mid;
             } else {
-                -(r_eff * r_eff - d_perp * d_perp).max(0.0).sqrt()
-            };
-            (d_perp, d_par)
+                d_hi = d_mid;
+            }
+        }
+        let d_perp_0 = 0.5 * (d_lo + d_hi);
+        // Strictly C^1-continuous initial placement across bevel (`>= -R_eff*sin(psi)`) and nose.
+        let d_par_0 = if d_perp_0 >= -r_eff * sp {
+            -(r_eff + d_perp_0 * sp) / cp
+        } else {
+            -(r_eff * r_eff - d_perp_0 * d_perp_0).max(0.0).sqrt()
         };
 
         let w_v0 = vert_bank.current_port_displacement(vert_access);
@@ -899,6 +962,8 @@ impl PluckExciter {
         dt: f64,
     ) -> (f64, f64) {
         self.steps_executed += 1;
+        self.last_step_dissipated_j = 0.0;
+        self.last_step_base_work_j = 0.0;
         if !self.engaged {
             self.clear_active_state();
             vert_bank.step_exact_simd(None);
@@ -999,16 +1064,26 @@ impl PluckExciter {
         };
 
         if delta_n <= 0.0 || dist <= 1.0e-12 {
+            let mut contact_reset_diss = 0.0_f64;
+            if !self.lossless_audit {
+                contact_reset_diss = (0.5 * self.r_sav * self.r_sav - CONTACT_SAV_SHIFT_C0).max(0.0);
+                self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+            }
             if delta_n <= 0.0 && d_dot_ep > 0.0 {
+                self.last_step_dissipated_j = contact_reset_diss;
                 self.engaged = false;
                 self.clear_active_state();
                 vert_bank.reflect_state_simd();
                 horiz_bank.reflect_state_simd();
                 return (0.0, 0.0);
             }
-            if !self.lossless_audit {
-                self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
-            }
+            self.last_step_dissipated_j = contact_reset_diss
+                + dt
+                    * c_eff
+                    * ((v_pull_mag - vtf_par) * (v_pull_mag - vtf_par) + vtf_perp * vtf_perp);
+            self.last_step_base_work_j = dt
+                * (k_bend * (xbm_par - xtf_par) + c_eff * (v_pull_mag - vtf_par))
+                * v_pull_mag;
             advance_free_tip(self);
             vert_bank.reflect_state_simd();
             horiz_bank.reflect_state_simd();
@@ -1023,13 +1098,24 @@ impl PluckExciter {
 
         let n_par = n_v * ep_v + n_h * ep_h;
         let n_perp = n_v * eperp_v + n_h * eperp_h;
+        let t_par = t_v * ep_v + t_h * ep_h;
+        let t_perp = t_v * eperp_v + t_h * eperp_h;
         let y_nn = n_v * n_v * y_str_v
             + n_h * n_h * y_str_h
             + n_par * n_par * yt_par
             + n_perp * n_perp * yt_perp;
+        let y_nt = t_v * n_v * y_str_v
+            + t_h * n_h * y_str_h
+            + t_par * n_par * yt_par
+            + t_perp * n_perp * yt_perp;
+        let y_tt = t_v * t_v * y_str_v
+            + t_h * t_h * y_str_h
+            + t_par * t_par * yt_par
+            + t_perp * t_perp * yt_perp;
 
-        // Exact chain-rule DEQ-SAV Hertzian normal contact + Hunt–Crossley dissipation.
+        // Exact coupled 2x2 `(n, t)` DEQ-SAV Hertzian normal + passive Stribeck/Coulomb tangential solve.
         let v_n0 = (vt_free_v - v_v_free) * n_v + (vt_free_h - v_h_free) * n_h;
+        let v_t0 = (vt_free_v - v_v_free) * t_v + (vt_free_h - v_h_free) * t_h;
         let dv = k_hertz * delta_n * delta_n.sqrt();
         let v_pot = 0.4 * dv * delta_n;
         let g_star = dv / (2.0 * (v_pot + CONTACT_SAV_SHIFT_C0)).sqrt();
@@ -1041,11 +1127,47 @@ impl PluckExciter {
             0.0
         };
         let r_hc = eta_eff * dv;
-        let v_n_mid =
-            (v_n0 - y_nn * g_star * self.r_sav) / (1.0 + y_nn * (h * g_star * g_star + r_hc));
+        let f_n0 = g_star * self.r_sav;
+        let a_n = h * g_star * g_star + r_hc;
+
+        let solve_2x2 = |r_fric: f64| -> (f64, f64) {
+            let m00 = 1.0 + a_n * y_nn;
+            let m01 = a_n * y_nt;
+            let m10 = r_fric * y_nt;
+            let m11 = 1.0 + r_fric * y_tt;
+            let rhs0 = f_n0 + a_n * v_n0;
+            let rhs1 = r_fric * v_t0;
+            let inv_det = 1.0 / (m00 * m11 - m01 * m10).max(1.0);
+            (
+                (m11 * rhs0 - m01 * rhs1) * inv_det,
+                (m00 * rhs1 - m10 * rhs0) * inv_det,
+            )
+        };
+
+        let mut r_fric = 0.0_f64;
+        let (mut f_n, mut f_t) = solve_2x2(r_fric);
+        if !self.lossless_audit {
+            let mu_k = self.friction_mu_kinetic.clamp(0.0, 2.0);
+            let mu_s = self.friction_mu_static.clamp(mu_k, 2.5);
+            let v_s = if self.stribeck_vel_m_s.is_finite() {
+                self.stribeck_vel_m_s.max(1.0e-4)
+            } else {
+                DEFAULT_STRIBECK_VEL_M_S
+            };
+            // Fixed-point iterations on passive `r_fric >= 0` so `f_t = r_fric * v_t_mid` holds exactly.
+            for _ in 0..3 {
+                let v_t_est = v_t0 - y_nt * f_n - y_tt * f_t;
+                let ratio_v = v_t_est / v_s;
+                let mu_v = mu_k + (mu_s - mu_k) * (-ratio_v * ratio_v).exp();
+                let f_t_lim = mu_v * f_n.max(0.0);
+                r_fric = f_t_lim / v_t_est.hypot(1.0e-3);
+                (f_n, f_t) = solve_2x2(r_fric);
+            }
+        }
+
+        let v_n_mid = v_n0 - y_nn * f_n - y_nt * f_t;
+        let v_t_mid = v_t0 - y_nt * f_n - y_tt * f_t;
         let r_mid = self.r_sav + h * g_star * v_n_mid;
-        let mut f_n = g_star * r_mid + r_hc * v_n_mid;
-        let mut f_t = 0.0_f64;
 
         let guard_fail = r_mid <= 0.0
             || f_n <= 0.0
@@ -1056,12 +1178,16 @@ impl PluckExciter {
                     r_mid,
                     CONTACT_SAV_SHIFT_C0,
                 ));
+        let mut contact_diss = 0.0_f64;
         if guard_fail {
             f_n = 0.0;
+            f_t = 0.0;
             if !self.lossless_audit {
+                contact_diss = (0.5 * self.r_sav * self.r_sav - CONTACT_SAV_SHIFT_C0).max(0.0);
                 self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
             }
             if d_dot_ep > 0.0 {
+                self.last_step_dissipated_j = contact_diss;
                 self.engaged = false;
                 self.clear_active_state();
                 vert_bank.reflect_state_simd();
@@ -1071,31 +1197,7 @@ impl PluckExciter {
         } else {
             self.r_sav += dt * g_star * v_n_mid;
             if !self.lossless_audit {
-                // Dynamic regularized Stribeck/Coulomb tangential stick-slip friction.
-                let t_par = t_v * ep_v + t_h * ep_h;
-                let t_perp = t_v * eperp_v + t_h * eperp_h;
-                let y_tn = t_v * n_v * y_str_v
-                    + t_h * n_h * y_str_h
-                    + t_par * n_par * yt_par
-                    + t_perp * n_perp * yt_perp;
-                let y_tt = t_v * t_v * y_str_v
-                    + t_h * t_h * y_str_h
-                    + t_par * t_par * yt_par
-                    + t_perp * t_perp * yt_perp;
-                let v_t0 = (vt_free_v - v_v_free) * t_v + (vt_free_h - v_h_free) * t_h;
-                let v_t_pred = v_t0 - y_tn * f_n;
-                let f_t_stick = v_t_pred / y_tt.max(1.0e-30);
-                let mu_k = self.friction_mu_kinetic.clamp(0.0, 2.0);
-                let mu_s = self.friction_mu_static.clamp(mu_k, 2.5);
-                let v_s = if self.stribeck_vel_m_s.is_finite() {
-                    self.stribeck_vel_m_s.max(1.0e-4)
-                } else {
-                    DEFAULT_STRIBECK_VEL_M_S
-                };
-                let ratio_v = v_t_pred / v_s;
-                let mu_v = mu_k + (mu_s - mu_k) * (-ratio_v * ratio_v).exp();
-                let f_t_lim = mu_v * f_n;
-                f_t = f_t_lim * (f_t_stick / f_t_lim.max(1.0e-12)).tanh();
+                contact_diss = dt * (r_hc * v_n_mid * v_n_mid + r_fric * v_t_mid * v_t_mid);
             }
         }
 
@@ -1112,6 +1214,14 @@ impl PluckExciter {
         let vtm_h = vtm_par * ep_h + vtm_perp * eperp_h;
         let xtm_v = xtm_par * ep_v + xtm_perp * eperp_v;
         let xtm_h = xtm_par * ep_h + xtm_perp * eperp_h;
+
+        self.last_step_dissipated_j = contact_diss
+            + dt
+                * c_eff
+                * ((v_pull_mag - vtm_par) * (v_pull_mag - vtm_par) + vtm_perp * vtm_perp);
+        self.last_step_base_work_j = dt
+            * (k_bend * (xbm_par - xtm_par) + c_eff * (v_pull_mag - vtm_par))
+            * v_pull_mag;
 
         self.tip_vv = 2.0 * vtm_v - self.tip_vv;
         self.tip_vh = 2.0 * vtm_h - self.tip_vh;

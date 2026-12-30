@@ -415,7 +415,7 @@ impl PluckedKeyVoice {
                 sc.main.pluck_slip_force_n,
                 sc.main.pluck_angle_rad,
             )
-            .with_slip_width_m(0.00022)
+            .with_slip_width_m(sc.main.pluck_tip_width_m)
             .with_tip_mass_kg(2.0e-5)
             .with_string_radius_m(wire_radius_m(&sc.main))
             .with_friction(0.30, 0.20)
@@ -438,7 +438,7 @@ impl PluckedKeyVoice {
                         oc.pluck_slip_force_n,
                         oc.pluck_angle_rad,
                     )
-                    .with_slip_width_m(0.00018)
+                    .with_slip_width_m(oc.pluck_tip_width_m)
                     .with_tip_mass_kg(1.5e-5)
                     .with_string_radius_m(wire_radius_m(oc))
                     .with_friction(0.30, 0.20)
