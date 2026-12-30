@@ -167,7 +167,10 @@ impl Instrument for ModalResonator {
             return Err("expected 4 parameters");
         }
         for i in 0..4 {
-            self.params[i] = RESONATOR_BOUNDS[i].sanitize(theta[i]);
+            if !RESONATOR_BOUNDS[i].is_valid(theta[i]) {
+                return Err("parameter out of physical bounds");
+            }
+            self.params[i] = theta[i];
         }
         self.rebuild();
         Ok(())

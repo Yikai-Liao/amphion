@@ -62,16 +62,6 @@ impl PhysicalParamBound {
     pub fn is_valid(&self, value: f64) -> bool {
         value.is_finite() && value >= self.min && value <= self.max
     }
-
-    /// Clamps `value` to `[min, max]`, substituting `default_value` if non-finite.
-    #[inline]
-    pub fn sanitize(&self, value: f64) -> f64 {
-        if value.is_finite() {
-            value.clamp(self.min, self.max)
-        } else {
-            self.default_value
-        }
-    }
 }
 
 /// Alias for [`PhysicalParamBound`] matching calibration spec terminology.

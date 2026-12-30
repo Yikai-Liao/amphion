@@ -745,7 +745,7 @@ fn agents_md_references_physical_modeling_invariants_doc() {
     );
     let doc = fs::read_to_string(&doc_path).expect("read physical_modeling_invariants.md");
     for required in [
-        "Six Ironclad Physical-Modeling Laws",
+        "Seven Ironclad JASA / DAFx Physical-Modeling Laws",
         "Cross-Repo Capability Parity Matrix",
         "VST3/CLAP Multi-Mic Multi-Out Architecture Standard",
         "Shrinking Legacy Debt Register",
@@ -760,6 +760,10 @@ fn agents_md_references_physical_modeling_invariants_doc() {
     assert!(
         agents.contains("docs/architecture/physical_modeling_invariants.md"),
         "AGENTS.md must reference docs/architecture/physical_modeling_invariants.md"
+    );
+    assert!(
+        agents.contains("JASA / DAFx"),
+        "AGENTS.md must mandate JASA / DAFx publication-grade physical modeling"
     );
     assert!(
         agents.contains("signal_hygiene") && agents.contains("audit_instrument.py"),
@@ -904,14 +908,8 @@ fn golden_angle_continuum_and_excessive_rad_hf_are_shrink_only() {
     ]
     .into_iter()
     .collect();
-    // Shrinking debt: must reach 0 once PR A Track 3 lowers rad_hf_max <= 3.0.
-    let rad_hf_allowlist: BTreeSet<&str> = [
-        "crates/amphion-core/src/instruments/chordophones/guitar/body.rs",
-        "crates/amphion-core/src/instruments/chordophones/guzheng/mod.rs",
-        "crates/amphion-core/src/instruments/chordophones/pipa/mod.rs",
-    ]
-    .into_iter()
-    .collect();
+    // Enforced strictly at 0: no instrument may use rad_hf_max > 3.0 HF inversion.
+    let rad_hf_allowlist: BTreeSet<&str> = BTreeSet::new();
 
     let mut files = Vec::new();
     collect_files(&root.join("crates/amphion-core/src"), &[], &mut files);
