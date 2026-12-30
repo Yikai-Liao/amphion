@@ -23,6 +23,14 @@ python scripts/erhu_creek/render.py --verify --out target/creek-compare
 
 打开 `target/creek-compare/index.html`，按数字键同秒切换。29 秒听快弓，41 秒听换弦后的余音，54 秒听高把位，71 秒听长揉弦。勾选循环时从当前位置循环 8 秒。页面引用同目录 WAV，移动时保留整个文件夹。
 
+如果要把试听发给别人，可以把刚刚渲染好的版本打包成**一个离线 HTML 文件**。下面这条命令会生成 `target/Creek-Listen.html`。收听时只需支持 FLAC 的浏览器。播放、下载与校验记录都在本页，不依赖同目录的音频。
+
+```sh
+python scripts/erhu_creek/portable.py target/creek-compare --out target/Creek-Listen.html
+```
+
+### 试听版本
+
 | `--take` | 原试听文件 | 区别 |
 |---|---|---|
 | `v61` | Creek-V6.1.wav | 琴码和收弓版，V6.1 试听页的独奏 |
@@ -57,6 +65,17 @@ python scripts/erhu_creek/resonator.py --jobs 2
 3. `Creek-*.wav` 是 24 位 PCM。用 DeMan 表对整轨施加一次固定增益，独奏与合奏目标 −19.8 LUFS。钢琴独立调到 −25.5 LUFS，最后 360 ms 衰减。合奏混入的是单独导出的 24 位钢琴轨，二胡仍为浮点。没有对二胡成品做逐音均衡、门限或降噪。
 4. 看到 `exact` 表示该轨原始文件和成品的 SHA-256 均匹配，合奏仅比成品。`levels close, hash differs` 表示哈希不同，17 个五秒片段、6 个频段和四倍采样峰值的最大差均不超过 0.5 dB。这个提示只能帮助定位差异。`different` 返回非零。严格模式还要求全部动作和 MIDI 哈希匹配。编码器不同可能令 MP3 字节不同，校验以 WAV 为准。
 
+### 复核旧试听网页
+
+原试听页内嵌 48 kHz、16 位 FLAC。二胡用增益调整后的浮点数据直接编码，左右相同的干声只存一个声道。钢琴从已导出的 24 位成品读取。原始浮点音轨和母带都要保留到打包完成。
+
+```sh
+python scripts/erhu_creek/render.py --take all --jobs 2
+python scripts/erhu_creek/portable.py target/erhu-creek/reference-all --page v62 --strict --out target/Creek-62.html
+```
+
+`--page v60`、`v61`、`v62` 按旧页面的顺序选择本工程的 5、9、18 个条目，共 24 条不同的合成轨。[旧版标签与 FLAC 校验值](web_references.json)用于逐条比对。可改用 `--take long-soft long legato v61 midi` 自选顺序。若不指定范围，打包输入目录的全部音轨。单文件页没有嵌入外部演奏、旧项目音源或真人分弓。未出现在旧页面的版本标记为 `no archived FLAC`。此时 `--strict` 核对已有 WAV 参考值。编码器版本不同可能改变 FLAC 文件字节。
+
 ### 版本和常见问题
 
 - `reference` 默认从本地 Git 历史读出 [e5c3ec3](https://github.com/Yikai-Liao/amphion/commit/e5c3ec350945d0fe10e6b0cc78337e006f7f58bb)，在 `target/erhu-creek/cache/` 隔离构建。原工作区和当前分支不变。主线合并时修改了房间反馈耦合。想比较当前源码可以加 `--engine checkout`，两种模式的带房间声输出可能不同。
@@ -81,7 +100,10 @@ Open `target/erhu-creek/reference-long-soft/index.html`. To compare the MIDI-onl
 
 ```sh
 python scripts/erhu_creek/render.py --take long-soft legato v61 midi --out target/compare --jobs 2
+python scripts/erhu_creek/portable.py target/compare --out target/Creek-Listen.html
 ```
+
+The optional second command creates a standalone HTML player with embedded 16-bit FLAC, downloadable tracks and a local verification report. Keep the raw and PCM24 files until packing finishes. On an all-takes render, `portable.py target/erhu-creek/reference-all --page v62 --strict` checks the 18 modeled entries from the historical V6.2 listening page. The layouts are new. External performances and comparison recordings are excluded.
 
 Only the MIDI baseline uses the old stock preset. The session rebuilds the score, 1 kHz motion, body, observer, receiver geometry, bow and room settings before rendering. `--engine checkout` uses your local erhu code instead of the historical render engine. The piano and MIDI baseline always use their recorded revisions. All builds are isolated and leave the working tree intact. For `--take all` allow several GB and tens of minutes. FFmpeg is optional for `--mp3`.
 

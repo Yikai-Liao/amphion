@@ -12,8 +12,10 @@ from unittest.mock import patch
 import master
 import motion
 import numpy as np
+import portable
 import render
 import resonator
+import soundfile as sf
 from synthesis import FRAMES, INPUTS, REF, SESSION, TAKES, controls, environment
 
 
@@ -118,6 +120,32 @@ class Creek(unittest.TestCase):
         self.assertNotEqual(master.verdict("long-soft", alternate)["status"], "exact")
         alternate["true_peak_db_x4"] += 1.0
         self.assertEqual(master.verdict("long-soft", alternate)["status"], "different")
+
+    def test_archived_player_map(self):
+        pages = portable.ARCHIVE["pages"]
+        choices = [
+            portable.selection(render.KEYS, key) for key in ("v60", "v61", "v62")
+        ]
+        self.assertEqual(list(map(len, choices)), [5, 9, 18])
+        self.assertEqual(pages["v62"]["warm"], "long-soft")
+        self.assertEqual(pages["v61"]["stage"], "v61")
+        self.assertEqual(set().union(*choices), set(portable.ARCHIVE["flac16_sha256"]))
+        with self.assertRaisesRegex(ValueError, "render the following"):
+            portable.selection(["long-soft"], "v61")
+
+    def test_embedded_flac_channels(self):
+        mono = np.zeros((4800, 2))
+        mono[0] = 0.5
+        stereo = mono.copy()
+        stereo[15, 1] = -0.25
+        for samples, channels in [(mono, 1), (stereo, 2)]:
+            data = portable.encode(samples)
+            with sf.SoundFile(io.BytesIO(data)) as audio:
+                self.assertEqual((audio.format, audio.subtype), ("FLAC", "PCM_16"))
+                self.assertEqual((audio.samplerate, audio.channels), (48000, channels))
+                np.testing.assert_array_equal(
+                    audio.read(always_2d=True), samples[:, :channels]
+                )
 
     def test_soundbox_comparisons(self):
         baseline = TAKES["long-dry"]
