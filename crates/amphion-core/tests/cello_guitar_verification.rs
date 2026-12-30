@@ -42,7 +42,10 @@ fn verify_gpu_tables_passive(tbl: &ChordophoneGpuBodyTables, expected_modes: usi
         let dc = f64::from(tbl.upper_params_f32[base + 2]);
         assert!(cs.is_finite() && sn.is_finite() && dc.is_finite());
         let unit_err = (cs * cs + sn * sn - 1.0).abs();
-        assert!(unit_err < 2e-5, "mode {m} rotation non-unitary: {unit_err:.3e}");
+        assert!(
+            unit_err < 2e-5,
+            "mode {m} rotation non-unitary: {unit_err:.3e}"
+        );
         assert!(dc > 0.0 && dc < 1.0, "mode {m} decay non-passive: {dc}");
         for j in 3..7 {
             assert!(tbl.upper_params_f32[base + j].is_finite());
@@ -100,7 +103,10 @@ fn assert_lossless_conservation(
         }
     }
     let e0 = inst.energy_ledger().total_j();
-    assert!(e0.is_finite() && e0 > 1e-18, "initial lossless energy too small: {e0:.3e}");
+    assert!(
+        e0.is_finite() && e0 > 1e-18,
+        "initial lossless energy too small: {e0:.3e}"
+    );
 
     let mut max_rel_drift = 0.0_f64;
     for _ in 0..32 {
@@ -189,7 +195,10 @@ fn cello_velocity_dynamics_monotonic_and_all_four_strings() {
     // All 4 open strings (C2=36, G2=43, D3=50, A3=57) must sustain cleanly.
     for midi in [36_u8, 43, 50, 57] {
         let rms = measure_note(midi, 0.72);
-        assert!(rms > 1e-3, "cello open string MIDI {midi} failed to sustain: rms={rms:.3e}");
+        assert!(
+            rms > 1e-3,
+            "cello open string MIDI {midi} failed to sustain: rms={rms:.3e}"
+        );
     }
 }
 
@@ -218,7 +227,11 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
         if led.external_work_j > 1e-9 {
             saw_live_work = true;
         }
-        assert!(led.dissipated_j >= 0.0, "negative dissipation: {}", led.dissipated_j);
+        assert!(
+            led.dissipated_j >= 0.0,
+            "negative dissipation: {}",
+            led.dissipated_j
+        );
         let residual = (e - prev_e + led.dissipated_j - led.external_work_j).abs();
         let tol = 1e-5 * prev_e.max(e).max(led.external_work_j.abs()).max(1e-12);
         assert!(
@@ -241,8 +254,14 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
         prev_inst_e = led.linear_j + led.nonlinear_j;
         prev_e = e;
     }
-    assert!(saw_live_work, "live PluckExciter never performed real-time finger work");
-    assert!(free_decay_blocks >= 40, "pluck stayed engaged too long: free={free_decay_blocks}");
+    assert!(
+        saw_live_work,
+        "live PluckExciter never performed real-time finger work"
+    );
+    assert!(
+        free_decay_blocks >= 40,
+        "pluck stayed engaged too long: free={free_decay_blocks}"
+    );
     assert!(prev_e > 1e-9, "post-pluck energy too small");
 
     // Verify true dry `room_mix == 0.0` decoupling: zero FDN energy & zero GPU wet port.
@@ -281,7 +300,10 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
     };
     let soft = measure_pluck(0.30);
     let loud = measure_pluck(0.90);
-    assert!(soft > 1e-4 && loud > soft * 1.8, "guitar dynamics weak: soft={soft:.4}, loud={loud:.4}");
+    assert!(
+        soft > 1e-4 && loud > soft * 1.8,
+        "guitar dynamics weak: soft={soft:.4}, loud={loud:.4}"
+    );
 
     guitar.reset();
     guitar.note_on(52, 0.85);
@@ -292,7 +314,10 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
         guitar.process_block(&mut l, &mut r);
         poly_rms = poly_rms.max(rms_stereo(&l, &r));
     }
-    assert!(poly_rms > 1e-3, "3-voice polyphony too quiet: {poly_rms:.3e}");
+    assert!(
+        poly_rms > 1e-3,
+        "3-voice polyphony too quiet: {poly_rms:.3e}"
+    );
 
     // Verify active unilateral fret-buzz collision preserves analytical Gate-G3 passivity
     // (tight low-action clearance + fortissimo E2 bass pluck exercising Hunt-Crossley contact).
@@ -327,12 +352,33 @@ fn guitar_lossless_dissipative_polyphony_and_dynamics() {
         prev_inst_eb = led.linear_j + led.nonlinear_j;
         prev_eb = e;
     }
-    assert!(peak_eb > 1e-4, "fortissimo bass pluck energy too small: {peak_eb:.3e}");
+    assert!(
+        peak_eb > 1e-4,
+        "fortissimo bass pluck energy too small: {peak_eb:.3e}"
+    );
 
     let usage = guitar.primitive_usage();
     assert!(usage.modal_bank_steps > 0);
     assert!(usage.modal_sav_steps > 0);
     assert_eq!(guitar.body().fdn_delay_lengths().len(), 16);
+    assert!(
+        guitar.body().back_bank.is_some(),
+        "guitar must use coupled back plate"
+    );
+    assert!(
+        guitar.body().cavity.is_some(),
+        "guitar must use Helmholtz cavity"
+    );
+    assert_eq!(guitar.body().top_bank.padded_len, 128);
+    assert_eq!(
+        guitar
+            .body()
+            .back_bank
+            .as_ref()
+            .expect("back plate")
+            .padded_len,
+        16
+    );
     assert!(usage.helmholtz_steps > 0);
     assert!(usage.dirac_junction_solves > 0);
     assert!(usage.exciter_steps > 0);
@@ -409,7 +455,10 @@ fn cello_and_guitar_zero_alloc_multi_sr_macro_identity_and_presets() {
         .zip(&l2)
         .map(|(&a, &b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(max_diff < 1e-6, "default macros altered cello output: {max_diff:.3e}");
+    assert!(
+        max_diff < 1e-6,
+        "default macros altered cello output: {max_diff:.3e}"
+    );
 
     c_mac.set_expression(f64::NAN);
     c_mac.set_pitch_bend(f64::INFINITY);
@@ -426,7 +475,10 @@ fn cello_and_guitar_zero_alloc_multi_sr_macro_identity_and_presets() {
             .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
         let preset: PhysicalCalibrationPreset =
             serde_json::from_str(&text).expect("parse calibrated preset JSON");
-        assert!(!preset.params.is_empty(), "{fname} must contain physical SI parameters");
+        assert!(
+            !preset.params.is_empty(),
+            "{fname} must contain physical SI parameters"
+        );
         assert!(
             preset.params.iter().all(|(_, v)| v.is_finite()),
             "{fname} contains non-finite parameter value"
@@ -435,7 +487,10 @@ fn cello_and_guitar_zero_alloc_multi_sr_macro_identity_and_presets() {
             let mut inst = BowedCello::from_preset(SR_48K, &preset).expect("cello from_preset");
             for (name, val) in &preset.params {
                 if let Some(bound) = inst.physical_param_specs().iter().find(|b| b.name == name) {
-                    assert!(bound.is_valid(*val), "cello preset {name}={val} outside passive bounds");
+                    assert!(
+                        bound.is_valid(*val),
+                        "cello preset {name}={val} outside passive bounds"
+                    );
                 }
             }
             inst.note_on(50, 0.78);
@@ -453,7 +508,10 @@ fn cello_and_guitar_zero_alloc_multi_sr_macro_identity_and_presets() {
                 .expect("guitar from_presets");
             for (name, val) in &preset.params {
                 if let Some(bound) = inst.physical_param_specs().iter().find(|b| b.name == name) {
-                    assert!(bound.is_valid(*val), "guitar preset {name}={val} outside passive bounds");
+                    assert!(
+                        bound.is_valid(*val),
+                        "guitar preset {name}={val} outside passive bounds"
+                    );
                 }
             }
             // Verify zero-allocation real-time execution even with Stage-2 BPTT overlay active.
@@ -652,14 +710,21 @@ fn cello_helmholtz_wolf_stability_3ch_tap_and_bptt_contract() {
     }
 
     // 2. 3-channel bridge drive tap & cavity radiation tap are active during bowing and dl==0 in lossless mode.
-    let mut c3 = BowedCello::from_presets(SR_48K, &si_preset, bptt_preset.as_ref())
-        .expect("cello 3ch");
+    let mut c3 =
+        BowedCello::from_presets(SR_48K, &si_preset, bptt_preset.as_ref()).expect("cello 3ch");
     c3.note_on(50, 0.82);
     let (mut dv_sq, mut dl_sq, mut cav_sq) = (0.0_f64, 0.0_f64, 0.0_f64);
     for _ in 0..2048 {
         let ((l, r), (dv, dh, dl)) = c3.step_frame_with_bridge_drive_3ch();
         let cav = c3.last_cavity_rad();
-        assert!(l.is_finite() && r.is_finite() && dv.is_finite() && dh.is_finite() && dl.is_finite() && cav.is_finite());
+        assert!(
+            l.is_finite()
+                && r.is_finite()
+                && dv.is_finite()
+                && dh.is_finite()
+                && dl.is_finite()
+                && cav.is_finite()
+        );
         assert_eq!(c3.last_bridge_drive_3ch(), (dv, dh, dl));
         dv_sq += dv * dv;
         dl_sq += dl * dl;
@@ -673,7 +738,10 @@ fn cello_helmholtz_wolf_stability_3ch_tap_and_bptt_contract() {
     c3.note_on(50, 0.82);
     for _ in 0..128 {
         let (_, (_, _, dl)) = c3.step_frame_with_bridge_drive_3ch();
-        assert_eq!(dl, 0.0, "lossless audit must emit strictly zero longitudinal rosin impulse");
+        assert_eq!(
+            dl, 0.0,
+            "lossless audit must emit strictly zero longitudinal rosin impulse"
+        );
     }
 
     // 3. Strictly interior SI parameter bounds on `cello_calibrated.json` (zero boundary pinning).
@@ -839,8 +907,8 @@ fn guitar_refret_pitch_bend_and_macro_gate_g3_ledger() {
 
     for blk in 0..64 {
         match blk {
-            0 => guitar.note_on(40, 0.88),  // Open E2 (string 0)
-            12 => guitar.note_on(45, 0.85), // Re-fret same string to A2 while ringing!
+            0 => guitar.note_on(40, 0.88),
+            12 => guitar.note_on(45, 0.85),
             20 => guitar.set_pitch_bend(1.5),
             28 => guitar.set_pitch_bend(-0.75),
             34 => guitar.set_macros(&MacroParams {
@@ -848,7 +916,7 @@ fn guitar_refret_pitch_bend_and_macro_gate_g3_ledger() {
                 exciter_position: 0.30,
                 ..MacroParams::default()
             }),
-            42 => guitar.note_on(47, 0.82), // Re-fret B2 while bent
+            42 => guitar.note_on(47, 0.82),
             48 => guitar.set_pitch_bend(0.0),
             54 => guitar.note_off(47),
             _ => {}
@@ -863,9 +931,67 @@ fn guitar_refret_pitch_bend_and_macro_gate_g3_ledger() {
         max_rel = max_rel.max(res / scale);
         prev_e = e;
     }
-    eprintln!("guitar refret/bend/macro Gate-G3 max_rel={max_rel:.3e}");
+    assert!(max_rel < 1e-10, "guitar Gate-G3 residual {max_rel:.3e}");
+}
+
+#[test]
+fn guitar_back_plate_coupling_radiation_and_hot_path_are_active() {
+    let mut active = ClassicalGuitar::new(SR_48K).expect("build guitar");
+    let expected_back_mass = (active.physical_params().body_top_mass_kg * 1.55).max(0.05);
     assert!(
-        max_rel < 1e-10,
-        "guitar re-fret/pitch-bend/macro Gate-G3 residual {max_rel:.3e} >= 1e-10"
+        (active.back_plate_modal_mass_kg() - expected_back_mass).abs() < 1.0e-12,
+        "back-plate mass does not match top mass times the physical mass ratio"
     );
+    let mut decoupled = active.clone();
+    decoupled.set_back_radiation_enabled(false);
+    active.note_on(52, 0.9);
+    decoupled.note_on(52, 0.9);
+    let mut left_a = [0.0_f32; 128];
+    let mut right_a = [0.0_f32; 128];
+    let mut left_b = [0.0_f32; 128];
+    let mut right_b = [0.0_f32; 128];
+    for _ in 0..8 {
+        active.process_block(&mut left_a, &mut right_a);
+        decoupled.process_block(&mut left_b, &mut right_b);
+    }
+    assert!(
+        active.back_plate_energy_j() > 0.0,
+        "back plate received no cavity energy"
+    );
+    let radiation_delta = left_a
+        .iter()
+        .zip(&left_b)
+        .chain(right_a.iter().zip(&right_b))
+        .map(|(&a, &b)| f64::from((a - b).abs()))
+        .sum::<f64>();
+    assert!(
+        radiation_delta > 1.0e-12,
+        "back-plate radiation was not observable"
+    );
+
+    active.set_back_radiation_enabled(false);
+    for _ in 0..512 {
+        active.process_block(&mut left_a, &mut right_a);
+        decoupled.process_block(&mut left_b, &mut right_b);
+    }
+    let post_toggle_delta = left_a
+        .iter()
+        .zip(&left_b)
+        .chain(right_a.iter().zip(&right_b))
+        .map(|(&a, &b)| f64::from((a - b).abs()))
+        .sum::<f64>();
+    assert!(
+        post_toggle_delta < 1.0e-8,
+        "runtime back-radiation disable retained stale element input: {post_toggle_delta:.3e}"
+    );
+
+    active.reset();
+    active.note_on(40, 0.85);
+    active.note_on(52, 0.75);
+    assert_no_alloc(|| {
+        for _ in 0..16 {
+            active.process_block(&mut left_a, &mut right_a);
+            let _ = active.step_frame_f64();
+        }
+    });
 }

@@ -8,7 +8,8 @@
 //!   Schur bridge slicing, macro normalization, analytical energy ledger bookkeeping,
 //!   bit-exact dry room clearing, and zero-alloc `prepare`/`reset`/`process_block`.
 //! - **Zero instrument branches**: Instrument-specific fingering, fretting, and picking
-//!   techniques (`按音`/`摇指` for Guzheng, `6相24品`/5-finger `轮指` for Pipa) stay
+//!   techniques (left-hand pitch pressing and tremolo for Guzheng, 24-fret fingering and five-finger
+//!   tremolo for Pipa) stay
 //!   exclusively inside each concrete instrument module.
 
 use super::body::{PluckedBodyProfile, PluckedBodyTuning, PluckedResonator};
@@ -33,35 +34,6 @@ pub fn recommended_string_modes(open_freq_hz: f64, sample_rate_hz: f64) -> usize
 }
 
 const MAX_POL_MODES: usize = 192;
-
-/// Energy-preserving mode-paired polarization exchange (`k <-> k` for `0..n_pair`).
-///
-/// Applies an orthogonal Givens rotation to `(vert.p[k], horiz.p[k])` on active mode pairs,
-/// preserving exact kinetic energy (`< 1e-15`), leaving `q` and SAV potentials untouched,
-/// and eliminating cross-mode scrambling.
-#[inline]
-pub(crate) fn couple_mode_paired_polarization(
-    st: &mut PluckedString,
-    kappa_vh: f64,
-    dt: f64,
-) {
-    if kappa_vh == 0.0 {
-        return;
-    }
-    let k_dt = kappa_vh * dt;
-    let n_pair = st.n_vert.min(st.n_horiz);
-    for k in 0..n_pair {
-        if st.vert_bank.omega_prewarped[k] <= 0.0 || st.horiz_bank.omega_prewarped[k] <= 0.0 {
-            continue;
-        }
-        let theta = (k_dt / ((k + 1) as f64).sqrt()).clamp(-0.05, 0.05);
-        let (sn, cs) = theta.sin_cos();
-        let pv = st.vert_bank.p[k];
-        let ph = st.horiz_bank.p[k];
-        st.vert_bank.p[k] = cs * pv + sn * ph;
-        st.horiz_bank.p[k] = -sn * pv + cs * ph;
-    }
-}
 
 #[inline]
 fn couple_mode_paired_cached(
@@ -207,6 +179,23 @@ pub struct PluckedEngine {
 impl PluckedEngine {
     /// Constructs a [`PluckedEngine`] from `cfg` at `sample_rate_hz`.
     pub fn new(cfg: PluckedEngineConfig<'_>, sample_rate_hz: f64) -> Result<Self, &'static str> {
+        Self::construct(cfg, sample_rate_hz, None)
+    }
+
+    /// Constructs a plucked engine with an additional coupled orthotropic back plate.
+    pub fn with_coupled_back_plate(
+        cfg: PluckedEngineConfig<'_>,
+        sample_rate_hz: f64,
+        back_plate: super::body::PluckedCoupledBackPlateConfig,
+    ) -> Result<Self, &'static str> {
+        Self::construct(cfg, sample_rate_hz, Some(back_plate))
+    }
+
+    fn construct(
+        cfg: PluckedEngineConfig<'_>,
+        sample_rate_hz: f64,
+        back_plate: Option<super::body::PluckedCoupledBackPlateConfig>,
+    ) -> Result<Self, &'static str> {
         if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
             return Err("plucked engine sample rate must be finite and positive");
         }
@@ -225,7 +214,16 @@ impl PluckedEngine {
                 sample_rate_hz,
             )?);
         }
-        let body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
+        let body = if let Some(back_plate) = back_plate {
+            PluckedResonator::with_coupled_back_plate(
+                cfg.body_profile,
+                cfg.body_tuning,
+                sample_rate_hz,
+                back_plate,
+            )?
+        } else {
+            PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?
+        };
         let default_last = cfg.default_last_string.min(n_str - 1);
         Ok(Self {
             sample_rate_hz,
@@ -276,6 +274,12 @@ impl PluckedEngine {
     #[inline]
     pub fn sample_counter(&self) -> u64 {
         self.sample_counter
+    }
+
+    /// Current pluck sequence counter.
+    #[inline]
+    pub fn pluck_sequence(&self) -> u64 {
+        self.pluck_seq
     }
 
     /// Advances and returns the monotonic pluck sequence counter.
@@ -344,6 +348,12 @@ impl PluckedEngine {
         &self.body
     }
 
+    /// Mutably borrows the shared soundboard resonator for instrument-specific tuning.
+    #[inline]
+    pub fn body_mut(&mut self) -> &mut PluckedResonator {
+        &mut self.body
+    }
+
     /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`
     /// summed across active conservative Schur bridge zones.
     #[inline]
@@ -406,7 +416,8 @@ impl PluckedEngine {
         mic_distance_m: f64,
         size_scale: f64,
     ) -> Result<(), &'static str> {
-        self.body.rebuild_radiation_array(mic_distance_m, size_scale)
+        self.body
+            .rebuild_radiation_array(mic_distance_m, size_scale)
     }
 
     /// Computes normalized macro modifiers from the active [`MacroParams`].
@@ -586,6 +597,22 @@ impl PluckedEngine {
         }
     }
 
+    /// Applies a global pitch bend to every string, for instruments whose controller contract
+    /// bends an entire chord rather than one active melody string.
+    pub fn set_global_pitch_bend(&mut self, semitones: f64) {
+        if !semitones.is_finite() {
+            return;
+        }
+        let bend = semitones.clamp(-12.0, 12.0);
+        self.pitch_bend_semi = bend;
+        self.channel_bend_semi[0] = bend;
+        let mut work_j = 0.0;
+        for st in &mut self.strings {
+            work_j += st.update_tension_bend(st.base_press_semi, bend);
+        }
+        self.pending_external_work_j += work_j;
+    }
+
     /// Applies live left-hand pitch bend exclusively to the single highest currently held
     /// melody string (falling back to the most recently plucked string), keeping bass drones
     /// and companion chord strings strictly unbent as on a real concert Guzheng or Pipa.
@@ -623,8 +650,9 @@ impl PluckedEngine {
             .find(|(_, st)| st.key_down && st.active_channel == ch)
             .map(|(i, _)| i)
             .or_else(|| {
-                self.last_channel_string[ch as usize]
-                    .filter(|&idx| idx < self.strings.len() && self.strings[idx].active_channel == ch)
+                self.last_channel_string[ch as usize].filter(|&idx| {
+                    idx < self.strings.len() && self.strings[idx].active_channel == ch
+                })
             })
             .or_else(|| {
                 fallback_global.then_some(self.last_plucked_string.min(self.strings.len() - 1))
