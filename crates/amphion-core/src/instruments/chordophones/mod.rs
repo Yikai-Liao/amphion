@@ -11,6 +11,12 @@ pub mod erhu;
 pub mod gpu_tables;
 /// Plucked 6-string classical nylon guitar (`ClassicalGuitar`).
 pub mod guitar;
+/// Plucked 21-string Chinese concert Guzheng (`Guzheng`, 古筝).
+pub mod guzheng;
+/// Plucked 4-string Chinese concert Pipa (`Pipa`, 琵琶).
+pub mod pipa;
+/// Shared Layer-2.5 plucked chordophone multiphysics substrate (`PluckedString`, `PluckedSchurBridge`).
+pub mod plucked;
 /// Bowed 4-string Stradivarius concert violin (`ConcertViolin`).
 pub mod violin;
 
@@ -19,4 +25,6 @@ pub use cello::BowedCello;
 pub use erhu::{Erhu, ErhuPhysicalSpec};
 pub use gpu_tables::ChordophoneGpuBodyTables;
 pub use guitar::ClassicalGuitar;
+pub use guzheng::{Guzheng, GuzhengPhysicalParams};
+pub use pipa::{Pipa, PipaPhysicalParams};
 pub use violin::ConcertViolin;

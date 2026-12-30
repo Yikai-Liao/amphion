@@ -49,6 +49,12 @@ enum PluginInstrument {
     #[id = "classical_guitar"]
     #[name = "Classical Guitar"]
     ClassicalGuitar,
+    #[id = "guzheng"]
+    #[name = "Guzheng"]
+    Guzheng,
+    #[id = "pipa"]
+    #[name = "Pipa"]
+    Pipa,
     #[id = "snare_drum"]
     #[name = "Snare Drum"]
     SnareDrum,
@@ -73,6 +79,8 @@ impl PluginInstrument {
             InstrumentId::BowedCello => Self::BowedCello,
             InstrumentId::Erhu => Self::Erhu,
             InstrumentId::ClassicalGuitar => Self::ClassicalGuitar,
+            InstrumentId::Guzheng => Self::Guzheng,
+            InstrumentId::Pipa => Self::Pipa,
             InstrumentId::SnareDrum => Self::SnareDrum,
             InstrumentId::Timpani => Self::Timpani,
             InstrumentId::Marimba => Self::Marimba,
@@ -89,6 +97,8 @@ impl PluginInstrument {
             Self::BowedCello => InstrumentId::BowedCello,
             Self::Erhu => InstrumentId::Erhu,
             Self::ClassicalGuitar => InstrumentId::ClassicalGuitar,
+            Self::Guzheng => InstrumentId::Guzheng,
+            Self::Pipa => InstrumentId::Pipa,
             Self::SnareDrum => InstrumentId::SnareDrum,
             Self::Timpani => InstrumentId::Timpani,
             Self::Marimba => InstrumentId::Marimba,

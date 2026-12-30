@@ -12,6 +12,8 @@ fn playable_note(id: InstrumentId) -> u8 {
     match id {
         InstrumentId::ConcertPiano | InstrumentId::Harpsichord | InstrumentId::Marimba => 60,
         InstrumentId::ConcertViolin | InstrumentId::Erhu => 64,
+        InstrumentId::Guzheng => 62,
+        InstrumentId::Pipa => 57,
         InstrumentId::BowedCello | InstrumentId::ClassicalGuitar | InstrumentId::Timpani => 48,
         InstrumentId::SnareDrum => 38,
         InstrumentId::BronzeGong => 45,

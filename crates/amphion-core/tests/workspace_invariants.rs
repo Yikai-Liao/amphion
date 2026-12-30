@@ -460,6 +460,8 @@ fn instruments_forbid_sibling_concrete_cross_imports() {
         ("chordophones", "cello"),
         ("chordophones", "erhu"),
         ("chordophones", "guitar"),
+        ("chordophones", "guzheng"),
+        ("chordophones", "pipa"),
         ("membranophones", "snare"),
         ("membranophones", "timpani"),
         ("idiophones", "marimba"),

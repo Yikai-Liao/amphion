@@ -52,7 +52,7 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 #[test]
 fn registry_descriptors_are_unique_bijective_and_paths_exist() {
     let all = InstrumentId::all();
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 12);
 
     let root = workspace_root();
     let mut slugs = BTreeSet::new();
@@ -129,6 +129,8 @@ fn registry_descriptors_are_unique_bijective_and_paths_exist() {
         InstrumentId::BowedCello,
         InstrumentId::Erhu,
         InstrumentId::ClassicalGuitar,
+        InstrumentId::Guzheng,
+        InstrumentId::Pipa,
         InstrumentId::SnareDrum,
         InstrumentId::Timpani,
         InstrumentId::Marimba,
@@ -174,6 +176,8 @@ fn registry_create_validates_sr_bounds_and_spec_defaults() {
         InstrumentId::ConcertViolin,
         InstrumentId::BowedCello,
         InstrumentId::ClassicalGuitar,
+        InstrumentId::Guzheng,
+        InstrumentId::Pipa,
         InstrumentId::SnareDrum,
         InstrumentId::Timpani,
     ];

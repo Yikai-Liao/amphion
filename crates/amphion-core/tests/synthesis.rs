@@ -19,6 +19,8 @@ fn playable_notes(id: InstrumentId) -> [u8; 3] {
         InstrumentId::BowedCello => [43, 48, 55],
         InstrumentId::Erhu => [62, 69, 74],
         InstrumentId::ClassicalGuitar => [45, 52, 60],
+        InstrumentId::Guzheng => [50, 62, 74],
+        InstrumentId::Pipa => [50, 57, 64],
         InstrumentId::SnareDrum => [38, 40, 38],
         InstrumentId::Timpani => [43, 48, 52],
         InstrumentId::BronzeGong => [43, 48, 52],

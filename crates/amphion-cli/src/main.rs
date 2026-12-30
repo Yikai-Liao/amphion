@@ -18,6 +18,8 @@ const VALID_INSTRUMENT_FLAGS: &[&str] = &[
     "bowed_cello",
     "erhu",
     "classical_guitar",
+    "guzheng",
+    "pipa",
     "snare_drum",
     "snare_membrane",
     "timpani",

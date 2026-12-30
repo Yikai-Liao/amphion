@@ -26,7 +26,9 @@
 //!   validation returns typed [`PresetError`] implementing `std::fmt::Display` and
 //!   `std::error::Error`.
 
-use crate::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin, Erhu};
+use crate::instruments::chordophones::{
+    BowedCello, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
+};
 use crate::instruments::idiophones::{BronzeGong, BronzeGongParams, Marimba, MarimbaParams};
 use crate::instruments::keyboard::{ConcertPiano, Harpsichord};
 use crate::instruments::membranophones::{SnareDrum, Timpani};
@@ -108,6 +110,10 @@ pub enum InstrumentId {
     Erhu,
     /// 6-string Classical Nylon Guitar.
     ClassicalGuitar,
+    /// 21-string Chinese Concert Guzheng (古筝).
+    Guzheng,
+    /// 4-string Chinese Concert Pipa (琵琶).
+    Pipa,
     /// 14-inch dual-head Concert Snare Drum with 12-point unilateral snare-wire bed.
     SnareDrum,
     /// 4-kettle orchestral Copper Timpani with Rhaouti air loading and pedal glissando.
@@ -139,20 +145,22 @@ pub struct InstrumentDescriptor {
     pub default_room_mix: f64,
 }
 
-const ALL_INSTRUMENTS: [InstrumentId; 10] = [
+const ALL_INSTRUMENTS: [InstrumentId; 12] = [
     InstrumentId::ConcertPiano,
     InstrumentId::Harpsichord,
     InstrumentId::ConcertViolin,
     InstrumentId::BowedCello,
     InstrumentId::Erhu,
     InstrumentId::ClassicalGuitar,
+    InstrumentId::Guzheng,
+    InstrumentId::Pipa,
     InstrumentId::SnareDrum,
     InstrumentId::Timpani,
     InstrumentId::Marimba,
     InstrumentId::BronzeGong,
 ];
 
-const DESCRIPTORS: [InstrumentDescriptor; 10] = [
+const DESCRIPTORS: [InstrumentDescriptor; 12] = [
     InstrumentDescriptor {
         id: InstrumentId::ConcertPiano,
         slug: "concert_piano",
@@ -216,6 +224,26 @@ const DESCRIPTORS: [InstrumentDescriptor; 10] = [
         default_room_mix: DEFAULT_ROOM_MIX,
     },
     InstrumentDescriptor {
+        id: InstrumentId::Guzheng,
+        slug: "guzheng",
+        display_name: "Guzheng",
+        family: InstrumentFamily::Chordophone,
+        workload_class: WorkloadClass::CpuSimdNative,
+        default_preset: DefaultPresetSpec::Physical("data/presets/guzheng_calibrated.json"),
+        default_bptt_relpath: None,
+        default_room_mix: DEFAULT_ROOM_MIX,
+    },
+    InstrumentDescriptor {
+        id: InstrumentId::Pipa,
+        slug: "pipa",
+        display_name: "Pipa",
+        family: InstrumentFamily::Chordophone,
+        workload_class: WorkloadClass::CpuSimdNative,
+        default_preset: DefaultPresetSpec::Physical("data/presets/pipa_calibrated.json"),
+        default_bptt_relpath: None,
+        default_room_mix: DEFAULT_ROOM_MIX,
+    },
+    InstrumentDescriptor {
         id: InstrumentId::SnareDrum,
         slug: "snare_drum",
         display_name: "Snare Drum",
@@ -274,10 +302,12 @@ impl InstrumentId {
             Self::BowedCello => &DESCRIPTORS[3],
             Self::Erhu => &DESCRIPTORS[4],
             Self::ClassicalGuitar => &DESCRIPTORS[5],
-            Self::SnareDrum => &DESCRIPTORS[6],
-            Self::Timpani => &DESCRIPTORS[7],
-            Self::Marimba => &DESCRIPTORS[8],
-            Self::BronzeGong => &DESCRIPTORS[9],
+            Self::Guzheng => &DESCRIPTORS[6],
+            Self::Pipa => &DESCRIPTORS[7],
+            Self::SnareDrum => &DESCRIPTORS[8],
+            Self::Timpani => &DESCRIPTORS[9],
+            Self::Marimba => &DESCRIPTORS[10],
+            Self::BronzeGong => &DESCRIPTORS[11],
         }
     }
 
@@ -311,6 +341,8 @@ impl InstrumentId {
             Self::BowedCello => Ok(Box::new(BowedCello::new(sample_rate_hz)?)),
             Self::Erhu => Ok(Box::new(Erhu::new(sample_rate_hz)?)),
             Self::ClassicalGuitar => Ok(Box::new(ClassicalGuitar::new(sample_rate_hz)?)),
+            Self::Guzheng => Ok(Box::new(Guzheng::new(sample_rate_hz)?)),
+            Self::Pipa => Ok(Box::new(Pipa::new(sample_rate_hz)?)),
             Self::SnareDrum => Ok(Box::new(SnareDrum::new(sample_rate_hz)?)),
             Self::Timpani => Ok(Box::new(Timpani::new(sample_rate_hz)?)),
             Self::Marimba => Ok(Box::new(Marimba::from_params(

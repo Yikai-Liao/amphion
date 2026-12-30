@@ -293,12 +293,17 @@ impl DiracJunction {
         let mut rhs = [0.0_f64; MAX_SCHUR_PORTS];
         for i in 0..p {
             rhs[i] = ws.w0[i];
+            mat[i][i] = 1.0;
+        }
+        for m in 0..p {
             for j in 0..p {
-                let mut yk = 0.0_f64;
-                for m in 0..p {
-                    yk += ws.y_port[i][m] * ws.k_port[m][j];
+                let kmj = ws.k_port[m][j];
+                if kmj != 0.0 {
+                    let h_kmj = h * kmj;
+                    for i in 0..p {
+                        mat[i][j] -= ws.y_port[i][m] * h_kmj;
+                    }
                 }
-                mat[i][j] = if i == j { 1.0 - h * yk } else { -h * yk };
             }
         }
         solve_dense_small(p, &mut mat, &mut rhs);

@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::instruments::chordophones::{
-    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
+    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
 };
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
 use amphion_core::instruments::chordophones::guitar::GuitarBody;
@@ -86,6 +86,26 @@ const TARGETS: &[TargetSpec] = &[
         default_bptt_parity_knots: 12,
         body_f_min_hz: 80.0,
         body_f_max_hz: 12_000.0,
+    },
+    TargetSpec {
+        name: "guzheng",
+        canonical_slug: "guzheng",
+        bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
+        preset_path: "data/presets/guzheng_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 12,
+        body_f_min_hz: 80.0,
+        body_f_max_hz: 13_000.0,
+    },
+    TargetSpec {
+        name: "pipa",
+        canonical_slug: "pipa",
+        bench_dir: "benchmarks/chordophones/pipa/pieces/01_dalangtaosha_pluck",
+        preset_path: "data/presets/pipa_calibrated.json",
+        default_bptt_knots: 24,
+        default_bptt_parity_knots: 12,
+        body_f_min_hz: 300.0,
+        body_f_max_hz: 14_000.0,
     },
     TargetSpec {
         name: "snare",
@@ -392,6 +412,8 @@ fn build_instrument(
         "cello" => Box::new(BowedCello::new(sr)?),
         "erhu" => Box::new(Erhu::new(sr)?),
         "guitar" => Box::new(ClassicalGuitar::new(sr)?),
+        "guzheng" => Box::new(Guzheng::new(sr)?),
+        "pipa" => Box::new(Pipa::new(sr)?),
         "snare" => Box::new(SnareDrum::new(sr)?),
         "timpani" => Box::new(Timpani::new(sr)?),
         "marimba" => Box::new(Marimba::new(sr)?),
