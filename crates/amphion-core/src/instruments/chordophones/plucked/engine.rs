@@ -18,6 +18,8 @@ use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
 use crate::MacroParams;
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+use fearless_simd::{Level, dispatch, prelude::*};
+use fearless_simd_macros::simd;
 
 /// Target upper modal coverage frequency (`Hz`) for plucked strings.
 const STRING_F_MAX_HZ: f64 = 16_000.0;
@@ -30,6 +32,8 @@ pub fn recommended_string_modes(open_freq_hz: f64, sample_rate_hz: f64) -> usize
     let needed = (f_max / open_freq_hz.max(20.0)).ceil() as usize;
     needed.next_multiple_of(8).clamp(24, 192)
 }
+
+const MAX_POL_MODES: usize = 192;
 
 /// Energy-preserving mode-paired polarization exchange (`k <-> k` for `0..n_pair`).
 ///
@@ -45,17 +49,61 @@ pub(crate) fn couple_mode_paired_polarization(
     if kappa_vh == 0.0 {
         return;
     }
+    let k_dt = kappa_vh * dt;
     let n_pair = st.n_vert.min(st.n_horiz);
     for k in 0..n_pair {
         if st.vert_bank.omega_prewarped[k] <= 0.0 || st.horiz_bank.omega_prewarped[k] <= 0.0 {
             continue;
         }
-        let theta = (kappa_vh * dt / ((k + 1) as f64).sqrt()).clamp(-0.05, 0.05);
+        let theta = (k_dt / ((k + 1) as f64).sqrt()).clamp(-0.05, 0.05);
         let (sn, cs) = theta.sin_cos();
         let pv = st.vert_bank.p[k];
         let ph = st.horiz_bank.p[k];
         st.vert_bank.p[k] = cs * pv + sn * ph;
         st.horiz_bank.p[k] = -sn * pv + cs * ph;
+    }
+}
+
+#[inline]
+fn couple_mode_paired_cached(
+    level: Level,
+    st: &mut PluckedString,
+    sn_tbl: &[f64; MAX_POL_MODES],
+    cs_tbl: &[f64; MAX_POL_MODES],
+) {
+    let n_pair = st.n_vert.min(st.n_horiz).min(MAX_POL_MODES);
+    dispatch!(level, simd => couple_mode_paired_simd(simd, st, sn_tbl, cs_tbl, n_pair));
+}
+
+#[simd]
+fn couple_mode_paired_simd<S: Simd>(
+    simd: S,
+    st: &mut PluckedString,
+    sn_tbl: &[f64; MAX_POL_MODES],
+    cs_tbl: &[f64; MAX_POL_MODES],
+    n_pair: usize,
+) {
+    // Culled modes maintain p[k] == 0.0 in both banks, so branchless rotation is exact.
+    let lanes = S::f64s::LEN;
+    let vec_end = (n_pair / lanes) * lanes;
+    let mut k = 0;
+    while k < vec_end {
+        let sn = S::f64s::from_slice(simd, &sn_tbl[k..k + lanes]);
+        let cs = S::f64s::from_slice(simd, &cs_tbl[k..k + lanes]);
+        let pv = S::f64s::from_slice(simd, &st.vert_bank.p[k..k + lanes]);
+        let ph = S::f64s::from_slice(simd, &st.horiz_bank.p[k..k + lanes]);
+        (cs * pv + sn * ph).store_slice(&mut st.vert_bank.p[k..k + lanes]);
+        (cs * ph - sn * pv).store_slice(&mut st.horiz_bank.p[k..k + lanes]);
+        k += lanes;
+    }
+    while k < n_pair {
+        let sn = sn_tbl[k];
+        let cs = cs_tbl[k];
+        let pv = st.vert_bank.p[k];
+        let ph = st.horiz_bank.p[k];
+        st.vert_bank.p[k] = cs * pv + sn * ph;
+        st.horiz_bank.p[k] = cs * ph - sn * pv;
+        k += 1;
     }
 }
 
@@ -124,6 +172,8 @@ pub struct PluckedEngineConfig<'a> {
     pub default_last_string: usize,
     /// Nominal close-mic output gain scaling.
     pub output_gain: f64,
+    /// Passively wake unplucked open strings via reciprocal Schur bridge velocity (`|v| > 1e-6 m/s`).
+    pub sympathetic_bridge_coupling: bool,
 }
 
 /// Complete real-time Port-Hamiltonian engine for multi-string plucked chordophones.
@@ -152,6 +202,10 @@ pub struct PluckedEngine {
     pending_external_work_j: f64,
     last_bridge_drive: (f64, f64),
     last_cavity_rad: f64,
+    pol_cached_k_dt: f64,
+    pol_sn: [f64; MAX_POL_MODES],
+    pol_cs: [f64; MAX_POL_MODES],
+    simd_level: Level,
 }
 
 impl PluckedEngine {
@@ -195,7 +249,8 @@ impl PluckedEngine {
             dt: 1.0 / sample_rate_hz,
             strings: strings_vec.into_boxed_slice(),
             body,
-            bridge: PluckedSchurBridge::new(),
+            bridge: PluckedSchurBridge::new()
+                .with_sympathetic_coupling(cfg.sympathetic_bridge_coupling),
             rayleigh,
             bridge_coupling: cfg.bridge_coupling,
             c_bridge_v_base: 1.0,
@@ -214,6 +269,10 @@ impl PluckedEngine {
             pending_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0),
             last_cavity_rad: 0.0,
+            pol_cached_k_dt: -1.0,
+            pol_sn: [0.0; MAX_POL_MODES],
+            pol_cs: [1.0; MAX_POL_MODES],
+            simd_level: Level::new(),
         })
     }
 
@@ -382,9 +441,22 @@ impl PluckedEngine {
             step_diss_j += d;
             step_ext_work_j += w;
         }
-        for st in self.strings.iter_mut() {
-            if self.lossless_audit || st.is_active() {
-                couple_mode_paired_polarization(st, kappa_vh, dt);
+        let k_dt = kappa_vh * dt;
+        if k_dt != self.pol_cached_k_dt {
+            self.pol_cached_k_dt = k_dt;
+            for k in 0..MAX_POL_MODES {
+                let theta = (k_dt / ((k + 1) as f64).sqrt()).clamp(-0.05, 0.05);
+                let (sn, cs) = theta.sin_cos();
+                self.pol_sn[k] = sn;
+                self.pol_cs[k] = cs;
+            }
+        }
+        if k_dt != 0.0 {
+            let level = self.simd_level;
+            for st in self.strings.iter_mut() {
+                if self.lossless_audit || st.is_active() {
+                    couple_mode_paired_cached(level, st, &self.pol_sn, &self.pol_cs);
+                }
             }
         }
         let mut drive_v_imp = 0.0_f64;

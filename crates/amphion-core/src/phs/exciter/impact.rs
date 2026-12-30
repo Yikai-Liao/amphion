@@ -3,8 +3,10 @@
 //!
 //! The 2-DOF piano hammer lives in [`crate::phs::exciter::piano_hammer`] and is re-exported here.
 
+use crate::math::simd;
 use crate::phs::exciter::van_walstijn_contact_guard;
-use crate::phs::{DiracJunction, ModalAccess, ModalBank, SchurPortWorkspace};
+use crate::phs::modal_bank::CoupledQuarticSav;
+use crate::phs::{DiracJunction, ModalAccess, ModalBank, ModalDiscretization, SchurPortWorkspace};
 
 pub use crate::phs::exciter::piano_hammer::{CROWN_QUAD_PTS, HammerAction2Dof};
 
@@ -441,6 +443,156 @@ impl UnilateralBarrierBedSav {
         total_f
     }
 
+    /// Advances one simultaneous coupled 2-polarization [`CoupledQuarticSav`] + multi-point
+    /// unilateral barrier collision step on `bank_v` while keeping `bank_h` coupled through
+    /// the shared quartic axial-tension potential `V(q_v, q_h)`.
+    ///
+    /// Uses exact Sherman–Morrison elimination of `r_kc_mid` into the Schur mobility matrix so
+    /// barrier/fret contact never bypasses or freezes Kirchhoff–Carrier SAV.
+    /// Returns `(total_contact_force_n, modal_dissipated_j, barrier_hc_dissipated_j)`.
+    pub fn step_bed_with_coupled_quartic_sav(
+        &mut self,
+        sav: &mut CoupledQuarticSav,
+        bank_v: &mut ModalBank,
+        bank_h: &mut ModalBank,
+        accesses_v: &[ModalAccess],
+        dt: f64,
+    ) -> (f64, f64, f64) {
+        debug_assert!(bank_v.nonlinear.is_none() && bank_h.nonlinear.is_none());
+        debug_assert_ne!(bank_v.discretization, ModalDiscretization::ExactZoh);
+        debug_assert_ne!(bank_h.discretization, ModalDiscretization::ExactZoh);
+        let p = self.n_points.min(accesses_v.len()).min(MAX_BARRIER_POINTS);
+        if p == 0 {
+            let md = sav.step_dual_pol(bank_v, bank_h, dt);
+            return (0.0, md, 0.0);
+        }
+        self.steps_executed += 1;
+        let h = 0.5 * dt;
+        let mut w_bank_n = [0.0_f64; MAX_BARRIER_POINTS];
+        for i in 0..p {
+            w_bank_n[i] = bank_v.current_port_displacement(&accesses_v[i]);
+        }
+        bank_v.predict_midpoint_simd(dt);
+        bank_h.predict_midpoint_simd(dt);
+        let (r_kc_old, s0, _m_gg, delta_kc) = sav.prepare_midpoint_gradients(bank_v, bank_h, dt);
+        let r_0_hat = (r_kc_old + h * s0) / delta_kc;
+        let sm_scale = (h * h) / delta_kc;
+
+        let BedGradientEval {
+            v_w0,
+            y_w,
+            delta_pred,
+            mut g,
+            mut r_hc,
+        } = self.eval_bed_gradients(bank_v, accesses_v, &w_bank_n, p, dt);
+
+        let level = bank_v.simd_level();
+        let g_v = sav.vertical_gradient();
+        let mut c_g = [0.0_f64; MAX_BARRIER_POINTS];
+        let mut v_b0_tilde = [0.0_f64; MAX_BARRIER_POINTS];
+        for i in 0..p {
+            let n = bank_v
+                .padded_len
+                .min(g_v.len())
+                .min(accesses_v[i].phi.len());
+            c_g[i] = simd::dot3_f64(
+                level,
+                &g_v[..n],
+                &accesses_v[i].phi[..n],
+                &bank_v.inv_mid_denom[..n],
+            );
+            v_b0_tilde[i] = bank_v.gather_port_velocity(&accesses_v[i]) - h * c_g[i] * r_0_hat;
+        }
+
+        let mut y_tilde = [[0.0_f64; MAX_BARRIER_POINTS]; MAX_BARRIER_POINTS];
+        for i in 0..p {
+            for j in 0..p {
+                y_tilde[i][j] = bank_v.port_mobility(&accesses_v[i], &accesses_v[j])
+                    - sm_scale * c_g[i] * c_g[j]
+                    + if i == j { y_w[i] } else { 0.0 };
+            }
+        }
+
+        let mut f_out = [0.0_f64; MAX_BARRIER_POINTS];
+        let mut active_port = [true; MAX_BARRIER_POINTS];
+        for i in 0..p {
+            if g[i] == 0.0 && r_hc[i] == 0.0 {
+                active_port[i] = false;
+            }
+        }
+        loop {
+            self.ws.clear(p);
+            for i in 0..p {
+                let mut y_g = 0.0_f64;
+                for j in 0..p {
+                    self.ws.y_port[i][j] = y_tilde[i][j];
+                    y_g += y_tilde[i][j] * g[j];
+                    self.ws.k_port[i][j] = -h * g[i] * g[j] - if i == j { r_hc[i] } else { 0.0 };
+                }
+                self.ws.w0[i] = (v_w0[i] - v_b0_tilde[i]) - h * y_g * self.r_sav;
+            }
+            DiracJunction::solve_schur_ports(&mut self.ws, dt);
+
+            let mut g_dot_v = 0.0_f64;
+            for i in 0..p {
+                g_dot_v += g[i] * self.ws.w_sol[i];
+            }
+            let r_bed_mid = self.r_sav + h * g_dot_v;
+            let mut dropped_any = false;
+            for i in 0..p {
+                if !active_port[i] {
+                    f_out[i] = 0.0;
+                    continue;
+                }
+                let f_i = g[i] * r_bed_mid + r_hc[i] * self.ws.w_sol[i];
+                if !self.lossless_audit
+                    && (!van_walstijn_contact_guard(
+                        delta_pred[i],
+                        self.r_sav,
+                        r_bed_mid,
+                        self.shift_c0,
+                    ) || f_i < 0.0)
+                {
+                    active_port[i] = false;
+                    g[i] = 0.0;
+                    r_hc[i] = 0.0;
+                    f_out[i] = 0.0;
+                    dropped_any = true;
+                } else {
+                    f_out[i] = f_i;
+                }
+            }
+            if !dropped_any || !active_port[..p].iter().any(|&a| a) {
+                break;
+            }
+        }
+
+        let mut total_f = 0.0_f64;
+        let mut barrier_hc_diss = 0.0_f64;
+        let mut g_dot_final = 0.0_f64;
+        let mut c_dot_f = 0.0_f64;
+        for i in 0..p {
+            let f_i = f_out[i];
+            total_f += f_i;
+            c_dot_f += c_g[i] * f_i;
+            bank_v.scatter_midpoint_simd(&accesses_v[i], f_i, dt);
+            if self.wire_mass_kg[i] > 0.0 {
+                let v_mid_w = v_w0[i] - h * y_w[i] * f_i;
+                let w_mid_w = self.wire_pos[i] + h * v_mid_w;
+                self.wire_pos[i] = 2.0 * w_mid_w - self.wire_pos[i];
+                self.wire_vel[i] = 2.0 * v_mid_w - self.wire_vel[i];
+            }
+            g_dot_final += g[i] * self.ws.w_sol[i];
+            if !self.lossless_audit && active_port[i] {
+                barrier_hc_diss += dt * r_hc[i] * self.ws.w_sol[i] * self.ws.w_sol[i];
+            }
+        }
+        self.r_sav += dt * g_dot_final;
+        let r_kc_mid = r_0_hat + sm_scale * c_dot_f;
+        let modal_diss = sav.commit_midpoint_scatter(bank_v, bank_h, r_kc_mid, dt);
+        (total_f, modal_diss, barrier_hc_diss)
+    }
+
     fn eval_bed_gradients(
         &self,
         bank: &ModalBank,
@@ -726,6 +878,28 @@ impl PluckExciter {
             bevel_angle_rad.clamp(0.25, 1.25)
         } else {
             DEFAULT_BEVEL_ANGLE_RAD
+        };
+        self
+    }
+
+    /// Builder setting Stribeck velocity transition scale `v_s` (`m / s`).
+    #[inline]
+    pub fn with_stribeck_vel_m_s(mut self, stribeck_vel_m_s: f64) -> Self {
+        self.stribeck_vel_m_s = if stribeck_vel_m_s.is_finite() {
+            stribeck_vel_m_s.clamp(1.0e-4, 5.0)
+        } else {
+            DEFAULT_STRIBECK_VEL_M_S
+        };
+        self
+    }
+
+    /// Builder setting Hunt–Crossley normal contact damping factor `eta` (`s / m`).
+    #[inline]
+    pub fn with_contact_eta_s_m(mut self, contact_eta_s_m: f64) -> Self {
+        self.contact_eta_s_m = if contact_eta_s_m.is_finite() {
+            contact_eta_s_m.clamp(0.0, 20.0)
+        } else {
+            DEFAULT_CONTACT_ETA_S_M
         };
         self
     }
@@ -1147,8 +1321,16 @@ impl PluckExciter {
         let mut r_fric = 0.0_f64;
         let (mut f_n, mut f_t) = solve_2x2(r_fric);
         if !self.lossless_audit {
-            let mu_k = self.friction_mu_kinetic.clamp(0.0, 2.0);
-            let mu_s = self.friction_mu_static.clamp(mu_k, 2.5);
+            let mu_k = if self.friction_mu_kinetic.is_finite() {
+                self.friction_mu_kinetic.clamp(0.0, 2.0)
+            } else {
+                DEFAULT_MU_KINETIC
+            };
+            let mu_s = if self.friction_mu_static.is_finite() {
+                self.friction_mu_static.clamp(mu_k, 2.5)
+            } else {
+                DEFAULT_MU_STATIC.max(mu_k)
+            };
             let v_s = if self.stribeck_vel_m_s.is_finite() {
                 self.stribeck_vel_m_s.max(1.0e-4)
             } else {

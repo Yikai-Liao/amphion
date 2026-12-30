@@ -1225,7 +1225,6 @@ fn pluck_fret_geometry_and_open_pipa_zero_fret_clipping() {
 
 #[test]
 fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
-    use amphion_core::phs::ModalNonlinearity;
     use std::f64::consts::PI;
 
     let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
@@ -1269,29 +1268,53 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
     }
     let v_continuum = (ea_eff / (8.0 * len)) * slope_sq_int * slope_sq_int;
 
-    let mut bank_v = st.vert_bank.clone();
-    let mut bank_h = st.horiz_bank.clone();
-    for (label, bank) in [("vert", &mut bank_v), ("horiz", &mut bank_h)] {
+    let st_chk = &gz_chk.strings()[0];
+    let mut bank_v = st_chk.vert_bank.clone();
+    let mut bank_h = st_chk.horiz_bank.clone();
+    let mut kc = st_chk.kc_sav.clone();
+    let shift_c0 = kc.shift_c0;
+    let populate = |bank: &mut amphion_core::phs::ModalBank, scale: f64| {
         bank.q.fill(0.0);
         bank.p.fill(0.0);
         for (k, &xk) in x_modes.iter().enumerate() {
-            bank.q[k] = xk * bank.omega_prewarped[k];
+            bank.q[k] = scale * xk * bank.omega_prewarped[k];
         }
-        bank.sync_sav_from_state();
-        let shift_c0 = match &bank.nonlinear {
-            Some(ModalNonlinearity::QuarticStretching { shift_c0, .. }) => *shift_c0,
-            _ => panic!("{label} bank missing QuarticStretching SAV"),
-        };
-        let v_bank = bank.sav_energy_j() - shift_c0;
-        let rel_err = (v_bank / v_continuum - 1.0).abs();
-        eprintln!(
-            "KC SAV {label}: V_bank={v_bank:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_err:.3e}"
-        );
-        assert!(
-            rel_err < 1e-9,
-            "KC SAV {label} mismatch vs continuum: rel_err={rel_err:.3e} (V_bank={v_bank:.6e}, V_cont={v_continuum:.6e})"
-        );
-    }
+    };
+
+    // Single-polarization vertical & horizontal continuum parity.
+    populate(&mut bank_v, 1.0);
+    bank_h.q.fill(0.0);
+    kc.sync_from_state(&bank_v, &bank_h);
+    let v_vert = kc.sav_energy_j() - shift_c0;
+    let rel_v = (v_vert / v_continuum - 1.0).abs();
+    eprintln!("KC SAV vert: V_bank={v_vert:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_v:.3e}");
+    assert!(rel_v < 1e-9, "KC SAV vert mismatch vs continuum: rel_err={rel_v:.3e}");
+
+    bank_v.q.fill(0.0);
+    populate(&mut bank_h, 1.0);
+    kc.sync_from_state(&bank_v, &bank_h);
+    let v_horiz = kc.sav_energy_j() - shift_c0;
+    let rel_h = (v_horiz / v_continuum - 1.0).abs();
+    eprintln!("KC SAV horiz: V_bank={v_horiz:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_h:.3e}");
+    assert!(rel_h < 1e-9, "KC SAV horiz mismatch vs continuum: rel_err={rel_h:.3e}");
+
+    // Coupled 2-polarization continuum parity verifying exact (S_v + S_h)^2 = S_v^2 + 2 S_v S_h + S_h^2!
+    let scale_h = 0.75_f64;
+    populate(&mut bank_v, 1.0);
+    populate(&mut bank_h, scale_h);
+    kc.sync_from_state(&bank_v, &bank_h);
+    let v_coupled = kc.sav_energy_j() - shift_c0;
+    let v_coupled_cont = (ea_eff / (8.0 * len))
+        * (slope_sq_int * (1.0 + scale_h * scale_h)).powi(2);
+    let rel_c = (v_coupled / v_coupled_cont - 1.0).abs();
+    let cross_expected = 2.0 * scale_h * scale_h * v_continuum;
+    let cross_actual = v_coupled - v_vert - scale_h.powi(4) * v_horiz;
+    eprintln!(
+        "KC SAV 2-pol coupled: V={v_coupled:.6e} J, V_cont={v_coupled_cont:.6e} J, rel_err={rel_c:.3e}, cross_err={:.3e}",
+        (cross_actual / cross_expected - 1.0).abs()
+    );
+    assert!(rel_c < 1e-9, "KC SAV coupled 2-pol mismatch vs continuum: rel_err={rel_c:.3e}");
+    assert!((cross_actual / cross_expected - 1.0).abs() < 1e-9);
 
     // 2. Measure realistic forte D2 pitch glide (3..60 cents) via upward zero-crossings of mode 1.
     gz.set_macros(&MacroParams {
@@ -1350,4 +1373,146 @@ fn plucked_zero_external_work_after_release() {
             );
         }
     }
+}
+
+#[test]
+fn hertz_reduced_radius_and_guzheng_pipa_macro_ledger() {
+    use amphion_core::instruments::chordophones::plucked::hertz_contact_stiffness;
+
+    let e_pa = 2.5e9_f64;
+    let r_tip = 2.8e-4_f64;
+    let r_str = 3.5e-4_f64;
+    let r_star = (r_tip * r_str) / (r_tip + r_str);
+    let e_star = e_pa / (1.0 - 0.35 * 0.35);
+    let expected = (4.0 / 3.0) * e_star * r_star.sqrt();
+    let got = hertz_contact_stiffness(e_pa, r_tip, r_str);
+    assert!((got - expected).abs() / expected < 1e-12);
+    assert_eq!(hertz_contact_stiffness(f64::NAN, r_tip, r_str), 0.0);
+    assert_eq!(hertz_contact_stiffness(e_pa, 0.0, r_str), 0.0);
+    assert_eq!(hertz_contact_stiffness(e_pa, r_tip, -1.0), 0.0);
+
+    // Gate G3 across live set_macros while strings are ringing on both Guzheng and Pipa.
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    for (label, mut inst, note) in [
+        ("guzheng_macro_g3", Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>, 67_u8),
+        ("pipa_macro_g3", Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>, 55_u8),
+    ] {
+        inst.note_on(note, 0.85);
+        let mut prev_e = inst.energy_ledger().total_j();
+        let mut max_rel = 0.0_f64;
+        for blk in 0..32 {
+            if blk == 10 {
+                inst.set_macros(&MacroParams {
+                    resonator_inharmonicity: 0.8,
+                    ..MacroParams::default()
+                });
+            } else if blk == 18 {
+                inst.set_macros(&MacroParams {
+                    exciter_position: 0.25,
+                    resonator_inharmonicity: 0.35,
+                    ..MacroParams::default()
+                });
+            }
+            inst.process_block(&mut l, &mut r);
+            let led = inst.energy_ledger();
+            let e = led.total_j();
+            let res = (e - prev_e + led.dissipated_j - led.external_work_j).abs();
+            let scale = prev_e.max(e).max(led.external_work_j.abs()).max(1e-12);
+            max_rel = max_rel.max(res / scale);
+            prev_e = e;
+        }
+        eprintln!("{label}: max_rel={max_rel:.3e}");
+        assert!(max_rel < 1e-12, "{label}: G3 residual {max_rel:.3e} >= 1e-12");
+    }
+}
+
+#[test]
+fn guzheng_21_string_sympathetic_resonance_halo_and_gate_g2_g3() {
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    gz.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    gz.note_on(38, 0.92); // Pluck D2 (string 0, zone 0) only!
+
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    let mut prev_e = gz.energy_ledger().total_j();
+    let mut max_g3 = 0.0_f64;
+    let mut max_e_by_str = [0.0_f64; 21];
+    let total_blocks = (SR_48K / 128.0) as usize; // 1.0 s
+    let t0 = std::time::Instant::now();
+    for _ in 0..total_blocks {
+        gz.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let led = gz.energy_ledger();
+        let e = led.total_j();
+        let res = (e - prev_e + led.dissipated_j - led.external_work_j).abs();
+        let scale = prev_e.max(e).max(led.external_work_j.abs()).max(1e-12);
+        max_g3 = max_g3.max(res / scale);
+        prev_e = e;
+        for (i, st) in gz.strings().iter().enumerate() {
+            let (lin_e, _) = st.energies_j();
+            max_e_by_str[i] = max_e_by_str[i].max(lin_e);
+        }
+    }
+    let wall_s = t0.elapsed().as_secs_f64();
+    let e_d2 = max_e_by_str[0];
+    let e_d3 = max_e_by_str[5];  // D3 (2*f0, zone 0)
+    let e_a3 = max_e_by_str[8];  // A3 (3*f0, zone 1 — cross-zone soundboard!)
+    let e_d4 = max_e_by_str[10]; // D4 (4*f0, zone 1 — cross-zone soundboard!)
+    let e_e2 = max_e_by_str[1];  // E2 (non-harmonic neighbor in zone 0)
+    eprintln!(
+        "guzheng sympathetic (1s wall={wall_s:.3}s): D2={e_d2:.3e}, D3={e_d3:.3e}, A3={e_a3:.3e}, D4={e_d4:.3e}, E2={e_e2:.3e}, G3={max_g3:.3e}"
+    );
+    assert!(
+        max_g3 < 1e-12,
+        "guzheng sympathetic G3 residual {max_g3:.3e} >= 1e-12"
+    );
+    assert!(e_d3 > 1e-12, "unplucked octave D3 failed to resonate sympathetically: {e_d3:.3e}");
+    assert!(e_a3 > 1e-12, "unplucked cross-zone fifth A3 failed to resonate sympathetically: {e_a3:.3e}");
+    assert!(e_d4 > 1e-12, "unplucked cross-zone 2-octave D4 failed to resonate sympathetically: {e_d4:.3e}");
+    assert!(
+        e_d3 > e_e2 * 2.0,
+        "sympathetic D3 ({e_d3:.3e}) should out-ring non-harmonic neighbor E2 ({e_e2:.3e})"
+    );
+    let active_symp = (1..21).filter(|&i| max_e_by_str[i] > 1e-13).count();
+    assert!(
+        active_symp >= 10,
+        "expected broad 21-string sympathetic halo (>=10 woken strings), got {active_symp}"
+    );
+
+    // Lossless Gate-G2 with sympathetic bridge waking across all 3 zones.
+    gz.reset();
+    gz.set_lossless_audit(true);
+    gz.note_on(38, 0.90);
+    for _ in 0..16 {
+        gz.process_block(&mut l, &mut r);
+        if !gz.strings()[0].is_pluck_active() {
+            break;
+        }
+    }
+    assert!(
+        !gz.strings()[0].is_pluck_active(),
+        "D2 pluck remained engaged past 16 blocks"
+    );
+    let e0 = gz.energy_ledger().total_j();
+    let mut prev_g2 = e0;
+    let mut max_g2_blk = 0.0_f64;
+    let mut max_g2 = 0.0_f64;
+    for _ in 0..48 {
+        gz.process_block(&mut l, &mut r);
+        let led = gz.energy_ledger();
+        assert_eq!(led.external_work_j, 0.0, "unexpected lossless work after release");
+        let e = led.total_j();
+        max_g2_blk = max_g2_blk.max((e - prev_g2).abs() / e0);
+        max_g2 = max_g2.max((e - e0).abs() / e0);
+        prev_g2 = e;
+    }
+    eprintln!("guzheng sympathetic lossless G2: blk={max_g2_blk:.3e}, cum={max_g2:.3e}");
+    assert!(
+        max_g2 < 1e-12,
+        "guzheng sympathetic lossless G2 drift {max_g2:.3e} >= 1e-12 (blk={max_g2_blk:.3e})"
+    );
 }

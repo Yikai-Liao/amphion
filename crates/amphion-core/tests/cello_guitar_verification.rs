@@ -822,3 +822,44 @@ fn guitar_strict_params_and_preset_validation() {
     assert_eq!(preset.instrument, "classical_guitar");
     ClassicalGuitar::from_preset(SR_48K, &preset).expect("ClassicalGuitar::from_preset");
 }
+
+#[test]
+fn guitar_refret_pitch_bend_and_macro_gate_g3_ledger() {
+    let mut guitar = ClassicalGuitar::new(SR_48K).expect("build ClassicalGuitar");
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    let mut prev_e = guitar.energy_ledger().total_j();
+    let mut max_rel = 0.0_f64;
+
+    for blk in 0..64 {
+        match blk {
+            0 => guitar.note_on(40, 0.88),  // Open E2 (string 0)
+            12 => guitar.note_on(45, 0.85), // Re-fret same string to A2 while ringing!
+            20 => guitar.set_pitch_bend(1.5),
+            28 => guitar.set_pitch_bend(-0.75),
+            34 => guitar.set_macros(&MacroParams {
+                resonator_inharmonicity: 0.78,
+                exciter_position: 0.30,
+                ..MacroParams::default()
+            }),
+            42 => guitar.note_on(47, 0.82), // Re-fret B2 while bent
+            48 => guitar.set_pitch_bend(0.0),
+            54 => guitar.note_off(47),
+            _ => {}
+        }
+        guitar.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let led = guitar.energy_ledger();
+        let e = led.total_j();
+        assert!(led.dissipated_j >= 0.0);
+        let res = (e - prev_e + led.dissipated_j - led.external_work_j).abs();
+        let scale = prev_e.max(e).max(led.external_work_j.abs()).max(1e-12);
+        max_rel = max_rel.max(res / scale);
+        prev_e = e;
+    }
+    eprintln!("guitar refret/bend/macro Gate-G3 max_rel={max_rel:.3e}");
+    assert!(
+        max_rel < 1e-10,
+        "guitar re-fret/pitch-bend/macro Gate-G3 residual {max_rel:.3e} >= 1e-10"
+    );
+}
