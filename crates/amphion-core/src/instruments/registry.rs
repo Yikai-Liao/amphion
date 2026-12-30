@@ -230,7 +230,7 @@ const DESCRIPTORS: [InstrumentDescriptor; 12] = [
         family: InstrumentFamily::Chordophone,
         workload_class: WorkloadClass::CpuSimdNative,
         default_preset: DefaultPresetSpec::Physical("data/presets/guzheng_calibrated.json"),
-        default_bptt_relpath: Some("data/presets/guzheng_bptt.json"),
+        default_bptt_relpath: None,
         default_room_mix: DEFAULT_ROOM_MIX,
     },
     InstrumentDescriptor {
@@ -240,7 +240,7 @@ const DESCRIPTORS: [InstrumentDescriptor; 12] = [
         family: InstrumentFamily::Chordophone,
         workload_class: WorkloadClass::CpuSimdNative,
         default_preset: DefaultPresetSpec::Physical("data/presets/pipa_calibrated.json"),
-        default_bptt_relpath: Some("data/presets/pipa_bptt.json"),
+        default_bptt_relpath: None,
         default_room_mix: DEFAULT_ROOM_MIX,
     },
     InstrumentDescriptor {
