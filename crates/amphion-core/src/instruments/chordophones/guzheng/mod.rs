@@ -13,7 +13,7 @@
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
-    PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -195,6 +195,8 @@ pub struct Guzheng {
     params: GuzhengPhysicalParams,
     engine: PluckedEngine,
     yaozhi_polarity: f64,
+    last_plucked_string: usize,
+    last_any_pluck_sample: u64,
 }
 
 impl Guzheng {
@@ -260,6 +262,8 @@ impl Guzheng {
             params,
             engine,
             yaozhi_polarity: 1.0,
+            last_plucked_string: 0,
+            last_any_pluck_sample: 0,
         };
         gz.apply_all_params_internal();
         Ok(gz)
@@ -268,6 +272,12 @@ impl Guzheng {
     /// Borrows the active pure-SI physical parameters.
     pub fn physical_params(&self) -> &GuzhengPhysicalParams {
         &self.params
+    }
+
+    /// Borrows all 21 physical strings.
+    #[inline]
+    pub fn strings(&self) -> &[PluckedString] {
+        self.engine.strings()
     }
 
     /// Borrows the coupled soundboard resonator.
@@ -393,6 +403,8 @@ impl Instrument for Guzheng {
         let beta = self.params.get(P_PICK_DIST);
         self.engine.reset(&st_params, |_| beta, None);
         self.yaozhi_polarity = 1.0;
+        self.last_plucked_string = 0;
+        self.last_any_pluck_sample = 0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -408,6 +420,8 @@ impl Instrument for Guzheng {
         let expr = self.engine.expression();
         let bend = self.engine.pitch_bend_semi();
         let lossless = self.engine.lossless_audit();
+        let prev_s = self.last_plucked_string;
+        let dt_any = now.saturating_sub(self.last_any_pluck_sample) as f64 * dt;
 
         let (is_yaozhi, pol) = {
             let st = &self.engine.strings()[s_idx];
@@ -415,7 +429,21 @@ impl Instrument for Guzheng {
             let yaozhi = st.last_pluck_seq > 0 && dt_same < YAOZHI_WINDOW_S;
             (yaozhi, if yaozhi { -self.yaozhi_polarity } else { 1.0 })
         };
+        let is_guazou = !is_yaozhi
+            && seq > 1
+            && s_idx != prev_s
+            && s_idx.abs_diff(prev_s) <= 3
+            && dt_any < 0.055;
+        let dir = if is_yaozhi {
+            pol
+        } else if is_guazou {
+            if s_idx > prev_s { 1.0 } else { -1.0 }
+        } else {
+            1.0
+        };
         self.yaozhi_polarity = pol;
+        self.last_plucked_string = s_idx;
+        self.last_any_pluck_sample = now;
         self.engine.set_last_plucked_string(s_idx);
 
         let st = &mut self.engine.strings_mut()[s_idx];
@@ -425,30 +453,42 @@ impl Instrument for Guzheng {
         st.update_tension_bend(base_press, 0.0);
 
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
-        let beta = (self.params.get(P_PICK_DIST)
-            + m.exciter_pos_delta * 0.08
-            + if is_yaozhi { 0.012 * pol } else { 0.0 })
-        .clamp(0.06, 0.42);
+        let base_beta = self.params.get(P_PICK_DIST) + m.exciter_pos_delta * 0.08;
+        let beta = if is_yaozhi {
+            (base_beta - 0.024 + 0.008 * pol).clamp(0.065, 0.42)
+        } else {
+            base_beta.clamp(0.06, 0.42)
+        };
         let w_prim = self.params.get(P_PICK_WIDTH) * if st.spec.is_wound { 1.18 } else { 0.92 };
         let yaozhi_damp = self.params.get(P_PICK_YAOZHI);
-        let (plant_dur, plant_damp) = if is_yaozhi {
-            (0.000_45, yaozhi_damp)
+        let (plant_dur, plant_damp, release_scale) = if is_yaozhi {
+            (0.000_18, (yaozhi_damp * 0.55).max(80.0), 0.72)
+        } else if is_guazou {
+            (0.0, 0.0, 0.78)
         } else {
-            (0.001_10, (yaozhi_damp * 1.8).min(3_200.0))
+            (0.001_10, (yaozhi_damp * 1.8).min(3_200.0), 1.0)
         };
+        let base_edge = (0.42 + 0.36 * vel_eff) * m.hardness.clamp(0.5, 1.8);
+        let edge_share = if is_guazou {
+            (base_edge + 0.08).clamp(0.22, 0.88)
+        } else {
+            base_edge.clamp(0.22, 0.84)
+        };
+        let mag = (self.params.get(P_PICK_ANGLE) + if is_yaozhi { 0.10 * pol } else { 0.0 })
+            .clamp(0.12, 1.35);
+        let angle_rad = dir * mag;
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
             primary_width_m: w_prim,
             edge_width_m: (0.42 * w_prim).max(0.0004),
-            edge_share: ((0.42 + 0.36 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.22, 0.84),
+            edge_share,
             force_min_n: self.params.get(P_PICK_FMIN),
             force_max_n: self.params.get(P_PICK_FMAX),
             stiffness_n_m: self.params.get(P_PICK_K) * m.hardness,
             damping_ns_m: self.params.get(P_PICK_C),
-            release_time_s: self.params.get(P_PICK_TAU),
-            angle_rad: (self.params.get(P_PICK_ANGLE) + if is_yaozhi { 0.14 * pol } else { 0.0 })
-                .clamp(0.10, 1.35),
+            release_time_s: self.params.get(P_PICK_TAU) * release_scale,
+            angle_rad,
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,

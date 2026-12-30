@@ -779,3 +779,294 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
     let mut pp_fdn = Pipa::new(SR_48K).expect("build Pipa");
     measure_fdn("pipa", &mut pp_fdn, &[(0, 45, 0.82), (80, 52, 0.78), (160, 57, 0.84)]);
 }
+
+fn measure_initial_pluck_polarization(
+    label: &str,
+    vert_v: f64,
+    horiz_v: f64,
+    angle: f64,
+    expect_positive_angle: bool,
+) {
+    if expect_positive_angle {
+        assert!(angle > 0.0, "{label}: expected positive angle, got {angle:.4}");
+    } else {
+        assert!(angle < 0.0, "{label}: expected negative angle, got {angle:.4}");
+    }
+    assert!(
+        angle.cos() > 0.0,
+        "{label}: angle {angle:.4} must preserve positive downward normal"
+    );
+    assert!(
+        vert_v > 0.0,
+        "{label}: expected positive vertical pluck-port velocity, got {vert_v:.3e}"
+    );
+    if expect_positive_angle {
+        assert!(
+            horiz_v > 0.0,
+            "{label}: expected positive horizontal pluck-port velocity, got {horiz_v:.3e}"
+        );
+    } else {
+        assert!(
+            horiz_v < 0.0,
+            "{label}: expected negative horizontal pluck-port velocity, got {horiz_v:.3e}"
+        );
+    }
+}
+
+fn assert_technique_g2_g3_and_zero_alloc(
+    label: &str,
+    inst: &mut dyn Instrument,
+    events: &[(usize, u8, f64)],
+    total_blocks: usize,
+) {
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+
+    // Gate G2: strict lossless Hamiltonian conservation (< 1e-12) after pluck releases.
+    inst.reset();
+    inst.set_lossless_audit(true);
+    let mut last_event_blk = 0_usize;
+    for &(blk, note, vel) in events {
+        last_event_blk = last_event_blk.max(blk);
+        if blk == 0 {
+            inst.note_on(note, vel);
+        }
+    }
+    for cur_blk in 0..=last_event_blk + 6 {
+        if cur_blk > 0 {
+            for &(blk, note, vel) in events {
+                if blk == cur_blk {
+                    inst.note_on(note, vel);
+                }
+            }
+        }
+        inst.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+    }
+    let e0 = inst.energy_ledger().total_j();
+    assert!(e0.is_finite() && e0 > 1e-10, "{label}: lossless energy too small ({e0:.3e})");
+    let mut max_g2_drift = 0.0_f64;
+    for _ in 0..32 {
+        inst.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let e = inst.energy_ledger().total_j();
+        max_g2_drift = max_g2_drift.max((e - e0).abs() / e0);
+    }
+    inst.set_lossless_audit(false);
+    assert!(
+        max_g2_drift < 1e-12,
+        "{label}: G2 drift {max_g2_drift:.3e} exceeded 1e-12"
+    );
+
+    // Gate G3: analytical power balance (< 1e-13) + RT zero-alloc across active technique stream.
+    inst.reset();
+    let mut prev_e = inst.energy_ledger().total_j();
+    let mut max_g3_rel = 0.0_f64;
+    for blk in 0..total_blocks {
+        assert_no_alloc(|| {
+            for &(eb, note, vel) in events {
+                if eb == blk {
+                    inst.note_on(note, vel);
+                }
+            }
+            inst.process_block(&mut l, &mut r);
+        });
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let led = inst.energy_ledger();
+        let e = led.total_j();
+        assert!(e.is_finite() && led.dissipated_j >= -1e-12);
+        let scale = prev_e.max(e).max(1e-12);
+        let rel = (e - prev_e + led.dissipated_j - led.external_work_j).abs() / scale;
+        max_g3_rel = max_g3_rel.max(rel);
+        prev_e = e;
+    }
+    eprintln!("{label}: G2 drift={max_g2_drift:.3e}, G3 rel={max_g3_rel:.3e}");
+    assert!(
+        max_g3_rel < 1e-13,
+        "{label}: G3 power balance relative residual {max_g3_rel:.3e} exceeded 1e-13"
+    );
+}
+
+#[test]
+fn signed_pluck_polarizations_and_master_techniques_conservation() {
+    // (a1) Pipa 弹 (seq 1, index +1) vs 挑 (seq 2, thumb -1) on open A3 (string 3, MIDI 57).
+    let mut pp_tan = Pipa::new(SR_48K).expect("build Pipa tan");
+    pp_tan.note_on(57, 0.85);
+    assert!(pp_tan.strings()[3].pluck.engaged);
+    let ang_tan = pp_tan.strings()[3].pluck.pluck_angle_rad;
+    for _ in 0..8 {
+        let _ = pp_tan.step_frame_f64();
+    }
+    let st_tan = &pp_tan.strings()[3];
+    let vv_tan = st_tan.vert_bank.gather_port_velocity(&st_tan.pluck_v_acc);
+    let vh_tan = st_tan.horiz_bank.gather_port_velocity(&st_tan.pluck_h_acc);
+    let ph0_tan = st_tan.horiz_bank.p[0];
+    let pv0_tan = st_tan.vert_bank.p[0];
+    measure_initial_pluck_polarization("pipa_tan", vv_tan, vh_tan, ang_tan, true);
+
+    let mut pp_tiao = Pipa::new(SR_48K).expect("build Pipa tiao");
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    pp_tiao.note_on(45, 0.50); // Consume seq 1 on string 0
+    for _ in 0..20 {
+        // Advance ~53 ms (> 38 ms saofu window) so seq 2 tests normal 弹挑 alternation.
+        pp_tiao.process_block(&mut l, &mut r);
+    }
+    pp_tiao.note_on(57, 0.85); // seq 2 (even -> thumb 挑 inward, -1.0) on open string 3
+    for _ in 0..80 {
+        if pp_tiao.strings()[3].pluck.engaged {
+            break;
+        }
+        let _ = pp_tiao.step_frame_f64();
+    }
+    let st_tiao_pre = &pp_tiao.strings()[3];
+    assert!(st_tiao_pre.pluck.engaged, "pipa_tiao failed to engage after sympathetic plant");
+    let ang_tiao = st_tiao_pre.pluck.pluck_angle_rad;
+    let vv_tiao_pre = st_tiao_pre.vert_bank.gather_port_velocity(&st_tiao_pre.pluck_v_acc);
+    let vh_tiao_pre = st_tiao_pre.horiz_bank.gather_port_velocity(&st_tiao_pre.pluck_h_acc);
+    let pv0_tiao_pre = st_tiao_pre.vert_bank.p[0];
+    let ph0_tiao_pre = st_tiao_pre.horiz_bank.p[0];
+    let _ = pp_tiao.step_frame_f64();
+    let st_tiao = &pp_tiao.strings()[3];
+    let dvv_tiao = st_tiao.vert_bank.gather_port_velocity(&st_tiao.pluck_v_acc) - vv_tiao_pre;
+    let dvh_tiao = st_tiao.horiz_bank.gather_port_velocity(&st_tiao.pluck_h_acc) - vh_tiao_pre;
+    let dpv0_tiao = st_tiao.vert_bank.p[0] - pv0_tiao_pre;
+    let dph0_tiao = st_tiao.horiz_bank.p[0] - ph0_tiao_pre;
+    measure_initial_pluck_polarization("pipa_tiao", dvv_tiao, dvh_tiao, ang_tiao, false);
+    assert!(
+        pv0_tan > 0.0 && dpv0_tiao > 0.0 && ph0_tan * dph0_tiao < 0.0,
+        "pipa 弹/挑 modal momentum sign mismatch: pv=({pv0_tan:.3e}, {dpv0_tiao:.3e}), ph=({ph0_tan:.3e}, {dph0_tiao:.3e})"
+    );
+
+    // Verify 5-finger 轮指 authentic order 食(+) -> 中(+) -> 名(+) -> 小(+) -> 大(-).
+    let mut pp_lz = Pipa::new(SR_48K).expect("build Pipa lunzhi");
+    let mut lz_signs = Vec::new();
+    for _ in 0..5 {
+        pp_lz.note_on(64, 0.82);
+        let s_idx = pp_lz
+            .strings()
+            .iter()
+            .position(|st| st.active_midi == 64 && st.key_down)
+            .expect("lunzhi active string");
+        for _ in 0..40 {
+            if pp_lz.strings()[s_idx].pluck.engaged {
+                break;
+            }
+            let _ = pp_lz.step_frame_f64();
+        }
+        assert!(pp_lz.strings()[s_idx].pluck.engaged, "lunzhi pluck failed to engage");
+        lz_signs.push(pp_lz.strings()[s_idx].pluck.pluck_angle_rad.signum());
+        for _ in 0..4 {
+            pp_lz.process_block(&mut l, &mut r);
+        }
+    }
+    assert_eq!(lz_signs, vec![1.0, 1.0, 1.0, 1.0, -1.0]);
+
+    // (a2) Guzheng 托 (+1) vs 劈 (-1) during 摇指 on A4 (string 13, MIDI 69).
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    gz.note_on(69, 0.85);
+    let ang_tuo = gz.strings()[13].pluck.pluck_angle_rad;
+    for _ in 0..8 {
+        let _ = gz.step_frame_f64();
+    }
+    let st_tuo = &gz.strings()[13];
+    let vv_tuo = st_tuo.vert_bank.gather_port_velocity(&st_tuo.pluck_v_acc);
+    let vh_tuo = st_tuo.horiz_bank.gather_port_velocity(&st_tuo.pluck_h_acc);
+    let ph0_tuo = st_tuo.horiz_bank.p[0];
+    let pv0_tuo = st_tuo.vert_bank.p[0];
+    measure_initial_pluck_polarization("guzheng_tuo", vv_tuo, vh_tuo, ang_tuo, true);
+
+    // Trigger fortissimo 劈 (-1) following a pianissimo 托 (+1) inside the 135 ms 摇指 window
+    // so the 36x stronger negative horizontal 劈 draw unambiguously dominates residual vibration.
+    let mut gz_pi = Guzheng::new(SR_48K).expect("build Guzheng pi");
+    gz_pi.note_on(69, 0.05); // pianissimo 托 (+1)
+    for _ in 0..2 {
+        gz_pi.process_block(&mut l, &mut r);
+    }
+    gz_pi.note_on(69, 1.0); // fortissimo 劈 (-1)
+    for _ in 0..40 {
+        if gz_pi.strings()[13].pluck.engaged {
+            break;
+        }
+        let _ = gz_pi.step_frame_f64();
+    }
+    assert!(gz_pi.strings()[13].pluck.engaged, "guzheng 劈 failed to engage after plant contact");
+    let ang_pi = gz_pi.strings()[13].pluck.pluck_angle_rad;
+    for _ in 0..8 {
+        let _ = gz_pi.step_frame_f64();
+    }
+    let st_pi = &gz_pi.strings()[13];
+    let vv_pi = st_pi.vert_bank.gather_port_velocity(&st_pi.pluck_v_acc);
+    let vh_pi = st_pi.horiz_bank.gather_port_velocity(&st_pi.pluck_h_acc);
+    let pv0_pi = st_pi.vert_bank.p[0];
+    let ph0_pi = st_pi.horiz_bank.p[0];
+    measure_initial_pluck_polarization("guzheng_pi", vv_pi, vh_pi, ang_pi, false);
+    assert!(
+        pv0_tuo > 0.0 && pv0_pi > 0.0 && ph0_tuo * ph0_pi < 0.0,
+        "guzheng 托/劈 modal momentum sign mismatch: pv=({pv0_tuo:.3e}, {pv0_pi:.3e}), ph=({ph0_tuo:.3e}, {ph0_pi:.3e})"
+    );
+
+    // (a3) Verify 刮奏 ascending (+1) vs descending (-1) and 扫拂 ascending (+1) vs descending (-1).
+    let mut gz_gz = Guzheng::new(SR_48K).expect("build Guzheng guazou");
+    gz_gz.note_on(62, 0.78); // s_idx 10
+    for _ in 0..5 {
+        gz_gz.process_block(&mut l, &mut r);
+    }
+    gz_gz.note_on(64, 0.78); // s_idx 11 (> 10, dt_any ~13 ms < 55 ms)
+    let gz_up_ang = gz_gz.strings()[11].pluck.pluck_angle_rad;
+    for _ in 0..5 {
+        gz_gz.process_block(&mut l, &mut r);
+    }
+    gz_gz.note_on(59, 0.78); // s_idx 9 (< 11, diff = 2 <= 3, dt_any ~13 ms < 55 ms)
+    let gz_dn_ang = gz_gz.strings()[9].pluck.pluck_angle_rad;
+    assert!(
+        gz_up_ang > 0.0 && gz_dn_ang < 0.0,
+        "guzheng 刮奏 direction signs wrong: up={gz_up_ang:.4}, down={gz_dn_ang:.4}"
+    );
+
+    let mut pp_sf = Pipa::new(SR_48K).expect("build Pipa saofu");
+    pp_sf.note_on(45, 0.80); // s_idx 0
+    for _ in 0..4 {
+        pp_sf.process_block(&mut l, &mut r);
+    }
+    pp_sf.note_on(57, 0.80); // s_idx 3 (> 0, dt_any ~10.7 ms < 38 ms -> 扫 outward +1)
+    let sf_up_ang = pp_sf.strings()[3].pluck.pluck_angle_rad;
+    for _ in 0..4 {
+        pp_sf.process_block(&mut l, &mut r);
+    }
+    pp_sf.note_on(52, 0.80); // s_idx 2 (< 3, fresh string, dt_any ~10.7 ms < 38 ms -> 拂 inward -1)
+    let sf_dn_ang = pp_sf.strings()[2].pluck.pluck_angle_rad;
+    assert!(
+        sf_up_ang > 0.0 && sf_dn_ang < 0.0,
+        "pipa 扫拂 direction signs wrong: up={sf_up_ang:.4}, down={sf_dn_ang:.4}"
+    );
+
+    // (b) Exact G2 (< 1e-12), G3 (< 1e-13), finiteness, and zero-alloc for all 4 techniques.
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa techniques");
+    assert_technique_g2_g3_and_zero_alloc(
+        "pipa_lunzhi",
+        &mut pp,
+        &[(0, 64, 0.84), (4, 64, 0.82), (8, 64, 0.85), (12, 64, 0.80), (16, 64, 0.88), (20, 64, 0.83)],
+        48,
+    );
+    assert_technique_g2_g3_and_zero_alloc(
+        "pipa_saofu",
+        &mut pp,
+        &[(0, 45, 0.86), (3, 50, 0.84), (6, 52, 0.85), (9, 57, 0.88), (13, 52, 0.82), (16, 50, 0.80), (19, 45, 0.83)],
+        48,
+    );
+
+    let mut gz_tech = Guzheng::new(SR_48K).expect("build Guzheng techniques");
+    assert_technique_g2_g3_and_zero_alloc(
+        "guzheng_yaozhi",
+        &mut gz_tech,
+        &[(0, 69, 0.82), (4, 69, 0.80), (8, 69, 0.84), (12, 69, 0.78), (16, 69, 0.85), (20, 69, 0.81)],
+        48,
+    );
+    assert_technique_g2_g3_and_zero_alloc(
+        "guzheng_guazou",
+        &mut gz_tech,
+        &[(0, 50, 0.80), (4, 52, 0.79), (8, 54, 0.81), (12, 57, 0.82), (16, 59, 0.83), (20, 57, 0.78), (24, 54, 0.77)],
+        48,
+    );
+}

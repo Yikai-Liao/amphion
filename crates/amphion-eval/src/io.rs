@@ -133,7 +133,7 @@ pub enum MidiEventKind {
         /// Normalized expression level.
         value: f64,
     },
-    /// Pitch bend offset in semitones (default `±2.0` semitone range).
+    /// Pitch bend offset in semitones (default `±2.0` semitone range; scaled via RPN 0,0).
     PitchBend {
         /// Semitone offset.
         semitones: f64,
@@ -269,6 +269,11 @@ pub fn parse_midi_events_bytes(data: &[u8]) -> Result<Vec<MidiEvent>, String> {
     let mut prev_tick = 0_u64;
     let mut seconds = 0.0_f64;
     let mut tempo_us = 500_000_u32;
+    let mut rpn_msb = [127_u8; 16];
+    let mut rpn_lsb = [127_u8; 16];
+    let mut bend_semi_msb = [2_u8; 16];
+    let mut bend_semi_lsb = [0_u8; 16];
+    let mut bend_range_semi = [2.0_f64; 16];
     let mut events = Vec::new();
     for (tick, kind) in timed {
         seconds +=
@@ -277,10 +282,39 @@ pub fn parse_midi_events_bytes(data: &[u8]) -> Result<Vec<MidiEvent>, String> {
         match kind {
             Meta(MetaMessage::Tempo(t)) if t.as_int() > 0 => tempo_us = t.as_int(),
             Midi { channel, message } => {
-                if let Some(ev_kind) = decode_midi_message(message) {
+                let ch_u8 = channel.as_int();
+                let ch = usize::from(ch_u8.min(15));
+                if let MidiMessage::Controller { controller, value } = message {
+                    match controller.as_int() {
+                        101 => {
+                            rpn_msb[ch] = value.as_int();
+                            continue;
+                        }
+                        100 => {
+                            rpn_lsb[ch] = value.as_int();
+                            continue;
+                        }
+                        6 if rpn_msb[ch] == 0 && rpn_lsb[ch] == 0 => {
+                            bend_semi_msb[ch] = value.as_int();
+                            bend_range_semi[ch] = (f64::from(bend_semi_msb[ch])
+                                + f64::from(bend_semi_lsb[ch]) / 100.0)
+                                .clamp(0.5, 24.0);
+                            continue;
+                        }
+                        38 if rpn_msb[ch] == 0 && rpn_lsb[ch] == 0 => {
+                            bend_semi_lsb[ch] = value.as_int();
+                            bend_range_semi[ch] = (f64::from(bend_semi_msb[ch])
+                                + f64::from(bend_semi_lsb[ch]) / 100.0)
+                                .clamp(0.5, 24.0);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ev_kind) = decode_midi_message(message, bend_range_semi[ch]) {
                     events.push(MidiEvent {
                         seconds,
-                        channel: channel.as_int(),
+                        channel: ch_u8,
                         kind: ev_kind,
                     });
                 }
@@ -291,7 +325,7 @@ pub fn parse_midi_events_bytes(data: &[u8]) -> Result<Vec<MidiEvent>, String> {
     Ok(events)
 }
 
-fn decode_midi_message(msg: MidiMessage) -> Option<MidiEventKind> {
+fn decode_midi_message(msg: MidiMessage, bend_range_semi: f64) -> Option<MidiEventKind> {
     match msg {
         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => Some(MidiEventKind::NoteOn {
             note: key.as_int(),
@@ -311,7 +345,7 @@ fn decode_midi_message(msg: MidiMessage) -> Option<MidiEventKind> {
             _ => None,
         },
         MidiMessage::PitchBend { bend } => Some(MidiEventKind::PitchBend {
-            semitones: bend.as_f64() * 2.0,
+            semitones: bend.as_f64() * bend_range_semi,
         }),
         _ => None,
     }
@@ -452,5 +486,82 @@ fn dispatch_event(inst: &mut dyn Instrument, ev: MidiEvent) {
                 inst.note_off(note);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_smf_format0(msgs: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut trk = Vec::new();
+        for &(status, d1, d2) in msgs {
+            trk.push(0x00); // delta = 0
+            trk.extend_from_slice(&[status, d1, d2]);
+        }
+        trk.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]); // End of track
+        let mut out = Vec::with_capacity(22 + trk.len());
+        out.extend_from_slice(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xE0");
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+        out.extend_from_slice(&trk);
+        out
+    }
+
+    #[test]
+    fn rpn_0_0_pitch_bend_sensitivity_and_real_guzheng_score() {
+        let bytes = build_smf_format0(&[
+            // Default ±2.0 on ch 0 before any RPN (full up = 0x7F,0x7F; full down = 0x00,0x00).
+            (0xE0, 0x7F, 0x7F),
+            (0xE0, 0x00, 0x00),
+            // Set RPN 0,0 on ch 0 to 6 semitones (CC6=6, CC38=0), then test ch 0 & ch 1.
+            (0xB0, 101, 0),
+            (0xB0, 100, 0),
+            (0xB0, 6, 6),
+            (0xB0, 38, 0),
+            (0xE0, 0x7F, 0x7F),
+            (0xE0, 0x00, 0x00),
+            (0xE1, 0x7F, 0x7F),
+            // Add fractional cents on ch 0 (CC38=50 -> ±6.5 st).
+            (0xB0, 38, 50),
+            (0xE0, 0x7F, 0x7F),
+            // Reset ch 0 RPN to null (127, 127); subsequent CC6 must be ignored.
+            (0xB0, 101, 127),
+            (0xB0, 100, 127),
+            (0xB0, 6, 12),
+            (0xE0, 0x7F, 0x7F),
+        ]);
+        let evs = parse_midi_events_bytes(&bytes).expect("parse synthetic RPN SMF");
+        let bends: Vec<(u8, f64)> = evs
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                MidiEventKind::PitchBend { semitones } => Some((e.channel, semitones)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bends.len(), 7);
+        let full_pos = 8191.0 / 8192.0;
+        assert!((bends[0].1 - 2.0 * full_pos).abs() < 1e-6);
+        assert!((bends[1].1 + 2.0).abs() < 1e-6);
+        assert!((bends[2].1 - 6.0 * full_pos).abs() < 1e-6 && bends[2].0 == 0);
+        assert!((bends[3].1 + 6.0).abs() < 1e-6 && bends[3].0 == 0);
+        assert!((bends[4].1 - 2.0 * full_pos).abs() < 1e-6 && bends[4].0 == 1);
+        assert!((bends[5].1 - 6.5 * full_pos).abs() < 1e-6 && bends[5].0 == 0);
+        assert!((bends[6].1 - 6.5 * full_pos).abs() < 1e-6 && bends[6].0 == 0);
+
+        let score_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/chordophones/guzheng/pieces/02_shanglou_press_slide/score.mid");
+        let score_evs = parse_midi_events(&score_path).expect("parse 02_shanglou_press_slide");
+        let max_abs_bend = score_evs
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                MidiEventKind::PitchBend { semitones } => Some(semitones.abs()),
+                _ => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_abs_bend > 2.5 && max_abs_bend <= 6.01,
+            "expected ±6st RPN-scaled bends in 02_shanglou_press_slide, got max |bend|={max_abs_bend:.4} st"
+        );
     }
 }

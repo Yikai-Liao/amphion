@@ -13,7 +13,7 @@
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
     PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
-    PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
+    PluckedString, PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -35,13 +35,14 @@ const PIPA_MIC_DISTANCE_M: f64 = 1.45;
 const OUTPUT_GAIN: f64 = 22.0;
 const LUNZHI_WINDOW_S: f64 = 0.145;
 
-/// 5-finger `轮指` digit profile `(pos_shift_m, width_mult, angle_offset_rad)`.
-const LUNZHI_DIGITS: [(f64, f64, f64); 5] = [
-    (-0.0055, 1.12, -0.18), // thumb (挑 inward)
-    (0.0020, 0.96, 0.14),   // index (弹 outward)
-    (0.0055, 0.92, 0.20),   // middle
-    (0.0030, 0.88, 0.12),   // ring
-    (-0.0020, 0.84, 0.04),  // little
+/// 5-finger `轮指` digit profile `(pos_shift_m, width_mult, angle_offset_rad, dir_sign)`
+/// in authentic order `食 -> 中 -> 名 -> 小 -> 大`.
+const LUNZHI_DIGITS: [(f64, f64, f64, f64); 5] = [
+    (0.0020, 0.96, 0.14, 1.0),   // 食指 index (弹 outward)
+    (0.0055, 0.92, 0.20, 1.0),   // 中指 middle (outward)
+    (0.0030, 0.88, 0.12, 1.0),   // 无名指 ring (outward)
+    (-0.0020, 0.84, 0.04, 1.0),  // 小指 pinky (outward)
+    (-0.0055, 1.12, 0.18, -1.0), // 大指 thumb (挑 inward)
 ];
 
 /// Concert Pipa open string specifications (`L = 0.750 m`, steel-core nylon-wound strings).
@@ -182,6 +183,8 @@ pub struct Pipa {
     params: PipaPhysicalParams,
     engine: PluckedEngine,
     lunzhi_digit: usize,
+    last_plucked_string: usize,
+    last_any_pluck_sample: u64,
 }
 
 impl Pipa {
@@ -246,6 +249,8 @@ impl Pipa {
             params,
             engine,
             lunzhi_digit: 0,
+            last_plucked_string: 0,
+            last_any_pluck_sample: 0,
         };
         p.apply_all_params_internal();
         Ok(p)
@@ -254,6 +259,12 @@ impl Pipa {
     /// Borrows the active pure-SI physical parameters.
     pub fn physical_params(&self) -> &PipaPhysicalParams {
         &self.params
+    }
+
+    /// Borrows all 4 physical strings.
+    #[inline]
+    pub fn strings(&self) -> &[PluckedString] {
+        self.engine.strings()
     }
 
     /// Borrows the coupled soundboard resonator.
@@ -407,6 +418,8 @@ impl Instrument for Pipa {
             Some(rel),
         );
         self.lunzhi_digit = 0;
+        self.last_plucked_string = 0;
+        self.last_any_pluck_sample = 0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -423,18 +436,30 @@ impl Instrument for Pipa {
         let expr = self.engine.expression();
         let bend = self.engine.pitch_bend_semi();
         let lossless = self.engine.lossless_audit();
+        let prev_s = self.last_plucked_string;
+        let dt_any = now.saturating_sub(self.last_any_pluck_sample) as f64 * dt;
 
         let is_lunzhi = {
             let st = &self.engine.strings()[s_idx];
             let dt_same = now.saturating_sub(st.last_pluck_sample) as f64 * dt;
             st.last_pluck_seq > 0 && st.active_midi == note && dt_same < LUNZHI_WINDOW_S
         };
+        let is_saofu = !is_lunzhi && seq > 1 && s_idx != prev_s && dt_any < 0.038;
         self.lunzhi_digit = if is_lunzhi {
             (self.lunzhi_digit + 1) % LUNZHI_DIGITS.len()
+        } else if seq % 2 == 1 {
+            0
         } else {
-            usize::from(seq % 2 == 0)
+            4
         };
-        let (pos_shift, w_mult, ang_off) = LUNZHI_DIGITS[self.lunzhi_digit];
+        let (pos_shift, w_mult, ang_off, digit_dir) = LUNZHI_DIGITS[self.lunzhi_digit];
+        let dir_sign = if is_saofu {
+            if s_idx > prev_s { 1.0 } else { -1.0 }
+        } else {
+            digit_dir
+        };
+        self.last_plucked_string = s_idx;
+        self.last_any_pluck_sample = now;
         self.engine.set_last_plucked_string(s_idx);
 
         let st = &mut self.engine.strings_mut()[s_idx];
@@ -452,10 +477,12 @@ impl Instrument for Pipa {
 
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
         let lunzhi_damp = self.params.get(P_NAIL_LUNZHI);
-        let (plant_dur, plant_damp) = if is_lunzhi {
-            (0.000_45, lunzhi_damp)
+        let (plant_dur, plant_damp, release_scale) = if is_lunzhi {
+            (0.000_20, (lunzhi_damp * 0.50).max(90.0), 0.75)
+        } else if is_saofu {
+            (0.0, 0.0, 0.78)
         } else {
-            (0.000_90, (lunzhi_damp * 1.9).min(4_000.0))
+            (0.000_90, (lunzhi_damp * 1.9).min(4_000.0), 1.0)
         };
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
@@ -467,8 +494,8 @@ impl Instrument for Pipa {
             force_max_n: self.params.get(P_NAIL_FMAX),
             stiffness_n_m: self.params.get(P_NAIL_K) * m.hardness,
             damping_ns_m: self.params.get(P_NAIL_C),
-            release_time_s: self.params.get(P_NAIL_TAU),
-            angle_rad: (self.params.get(P_NAIL_ANGLE) + ang_off).clamp(0.12, 1.50),
+            release_time_s: self.params.get(P_NAIL_TAU) * release_scale,
+            angle_rad: dir_sign * (self.params.get(P_NAIL_ANGLE) + ang_off).clamp(0.12, 1.48),
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
