@@ -394,8 +394,26 @@ def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None,
             "erb_24_active_mae_db": safe_round(sp.get("erb_24_active_mae_db"), 3),
             "octave_10_mae_db": safe_round(sp.get("octave_10_mae_db"), 3),
             "octave_10_signed_db": None,
-            "chroma_cosine": safe_round(pf.get("chroma_cosine_vs_master"), 4),
-            "pitch_cent_error_p90": safe_round(pf.get("f0_p90_cents"), 2),
+            "chroma_cosine": safe_round(
+                pf.get("frame_chroma_cosine_vs_master")
+                if pf.get("frame_chroma_cosine_vs_master") is not None
+                else (
+                    pf.get("chroma_cosine_vs_master")
+                    if pf.get("chroma_cosine_vs_master") is not None
+                    else (lb.get("chroma_vs_master") if lb else None)
+                ),
+                4,
+            ),
+            "pitch_cent_error_p90": safe_round(
+                pf.get("f0_vs_midi_p90_cents")
+                if pf.get("f0_vs_midi_p90_cents") is not None
+                else (
+                    pf.get("f0_p90_cents")
+                    if pf.get("f0_p90_cents") is not None
+                    else (lb.get("f0_p90_cents") if lb else None)
+                ),
+                2,
+            ),
             "candidate_lufs": safe_round(ld.get("candidate_lufs"), 2),
             "reference_lufs": safe_round(ld.get("reference_lufs", master_lufs), 2),
             "gain_matched_db": safe_round(ld.get("gain_applied_db"), 2),
