@@ -536,7 +536,7 @@ impl ModalBodyTables {
 }
 
 /// Applies the symmetric orthogonal involution `U = U^T = U^{-1}` corresponding to `kind`
-/// in place on `v` (`Fwht64`, `Fwht16`, or `GivensDiffGfdn8` Householder reflector).
+/// in place on `v` (`Fwht64`, `Fwht16`, or `GivensDiffGfdn8` 2-group Hadamard-Givens).
 pub fn apply_unitary_mixer_f64(
     v: &mut [f64],
     kind: FdnMixerKind,
@@ -565,15 +565,26 @@ pub fn apply_unitary_mixer_f64(
             }
         }
         FdnMixerKind::GivensDiffGfdn8 { .. } => {
-            let (ca, sa) = (couple_cos, couple_sin);
-            let s0 = 0.5 * (v[0] + v[1] + v[2] + v[3]);
-            let s1 = 0.5 * (v[4] + v[5] + v[6] + v[7]);
-            let proj = (ca * s0 + sa * s1) / (ca * ca + sa * sa).max(1e-30);
-            for x in &mut v[0..4] {
-                *x -= ca * proj;
+            let norm = couple_cos.hypot(couple_sin).max(1e-15);
+            let ca = couple_cos / norm;
+            let sa = couple_sin / norm;
+            // Two full 4x4 normalized Hadamard blocks (H_4 / 2) coupled by symmetric
+            // inter-group orthogonal reflection [[ca*I_4, sa*I_4], [sa*I_4, -ca*I_4]]
+            // (Das, Schlecht & Välimäki, IEEE TASLP 2021). Matches phs::cavity_fdn exactly.
+            let mut g0 = [v[0], v[1], v[2], v[3]];
+            let mut g1 = [v[4], v[5], v[6], v[7]];
+            for g in [&mut g0, &mut g1] {
+                let (a0, a1, a2, a3) = (g[0], g[1], g[2], g[3]);
+                let (b0, b1) = (a0 + a1, a0 - a1);
+                let (b2, b3) = (a2 + a3, a2 - a3);
+                g[0] = 0.5 * (b0 + b2);
+                g[1] = 0.5 * (b1 + b3);
+                g[2] = 0.5 * (b0 - b2);
+                g[3] = 0.5 * (b1 - b3);
             }
-            for x in &mut v[4..8] {
-                *x -= sa * proj;
+            for i in 0..4 {
+                v[i] = ca * g0[i] + sa * g1[i];
+                v[4 + i] = sa * g0[i] - ca * g1[i];
             }
         }
     }

@@ -43,7 +43,6 @@ pub struct BowedStringInstrument {
     expression: f64,
     pitch_bend_semi: f64,
     received_pitch_bend: bool,
-    received_expression: bool,
     pedal: f64,
     macros: MacroParams,
     lossless_audit: bool,
@@ -90,7 +89,6 @@ impl BowedStringInstrument {
             expression: 0.85,
             pitch_bend_semi: 0.0,
             received_pitch_bend: false,
-            received_expression: false,
             pedal: 0.0,
             macros: MacroParams::default(),
             lossless_audit: false,
@@ -184,18 +182,18 @@ impl BowedStringInstrument {
         if preset.instrument != self.profile.slug {
             return Err("BPTT preset instrument slug mismatch");
         }
-        let (_, _, _, _, _, size_sc, mic_wet) = self.macro_modifiers();
+        let (_, _, _, _, _, size_sc, room_mix) = self.macro_modifiers();
         self.corpus
-            .apply_bptt_preset(self.profile, &self.params, size_sc, mic_wet, preset)?;
+            .apply_bptt_preset(self.profile, &self.params, size_sc, room_mix, preset)?;
         self.refresh_all_caches();
         Ok(())
     }
 
     /// Clears any active Stage-2 BPTT overlay and restores pure Stage-1 SI operators.
     pub fn clear_body_bptt_preset(&mut self) {
-        let (_, _, _, _, _, size_sc, mic_wet) = self.macro_modifiers();
+        let (_, _, _, _, _, size_sc, room_mix) = self.macro_modifiers();
         self.corpus
-            .clear_bptt_preset(self.profile, &self.params, size_sc, mic_wet);
+            .clear_bptt_preset(self.profile, &self.params, size_sc, room_mix);
         self.refresh_all_caches();
     }
 
@@ -254,7 +252,7 @@ impl BowedStringInstrument {
         let beta_offset = (m.exciter_position - 0.5) * 0.08;
         let bridge_mod = 0.50 + 1.00 * m.body_coupling;
         let size_scale = 0.85 + 0.30 * m.body_size;
-        let mic_wet = 2.0 * m.room_mix;
+        let room_mix = m.room_mix;
         (
             friction_mod,
             inharm_mod,
@@ -262,7 +260,7 @@ impl BowedStringInstrument {
             beta_offset,
             bridge_mod,
             size_scale,
-            mic_wet,
+            room_mix,
         )
     }
 
@@ -377,21 +375,31 @@ impl BowedStringInstrument {
         );
         self.last_bridge_drive = (impulse_v, impulse_h, impulse_l);
 
-        // 3. Conservative 2-way orthogonal modal-subspace exchange with close-mic studio FDN
-        //    (strictly decoupled at `room_mix == 0.0`).
-        let (fdn_lr, fdn_diss) = self.corpus.step_fdn_with_diss();
-        if !self.lossless_audit {
-            step_diss_j += fdn_diss;
-        }
-
-        self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += step_work_j;
-        self.last_cavity_rad = self.corpus.cavity_rad_mono(u_h_mid, &self.params);
-
-        let (rad_l, rad_r) = self.corpus.radiate_stereo(u_h_mid, fdn_lr, &self.params);
+        // 3. Dry 3D retarded Rayleigh–Sommerfeld ORTF stereo radiation (arched corpus + f-holes),
+        //    followed by strictly feed-forward studio chamber room (bit-exact dry at room_mix == 0.0).
         let bright_tilt = 0.70 + 0.60 * self.macros.resonator_brightness;
         let gain = self.profile.output_gain * bright_tilt;
-        (rad_l * gain, rad_r * gain)
+        // Sample instantaneous monopole pressure BEFORE `radiate_dry_stereo` advances `prev_u_h_mid`.
+        self.last_cavity_rad = self.corpus.cavity_rad_mono(u_h_mid, &self.params);
+        let inv_dt = self.sample_rate_hz;
+        let (rad_l, rad_r) = self.corpus.radiate_dry_stereo(
+            u_h_mid,
+            &self.params,
+            impulse_v * inv_dt,
+            impulse_h * inv_dt,
+            impulse_l * inv_dt,
+        );
+        let dry_l = rad_l * gain;
+        let dry_r = rad_r * gain;
+
+        let ((out_l, out_r), room_led) = self.corpus.process_room_stereo(dry_l, dry_r);
+        if !self.lossless_audit {
+            step_diss_j += room_led.dissipated_j;
+            step_work_j += room_led.external_work_j;
+        }
+        self.last_dissipated_j += step_diss_j;
+        self.last_external_work_j += step_work_j;
+        (out_l, out_r)
     }
 
     fn apply_all_params_internal(&mut self) {
@@ -440,7 +448,6 @@ impl Instrument for BowedStringInstrument {
         self.expression = 0.85;
         self.pitch_bend_semi = 0.0;
         self.received_pitch_bend = false;
-        self.received_expression = false;
         self.pedal = 0.0;
         self.sample_counter = 0;
         self.last_dissipated_j = 0.0;
@@ -478,7 +485,6 @@ impl Instrument for BowedStringInstrument {
         st.engage_bow(
             velocity,
             self.expression,
-            !self.received_expression,
             carry_vel_abs,
             self.profile,
             &self.params,
@@ -523,7 +529,6 @@ impl Instrument for BowedStringInstrument {
 
     fn set_expression(&mut self, value: f64) {
         if value.is_finite() {
-            self.received_expression = true;
             self.expression = value.clamp(0.0, 1.0);
             let (_, _, _, beta_off, _, _, _) = self.macro_modifiers();
             let s = self.active_string;
@@ -619,6 +624,10 @@ impl Instrument for BowedStringInstrument {
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params =
             BowedPhysicalParams::from_slice_with_bounds(theta, self.profile.param_bounds)?;
+        // Always rebuild `ModalRayleighArray` from un-modulated baseline (`size_scale = 1.0`)
+        // so `from_preset` + `set_macros` matches `apply_physical_params` + `reset` bit-exact.
+        self.corpus.apply_params(self.profile, &self.params, 1.0, 0.5);
+        self.corpus.rebuild_rayleigh(self.profile)?;
         self.apply_all_params_internal();
         Ok(())
     }

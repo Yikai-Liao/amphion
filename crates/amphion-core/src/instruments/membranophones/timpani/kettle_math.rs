@@ -1,18 +1,36 @@
-//! Rhaouti baffled-kettle air added-mass model, modal builders, and 3x3 Schur solver for [`super::kettle::CopperKettle`].
+//! Rhaouti baffled-kettle air added-mass model, modal builders, 3D retarded
+//! Rayleigh–Sommerfeld ORTF stereo array builder, and 3x3 Schur solver for
+//! [`super::kettle::CopperKettle`].
 
 use super::kettle::{BERGER_EH_TERM, KETTLE_MODES, KETTLE_STRIKE_SLOTS};
-use super::spec::{KettleGeometry, TimpaniPhysicalParams};
+use super::spec::{KettleGeometry, NUM_KETTLES, TimpaniPhysicalParams};
 use crate::instruments::membranophones::membrane_basis::{
-    CircularMembraneMode, RadiationPickupSpec, build_berger_gamma,
-    build_broadband_circular_modes, build_point_access, fill_radiation_weights,
+    CircularMembraneMode, build_berger_gamma, build_broadband_circular_modes, build_point_access,
+    eval_mode_shape,
 };
 use crate::math::{pad_to_simd, simd};
+use crate::phs::radiation::{
+    AirMedium, AperturePort3D, Element3D, MicArrayPreset, ModalRayleighArray,
+};
 use crate::phs::{
     DiracJunction, HelmholtzCavityPort, MAX_SCHUR_PORTS, MalletContactSav, ModalAccess, ModalBank,
     ModalBankSpec, ModalDiscretization, ModalNonlinearity, SchurPortWorkspace,
     van_walstijn_contact_guard,
 };
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
+
+/// Concave orchestral timpani arc placements `(x_m, y_m)` (`32"` G2 left to `23"` E3 right).
+const KETTLE_ARC_XY_M: [[f64; 2]; NUM_KETTLES] = [
+    [-1.18, 0.16],
+    [-0.36, -0.05],
+    [0.40, -0.05],
+    [1.10, 0.16],
+];
+/// Overhead ORTF stereo pair height above drumhead plane (m).
+const TIMPANI_ORTF_HEIGHT_M: f64 = 1.55;
+/// Radial concentric rings and azimuthal divisions for exact circular drumhead quadrature.
+const RAD_RINGS: usize = 4;
+const RAD_AZIMUTH: usize = 16;
 
 /// Builds 160 circular Bessel modes: 80 dense low/mid modes (preserving exact Rhaouti
 /// air-loaded `1:1.5:2:2.47:2.95` kettle harmonics) plus 80 high-order calfskin modes spanning
@@ -105,9 +123,6 @@ pub(crate) fn build_kettle_membrane(
         } else {
             1.0
         };
-        // Steep calfskin viscoelastic + acoustic radiation damping: upper modes (> 250 Hz)
-        // deliver an organic 25-140 ms drumskin bloom that decays cleanly into the booming
-        // (1,1) fundamental + warm (2,1) fifth rather than ringing like pitched chimes.
         let sig = params.membrane_sigma0_s_inv
             * size_damp
             * mono_mult
@@ -152,67 +167,70 @@ pub(crate) fn build_kettle_strikes(
         .into_boxed_slice()
 }
 
-pub(crate) fn fill_kettle_rad_weights(
-    out: &mut [f64],
+/// Builds the 3D retarded Rayleigh–Sommerfeld overhead `StereoORTF` array for one copper
+/// kettle drumhead (64 polar surface patches) and its bottom pinhole vent monopole aperture.
+///
+/// Eliminates the legacy duplicate `kr / sqrt(1 + kr^2)` factor, hardcoded `(1,1)*=1.65` /
+/// `(0,1)=0` tweaks, and 70 Hz Butterworth HPF: natural baffled low-frequency rolloff,
+/// monopole radiation, ITD, ILD, and cardioid directivity all emerge physically.
+pub(crate) fn build_kettle_rayleigh(
+    geom: KettleGeometry,
+    kettle_idx: usize,
     modes: &[CircularMembraneMode],
     bank: &ModalBank,
-    geom: KettleGeometry,
-    _base_f11_hz: f64,
-    params: &TimpaniPhysicalParams,
-    bright_shift: f64,
-) {
-    // Use a common concert reference frequency (145 Hz) across all 4 kettles so natural
-    // acoustic radiation balance matches the orchestral set (smaller 23"-29" kettles project
-    // cleanly against the 32" G2 kettle instead of G2 overpowering the upper kettles).
-    fill_radiation_weights(
-        out,
-        modes,
-        &bank.freq_hz,
-        &bank.inv_mass,
-        RadiationPickupSpec {
-            radius_m: geom.radius_m,
-            mic_r_frac: 0.68,
-            mic_theta: 2.55,
-            rad_tilt: params.radiation_rad_tilt + bright_shift,
-            ref_freq_hz: 123.47,
-        },
-    );
-    use crate::phs::C_AIR;
-    for (k, m) in modes.iter().enumerate() {
-        let f = bank.freq_hz[k];
-        // Physical baffled-kettle acoustic radiation efficiency: kR / sqrt(1 + (kR)^2) keeps
-        // concert fundamental authority (105-210 Hz) full while naturally rolling off sub-95 Hz.
-        let kr = (2.0 * PI * f / C_AIR) * geom.radius_m;
-        let rad_eff = kr / (1.0 + kr * kr).sqrt();
-        out[k] *= rad_eff;
-        if m.m == 1 && m.n == 1 {
-            // Concert parabolic copper bowl strongly projects the preferred (1,1) fundamental.
-            out[k] *= 1.65;
-        } else if m.m == 2 && m.n == 1 {
-            out[k] *= 1.05;
-        } else if m.m == 0 && m.n == 1 {
-            // Axisymmetric (0,1) mode is heavily damped and produces negligible far-field pitch.
-            out[k] = 0.0;
+    sr: f64,
+    max_sr: f64,
+) -> Result<ModalRayleighArray, &'static str> {
+    let [cx, cy] = KETTLE_ARC_XY_M[kettle_idx.min(NUM_KETTLES - 1)];
+    let n_elems = RAD_RINGS * RAD_AZIMUTH;
+    let mut elements = Vec::with_capacity(n_elems);
+    let mut r_thetas = Vec::with_capacity(n_elems);
+    let r_max = geom.radius_m;
+    let d_theta = TAU / RAD_AZIMUTH as f64;
+    for ir in 0..RAD_RINGS {
+        let r0 = r_max * (ir as f64 / RAD_RINGS as f64);
+        let r1 = r_max * ((ir + 1) as f64 / RAD_RINGS as f64);
+        let r_mid = 0.5 * (r0 + r1);
+        let r_frac = r_mid / r_max;
+        let patch_area = 0.5 * (r1 * r1 - r0 * r0) * d_theta;
+        for ia in 0..RAD_AZIMUTH {
+            let theta = (ia as f64 + 0.5) * d_theta;
+            elements.push(Element3D {
+                pos_m: [cx + r_mid * theta.cos(), cy + r_mid * theta.sin(), 0.0],
+                normal_unit: [0.0, 0.0, 1.0],
+                area_m2: patch_area,
+            });
+            r_thetas.push((r_frac, theta));
         }
     }
-}
-
-/// Picks the 4 warm booming low/mid kettle modes per drum (`(1,1), (2,1), (3,1), (1,2)`) for
-/// the 16-channel concert hall FDN so the hall enriches low kettle boom and cross-kettle
-/// sympathetic resonance without creating discrete high-frequency chime tails.
-pub(crate) fn select_preferred_modes(
-    modes: &[CircularMembraneMode],
-    _freq_hz: &[f64],
-) -> [usize; 4] {
-    let mut picks = [0_usize; 4];
-    let targets = [(1, 1), (2, 1), (3, 1), (1, 2)];
-    for (slot, &(tm, tn)) in targets.iter().enumerate() {
-        picks[slot] = modes
-            .iter()
-            .position(|m| m.m == tm && m.n == tn && !m.is_sine)
-            .unwrap_or(slot);
+    let vent_aperture = [AperturePort3D {
+        pos_m: [cx, cy, -0.52 * r_max],
+        area_m2: PI * 0.005 * 0.005,
+    }];
+    let mics = MicArrayPreset::StereoORTF {
+        distance_m: TIMPANI_ORTF_HEIGHT_M,
     }
-    picks
+    .capsules()?;
+
+    let n_modes = modes.len();
+    let mut phi_mode_elem = vec![0.0_f64; n_modes * n_elems];
+    for k in 0..n_modes {
+        let w_mult = modes[k].weyl_mult.sqrt();
+        let row = &mut phi_mode_elem[k * n_elems..(k + 1) * n_elems];
+        for (e, &(rf, th)) in r_thetas.iter().enumerate() {
+            row[e] = eval_mode_shape(&modes[k], rf, th) * w_mult;
+        }
+    }
+    ModalRayleighArray::from_modal_bank(
+        bank,
+        &elements,
+        &phi_mode_elem,
+        &vent_aperture,
+        &mics,
+        AirMedium::standard_20c(),
+        sr,
+        max_sr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

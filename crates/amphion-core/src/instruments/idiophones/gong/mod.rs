@@ -1,13 +1,15 @@
-//! 28" orchestral tam-tam (`BronzeGong`) built strictly on `amphion-core::phs`.
+//! 28" orchestral tam-tam (`BronzeGong`) built strictly on `amphion-core::{phs, room}`.
 //!
 //! # Information Hiding & Contract
 //! - **Hides**: Complete-square Factored Airy-stress shallow-shell FvK modal
 //!   evolution (`N_m = 256, N_phi = 64`), heavy plush fleece Hunt-Crossley mallet
-//!   contact, 2x oversampled simultaneous 2-port Schur stepping, concert-hall
-//!   unitary `Fwht16` FDN coupling, and exact CubeCL `AiryFvkGpuEngine` export.
+//!   contact, 2x oversampled simultaneous 2-port Schur stepping, 3D retarded
+//!   Rayleigh–Sommerfeld `StereoORTF` radiation, strictly feed-forward concert-hall
+//!   [`FeedForwardRoom`], and exact CubeCL `AiryFvkGpuEngine` export.
 //! - **Contract**: Implements [`Instrument`] with zero audio-thread allocations,
-//!   `< 1e-11` lossless Hamiltonian conservation, `<= 1e-11` per-step dissipative
-//!   monotonicity, and bounded passive SI calibration.
+//!   `< 1e-11` lossless Hamiltonian conservation, exact two-sided dissipative
+//!   energy balance (`< 1e-11`), bit-exact dry passthrough at `room_mix == 0.0`,
+//!   and bounded passive SI calibration.
 
 /// Passive SI parameters and calibration bounds for [`BronzeGong`].
 pub mod params;
@@ -24,15 +26,19 @@ pub use shell_modes::{
 use super::load_gong_calibrated_preset;
 use crate::MacroParams;
 use crate::instruments::{BodyGpuSpec, Instrument, InstrumentId, PhysicalParamBound, apply_preset};
+use crate::phs::radiation::ModalRayleighArray;
 use crate::phs::{
     EnergyLedger, FdnMixerKind, MalletContactSav, ModalAccess, ModalBank, ModalNonlinearity,
-    PassiveSubsystem, PrimitiveUsageCounters, SchurPortWorkspace, UnitaryFdnBank,
+    PassiveSubsystem, PrimitiveUsageCounters, SchurPortWorkspace,
 };
-use shell_modes::{build_gong_hall_fdn, build_shell_design};
+use crate::room::{FeedForwardRoom, RoomSpec};
+use shell_modes::{build_gong_rayleigh, build_mallet_weights_into, build_shell_design};
 use step::step_gong_substep;
 
 const GONG_OVERSAMPLE: usize = 2;
 const GONG_RSAV_STRIDE_FRAMES: u64 = 4;
+const MAX_SR_HZ: f64 = 192_000.0;
+const BASE_STRIKE_POS: f64 = 0.34;
 
 /// 28" orchestral bronze tam-tam on complete-square Factored Airy-FvK shallow shell.
 #[derive(Clone, Debug)]
@@ -40,15 +46,26 @@ pub struct BronzeGong {
     sample_rate_hz: f64,
     dt_substep: f64,
     params: BronzeGongParams,
+    /// Strictly un-modulated physical shell design built solely from `self.params` + `BASE_STRIKE_POS`.
     design: ShellModalDesign,
     bank: ModalBank,
     mallet_access: ModalAccess,
     mallet: MalletContactSav,
-    fdn: UnitaryFdnBank,
-    fdn_coupled_modes: [usize; GONG_FDN_CHANNELS],
+    /// 3D retarded Rayleigh–Sommerfeld `StereoORTF` radiation array over 64 circular patches.
+    rayleigh: ModalRayleighArray,
+    rayleigh_base_rad: Box<[f64]>,
+    rad_q_scratch: Box<[f64]>,
+    rad_p_scratch: Box<[f64]>,
+    rad_ratio_live: Box<[f64]>,
+    stereo_width_scale: f64,
+    /// Strictly feed-forward orchestral concert hall (zero feedback into `self.bank`).
+    hall: FeedForwardRoom,
+    fdn_steps: u64,
+    pending_room_diss_j: f64,
     ws: SchurPortWorkspace,
     macros: MacroParams,
     pitch_bend_semi: f64,
+    note_pitch_ratio: f64,
     pedal: f64,
     expression: f64,
     lossless_audit: bool,
@@ -76,7 +93,7 @@ impl BronzeGong {
     ) -> Result<Self, &'static str> {
         validate_sr(sample_rate_hz)?;
         let macros = MacroParams::default();
-        let design = build_shell_design(&params, 0.34, 1.0, 1.0, 1.0, 0.72);
+        let design = build_shell_design(&params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72);
         let substep_sr = sample_rate_hz * (GONG_OVERSAMPLE as f64);
         let bank = design.build_modal_bank(substep_sr)?;
         let mallet_access = design.build_mallet_access(&bank);
@@ -88,8 +105,14 @@ impl BronzeGong {
         );
         mallet.shift_c0 = GONG_MALLET_SHIFT_C0;
         mallet.reset();
-        let (fdn, fdn_coupled_modes) = build_gong_hall_fdn(params.fdn_coupling_rad, sample_rate_hz)?;
-        Ok(Self {
+        let (rayleigh, base_rad) =
+            build_gong_rayleigh(&design, &bank, sample_rate_hz, sample_rate_hz.max(MAX_SR_HZ))?;
+        let hall = FeedForwardRoom::new(
+            build_gong_room_spec(),
+            sample_rate_hz,
+            sample_rate_hz.max(MAX_SR_HZ),
+        )?;
+        let mut gong = Self {
             sample_rate_hz,
             dt_substep: 1.0 / substep_sr,
             params,
@@ -97,11 +120,19 @@ impl BronzeGong {
             bank,
             mallet_access,
             mallet,
-            fdn,
-            fdn_coupled_modes,
+            rayleigh,
+            rayleigh_base_rad: base_rad.into_boxed_slice(),
+            rad_q_scratch: vec![0.0_f64; GONG_MODES].into_boxed_slice(),
+            rad_p_scratch: vec![0.0_f64; GONG_MODES].into_boxed_slice(),
+            rad_ratio_live: vec![1.0_f64; GONG_MODES].into_boxed_slice(),
+            stereo_width_scale: 1.0,
+            hall,
+            fdn_steps: 0,
+            pending_room_diss_j: 0.0,
             ws: SchurPortWorkspace::new(2),
             macros,
             pitch_bend_semi: 0.0,
+            note_pitch_ratio: 1.0,
             pedal: 0.0,
             expression: 1.0,
             lossless_audit: false,
@@ -110,7 +141,9 @@ impl BronzeGong {
             last_external_work_j: 0.0,
             pending_ext_work_j: 0.0,
             output_gain: 1.0,
-        })
+        };
+        gong.apply_control_mods_no_alloc();
+        Ok(gong)
     }
 
     /// Returns current passive SI parameters.
@@ -131,46 +164,18 @@ impl BronzeGong {
         self.bank.active_modes
     }
 
-    fn rebuild_in_place(&mut self) {
-        let strike_pos = 0.20 + 0.44 * self.macros.exciter_position;
-        let nonlin_scale = 0.15 + 1.70 * self.macros.body_nonlinearity;
-        let bright_scale = 0.55 + 0.90 * self.macros.resonator_brightness;
-        let decay_scale = (0.45 + 1.10 * self.macros.resonator_decay_time)
-            * (1.0 + 0.25 * self.pedal);
-        let stereo_width = 0.25 + 0.94 * self.macros.resonator_detune_stereo;
-        let hardness = 0.40 + 1.20 * self.macros.exciter_hardness;
-        let size_pitch = 2.0_f64.powf((0.5 - self.macros.body_size) * 0.45);
-        let bend_pitch = 2.0_f64.powf(self.pitch_bend_semi / 12.0);
-
-        let mut eff_params = self.params;
-        eff_params.fundamental_hz *= size_pitch * bend_pitch;
-        eff_params.beater_cutoff_hz *= 0.65 + 0.70 * self.macros.exciter_hardness;
-        eff_params.mallet_stiffness_k *= hardness * hardness;
-
-        self.design = build_shell_design(
-            &eff_params,
-            strike_pos,
-            nonlin_scale,
-            bright_scale,
-            decay_scale,
-            stereo_width,
-        );
-        self.sync_bank_tables_in_place(&eff_params);
-    }
-
-    fn sync_bank_tables_in_place(&mut self, eff_params: &BronzeGongParams) {
+    /// Rebuilds strictly un-modulated `self.design` from pure `self.params` and syncs base
+    /// bank/mallet/Rayleigh tables. Macro modulations are applied solely inside
+    /// `apply_control_mods_no_alloc()` called at the end of `apply_physical_params()`.
+    fn rebuild_in_place(&mut self) -> Result<(), &'static str> {
+        self.design = build_shell_design(&self.params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72);
         let n = GONG_MODES.min(self.bank.padded_len);
         for k in 0..n {
             self.bank.freq_hz[k] = self.design.freq_hz[k];
             self.bank.sigma_s_inv[k] = self.design.sigma_s_inv[k];
             self.mallet_access.phi[k] = self.design.phi_mallet[k];
         }
-        self.mallet_access.eff_inv_mass = self
-            .mallet_access
-            .phi
-            .iter()
-            .map(|&v| v * v)
-            .sum();
+        self.mallet_access.eff_inv_mass = self.mallet_access.phi.iter().map(|&v| v * v).sum();
         if let Some(ModalNonlinearity::FactoredAiryShell {
             mu_p,
             gamma_val,
@@ -188,53 +193,65 @@ impl BronzeGong {
                 curv_val.copy_from_slice(&self.design.curv_val);
             }
         }
-        self.mallet.mass_kg = eff_params.mallet_mass_kg;
-        self.mallet.stiffness_k = eff_params.mallet_stiffness_k;
-        self.mallet.exponent_p = eff_params.mallet_exponent_p;
-        self.mallet.damping_eta = eff_params.mallet_damping_eta;
+        self.mallet.mass_kg = self.params.mallet_mass_kg;
+        self.mallet.stiffness_k = self.params.mallet_stiffness_k;
+        self.mallet.exponent_p = self.params.mallet_exponent_p;
+        self.mallet.damping_eta = self.params.mallet_damping_eta;
+        self.note_pitch_ratio = 1.0;
 
-        let fdn_scale = 0.25 + 1.50 * self.macros.body_coupling;
-        let scaled_angle =
-            (eff_params.fdn_coupling_rad * fdn_scale * (48_000.0 / self.sample_rate_hz).sqrt())
-                .clamp(0.0, 0.25);
-        for ch in 0..GONG_FDN_CHANNELS {
-            self.fdn.set_port_angle(ch, scaled_angle);
-        }
+        let (rayleigh, base_rad) = build_gong_rayleigh(
+            &self.design,
+            &self.bank,
+            self.sample_rate_hz,
+            self.sample_rate_hz.max(MAX_SR_HZ),
+        )?;
+        self.rayleigh = rayleigh;
+        self.rayleigh_base_rad.copy_from_slice(&base_rad);
+
         let substep_sr = self.sample_rate_hz * (GONG_OVERSAMPLE as f64);
-        let _ = self.bank.prepare(substep_sr);
+        self.bank.prepare(substep_sr)?;
         self.bank.sync_sav_from_state();
+        Ok(())
     }
 
     fn apply_control_mods_no_alloc(&mut self) {
         let size_pitch = 2.0_f64.powf((0.5 - self.macros.body_size) * 0.45);
         let bend_pitch = 2.0_f64.powf(self.pitch_bend_semi / 12.0);
         let e_bank_before = self.bank.hamiltonian_energy_j();
-        self.bank.set_pitch_ratio(size_pitch * bend_pitch);
+        self.bank
+            .set_pitch_ratio(size_pitch * bend_pitch * self.note_pitch_ratio);
         self.bank.sync_sav_from_state();
         self.pending_ext_work_j += self.bank.hamiltonian_energy_j() - e_bank_before;
 
-        let decay_scale = (0.45 + 1.10 * self.macros.resonator_decay_time)
-            * (1.0 + 0.25 * self.pedal);
+        // Update mallet strike footprint for `exciter_position` and `exciter_hardness` with zero alloc.
+        let strike_pos = 0.12 + 0.44 * self.macros.exciter_position;
+        let beater_cutoff_hz =
+            self.params.beater_cutoff_hz * (0.65 + 0.70 * self.macros.exciter_hardness);
+        build_mallet_weights_into(
+            &self.params,
+            &self.design.freq_hz,
+            &self.design.m_azimuth,
+            strike_pos,
+            beater_cutoff_hz,
+            &mut self.mallet_access.phi,
+        );
+        self.mallet_access.eff_inv_mass = self.mallet_access.phi.iter().map(|&v| v * v).sum();
+
+        let decay_scale =
+            (0.45 + 1.10 * self.macros.resonator_decay_time) * (1.0 + 0.25 * self.pedal);
         let inv_decay = 1.0 / decay_scale.clamp(0.25, 4.0);
         let bright = 0.55 + 0.90 * self.macros.resonator_brightness;
-        let width = (0.25 + 0.94 * self.macros.resonator_detune_stereo).clamp(0.0, 1.0);
-        let exp = (self.params.rad_rolloff_exp / bright.clamp(0.4, 2.5)).clamp(-0.4, 2.2);
+        let base_exp = self.params.rad_rolloff_exp.clamp(-0.4, 2.2);
+        let live_exp = (self.params.rad_rolloff_exp / bright.clamp(0.4, 2.5)).clamp(-0.4, 2.2);
         for k in 0..GONG_MODES.min(self.bank.padded_len) {
             self.bank.sigma_s_inv[k] = (self.design.sigma_s_inv[k] * inv_decay).clamp(0.12, 220.0);
             let f = self.design.freq_hz[k];
-            let kr = (std::f64::consts::TAU * f / crate::phs::C_AIR) * 0.355;
-            let kr_p = kr.powf(2.10);
-            let rad_eff = kr_p / (1.0 + kr_p * kr_p).sqrt();
             let rel = (f / 250.0).max(0.28);
-            let tilt = rel.powf(-exp);
-            let air_roll = 1.0 / (1.0 + (f / 13_000.0).powi(4));
-            let gain = 0.45 * rad_eff * tilt * air_roll;
-            let ang = (k as f64 + 0.5) * 2.399_963_229_728_653;
-            let pan = 0.5 + 0.44 * width * ang.cos();
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            self.design.rad_l[k] = gain * (0.35 + 0.65 * pan) * sign;
-            self.design.rad_r[k] = gain * (0.35 + 0.65 * (1.0 - pan)) * sign;
+            self.rad_ratio_live[k] = rel.powf(base_exp - live_exp).clamp(0.05, 20.0);
         }
+        // Linear M/S width factor (`1.0` at default macro `0.5` preserves pure ORTF stereo).
+        self.stereo_width_scale = (0.35 + 1.30 * self.macros.resonator_detune_stereo).clamp(0.0, 2.0);
+
         let hardness = 0.40 + 1.20 * self.macros.exciter_hardness;
         self.mallet.stiffness_k = self.params.mallet_stiffness_k * hardness * hardness;
         self.mallet.damping_eta =
@@ -254,27 +271,37 @@ impl BronzeGong {
                 *dst = src * nonlin_scale;
             }
         }
-        let room_active = self.macros.room_mix > 1e-6;
-        let room_scale = if room_active {
-            (2.0 * self.macros.room_mix).min(1.0)
-        } else {
-            0.0
-        };
-        let fdn_scale = 0.25 + 1.50 * self.macros.body_coupling;
-        let scaled_angle = (self.params.fdn_coupling_rad
-            * fdn_scale
-            * room_scale
-            * (48_000.0 / self.sample_rate_hz).sqrt())
-        .clamp(0.0, 0.25);
-        for ch in 0..GONG_FDN_CHANNELS {
-            self.fdn.set_port_angle(ch, scaled_angle);
+        if self.macros.room_mix <= 1e-6 {
+            let e_room = self.hall.fdn_energy_j();
+            if e_room > 0.0 {
+                self.pending_room_diss_j += e_room;
+                self.hall.reset();
+            }
         }
         let substep_sr = self.sample_rate_hz * (GONG_OVERSAMPLE as f64);
         let _ = self.bank.prepare(substep_sr);
     }
 
-    fn step_frame_f64(&mut self) -> (f64, f64, f64) {
+    #[inline]
+    fn effective_room_mix(&self) -> f64 {
+        if self.lossless_audit || self.macros.room_mix <= 1e-6 {
+            0.0
+        } else {
+            let max_rad = GONG_PARAM_SPECS
+                .iter()
+                .find(|s| s.name == "hall.fdn_coupling_rad")
+                .map(|s| s.max)
+                .unwrap_or(0.022);
+            let scale = (self.params.fdn_coupling_rad / max_rad.max(1e-6))
+                .clamp(0.0, 1.0)
+                .sqrt();
+            (self.macros.room_mix * scale).clamp(0.0, 1.0)
+        }
+    }
+
+    fn step_frame_f64(&mut self) -> (f64, f64, f64, f64) {
         let mut diss = 0.0_f64;
+        let mut ext_work = 0.0_f64;
         let do_rsav = (self.frame_counter + 1) % GONG_RSAV_STRIDE_FRAMES == 0;
         for sub in 0..GONG_OVERSAMPLE {
             let rsav_now = do_rsav && (sub + 1 == GONG_OVERSAMPLE);
@@ -290,17 +317,6 @@ impl BronzeGong {
         }
         self.frame_counter += 1;
 
-        let room_active = self.macros.room_mix > 1e-6;
-        let ((fdn_l, fdn_r), fdn_diss) = if room_active {
-            self.fdn
-                .step_coupled_modal_with_dissipation(&mut self.bank.p, &self.fdn_coupled_modes)
-        } else {
-            ((0.0, 0.0), 0.0)
-        };
-        if !self.lossless_audit {
-            diss += fdn_diss;
-        }
-
         // Passive subnormal flush every 32 frames eliminates x86-64 denormal CPU stalls.
         if !self.lossless_audit && self.frame_counter % 32 == 0 {
             for k in 0..GONG_MODES.min(self.bank.padded_len) {
@@ -313,23 +329,50 @@ impl BronzeGong {
             }
         }
 
-        let (mut out_l, mut out_r) = (0.0_f64, 0.0_f64);
-        let n = GONG_MODES.min(self.bank.padded_len);
-        for k in 0..n {
-            let v = self.bank.p[k];
-            out_l += v * self.design.rad_l[k];
-            out_r += v * self.design.rad_r[k];
-        }
-        let wet = if !room_active {
-            0.0
-        } else if self.macros.room_mix <= 0.5 {
-            0.98 * self.macros.room_mix
+        // Dry 3D retarded Rayleigh–Sommerfeld ORTF stereo pressure radiation.
+        let use_ratio = (self.macros.resonator_brightness - 0.5).abs() > 1e-12;
+        let (mut pl, mut pr) = if use_ratio {
+            for k in 0..GONG_MODES {
+                let r = self.rad_ratio_live[k];
+                self.rad_q_scratch[k] = self.bank.q[k] * r;
+                self.rad_p_scratch[k] = self.bank.p[k] * r;
+            }
+            self.rayleigh
+                .step_stereo(&self.rad_q_scratch, &self.rad_p_scratch, &[])
         } else {
-            0.22 + 0.54 * self.macros.room_mix
+            self.rayleigh
+                .step_stereo(&self.bank.q[..GONG_MODES], &self.bank.p[..GONG_MODES], &[])
         };
-        let dry = 1.0 - 0.18 * self.macros.room_mix;
+        if (self.stereo_width_scale - 1.0).abs() > 1e-12 {
+            let mid = 0.5 * (pl + pr);
+            let side = 0.5 * (pl - pr) * self.stereo_width_scale;
+            pl = mid + side;
+            pr = mid - side;
+        }
         let g = self.output_gain;
-        (g * (dry * out_l + wet * fdn_l), g * (dry * out_r + wet * fdn_r), diss)
+        let dry_l = g * pl;
+        let dry_r = g * pr;
+
+        let mix = self.effective_room_mix();
+        let flushed = self.pending_room_diss_j;
+        self.pending_room_diss_j = 0.0;
+        let (out_l, out_r) = if self.lossless_audit || mix <= 1e-6 {
+            let e_room = self.hall.fdn_energy_j();
+            if e_room > 0.0 {
+                self.hall.reset();
+                diss += e_room;
+            }
+            diss += flushed;
+            (dry_l, dry_r)
+        } else {
+            let out = self.hall.process_stereo(dry_l, dry_r, mix);
+            self.fdn_steps += 1;
+            let led = self.hall.last_step_energy();
+            diss += flushed + led.dissipated_j;
+            ext_work += led.external_work_j;
+            out
+        };
+        (out_l, out_r, diss, ext_work)
     }
 }
 
@@ -344,32 +387,24 @@ impl Instrument for BronzeGong {
         let substep_sr = sample_rate_hz * (GONG_OVERSAMPLE as f64);
         self.dt_substep = 1.0 / substep_sr;
         self.bank.prepare(substep_sr)?;
-        self.fdn.prepare(sample_rate_hz)?;
-        let room_scale = if self.macros.room_mix > 1e-6 {
-            (2.0 * self.macros.room_mix).min(1.0)
-        } else {
-            0.0
-        };
-        let fdn_scale = 0.25 + 1.50 * self.macros.body_coupling;
-        let scaled_angle = (self.params.fdn_coupling_rad
-            * fdn_scale
-            * room_scale
-            * (48_000.0 / sample_rate_hz).sqrt())
-        .clamp(0.0, 0.25);
-        for ch in 0..GONG_FDN_CHANNELS {
-            self.fdn.set_port_angle(ch, scaled_angle);
-        }
+        self.rayleigh.prepare(sample_rate_hz)?;
+        self.hall.prepare(sample_rate_hz)?;
+        self.pending_room_diss_j = 0.0;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.bank.reset();
         self.mallet.reset();
-        self.fdn.reset();
+        self.rayleigh.reset();
+        self.hall.reset();
+        self.note_pitch_ratio = 1.0;
         self.frame_counter = 0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
         self.pending_ext_work_j = 0.0;
+        self.pending_room_diss_j = 0.0;
+        self.apply_control_mods_no_alloc();
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
@@ -381,13 +416,21 @@ impl Instrument for BronzeGong {
         if dyn_norm <= 0.0 {
             return;
         }
-        // Subtle musical pitch shift only if note differs far from canonical GM tam-tam (36).
-        if note != 36 && note != 60 {
-            let semi = (f64::from(note) - 36.0).clamp(-12.0, 24.0) * 0.25;
+        // Unconditionally set note_pitch_ratio (cleanly resetting to 1.0 on GM tam-tam MIDI 36/60
+        // instead of sticking on prior notes' pitch shifts).
+        let semi = if note == 36 || note == 60 {
+            0.0
+        } else {
+            (f64::from(note) - 36.0).clamp(-12.0, 24.0) * 0.25
+        };
+        let next_note_ratio = 2.0_f64.powf(semi / 12.0);
+        if (next_note_ratio - self.note_pitch_ratio).abs() > 1e-12 {
+            self.note_pitch_ratio = next_note_ratio;
             let size_pitch = 2.0_f64.powf((0.5 - self.macros.body_size) * 0.45);
-            let bend_pitch = 2.0_f64.powf((self.pitch_bend_semi + semi) / 12.0);
+            let bend_pitch = 2.0_f64.powf(self.pitch_bend_semi / 12.0);
             let e_bank_before = self.bank.hamiltonian_energy_j();
-            self.bank.set_pitch_ratio(size_pitch * bend_pitch);
+            self.bank
+                .set_pitch_ratio(size_pitch * bend_pitch * self.note_pitch_ratio);
             self.bank.sync_sav_from_state();
             self.pending_ext_work_j += self.bank.hamiltonian_energy_j() - e_bank_before;
         }
@@ -400,8 +443,7 @@ impl Instrument for BronzeGong {
         let e_m_before = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
             + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
         let w_now = self.bank.current_port_displacement(&self.mallet_access);
-        self.mallet
-            .strike_surface(w_now - 0.0015, v_strike, w_now);
+        self.mallet.strike_surface(w_now - 0.0015, v_strike, w_now);
         let e_m_after = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
             + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
         self.pending_ext_work_j += e_m_after - e_m_before;
@@ -441,12 +483,7 @@ impl Instrument for BronzeGong {
         }
         let next = *params;
         if next != self.macros {
-            let was_active = self.macros.room_mix > 1e-6;
-            let now_active = next.room_mix > 1e-6;
             self.macros = next;
-            if was_active != now_active {
-                self.fdn.reset();
-            }
             self.apply_control_mods_no_alloc();
         }
     }
@@ -454,22 +491,35 @@ impl Instrument for BronzeGong {
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
         let frames = out_left.len().min(out_right.len());
         let mut block_diss = 0.0_f64;
+        let mut block_work = self.pending_ext_work_j;
+        self.pending_ext_work_j = 0.0;
         for i in 0..frames {
-            let (l, r, d) = self.step_frame_f64();
+            let (l, r, d, w) = self.step_frame_f64();
             out_left[i] = l as f32;
             out_right[i] = r as f32;
             block_diss += d;
+            block_work += w;
         }
-        self.last_dissipated_j = block_diss;
-        self.last_external_work_j = self.pending_ext_work_j;
-        self.pending_ext_work_j = 0.0;
+        self.last_dissipated_j = if self.lossless_audit {
+            0.0
+        } else {
+            block_diss
+        };
+        self.last_external_work_j = if self.lossless_audit {
+            0.0
+        } else {
+            block_work
+        };
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {
         self.lossless_audit = enabled;
         self.bank.set_lossless_audit(enabled);
         self.mallet.lossless_audit = enabled;
-        self.fdn.set_lossless_audit(enabled);
+        if enabled {
+            self.hall.reset();
+            self.pending_room_diss_j = 0.0;
+        }
     }
 
     fn energy_ledger(&self) -> EnergyLedger {
@@ -480,7 +530,7 @@ impl Instrument for BronzeGong {
         EnergyLedger {
             linear_j: (bank_total - bank_sav).max(0.0) + mallet_kin,
             nonlinear_j: bank_sav + mallet_sav,
-            wave_j: self.fdn.hamiltonian_energy_j(),
+            wave_j: self.hall.fdn_energy_j(),
             dissipated_j: self.last_dissipated_j,
             external_work_j: self.last_external_work_j,
         }
@@ -488,8 +538,8 @@ impl Instrument for BronzeGong {
 
     fn primitive_usage(&self) -> PrimitiveUsageCounters {
         let mut c = self.bank.usage_counters();
-        c.merge(self.fdn.usage_counters());
         c.merge(self.ws.usage_counters());
+        c.fdn_steps += self.fdn_steps;
         c.exciter_steps += self.mallet.steps_executed;
         c
     }
@@ -514,9 +564,18 @@ impl Instrument for BronzeGong {
 
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.params = BronzeGongParams::from_slice(theta)?;
-        self.rebuild_in_place();
+        self.rebuild_in_place()?;
+        self.apply_control_mods_no_alloc();
         Ok(())
     }
+}
+
+fn build_gong_room_spec() -> RoomSpec {
+    let mut spec = RoomSpec::concert_hall();
+    spec.rt60_low_s = 2.20;
+    spec.rt60_high_s = 1.15;
+    spec.crossover_hz = 2_400.0;
+    spec
 }
 
 fn validate_sr(sr: f64) -> Result<(), &'static str> {

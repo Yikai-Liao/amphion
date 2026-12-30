@@ -122,6 +122,46 @@ fn render_mono(inst: &mut dyn Instrument, frames: usize, pattern: &[usize]) -> V
     out
 }
 
+fn measure_feedforward_g3_balance(
+    inst: &mut dyn Instrument,
+    note: u8,
+    vel: f64,
+    steps: usize,
+) -> (f64, f64, f64) {
+    inst.prepare(SR_48K, 128).expect("prepare");
+    inst.set_lossless_audit(false);
+    inst.reset();
+    let mut prev_led = inst.energy_ledger();
+    inst.note_on(note, vel);
+    let e0 = inst.energy_ledger().total_j();
+    let mut e_prev = prev_led.total_j();
+    let mut e_inst_prev = prev_led.linear_j + prev_led.nonlinear_j;
+    let mut e_ref = e0.max(1e-15);
+    let mut max_bal = 0.0_f64;
+    let mut max_inst_jump = 0.0_f64;
+    let (mut l, mut r) = ([0.0_f32; 1], [0.0_f32; 1]);
+    for step in 0..steps {
+        inst.process_block(&mut l, &mut r);
+        assert!(l[0].is_finite() && r[0].is_finite());
+        let led = inst.energy_ledger();
+        let e_cur = led.total_j();
+        let e_inst_cur = led.linear_j + led.nonlinear_j;
+        assert!(e_cur.is_finite() && e_cur >= -1e-15);
+        assert!(led.dissipated_j >= -1e-15);
+        e_ref = e_ref.max(e_cur);
+        let sc = e_ref.max(led.external_work_j.abs()).max(led.dissipated_j.abs());
+        max_bal = max_bal.max(((e_cur - e_prev) + led.dissipated_j - led.external_work_j).abs() / sc);
+        if step > 0 {
+            max_inst_jump = max_inst_jump.max((e_inst_cur - e_inst_prev) / e0.max(1e-15));
+        }
+        e_prev = e_cur;
+        e_inst_prev = e_inst_cur;
+        prev_led = led;
+    }
+    let _ = prev_led;
+    (max_bal, max_inst_jump, e_inst_prev / e0.max(1e-15))
+}
+
 #[test]
 fn bronze_gong_lossless_dissipative_and_gate_g9() {
     let mut gong = BronzeGong::new(SR_48K).expect("build BronzeGong");
@@ -131,10 +171,15 @@ fn bronze_gong_lossless_dissipative_and_gate_g9() {
         "BronzeGong lossless drift {drift:.3e} >= 1e-11"
     );
 
-    let (max_jump, end_ratio) = measure_dissipative_max_jump(&mut gong, 36, 0.92, 12_800);
+    let (max_bal, max_inst_jump, end_ratio) =
+        measure_feedforward_g3_balance(&mut gong, 36, 0.92, 12_800);
     assert!(
-        max_jump <= 1e-11,
-        "BronzeGong dissipative jump {max_jump:.3e} > 1e-11"
+        max_bal <= 1e-11,
+        "BronzeGong two-sided Gate-G3 energy balance residual {max_bal:.3e} > 1e-11"
+    );
+    assert!(
+        max_inst_jump <= 1e-11,
+        "BronzeGong instrument-only dissipative jump {max_inst_jump:.3e} > 1e-11"
     );
     assert!(
         end_ratio < 0.95,
@@ -377,6 +422,61 @@ fn bronze_gong_exhibits_genuine_nonlinear_airy_fvk_bloom() {
     assert!(
         ratio_db > 30.0,
         "expected strong nonlinear Airy-FvK HF bloom vs linear control, got {ratio_db:.2} dB"
+    );
+}
+
+#[test]
+fn bronze_gong_fixes_sticky_pitch_macro_squaring_and_dry_room() {
+    // 1. No sticky +5.75 st pitch_ratio cliff after MIDI 59 when playing MIDI 60 or 36.
+    let mut g_clean36 = BronzeGong::new(SR_48K).expect("clean36");
+    let mut g_59_to_36 = BronzeGong::new(SR_48K).expect("59_to_36");
+    let mut g_59_to_60 = BronzeGong::new(SR_48K).expect("59_to_60");
+    g_clean36.note_on(36, 0.85);
+    g_59_to_36.note_on(59, 0.85);
+    g_59_to_36.note_on(36, 0.85);
+    g_59_to_60.note_on(59, 0.85);
+    g_59_to_60.note_on(60, 0.85);
+    let yc = render_mono(&mut g_clean36, 8_192, &[128]);
+    let y36 = render_mono(&mut g_59_to_36, 8_192, &[128]);
+    let y60 = render_mono(&mut g_59_to_60, 8_192, &[128]);
+    let fc = dft_peak_hz(&yc[1_024..], SR_48K, 55.0, 120.0, 0.1);
+    let f36 = dft_peak_hz(&y36[1_024..], SR_48K, 55.0, 120.0, 0.1);
+    let f60 = dft_peak_hz(&y60[1_024..], SR_48K, 55.0, 120.0, 0.1);
+    assert!(
+        (1200.0 * (f36 / fc).log2()).abs() < 3.0,
+        "BronzeGong stuck pitch_ratio after MIDI 59 -> 36: clean={fc:.2} Hz, after59={f36:.2} Hz"
+    );
+    assert!(
+        (1200.0 * (f60 / fc).log2()).abs() < 3.0,
+        "BronzeGong stuck pitch_ratio after MIDI 59 -> 60: clean={fc:.2} Hz, after59={f60:.2} Hz"
+    );
+
+    // 2. apply_physical_params keeps self.design un-modulated (no macro squaring) and
+    //    room_mix == 0.0 remains bit-exact dry (wave_j == 0.0).
+    let extreme_macros = MacroParams {
+        exciter_position: 0.90,
+        exciter_hardness: 0.85,
+        resonator_decay_time: 0.80,
+        body_nonlinearity: 0.85,
+        room_mix: 0.0,
+        ..MacroParams::default()
+    };
+    let mut g_a = BronzeGong::new(SR_48K).expect("g_a");
+    g_a.set_macros(&extreme_macros);
+    let mut theta = vec![0.0_f64; g_a.physical_param_specs().len()];
+    g_a.get_physical_params(&mut theta);
+    g_a.apply_physical_params(&theta).expect("reapply theta");
+    let mut g_b = BronzeGong::new(SR_48K).expect("g_b");
+    g_b.set_macros(&extreme_macros);
+    g_a.note_on(36, 0.85);
+    g_b.note_on(36, 0.85);
+    let ya = render_mono(&mut g_a, 2_048, &[128]);
+    let yb = render_mono(&mut g_b, 2_048, &[128]);
+    assert_eq!(g_a.energy_ledger().wave_j, 0.0, "room_mix == 0.0 leaked after apply_physical_params");
+    let max_diff = ya.iter().zip(&yb).fold(0.0_f64, |m, (&x, &y)| m.max((x - y).abs()));
+    assert!(
+        max_diff < 1e-12,
+        "apply_physical_params squared active macros: max_diff={max_diff:.3e}"
     );
 }
 

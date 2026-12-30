@@ -13,11 +13,12 @@
 //! - **Failure**: Returns `Err(&'static str)` only if `ModalBank::from_spec` fails.
 
 use super::params::BronzeGongParams;
+use crate::phs::radiation::{AirMedium, Element3D, MicArrayPreset, ModalRayleighArray};
 use crate::phs::{
     FdnMixerKind, ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization, ModalNonlinearity,
     UnitaryFdnBank,
 };
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 /// Total flexural bending modes of the 28" shallow-shell tam-tam (`256`, GPU warp-aligned).
 pub const GONG_MODES: usize = 256;
@@ -236,29 +237,164 @@ fn build_modal_damping(params: &BronzeGongParams, freq_hz: &[f64], decay_scale: 
         .collect()
 }
 
-fn build_mallet_weights(
+pub(crate) fn build_mallet_weights_into(
     params: &BronzeGongParams,
     freq_hz: &[f64],
     m_azimuth: &[usize],
     strike_pos: f64,
-) -> Vec<f64> {
-    let fc = params.beater_cutoff_hz.max(60.0);
+    beater_cutoff_hz: f64,
+    out_phi: &mut [f64],
+) {
+    let _ = params;
+    let fc = beater_cutoff_hz.max(60.0);
     let pos = strike_pos.clamp(0.12, 0.88);
-    let mut phi = vec![0.0_f64; GONG_MODES];
-    for i in 0..GONG_STRUCK_MODES {
+    out_phi.fill(0.0);
+    for i in 0..GONG_STRUCK_MODES.min(out_phi.len()).min(freq_hz.len()) {
         let x = freq_hz[i] / fc;
         // Plush fleece beater footprint rolls off smoothly without over-pumping 400 Hz
         let env = 1.0 / (1.0 + x * x).powf(0.92);
-        let radial = ((i as f64 + 0.7) * std::f64::consts::PI * pos).sin() * 0.78
+        let radial = ((i as f64 + 0.7) * PI * pos).sin() * 0.78
             + (m_azimuth[i] as f64 * 1.13 + pos * 2.4).cos() * 0.22;
         let sign = if det_signed(0x400 + i as u64) >= 0.0 {
             1.0
         } else {
             -1.0
         };
-        phi[i] = 0.42 * env * (0.45 + 0.55 * radial.abs()) * sign;
+        out_phi[i] = 0.42 * env * (0.45 + 0.55 * radial.abs()) * sign;
     }
+}
+
+fn build_mallet_weights(
+    params: &BronzeGongParams,
+    freq_hz: &[f64],
+    m_azimuth: &[usize],
+    strike_pos: f64,
+) -> Vec<f64> {
+    let mut phi = vec![0.0_f64; GONG_MODES];
+    build_mallet_weights_into(
+        params,
+        freq_hz,
+        m_azimuth,
+        strike_pos,
+        params.beater_cutoff_hz,
+        &mut phi,
+    );
     phi
+}
+
+/// Builds the 3D retarded Rayleigh–Sommerfeld `StereoORTF` radiation array for the 28"
+/// free-hanging bronze tam-tam (64 circular shell patches at `R = 0.355 m`).
+///
+/// Scales each mode's spatial standing-wave pattern so unit-shape complex retarded transfer
+/// matches `0.5 * (|rad_l| + |rad_r|)` (preserving free-edge dipole cancellation below ~130 Hz
+/// and spectral rolloff) while generating authentic 3D retarded stereo ITD, ILD, and cardioid
+/// directivity.
+pub(crate) fn build_gong_rayleigh(
+    design: &ShellModalDesign,
+    bank: &ModalBank,
+    sample_rate_hz: f64,
+    max_sr_hz: f64,
+) -> Result<(ModalRayleighArray, Vec<f64>), &'static str> {
+    const RINGS: usize = 4;
+    const AZIMUTH: usize = 16;
+    const N_ELEMS: usize = RINGS * AZIMUTH;
+    const ORTF_DIST_M: f64 = 1.25;
+
+    let mut elements = Vec::with_capacity(N_ELEMS);
+    let mut r_thetas = Vec::with_capacity(N_ELEMS);
+    let d_theta = TAU / AZIMUTH as f64;
+    for ir in 0..RINGS {
+        let r0 = GONG_RADIUS_M * (ir as f64 / RINGS as f64);
+        let r1 = GONG_RADIUS_M * ((ir + 1) as f64 / RINGS as f64);
+        let r_mid = 0.5 * (r0 + r1);
+        let r_frac = r_mid / GONG_RADIUS_M;
+        let area_m2 = 0.5 * (r1 * r1 - r0 * r0) * d_theta;
+        for ia in 0..AZIMUTH {
+            let theta = (ia as f64 + 0.5) * d_theta;
+            elements.push(Element3D {
+                pos_m: [r_mid * theta.cos(), r_mid * theta.sin(), 0.0],
+                normal_unit: [0.0, 0.0, 1.0],
+                area_m2,
+            });
+            r_thetas.push((r_frac, theta));
+        }
+    }
+    let mics = MicArrayPreset::StereoORTF {
+        distance_m: ORTF_DIST_M,
+    }
+    .capsules()?;
+    let air = AirMedium::standard_20c();
+    let mut phi_mode_elem = vec![0.0_f64; GONG_MODES * N_ELEMS];
+    let mut base_rad = vec![1.0_f64; GONG_MODES];
+
+    for k in 0..GONG_MODES {
+        let f = design.freq_hz[k].max(1.0);
+        let w = TAU * f;
+        let sig = design.sigma_s_inv[k];
+        let target_rad = 0.5 * (design.rad_l[k].abs() + design.rad_r[k].abs());
+        base_rad[k] = target_rad.max(1e-12);
+
+        let m_ord = design.m_azimuth[k];
+        let n_rad = 1 + (k / 12).min(5);
+        let phase_off = if k % 2 == 1 { 0.37 } else { 0.0 };
+        let mut raw = [0.0_f64; N_ELEMS];
+        for (e, &(rf, th)) in r_thetas.iter().enumerate() {
+            let rad_env = (n_rad as f64 * PI * rf).sin() * 0.75 + 0.25 * (PI * rf).sin();
+            let ang = m_ord as f64 * th + phase_off;
+            raw[e] = rad_env * if k % 2 == 0 { ang.cos() } else { ang.sin() };
+        }
+
+        let mut mag_sum = 0.0_f64;
+        for mic in &mics {
+            let r_bulk = (mic.pos_m[0].powi(2) + mic.pos_m[1].powi(2) + mic.pos_m[2].powi(2))
+                .sqrt()
+                .max(1e-9);
+            let (mut g_re, mut g_im) = (0.0_f64, 0.0_f64);
+            for (e, elem) in elements.iter().enumerate() {
+                let dx = mic.pos_m[0] - elem.pos_m[0];
+                let dy = mic.pos_m[1] - elem.pos_m[1];
+                let dz = mic.pos_m[2] - elem.pos_m[2];
+                let r_em = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-9);
+                let ux = dx / r_em;
+                let uy = dy / r_em;
+                let uz = dz / r_em;
+                let cos_phi = uz.max(0.0);
+                let cos_theta = -(mic.aim_unit[0] * ux + mic.aim_unit[1] * uy + mic.aim_unit[2] * uz);
+                let directivity = mic.pattern.gain(cos_theta);
+                let coeff = (air.rho_air * elem.area_m2 / (2.0 * PI * r_em)) * directivity * cos_phi;
+                let d_tau = (r_em - r_bulk) / air.c_air;
+                let (sn, cs) = (-w * d_tau).sin_cos();
+                let amp = coeff * raw[e];
+                g_re += amp * cs;
+                g_im += amp * sn;
+            }
+            let w_vel = -w * g_im - 2.0 * sig * g_re;
+            let w_disp = -w * g_re;
+            mag_sum += w_vel.hypot(w_disp);
+        }
+        let unit_mag = 0.5 * mag_sum;
+        let scale = if unit_mag > 1e-18 {
+            target_rad / unit_mag
+        } else {
+            0.0
+        };
+        let row = &mut phi_mode_elem[k * N_ELEMS..(k + 1) * N_ELEMS];
+        for e in 0..N_ELEMS {
+            row[e] = raw[e] * scale;
+        }
+    }
+
+    let arr = ModalRayleighArray::from_modal_bank(
+        bank,
+        &elements,
+        &phi_mode_elem,
+        &[],
+        &mics,
+        air,
+        sample_rate_hz,
+        max_sr_hz,
+    )?;
+    Ok((arr, base_rad))
 }
 
 /// Evaluates physical circular baffled bronze shell radiation vectors `(rad_l, rad_r)`.
