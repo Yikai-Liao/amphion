@@ -86,6 +86,8 @@ def is_excluded_stem(stem, all_stems):
 
 def is_excluded_audit_img(fn, all_fns):
     low = fn.lower()
+    if any(tok in low for tok in ("_dry.", "_dry_v3_micro.", "_nobptt", "_no_bptt", "_alt.", "_prev.")):
+        return True
     if "visual_diff_amphion_snare_v" in low:
         return True
     if "visual_diff_amphion_gong_sota_gpu" in low:
@@ -383,6 +385,9 @@ def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None,
             "duration_s": safe_round(cl.get("duration_s", master_dur), 2),
             "dc_gate_pass": s.get("dc_gate_pass", art.get("dc_gate_pass")),
             "ultrasonic_gate_pass": s.get("ultrasonic_gate_pass", art.get("ultrasonic_gate_pass")),
+            "audit_schema_version": afull.get("schema_version") if afull else mjson.get("schema_version"),
+            "hard_pass": afull.get("hard_pass") if afull else None,
+            "hard_failures": afull.get("hard_failures") if (afull and isinstance(afull.get("hard_failures"), list)) else None,
             "rtf": safe_round(mjson.get("rtf"), 4),
         }
         if afull:
@@ -455,6 +460,9 @@ def extract_eval_metrics(mjson, tel=None, afull=None, lb=None, master_lufs=None,
             "duration_s": safe_round(ld.get("duration_s") if ld.get("duration_s") is not None else master_dur, 2),
             "dc_gate_pass": art.get("dc_gate_pass"),
             "ultrasonic_gate_pass": art.get("ultrasonic_gate_pass"),
+            "audit_schema_version": afull.get("schema_version"),
+            "hard_pass": afull.get("hard_pass"),
+            "hard_failures": afull.get("hard_failures") if isinstance(afull.get("hard_failures"), list) else None,
             "rtf": safe_round(mjson.get("rtf"), 4) if mjson else None,
         }
     if tel:
@@ -668,47 +676,31 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
     stage_audit_dir = os.path.join(stage_dir, "audit", *rel_parts)
     if os.path.isdir(stage_audit_dir):
         fns = sorted(f for f in os.listdir(stage_audit_dir) if f.lower().endswith((".png", ".webp")))
-        def img_filter_ok(fn):
-            low = fn.lower()
-            if "visual_diff_amphion_snare_v" in low:
-                return False
-            if "visual_diff_amphion_gong_sota_gpu" in low:
-                return False
-            if "visual_diff_amphion_bowed_cello_gpu" in low or "visual_diff_amphion_bowed_cello_simd" in low:
-                return False
-            if low.startswith("visual_diff_amphion_erhu.") and any(f.lower().startswith("visual_diff_amphion_erhu_sota.") for f in fns):
-                return False
-            return True
+        allowed_imgs = {"gate0_alignment.png"}
+        if canonical_amp_stem:
+            allowed_imgs.add(f"visual_diff_{canonical_amp_stem}.png")
+            allowed_imgs.add(f"visual_diff_{canonical_amp_stem}_v3_micro.png")
 
         def img_sort_key(fn):
             if fn.startswith("visual_diff_amphion_") and "_v3_micro" in fn:
                 return (1, fn)
-            if fn.startswith("visual_diff_amphion_") and "sota" in fn:
+            if fn.startswith("visual_diff_amphion_"):
                 return (0, fn)
-            if fn.startswith("visual_diff_"):
+            if fn.startswith("gate0"):
                 return (2, fn)
-            if fn.startswith("gate0"):
-                return (3, fn)
-            return (4, fn)
+            return (3, fn)
 
-        for fn in sorted((f for f in fns if img_filter_ok(f)), key=img_sort_key):
+        for fn in sorted((f for f in fns if f in allowed_imgs), key=img_sort_key):
             full_p = os.path.join(stage_audit_dir, fn)
-            if fn.startswith("gate0"):
+            if fn == "gate0_alignment.png":
                 kind = "gate0"
                 label = "Gate-0 乐谱/音轨对齐核验图"
-            elif fn.startswith("visual_diff_") and "_v3_micro" in fn:
+            elif fn.endswith("_v3_micro.png"):
                 kind = "v3_micro"
-                mid = os.path.splitext(fn)[0].replace("visual_diff_", "").replace("_v3_micro", "")
-                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
-                label = f"v3 微观物理诊断 (HPSS / 0-60ms起音 / f/f0 / MPS) · {disp}"
-            elif fn.startswith("visual_diff_"):
-                kind = "visual_diff"
-                mid = os.path.splitext(fn)[0].replace("visual_diff_", "")
-                disp = "Amphion" if mid == canonical_amp_stem or mid.startswith("amphion_") else clean_baseline_label(mid)
-                label = f"6-Panel 声谱视觉差值 · {disp}"
+                label = "v3 微观物理诊断 (HPSS / 0-60ms起音 / f/f0 / MPS) · Amphion"
             else:
-                kind = "audit"
-                label = fn
+                kind = "visual_diff"
+                label = "6-Panel 声谱视觉差值 · Amphion"
             audit_images.append({
                 "kind": kind,
                 "filename": fn,
@@ -716,7 +708,8 @@ def build_standard_piece(piece_dir, rel_parts, piece_id, piece_title, piece_sub,
                 "url": f"/audit{url_prefix}/{fn}?v={file_ver(full_p)}",
             })
 
-    gate0_raw = audit_rep.get("gate0") or {}
+    gate0_file = load_json(os.path.join(piece_dir, "audit", "gate0_alignment.json")) or {}
+    gate0_raw = gate0_file if gate0_file.get("verdict") else (audit_rep.get("gate0") or {})
     return {
         "id": piece_id,
         "title": piece_title,
