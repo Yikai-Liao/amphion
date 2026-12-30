@@ -398,12 +398,15 @@ impl PluckedKeyVoice {
         ];
         let pluck_v_acc = build_pluck_access(&main_slots[0], &sc.main);
         let pluck_h_acc = build_pluck_access(&main_slots[1], &sc.main);
-        let main_pluck = PortExciter::PluckExciter(PluckExciter::new(
-            sc.main.pluck_stiffness_k,
-            sc.main.pluck_damping_c,
-            sc.main.pluck_slip_force_n,
-            sc.main.pluck_angle_rad,
-        ));
+        let main_pluck = PortExciter::PluckExciter(
+            PluckExciter::new(
+                sc.main.pluck_stiffness_k,
+                sc.main.pluck_damping_c,
+                sc.main.pluck_slip_force_n,
+                sc.main.pluck_angle_rad,
+            )
+            .with_slip_width_m(0.00022),
+        );
         let (octave_slots, oct_diss_w, octave_pluck, oct_v_acc, oct_h_acc) =
             if let Some(ref oc) = sc.octave {
                 let os = build_dual_pol_slots(oc, sr)?;
@@ -413,12 +416,15 @@ impl PluckedKeyVoice {
                 ];
                 let ov = build_pluck_access(&os[0], oc);
                 let oh = build_pluck_access(&os[1], oc);
-                let op = PortExciter::PluckExciter(PluckExciter::new(
-                    oc.pluck_stiffness_k,
-                    oc.pluck_damping_c,
-                    oc.pluck_slip_force_n,
-                    oc.pluck_angle_rad,
-                ));
+                let op = PortExciter::PluckExciter(
+                    PluckExciter::new(
+                        oc.pluck_stiffness_k,
+                        oc.pluck_damping_c,
+                        oc.pluck_slip_force_n,
+                        oc.pluck_angle_rad,
+                    )
+                    .with_slip_width_m(0.00018),
+                );
                 (Some(os), Some(odw), Some(op), Some(ov), Some(oh))
             } else {
                 (None, None, None, None, None)

@@ -722,6 +722,11 @@ impl ModalBank {
             0.5 * w0 * dt
         };
         let om = if prewarp { (2.0 / dt) * a } else { w0 };
+        let w_old = self.omega_prewarped[k];
+        if w_old > 0.0 && om > 0.0 && om != w_old {
+            // Preserve physical displacement x[k] = q[k] / omega[k] across frequency changes.
+            self.q[k] *= om / w_old;
+        }
         self.omega_prewarped[k] = om;
         self.inv_omega_prewarped[k] = if om > 0.0 { 1.0 / om } else { 0.0 };
         self.diss_weight[k] = if sig > 0.0 {
