@@ -171,21 +171,28 @@ pub fn render(
                         match message {
                             NoteOn { key, vel } if single || selected(key.as_int()) => {
                                 if vel.as_int() == 0 {
-                                    inst.note_off(key.as_int());
+                                    inst.note_off_channel(channel, key.as_int());
                                 } else {
-                                    inst.note_on(key.as_int(), f64::from(vel.as_int()) / 127.0);
+                                    inst.note_on_channel(
+                                        channel,
+                                        key.as_int(),
+                                        f64::from(vel.as_int()) / 127.0,
+                                    );
                                 }
                             }
                             NoteOff { key, .. } if single || selected(key.as_int()) => {
-                                inst.note_off(key.as_int());
+                                inst.note_off_channel(channel, key.as_int());
                             }
                             Controller { controller, value }
                                 if single || (0..128).any(selected) =>
                             {
-                                inst.control_change(controller.as_int(), value.as_int())?;
+                                inst.control_change(channel, controller.as_int(), value.as_int())?;
                             }
                             PitchBend { bend } if single || (0..128).any(selected) => {
-                                inst.set_pitch_bend(bend.as_f64() * bend_range_semi[ch]);
+                                inst.set_channel_pitch_bend(
+                                    channel,
+                                    bend.as_f64() * bend_range_semi[ch],
+                                );
                             }
                             _ => {}
                         }

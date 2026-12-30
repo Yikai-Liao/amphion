@@ -633,3 +633,91 @@ fn erhu_initializes_skipping_frozen_preset() {
     assert_no_alloc(|| plugin.render(&mut l, &mut r, || ev.take()));
     assert!(l.iter().chain(&r).all(|s| s.is_finite()));
 }
+
+#[test]
+fn cc120_resets_immediately_while_cc123_respects_sustain_pedal() {
+    let run_cc = |cc: u8| -> f64 {
+        let mut plugin = AmphionPlugin::with_instrument(InstrumentId::ConcertPiano);
+        plugin.set_gpu_enabled(false);
+        let (ok, _) = initialize(&mut plugin, 48_000.0);
+        assert!(ok);
+        let mut l = vec![0.0_f32; 256];
+        let mut r = vec![0.0_f32; 256];
+        let mut start_evs = [
+            NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc: 64,
+                value: 1.0,
+            },
+            NoteEvent::NoteOn {
+                timing: 0,
+                voice_id: None,
+                channel: 0,
+                note: 60,
+                velocity: 0.9,
+            },
+        ]
+        .into_iter();
+        plugin.render(&mut l, &mut r, || start_evs.next());
+        for _ in 0..8 {
+            plugin.render(&mut l, &mut r, || None);
+        }
+        let mut stop_ev = Some(NoteEvent::MidiCC {
+            timing: 0,
+            channel: 0,
+            cc,
+            value: 0.0,
+        });
+        assert_no_alloc(|| plugin.render(&mut l, &mut r, || stop_ev.take()));
+        l.iter()
+            .chain(&r)
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+    };
+    let e_cc120 = run_cc(120);
+    let e_cc123 = run_cc(123);
+    assert!(e_cc120 < 1e-12, "CC120 must reset engine silently, got e={e_cc120:.3e}");
+    assert!(
+        e_cc123 > 1e-4,
+        "CC123 must release keys while keeping sustained tail alive, got e={e_cc123:.3e}"
+    );
+}
+
+#[test]
+fn midi_pitch_bend_on_mpe_channel_affects_guzheng_audio() {
+    let render_with_bend = |bend_val: f32| -> Vec<f32> {
+        let mut plugin = AmphionPlugin::with_instrument(InstrumentId::Guzheng);
+        plugin.set_gpu_enabled(false);
+        let (ok, _) = initialize(&mut plugin, 48_000.0);
+        assert!(ok);
+        let mut l = vec![0.0_f32; 2_048];
+        let mut r = vec![0.0_f32; 2_048];
+        let mut evs = [
+            NoteEvent::NoteOn {
+                timing: 0,
+                voice_id: None,
+                channel: 4,
+                note: 62,
+                velocity: 0.85,
+            },
+            NoteEvent::MidiPitchBend {
+                timing: 64,
+                channel: 4,
+                value: bend_val,
+            },
+        ]
+        .into_iter();
+        assert_no_alloc(|| plugin.render(&mut l, &mut r, || evs.next()));
+        l
+    };
+    let neutral = render_with_bend(0.5);
+    let bent = render_with_bend(1.0);
+    let diff = neutral
+        .iter()
+        .zip(&bent)
+        .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(diff > 1e-3, "per-channel MPE pitch bend must alter Guzheng output (diff={diff})");
+}

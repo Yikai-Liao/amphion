@@ -407,9 +407,6 @@ impl TargetFeatures {
         let attack_transient_mae_db = self.attack_transient_loss(&norm);
         let overtone_chime_mae_db = self.overtone_chime_loss(&norm);
 
-        // Scale texture/HNR matching alongside `weight_stft` so CMA-ES genuinely fits physical
-        // horsehair-rosin / breath / wire broadband texture & HNR rather than sterile pure tones.
-        let weight_texture_hnr = 1.60 * cfg.weight_stft;
         let total_loss = cfg.weight_erb * erb_mae_db
             + cfg.weight_octave10 * octave10_mae_db
             + cfg.weight_stft * stft_mae_db
@@ -418,7 +415,7 @@ impl TargetFeatures {
             + cfg.weight_narrowband_comb * narrowband_comb_penalty
             + cfg.weight_dynamics_corr * dynamics_corr_penalty
             + cfg.weight_register_balance * register_balance_penalty
-            + weight_texture_hnr * texture_hnr_penalty
+            + cfg.weight_texture_hnr * texture_hnr_penalty
             + cfg.weight_attack_transient * attack_transient_mae_db
             + cfg.weight_overtone_chime * overtone_chime_mae_db;
 

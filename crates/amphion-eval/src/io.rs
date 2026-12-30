@@ -128,6 +128,16 @@ pub enum MidiEventKind {
         /// Normalized pedal position.
         value: f64,
     },
+    /// Sostenuto pedal (CC66) normalized in `[0.0, 1.0]`.
+    SostenutoPedal {
+        /// Normalized sostenuto pedal position.
+        value: f64,
+    },
+    /// Una corda / soft pedal (CC67) normalized in `[0.0, 1.0]`.
+    UnaCordaPedal {
+        /// Normalized una corda pedal position.
+        value: f64,
+    },
     /// Expression / breath / bow pressure (CC11 or CC2) normalized in `[0.0, 1.0]`.
     Expression {
         /// Normalized expression level.
@@ -138,7 +148,9 @@ pub enum MidiEventKind {
         /// Semitone offset.
         semitones: f64,
     },
-    /// All-notes-off / all-sound-off (CC120 / CC123).
+    /// All-sound-off (CC120): immediately clears all dynamic instrument state (`reset()`).
+    AllSoundOff,
+    /// All-notes-off (CC123): releases held notes on the event channel.
     AllNotesOff,
 }
 
@@ -338,10 +350,17 @@ fn decode_midi_message(msg: MidiMessage, bend_range_semi: f64) -> Option<MidiEve
             64 => Some(MidiEventKind::Pedal {
                 value: f64::from(value.as_int()) / 127.0,
             }),
+            66 => Some(MidiEventKind::SostenutoPedal {
+                value: f64::from(value.as_int()) / 127.0,
+            }),
+            67 => Some(MidiEventKind::UnaCordaPedal {
+                value: f64::from(value.as_int()) / 127.0,
+            }),
             2 | 11 => Some(MidiEventKind::Expression {
                 value: f64::from(value.as_int()) / 127.0,
             }),
-            120 | 123 => Some(MidiEventKind::AllNotesOff),
+            120 => Some(MidiEventKind::AllSoundOff),
+            123 => Some(MidiEventKind::AllNotesOff),
             _ => None,
         },
         MidiMessage::PitchBend { bend } => Some(MidiEventKind::PitchBend {
@@ -358,11 +377,13 @@ pub fn parse_midi_events(path: &Path) -> Result<Vec<MidiEvent>, String> {
     parse_midi_events_bytes(&bytes)
 }
 
-/// Resolves note lifetimes from [`MidiEvent`]s, honoring CC64 sustain and CC120/123.
+/// Resolves note lifetimes from [`MidiEvent`]s, honoring CC64 sustain, CC66 sostenuto, and CC120/123.
 pub fn extract_score_notes(events: &[MidiEvent], duration_s: f64) -> Vec<ScoreNote> {
     let mut notes: Vec<ScoreNote> = Vec::new();
     let mut held: Vec<bool> = Vec::new();
+    let mut sostenuto_captured: Vec<bool> = Vec::new();
     let mut pedal = [false; 16];
+    let mut sostenuto = [false; 16];
 
     for ev in events {
         let ch = usize::from(ev.channel.min(15));
@@ -381,12 +402,13 @@ pub fn extract_score_notes(events: &[MidiEvent], duration_s: f64) -> Vec<ScoreNo
                     channel: ev.channel,
                 });
                 held.push(true);
+                sostenuto_captured.push(false);
             }
             MidiEventKind::NoteOff { note } => {
                 for (idx, prev) in notes.iter_mut().enumerate() {
                     if prev.channel == ev.channel && prev.note == note && prev.end_s.is_infinite() {
                         held[idx] = false;
-                        if !pedal[ch] {
+                        if !pedal[ch] && !sostenuto_captured[idx] {
                             prev.end_s = ev.seconds;
                         }
                     }
@@ -396,9 +418,44 @@ pub fn extract_score_notes(events: &[MidiEvent], duration_s: f64) -> Vec<ScoreNo
                 pedal[ch] = value >= 0.5;
                 if !pedal[ch] {
                     for (idx, prev) in notes.iter_mut().enumerate() {
-                        if prev.channel == ev.channel && !held[idx] && prev.end_s.is_infinite() {
+                        if prev.channel == ev.channel
+                            && !held[idx]
+                            && !sostenuto_captured[idx]
+                            && prev.end_s.is_infinite()
+                        {
                             prev.end_s = ev.seconds;
                         }
+                    }
+                }
+            }
+            MidiEventKind::SostenutoPedal { value } => {
+                let next = value >= 0.5;
+                if !sostenuto[ch] && next {
+                    for (idx, prev) in notes.iter().enumerate() {
+                        if prev.channel == ev.channel && held[idx] && prev.end_s.is_infinite() {
+                            sostenuto_captured[idx] = true;
+                        }
+                    }
+                } else if sostenuto[ch] && !next {
+                    for (idx, prev) in notes.iter_mut().enumerate() {
+                        if prev.channel == ev.channel {
+                            sostenuto_captured[idx] = false;
+                            if !held[idx] && !pedal[ch] && prev.end_s.is_infinite() {
+                                prev.end_s = ev.seconds;
+                            }
+                        }
+                    }
+                }
+                sostenuto[ch] = next;
+            }
+            MidiEventKind::AllSoundOff => {
+                pedal[ch] = false;
+                sostenuto[ch] = false;
+                for (idx, prev) in notes.iter_mut().enumerate() {
+                    if prev.channel == ev.channel && prev.end_s.is_infinite() {
+                        prev.end_s = ev.seconds;
+                        held[idx] = false;
+                        sostenuto_captured[idx] = false;
                     }
                 }
             }
@@ -407,10 +464,13 @@ pub fn extract_score_notes(events: &[MidiEvent], duration_s: f64) -> Vec<ScoreNo
                     if prev.channel == ev.channel && prev.end_s.is_infinite() {
                         prev.end_s = ev.seconds;
                         held[idx] = false;
+                        sostenuto_captured[idx] = false;
                     }
                 }
             }
-            MidiEventKind::Expression { .. } | MidiEventKind::PitchBend { .. } => {}
+            MidiEventKind::UnaCordaPedal { .. }
+            | MidiEventKind::Expression { .. }
+            | MidiEventKind::PitchBend { .. } => {}
         }
     }
     for n in &mut notes {
@@ -449,7 +509,7 @@ pub fn render_instrument_events(
     while offset < total_frames {
         while ev_idx < events.len() && ((events[ev_idx].seconds * sr_f).round() as usize) <= offset
         {
-            dispatch_event(inst, events[ev_idx]);
+            dispatch_midi_event(inst, events[ev_idx]);
             ev_idx += 1;
         }
         let next_ev = events
@@ -472,18 +532,25 @@ pub fn render_instrument_events(
     Ok(AudioBuffer::from_stereo(left, right, sample_rate_hz))
 }
 
-fn dispatch_event(inst: &mut dyn Instrument, ev: MidiEvent) {
+/// Dispatches a single [`MidiEvent`] to an [`Instrument`], preserving per-channel MPE routing
+/// and distinguishing CC120 (`AllSoundOff -> reset()`) from CC123 (`AllNotesOff`).
+pub fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {
     match ev.kind {
         MidiEventKind::NoteOn { note, velocity } => {
-            inst.note_on(note, f64::from(velocity) / 127.0);
+            inst.note_on_channel(ev.channel, note, f64::from(velocity) / 127.0);
         }
-        MidiEventKind::NoteOff { note } => inst.note_off(note),
+        MidiEventKind::NoteOff { note } => inst.note_off_channel(ev.channel, note),
         MidiEventKind::Pedal { value } => inst.set_pedal(value),
+        MidiEventKind::SostenutoPedal { value } => inst.set_sostenuto(value),
+        MidiEventKind::UnaCordaPedal { value } => inst.set_una_corda(value),
         MidiEventKind::Expression { value } => inst.set_expression(value),
-        MidiEventKind::PitchBend { semitones } => inst.set_pitch_bend(semitones),
+        MidiEventKind::PitchBend { semitones } => {
+            inst.set_channel_pitch_bend(ev.channel, semitones);
+        }
+        MidiEventKind::AllSoundOff => inst.reset(),
         MidiEventKind::AllNotesOff => {
             for note in 0..128_u8 {
-                inst.note_off(note);
+                inst.note_off_channel(ev.channel, note);
             }
         }
     }
@@ -563,5 +630,156 @@ mod tests {
             max_abs_bend > 2.5 && max_abs_bend <= 6.01,
             "expected ±6st RPN-scaled bends in 02_shanglou_press_slide, got max |bend|={max_abs_bend:.4} st"
         );
+    }
+
+    #[test]
+    fn cc_parity_and_per_channel_mpe_dispatch() {
+        use amphion_core::MacroParams;
+        use amphion_core::instruments::BodyGpuSpec;
+        use amphion_core::phs::{EnergyLedger, PrimitiveUsageCounters};
+
+        #[derive(Default)]
+        struct RecordingInstrument {
+            log: Vec<String>,
+        }
+        impl Instrument for RecordingInstrument {
+            fn prepare(&mut self, _: f64, _: usize) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn reset(&mut self) {
+                self.log.push("reset".into());
+            }
+            fn note_on(&mut self, note: u8, velocity: f64) {
+                self.log.push(format!("on:{note}:{velocity:.2}"));
+            }
+            fn note_on_channel(&mut self, ch: u8, note: u8, velocity: f64) {
+                self.log.push(format!("on_ch{ch}:{note}:{velocity:.2}"));
+            }
+            fn note_off(&mut self, note: u8) {
+                self.log.push(format!("off:{note}"));
+            }
+            fn note_off_channel(&mut self, ch: u8, note: u8) {
+                self.log.push(format!("off_ch{ch}:{note}"));
+            }
+            fn set_pedal(&mut self, pedal: f64) {
+                self.log.push(format!("cc64:{pedal:.2}"));
+            }
+            fn set_sostenuto(&mut self, value: f64) {
+                self.log.push(format!("cc66:{value:.2}"));
+            }
+            fn set_una_corda(&mut self, value: f64) {
+                self.log.push(format!("cc67:{value:.2}"));
+            }
+            fn set_pitch_bend(&mut self, semitones: f64) {
+                self.log.push(format!("pb:{semitones:.2}"));
+            }
+            fn set_channel_pitch_bend(&mut self, ch: u8, semitones: f64) {
+                self.log.push(format!("pb_ch{ch}:{semitones:.2}"));
+            }
+            fn set_expression(&mut self, value: f64) {
+                self.log.push(format!("expr:{value:.2}"));
+            }
+            fn set_macros(&mut self, _: &MacroParams) {}
+            fn process_block(&mut self, _: &mut [f32], _: &mut [f32]) {}
+            fn set_lossless_audit(&mut self, _: bool) {}
+            fn energy_ledger(&self) -> EnergyLedger {
+                EnergyLedger::default()
+            }
+            fn primitive_usage(&self) -> PrimitiveUsageCounters {
+                PrimitiveUsageCounters::default()
+            }
+            fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
+                None
+            }
+        }
+
+        let bytes = build_smf_format0(&[
+            (0x92, 60, 127),
+            (0xE2, 0x7F, 0x7F),
+            (0xB3, 2, 64),
+            (0xB3, 11, 127),
+            (0xB0, 64, 127),
+            (0xB0, 66, 127),
+            (0xB0, 67, 64),
+            (0xB4, 120, 0),
+            (0xB5, 123, 0),
+            (0x82, 60, 0),
+        ]);
+        let evs = parse_midi_events_bytes(&bytes).expect("parse CC/MPE SMF");
+        assert_eq!(evs.len(), 10);
+        let mut rec = RecordingInstrument::default();
+        for ev in &evs {
+            dispatch_midi_event(&mut rec, *ev);
+        }
+        assert_eq!(rec.log[0], "on_ch2:60:1.00");
+        assert!(rec.log[1].starts_with("pb_ch2:2.00"));
+        assert_eq!(rec.log[2], "expr:0.50");
+        assert_eq!(rec.log[3], "expr:1.00");
+        assert_eq!(rec.log[4], "cc64:1.00");
+        assert_eq!(rec.log[5], "cc66:1.00");
+        assert_eq!(rec.log[6], "cc67:0.50");
+        assert_eq!(rec.log[7], "reset");
+        assert_eq!(rec.log[8], "off_ch5:0");
+        assert_eq!(rec.log[8 + 127], "off_ch5:127");
+        assert_eq!(rec.log[8 + 128], "off_ch2:60");
+        assert_eq!(rec.log.len(), 8 + 128 + 1);
+
+        // Verify CC66 sostenuto holds only notes that were down when pressed, and CC120 ends open notes.
+        let life_evs = vec![
+            MidiEvent {
+                seconds: 0.0,
+                channel: 1,
+                kind: MidiEventKind::NoteOn {
+                    note: 60,
+                    velocity: 100,
+                },
+            },
+            MidiEvent {
+                seconds: 0.1,
+                channel: 1,
+                kind: MidiEventKind::SostenutoPedal { value: 1.0 },
+            },
+            MidiEvent {
+                seconds: 0.2,
+                channel: 1,
+                kind: MidiEventKind::NoteOn {
+                    note: 64,
+                    velocity: 100,
+                },
+            },
+            MidiEvent {
+                seconds: 0.3,
+                channel: 1,
+                kind: MidiEventKind::NoteOff { note: 60 },
+            },
+            MidiEvent {
+                seconds: 0.3,
+                channel: 1,
+                kind: MidiEventKind::NoteOff { note: 64 },
+            },
+            MidiEvent {
+                seconds: 0.8,
+                channel: 1,
+                kind: MidiEventKind::SostenutoPedal { value: 0.0 },
+            },
+            MidiEvent {
+                seconds: 1.0,
+                channel: 1,
+                kind: MidiEventKind::NoteOn {
+                    note: 67,
+                    velocity: 100,
+                },
+            },
+            MidiEvent {
+                seconds: 1.2,
+                channel: 1,
+                kind: MidiEventKind::AllSoundOff,
+            },
+        ];
+        let notes = extract_score_notes(&life_evs, 2.0);
+        assert_eq!(notes.len(), 3);
+        assert!((notes[0].end_s - 0.8).abs() < 1e-9);
+        assert!((notes[1].end_s - 0.3).abs() < 1e-9);
+        assert!((notes[2].end_s - 1.2).abs() < 1e-9);
     }
 }

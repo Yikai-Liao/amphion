@@ -1296,3 +1296,81 @@ fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central
         fd_att.max_rel_err, fd_att.checks
     );
 }
+
+#[test]
+fn weight_texture_hnr_is_explicit_and_decoupled_from_weight_stft() {
+    let default_cfg = CalibrationConfig::default();
+    assert!((default_cfg.weight_texture_hnr - 1.28).abs() < 1e-12);
+
+    // Backward-compatible serde deserialization when field is omitted from older configs.
+    let mut json_val = serde_json::to_value(&default_cfg).unwrap();
+    json_val.as_object_mut().unwrap().remove("weight_texture_hnr");
+    let decoded: CalibrationConfig = serde_json::from_value(json_val).unwrap();
+    assert!((decoded.weight_texture_hnr - 1.28).abs() < 1e-12);
+
+    let sr = 48_000_u32;
+    let n = sr as usize;
+    let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_white = || -> f64 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((rng >> 33) as f64) * (2.0 / 2_147_483_648.0) - 1.0
+    };
+    let mut target_mono = vec![0.0_f64; n];
+    let mut cand_mono = vec![0.0_f64; n];
+    let mut lp_prev = 0.0_f64;
+    for i in 0..n {
+        let t = i as f64 / f64::from(sr);
+        let mut tone = 0.0;
+        for h in 1..=10 {
+            tone += (TAU * 440.0 * h as f64 * t).sin() / (h as f64).powf(1.2);
+        }
+        let w = next_white();
+        lp_prev += 0.25 * (w - lp_prev);
+        let hf_noise = w - lp_prev;
+        target_mono[i] = tone + 0.08 * hf_noise;
+        cand_mono[i] = tone + 0.65 * hf_noise;
+    }
+    let target = AudioBuffer::from_mono(target_mono, sr);
+    let events = vec![MidiEvent {
+        seconds: 0.0,
+        channel: 0,
+        kind: MidiEventKind::NoteOn {
+            note: 69,
+            velocity: 100,
+        },
+    }];
+
+    let c0 = CalibrationConfig {
+        weight_texture_hnr: 0.0,
+        ..CalibrationConfig::default()
+    };
+    let c2 = CalibrationConfig {
+        weight_texture_hnr: 2.5,
+        ..CalibrationConfig::default()
+    };
+    let b0 = evaluate_objective_breakdown(&target, &events, &cand_mono, &c0);
+    let b2 = evaluate_objective_breakdown(&target, &events, &cand_mono, &c2);
+    assert!(b0.texture_hnr_penalty > 1e-3);
+    assert!(
+        ((b2.total_loss - b0.total_loss) - 2.5 * b0.texture_hnr_penalty).abs() < 1e-10,
+        "total_loss must scale linearly with weight_texture_hnr"
+    );
+
+    // Changing weight_stft must no longer implicitly rescale the texture/HNR term.
+    let s1 = CalibrationConfig {
+        weight_stft: 0.2,
+        ..CalibrationConfig::default()
+    };
+    let s2 = CalibrationConfig {
+        weight_stft: 1.4,
+        ..CalibrationConfig::default()
+    };
+    let bs1 = evaluate_objective_breakdown(&target, &events, &cand_mono, &s1);
+    let bs2 = evaluate_objective_breakdown(&target, &events, &cand_mono, &s2);
+    assert!(
+        ((bs2.total_loss - bs1.total_loss) - 1.2 * bs1.stft_mae_db).abs() < 1e-10,
+        "weight_stft must not implicitly multiply texture_hnr_penalty"
+    );
+}

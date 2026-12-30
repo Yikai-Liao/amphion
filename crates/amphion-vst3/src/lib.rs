@@ -494,15 +494,20 @@ fn dispatch_midi_event(
     event: NoteEvent<()>,
 ) {
     match event {
-        NoteEvent::NoteOn { note, velocity, .. } => {
+        NoteEvent::NoteOn {
+            channel,
+            note,
+            velocity,
+            ..
+        } => {
             if !velocity.is_finite() || velocity <= 0.0 {
-                engine.note_off(note);
+                engine.note_off_channel(channel, note);
             } else {
-                engine.note_on(note, f64::from(velocity));
+                engine.note_on_channel(channel, note, f64::from(velocity));
             }
         }
-        NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => {
-            engine.note_off(note);
+        NoteEvent::NoteOff { channel, note, .. } | NoteEvent::Choke { channel, note, .. } => {
+            engine.note_off_channel(channel, note);
         }
         NoteEvent::PolyPressure { pressure, .. } => {
             engine.set_expression(f64::from(pressure));
@@ -532,7 +537,7 @@ fn dispatch_midi_event(
                 120 => engine.reset(),
                 123 => {
                     for n in 0..=127_u8 {
-                        engine.note_off(n);
+                        engine.note_off_channel(channel, n);
                     }
                 }
                 _ => {}
@@ -541,7 +546,7 @@ fn dispatch_midi_event(
         NoteEvent::MidiPitchBend { channel, value, .. } => {
             let ch = usize::from(channel.min(15));
             let norm = f64::from(value.clamp(0.0, 1.0)) * 2.0 - 1.0;
-            engine.set_pitch_bend(norm * midi.bend_range_semi[ch]);
+            engine.set_channel_pitch_bend(channel, norm * midi.bend_range_semi[ch]);
         }
         _ => {}
     }

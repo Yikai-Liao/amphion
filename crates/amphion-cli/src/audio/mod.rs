@@ -111,21 +111,21 @@ pub struct BlockMetrics {
 }
 
 impl CliInstrument {
-    pub fn note_on(&mut self, note: u8, velocity: f64) {
+    pub fn note_on_channel(&mut self, channel: u8, note: u8, velocity: f64) {
         match self {
-            Self::Piano { piano, .. } => piano.note_on(note, velocity),
-            Self::CpuNative { inst, .. } => inst.note_on(note, velocity),
+            Self::Piano { piano, .. } => piano.note_on_channel(channel, note, velocity),
+            Self::CpuNative { inst, .. } => inst.note_on_channel(channel, note, velocity),
         }
     }
 
-    pub fn note_off(&mut self, note: u8) {
+    pub fn note_off_channel(&mut self, channel: u8, note: u8) {
         match self {
-            Self::Piano { piano, .. } => piano.note_off(note),
-            Self::CpuNative { inst, .. } => inst.note_off(note),
+            Self::Piano { piano, .. } => piano.note_off_channel(channel, note),
+            Self::CpuNative { inst, .. } => inst.note_off_channel(channel, note),
         }
     }
 
-    pub fn control_change(&mut self, cc: u8, value: u8) -> Result<()> {
+    pub fn control_change(&mut self, channel: u8, cc: u8, value: u8) -> Result<()> {
         let norm = f64::from(value.min(127)) / 127.0;
         match cc {
             2 | 11 => match self {
@@ -136,16 +136,14 @@ impl CliInstrument {
                 Self::Piano { piano, .. } => piano.set_pedal(norm),
                 Self::CpuNative { inst, .. } => inst.set_pedal(norm),
             },
-            66 => {
-                if let Self::Piano { piano, .. } = self {
-                    piano.set_sostenuto(norm);
-                }
-            }
-            67 => {
-                if let Self::Piano { piano, .. } = self {
-                    piano.set_una_corda(norm);
-                }
-            }
+            66 => match self {
+                Self::Piano { piano, .. } => piano.set_sostenuto(norm),
+                Self::CpuNative { inst, .. } => inst.set_sostenuto(norm),
+            },
+            67 => match self {
+                Self::Piano { piano, .. } => piano.set_una_corda(norm),
+                Self::CpuNative { inst, .. } => inst.set_una_corda(norm),
+            },
             120 => match self {
                 Self::Piano { piano, backend } => {
                     piano.reset();
@@ -159,7 +157,7 @@ impl CliInstrument {
             },
             123 => {
                 for n in 0..=127_u8 {
-                    self.note_off(n);
+                    self.note_off_channel(channel, n);
                 }
             }
             _ => {}
@@ -167,10 +165,10 @@ impl CliInstrument {
         Ok(())
     }
 
-    pub fn set_pitch_bend(&mut self, semitones: f64) {
+    pub fn set_channel_pitch_bend(&mut self, channel: u8, semitones: f64) {
         match self {
-            Self::Piano { piano, .. } => piano.set_pitch_bend(semitones),
-            Self::CpuNative { inst, .. } => inst.set_pitch_bend(semitones),
+            Self::Piano { piano, .. } => piano.set_channel_pitch_bend(channel, semitones),
+            Self::CpuNative { inst, .. } => inst.set_channel_pitch_bend(channel, semitones),
         }
     }
 
