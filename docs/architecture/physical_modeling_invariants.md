@@ -6,7 +6,16 @@ gates. It supplements [primitive_proofs_and_error_bounds.md](./primitive_proofs_
 and is mechanically enforced by `crates/amphion-core/tests/workspace_invariants.rs`,
 `crates/amphion-eval/tests/signal_hygiene.rs`, and `scripts/audit_instrument.py` (v4).
 
-## 1. Six Ironclad Physical-Modeling Laws
+## 1. Seven Ironclad JASA / DAFx Physical-Modeling Laws
+
+0. **JASA / DAFx Publication-Grade Physical Honesty (Zero Self-Invented Heuristics)**
+   - Every exciter, resonator, coupling, and radiation operator MUST derive directly from
+     peer-reviewed continuum/discrete mechanics (JASA, DAFx, IEEE TASLP, Acta Acustica,
+     POMA, JSV) with explicit SI material and geometry parameters.
+   - Forbidden: prescribed unloading envelope curves (`g(u)`), kinematic slip-velocity
+     proxies substituting for true tangential friction dynamics, undocumented hardcoded
+     physical constants (`CANTILEVER_RES_HZ = 2400.0`, `MIN_BEVEL_SLOPE = 1.25`, etc.),
+     dimensionless fudge multipliers, and duplicate CPU fallback mirrors for GPU backends.
 
 1. **Smooth $C^2$ Contact & Finite-Aperture Exciters**
    - Every pluck, hammer, mallet, and bow contact force must obey continuous unloading
