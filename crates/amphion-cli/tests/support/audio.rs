@@ -162,8 +162,12 @@ fn end_to_end_midi_renders_piano_gpu_parity_and_cpu_native_instruments() {
         assert!(cents.abs() < 15.0, "ConcertPiano {backend} pitch error {cents} cents");
     }
 
-    // 2. CpuSimdNative instruments (Harpsichord + BowedCello): render cleanly via registry.
-    for (id, note) in [(InstrumentId::Harpsichord, 60u8), (InstrumentId::BowedCello, 48u8)] {
+    // 2. CpuSimdNative instruments (Harpsichord, BowedCello, and frozen-preset Erhu): render cleanly via registry.
+    for (id, note) in [
+        (InstrumentId::Harpsichord, 60u8),
+        (InstrumentId::BowedCello, 48u8),
+        (InstrumentId::Erhu, 62u8),
+    ] {
         let events = crate::midi::parse(&build_single_note_smf(note)).unwrap();
         let mut l = vec![0.0_f32; frames];
         let mut r = vec![0.0_f32; frames];
