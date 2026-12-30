@@ -2709,6 +2709,36 @@ def compute_attack_window_metrics(
     return summary, plot_data
 
 
+def is_free_decay_pitched(inst_slug: str, mode: str) -> bool:
+    """True for free-decay pitched instruments where sustain sawtooth/periodicity gates apply."""
+    if mode != "pitched":
+        return False
+    return inst_slug.lower() in (
+        "classical_guitar",
+        "guzheng",
+        "pipa",
+        "concert_piano",
+        "piano",
+        "harpsichord",
+        "concert_harpsichord",
+        "marimba",
+    )
+
+
+def is_bowed_or_wind(inst_slug: str) -> bool:
+    """True for self-sustained Helmholtz bowed/wind instruments."""
+    return inst_slug.lower() in (
+        "violin",
+        "bowed_cello",
+        "cello",
+        "erhu",
+        "clarinet",
+        "concert_flute",
+        "flute",
+        "trumpet",
+    )
+
+
 def compute_harmonic_ratio_waterfall(
     cand_matched: np.ndarray,
     ref: np.ndarray,
@@ -2718,7 +2748,7 @@ def compute_harmonic_ratio_waterfall(
     is_master_self: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, np.ndarray] | None]:
     """
-    v3 Detector C: Pitchwheel-Aware Normalized f/f0 = [0.5, 1..10] Harmonic Decay Waterfall (0..250 ms).
+    v4 Detector C: Pitchwheel-Aware Normalized f/f0 = [0.5, 1..10] Harmonic Decay Waterfall (0..600 ms).
     Exposes overtone collapse (e.g. high-register H2-H5 sine collapse), muted upper harmonics,
     and subharmonic wolf notes (0.5*f0) that broadband STFT averages completely hide.
     """
@@ -2736,7 +2766,7 @@ def compute_harmonic_ratio_waterfall(
     times = np.arange(p_c.shape[0], dtype=np.float64) * (hop / sr)
 
     ratios = np.array([0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], dtype=np.float64)
-    t_rel_ms = np.arange(0.0, 251.0, 12.5, dtype=np.float64)  # 21 time slices: 0..250 ms
+    t_rel_ms = np.arange(0.0, 601.0, 20.0, dtype=np.float64)  # 31 time slices: 0..600 ms
     n_h = len(ratios)
     n_t = len(t_rel_ms)
 
@@ -2800,22 +2830,23 @@ def compute_harmonic_ratio_waterfall(
     v_h05 = valid[0, :]
 
     mae_h2_10 = 0.0 if (is_master_self or not np.any(v_h2_10)) else float(np.mean(np.abs(wf_diff[2:, :][v_h2_10])))
+    mae_h2_5 = 0.0 if (is_master_self or not np.any(v_h2_5)) else float(np.mean(np.abs(wf_diff[2:6, :][v_h2_5])))
     bias_h2_5 = 0.0 if (is_master_self or not np.any(v_h2_5)) else float(np.mean(wf_diff[2:6, :][v_h2_5]))
     bias_h6_10 = 0.0 if (is_master_self or not np.any(v_h6_10)) else float(np.mean(wf_diff[6:, :][v_h6_10]))
     h05_cand = float(np.nanmean(wf_c[0, v_h05])) if np.any(v_h05) else -60.0
     h05_ref = float(np.nanmean(wf_r[0, v_h05])) if np.any(v_h05) else -60.0
     h05_excess = 0.0 if is_master_self else (h05_cand - h05_ref)
 
-    # Upper-harmonic (H4..H8) decay slope difference over 25..200 ms (dB per 100 ms)
-    t_early = (t_rel_ms >= 12.5) & (t_rel_ms <= 50.0)
-    t_late = (t_rel_ms >= 125.0) & (t_rel_ms <= 225.0)
+    # Upper-harmonic (H4..H8) decay slope difference over 0..60 ms vs 140..360 ms (dB per 100 ms)
+    t_early = (t_rel_ms >= 0.0) & (t_rel_ms <= 60.0)
+    t_late = (t_rel_ms >= 140.0) & (t_rel_ms <= 360.0)
     early_c = wf_c[4:9, t_early]
     late_c = wf_c[4:9, t_late]
     early_r = wf_r[4:9, t_early]
     late_r = wf_r[4:9, t_late]
     if np.any(np.isfinite(early_c)) and np.any(np.isfinite(late_c)) and np.any(np.isfinite(early_r)) and np.any(np.isfinite(late_r)):
-        slope_c = (float(np.nanmean(late_c)) - float(np.nanmean(early_c))) / 1.45
-        slope_r = (float(np.nanmean(late_r)) - float(np.nanmean(early_r))) / 1.45
+        slope_c = (float(np.nanmean(late_c)) - float(np.nanmean(early_c))) / 2.20
+        slope_r = (float(np.nanmean(late_r)) - float(np.nanmean(early_r))) / 2.20
         slope_diff = 0.0 if is_master_self else (slope_c - slope_r)
     else:
         slope_c, slope_r, slope_diff = 0.0, 0.0, 0.0
@@ -2831,6 +2862,7 @@ def compute_harmonic_ratio_waterfall(
     summary = {
         "notes_analyzed": len(cand_notes),
         "overtone_h2_h10_mae_db": round(mae_h2_10, 3),
+        "overtone_h2_h5_mae_db": round(mae_h2_5, 3),
         "overtone_h2_h5_bias_db": round(bias_h2_5, 3),
         "overtone_h6_h10_bias_db": round(bias_h6_10, 3),
         "subharmonic_h05_cand_db": round(h05_cand, 2),
@@ -3219,7 +3251,7 @@ def generate_differential_diagnosis(
     if wf:
         if wf["overtone_h2_h5_bias_db"] <= -6.0:
             flags.append(
-                f"OVERTONE_H2_H5_COLLAPSE: H2..H5 relative to H1 averages {wf['overtone_h2_h5_bias_db']:+.1f} dB below master (H2..H10 MAE={wf['overtone_h2_h10_mae_db']:.2f} dB)"
+                f"OVERTONE_H2_H5_COLLAPSE: H2..H5 relative to H1 averages {wf['overtone_h2_h5_bias_db']:+.1f} dB below master (H2..H5 MAE={wf.get('overtone_h2_h5_mae_db', 0.0):.2f} dB, H2..H10 MAE={wf['overtone_h2_h10_mae_db']:.2f} dB)"
             )
         if wf["subharmonic_h05_excess_db"] >= 6.0 and wf["subharmonic_h05_cand_db"] > -36.0:
             flags.append(
@@ -3231,8 +3263,52 @@ def generate_differential_diagnosis(
             f"MPS_MODULATION_MISMATCH: 2D MPS MAE={mps['mps_log_mae_db']:.2f} dB (vib4-10Hz={mps['vibrato_4_10hz_bias_db']:+.1f}, trem10-30Hz={mps['tremolo_10_30hz_bias_db']:+.1f}, fineSpec={mps['fine_spectral_mod_gt2cpo_bias_db']:+.1f})"
         )
 
+    # 6. v4 Anti-Sawtooth / Anti-Buzz / Stereo Hygiene Hard Gates
+    v4 = metrics.get("v4_signal_hygiene", {})
+    v4_gates = v4.get("gates", {})
+    sus = v4.get("sustain", {})
+    sus_d = sus.get("diff", {})
+    sus_c = sus.get("cand", {})
+    sus_r = sus.get("ref", {})
+    n_win = int(sus.get("n_win", 0))
+    st = v4.get("stereo", {})
+    att_u = v4.get("attack_ultrasonic_ratio_db", {})
+    if v4_gates.get("sustain_h4_buzz_pass") is False:
+        flags.append(f"HARD_FAIL: SUSTAIN_H4_BUZZ: ΔH4+/H1-3={sus_d.get('h4_plus_over_h1_3_db', 0.0):+.2f} dB > +4.0 dB (n={n_win})")
+    if v4_gates.get("odd_even_square_skew_pass") is False:
+        flags.append(f"HARD_FAIL: ODD_EVEN_SQUARE_SKEW: ΔOdd/Even={sus_d.get('odd_over_even_db', 0.0):+.2f} dB > +4.5 dB (n={n_win})")
+    if v4_gates.get("cycle_sawtooth_flip_pass") is False:
+        flags.append(
+            f"HARD_FAIL: CYCLE_SAWTOOTH_FLIP: cand={sus_c.get('cycle_saw_minus_sine', 0.0):+.3f} vs ref={sus_r.get('cycle_saw_minus_sine', 0.0):+.3f} (Δ={sus_d.get('cycle_saw_minus_sine', 0.0):+.3f})"
+        )
+    if v4_gates.get("sustain_periodicity_excess_pass") is False:
+        flags.append(
+            f"HARD_FAIL: SUSTAIN_PERIODICITY_EXCESS: ΔHF_NCC={sus_d.get('hf_wave_ncc', 0.0):+.3f}, ΔHF_env={sus_d.get('hf_env_periodicity', 0.0):+.3f}"
+        )
+    if v4_gates.get("derivative_roughness_zcr_pass") is False:
+        flags.append(
+            f"HARD_FAIL: DERIVATIVE_ROUGHNESS_ZCR: ΔNeff={sus_d.get('neff', 0.0):+.2f}, Δ(ZCR/2f0)={sus_d.get('zcr_over_2f0', 0.0):+.2f}"
+        )
+    if v4_gates.get("sterile_no_breath_warn"):
+        flags.append(
+            f"WARN: STERILE_NO_BREATH: Δ(ZCR/2f0)={sus_d.get('zcr_over_2f0', 0.0):+.2f} < -1.2 (bowed/wind lacks organic breath/rosin turbulence)"
+        )
+    if v4_gates.get("decay_inversion_or_attack_hash_pass") is False:
+        h4as = sus.get("h4_att_to_sus_db", {})
+        flags.append(
+            f"HARD_FAIL: DECAY_INVERSION_OR_ATTACK_HASH: ΔH4_att->sus={h4as.get('diff_db', 0.0):+.2f} dB (ref {h4as.get('ref', 0.0):+.2f}), 0-20ms >14kHz Δ={att_u.get('diff_db', 0.0):+.2f} dB"
+        )
+    if v4_gates.get("stereo_field_collapse_pass") is False:
+        flags.append(
+            f"HARD_FAIL: STEREO_FIELD_COLLAPSE: ΔIACC_mid={st.get('diff_iacc_mid_0_5_4k', 0.0):+.3f}, ΔS/M={st.get('diff_side_over_mid_db', 0.0):+.2f} dB (cand S/M {st.get('cand_side_over_mid_db', -120.0):.1f} vs ref {st.get('ref_side_over_mid_db', -120.0):.1f} dB)"
+        )
+    if v4_gates.get("interharmonic_floor_deficit_pass") is False:
+        flags.append(f"HARD_FAIL: INTERHARMONIC_FLOOR_DEFICIT: ΔHIR={sus_d.get('hir_db', 0.0):+.2f} dB > +3.0 dB (n={n_win})")
+    elif v4_gates.get("interharmonic_floor_deficit_warn"):
+        flags.append(f"WARN: INTERHARMONIC_FLOOR_DEFICIT: ΔHIR={sus_d.get('hir_db', 0.0):+.2f} dB > +3.0 dB (n={n_win} < 8)")
+
     if not flags:
-        flags.append("NO_MAJOR_ANOMALIES — balanced across spectrum, texture, transient, pitch, and v3 micro-physics checks.")
+        flags.append("NO_MAJOR_ANOMALIES — balanced across spectrum, texture, transient, pitch, v3 micro-physics, and v4 hygiene checks.")
     return flags
 
 
@@ -3375,6 +3451,82 @@ def audit_single_candidate(
 
     artifacts = ea.compute_artifacts(cand)
 
+    # v4 Anti-Sawtooth / Anti-Buzz / Stereo Signal Hygiene
+    v4_hygiene = ea.evaluate_signal_hygiene(cand, master, ea_notes, ea_mode)
+    if is_master_self:
+        st_blk = v4_hygiene["stereo"]
+        st_blk["diff_iacc_mid_0_5_4k"] = 0.0
+        st_blk["diff_iacc_hi_4_12k"] = 0.0
+        st_blk["diff_side_over_mid_db"] = 0.0
+        v4_hygiene["attack_ultrasonic_ratio_db"]["diff_db"] = 0.0
+        v4_hygiene["unpitched_hf_sustain_crest"]["diff"] = 0.0
+        if "diff" in v4_hygiene["sustain"]:
+            for k in v4_hygiene["sustain"]["diff"]:
+                v4_hygiene["sustain"]["diff"][k] = 0.0
+        if "h4_att_to_sus_db" in v4_hygiene["sustain"] and "diff_db" in v4_hygiene["sustain"]["h4_att_to_sus_db"]:
+            v4_hygiene["sustain"]["h4_att_to_sus_db"]["diff_db"] = 0.0
+
+    free_decay_pitched = is_free_decay_pitched(inst_slug, mode)
+    bowed_or_wind = is_bowed_or_wind(inst_slug)
+    sus_blk = v4_hygiene["sustain"]
+    n_win = int(sus_blk.get("n_win", 0))
+    sus_d = sus_blk.get("diff", {})
+    sus_c = sus_blk.get("cand", {})
+    sus_r = sus_blk.get("ref", {})
+    h4_as = sus_blk.get("h4_att_to_sus_db", {})
+    st_blk = v4_hygiene["stereo"]
+    att_u_diff = v4_hygiene["attack_ultrasonic_ratio_db"].get("diff_db")
+
+    sustain_h4_buzz_pass = is_master_self or n_win == 0 or (sus_d.get("h4_plus_over_h1_3_db", 0.0) <= 4.0)
+    odd_even_square_skew_pass = is_master_self or n_win == 0 or (sus_d.get("odd_over_even_db", 0.0) <= 4.5)
+    cycle_saw_flip_pass = is_master_self or (not free_decay_pitched) or n_win == 0 or not (
+        sus_d.get("cycle_saw_minus_sine", 0.0) > 0.08
+        or (sus_r.get("cycle_saw_minus_sine", 0.0) < 0.0 and sus_c.get("cycle_saw_minus_sine", 0.0) > 0.0)
+    )
+    sustain_periodicity_pass = is_master_self or (not free_decay_pitched) or n_win == 0 or not (
+        sus_d.get("hf_wave_ncc", 0.0) > 0.08 or sus_d.get("hf_env_periodicity", 0.0) > 0.10
+    )
+    deriv_rough_pass = is_master_self or n_win == 0 or not (
+        sus_d.get("neff", 0.0) > 0.60 or sus_d.get("zcr_over_2f0", 0.0) > 0.75
+    )
+    sterile_no_breath_warn = (not is_master_self) and bowed_or_wind and n_win > 0 and (sus_d.get("zcr_over_2f0", 0.0) < -1.2)
+    decay_inv_fail = (
+        (not is_master_self)
+        and free_decay_pitched
+        and n_win > 0
+        and h4_as.get("ref", 0.0) < -0.5
+        and h4_as.get("diff_db", 0.0) > 0.5
+    )
+    att_hash_fail = (
+        (not is_master_self)
+        and mode != "percussive"
+        and att_u_diff is not None
+        and att_u_diff > 10.0
+    )
+    decay_inv_or_att_hash_pass = not (decay_inv_fail or att_hash_fail)
+    stereo_collapse_pass = is_master_self or (not st_blk.get("ref_is_stereo", False)) or not (
+        st_blk.get("diff_iacc_mid_0_5_4k", 0.0) > 0.25
+        or st_blk.get("diff_side_over_mid_db", 0.0) < -8.0
+    )
+    hir_excess = (not is_master_self) and n_win > 0 and (sus_d.get("hir_db", 0.0) > 3.0)
+    interharmonic_pass = not (hir_excess and n_win >= 8)
+    interharmonic_warn = hir_excess and n_win < 8
+
+    v4_hygiene["gates"] = {
+        "free_decay_pitched": free_decay_pitched,
+        "bowed_or_wind": bowed_or_wind,
+        "sustain_h4_buzz_pass": sustain_h4_buzz_pass,
+        "odd_even_square_skew_pass": odd_even_square_skew_pass,
+        "cycle_sawtooth_flip_pass": cycle_saw_flip_pass,
+        "sustain_periodicity_excess_pass": sustain_periodicity_pass,
+        "derivative_roughness_zcr_pass": deriv_rough_pass,
+        "sterile_no_breath_warn": sterile_no_breath_warn,
+        "decay_inversion_or_attack_hash_pass": decay_inv_or_att_hash_pass,
+        "stereo_field_collapse_pass": stereo_collapse_pass,
+        "interharmonic_floor_deficit_pass": interharmonic_pass,
+        "interharmonic_floor_deficit_warn": interharmonic_warn,
+    }
+
     # v3 Micro-Physics Metrics (pure NumPy / SciPy / Librosa — zero PyTorch!)
     hpss_metrics = compute_hpss_dual_track(
         cand_matched, master.mono, master.sr, ref_hpss=master_hpss, is_master_self=is_master_self
@@ -3414,10 +3566,26 @@ def audit_single_candidate(
         hard_failures.append("ENVELOPE_MISMATCH")
     if not rise_gate_pass:
         hard_failures.append("ATTACK_RISE_TIME")
+    if not sustain_h4_buzz_pass:
+        hard_failures.append("SUSTAIN_H4_BUZZ")
+    if not odd_even_square_skew_pass:
+        hard_failures.append("ODD_EVEN_SQUARE_SKEW")
+    if not cycle_saw_flip_pass:
+        hard_failures.append("CYCLE_SAWTOOTH_FLIP")
+    if not sustain_periodicity_pass:
+        hard_failures.append("SUSTAIN_PERIODICITY_EXCESS")
+    if not deriv_rough_pass:
+        hard_failures.append("DERIVATIVE_ROUGHNESS_ZCR")
+    if not decay_inv_or_att_hash_pass:
+        hard_failures.append("DECAY_INVERSION_OR_ATTACK_HASH")
+    if not stereo_collapse_pass:
+        hard_failures.append("STEREO_FIELD_COLLAPSE")
+    if not interharmonic_pass:
+        hard_failures.append("INTERHARMONIC_FLOOR_DEFICIT")
     hard_pass = len(hard_failures) == 0
 
     metrics: dict[str, Any] = {
-        "schema_version": "amphion-audit-full-metrics-v3",
+        "schema_version": "amphion-audit-full-metrics-v4",
         "model_id": model_id,
         "candidate_path": str(cand_path),
         "mode": mode,
@@ -3508,6 +3676,7 @@ def audit_single_candidate(
             "dynamic_expression_fidelity_pass": dyn_expr["gate_pass"],
             "envelope_match_pass": env_gate_pass,
             "attack_rise_time_pass": rise_gate_pass,
+            **v4_hygiene["gates"],
         },
         "v3_micro_physics": {
             "hpss_dual_track": hpss_metrics,
@@ -3515,6 +3684,7 @@ def audit_single_candidate(
             "harmonic_ratio_waterfall": waterfall_metrics,
             "modulation_power_spectrum": mps_metrics,
         },
+        "v4_signal_hygiene": v4_hygiene,
         "artifacts": artifacts,
     }
     min_midi_hz = ea.midi_to_hz(min(n.note for n in parsed_midi.notes)) if parsed_midi.notes else 40.0
@@ -3987,8 +4157,8 @@ def plot_v3_micro_physics_dashboard(
         ax3.set_xlabel("Note Elapsed Time (ms)")
         ax3.set_ylabel("Harmonic Ratio (f / f0)")
         ax3.set_title(
-            f"C. f/f0 Waterfall Diff (H2-H5 Δ={wf_m['overtone_h2_h5_bias_db']:+.1f} dB, H6-H10 Δ={wf_m['overtone_h6_h10_bias_db']:+.1f} dB, H0.5={wf_m['subharmonic_h05_excess_db']:+.1f} dB)",
-            fontsize=8.8,
+            f"C. f/f0 Waterfall Diff 0-600ms (H2-H5 Δ={wf_m['overtone_h2_h5_bias_db']:+.1f} MAE={wf_m.get('overtone_h2_h5_mae_db', 0.0):.1f} dB, H6-H10 Δ={wf_m['overtone_h6_h10_bias_db']:+.1f} dB, H0.5={wf_m['subharmonic_h05_excess_db']:+.1f} dB)",
+            fontsize=8.3,
             fontweight="bold",
         )
     else:
@@ -4218,11 +4388,18 @@ def audit_instrument(
                 "hpss_p_mr_stft_db": m["v3_micro_physics"]["hpss_dual_track"]["percussive_mr_stft_mae_db"],
                 "hpss_ph_diff_db": m["v3_micro_physics"]["hpss_dual_track"]["percussive_to_harmonic_ratio_db"]["diff_db"],
                 "attack_0_60ms_mae_db": m["v3_micro_physics"]["attack_window_0_60ms"]["attack_0_60ms_mae_db"],
+                "overtone_h2_h5_mae_db": (
+                    m["v3_micro_physics"]["harmonic_ratio_waterfall"].get("overtone_h2_h5_mae_db")
+                    if m["v3_micro_physics"]["harmonic_ratio_waterfall"] is not None
+                    else None
+                ),
                 "overtone_h2_h5_bias_db": (
                     m["v3_micro_physics"]["harmonic_ratio_waterfall"]["overtone_h2_h5_bias_db"]
                     if m["v3_micro_physics"]["harmonic_ratio_waterfall"] is not None
                     else None
                 ),
+                "stereo_iacc_mid": m["v4_signal_hygiene"]["stereo"]["cand_iacc_mid_0_5_4k"],
+                "stereo_side_over_mid_db": m["v4_signal_hygiene"]["stereo"]["cand_side_over_mid_db"],
                 "mps_log_mae_db": m["v3_micro_physics"]["modulation_power_spectrum"]["mps_log_mae_db"],
                 "failed_anti_overfit_gates": m["hard_failures"],
                 "diagnosis": m["diagnosis"],
@@ -4231,7 +4408,7 @@ def audit_instrument(
     leaderboard.sort(key=lambda r: r["mr_stft_mae_db"])
 
     combined = {
-        "schema_version": "amphion-audit-report-v3",
+        "schema_version": "amphion-audit-report-v4",
         "instrument": target_name,
         "family": fam_label,
         "mode": mode,
@@ -4274,7 +4451,7 @@ def print_console_summary(res: dict[str, Any], gate0_only: bool) -> None:
             print(f"       -> {a}")
         return
 
-    print(f"\n=== AUDIT v3: {inst} [{res['mode']}] | Gate-0: {res['gate0']['verdict']} | Best SOTA: {res['best_upstream_sota']} ===")
+    print(f"\n=== AUDIT v4: {inst} [{res['mode']}] | Gate-0: {res['gate0']['verdict']} | Best SOTA: {res['best_upstream_sota']} ===")
     for a in res["gate0"]["anomalies"]:
         print(f"  Gate-0: {a}")
     print(

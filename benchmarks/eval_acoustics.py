@@ -1057,6 +1057,423 @@ def compute_artifacts(audio: AudioData) -> dict[str, Any]:
     }
 
 
+def _zero_phase_butter(
+    x: np.ndarray,
+    sr: int,
+    fc_lo: float | None = None,
+    fc_hi: float | None = None,
+) -> np.ndarray:
+    """Zero-phase 2nd-order Butterworth filter safely clamped below 0.45 * sr."""
+    if x.size < 18 or sr <= 0:
+        return np.zeros_like(x)
+    nyq_lim = 0.45 * sr
+    if fc_lo is not None and fc_hi is not None:
+        lo = max(10.0, float(fc_lo))
+        hi = min(nyq_lim, float(fc_hi))
+        if hi <= lo * 1.05:
+            return np.zeros_like(x)
+        sos = signal.butter(2, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    elif fc_lo is not None:
+        lo = max(10.0, float(fc_lo))
+        if lo >= nyq_lim:
+            return np.zeros_like(x)
+        sos = signal.butter(2, lo, btype="highpass", fs=sr, output="sos")
+    elif fc_hi is not None:
+        hi = min(nyq_lim, float(fc_hi))
+        if hi <= 10.0:
+            return np.zeros_like(x)
+        sos = signal.butter(2, hi, btype="lowpass", fs=sr, output="sos")
+    else:
+        return x.copy()
+    return signal.sosfiltfilt(sos, x)
+
+
+def _side_over_mid_db(stereo: np.ndarray) -> float:
+    mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
+    side = 0.5 * (stereo[:, 0] - stereo[:, 1])
+    e_m = float(np.sum(mid * mid))
+    e_s = float(np.sum(side * side))
+    if e_m <= 1e-24 and e_s <= 1e-24:
+        return -120.0
+    return max(-120.0, min(60.0, 10.0 * math.log10(max(e_s, 1e-24) / max(e_m, 1e-24))))
+
+
+def _band_iacc(stereo: np.ndarray, sr: int, lo_hz: float, hi_hz: float) -> float:
+    lb = _zero_phase_butter(stereo[:, 0], sr, lo_hz, hi_hz)
+    rb = _zero_phase_butter(stereo[:, 1], sr, lo_hz, hi_hz)
+    if float(np.sum(lb * lb)) <= 1e-24 or float(np.sum(rb * rb)) <= 1e-24:
+        return 1.0
+    max_lag = min(int(round(sr * 0.001)), max(0, len(lb) - 16))
+    best = 0.0
+    for lag in range(-max_lag, max_lag + 1):
+        if lag >= 0:
+            a = lb[lag:]
+            b = rb[: len(rb) - lag]
+        else:
+            a = lb[: len(lb) + lag]
+            b = rb[-lag:]
+        denom = math.sqrt(float(np.sum(a * a) * np.sum(b * b)))
+        if denom > 1e-24:
+            best = max(best, abs(float(np.dot(a, b)) / denom))
+    return float(min(1.0, max(0.0, best)))
+
+
+def compute_stereo_field_hygiene(cand: AudioData, ref: AudioData | None = None) -> dict[str, Any]:
+    """Mid (0.5-4 kHz) & High (4-12 kHz) IACC (|tau| <= 1 ms) and side/mid ratio (dB)."""
+    c_mid = _band_iacc(cand.stereo, cand.sr, 500.0, 4000.0)
+    c_hi = _band_iacc(cand.stereo, cand.sr, 4000.0, 12000.0)
+    c_sm = _side_over_mid_db(cand.stereo)
+    out: dict[str, Any] = {
+        "cand_iacc_mid_0_5_4k": round(c_mid, 4),
+        "cand_iacc_hi_4_12k": round(c_hi, 4),
+        "cand_side_over_mid_db": round(c_sm, 3),
+        "ref_is_stereo": False,
+    }
+    if ref is not None:
+        r_mid = _band_iacc(ref.stereo, ref.sr, 500.0, 4000.0)
+        r_hi = _band_iacc(ref.stereo, ref.sr, 4000.0, 12000.0)
+        r_sm = _side_over_mid_db(ref.stereo)
+        out.update(
+            {
+                "ref_iacc_mid_0_5_4k": round(r_mid, 4),
+                "ref_iacc_hi_4_12k": round(r_hi, 4),
+                "ref_side_over_mid_db": round(r_sm, 3),
+                "diff_iacc_mid_0_5_4k": round(c_mid - r_mid, 4),
+                "diff_iacc_hi_4_12k": round(c_hi - r_hi, 4),
+                "diff_side_over_mid_db": round(c_sm - r_sm, 3),
+                "ref_is_stereo": bool(r_sm > -15.0),
+            }
+        )
+    return out
+
+
+def compute_attack_ultrasonic_ratio_db(
+    mono: np.ndarray,
+    sr: int,
+    onset_times: list[float] | None = None,
+) -> float:
+    """Median 0-20 ms attack >14 kHz / total energy ratio in dB."""
+    if sr <= 28000 or mono.size < 16:
+        return -120.0
+    win_len = max(16, int(round(0.020 * sr)))
+    starts: list[int] = []
+    if onset_times:
+        for t0 in onset_times[:48]:
+            idx = max(0, int(round(t0 * sr)))
+            if idx + 16 < mono.size:
+                starts.append(idx)
+    if not starts:
+        pk = float(np.max(np.abs(mono)))
+        if pk <= 1e-12:
+            return -120.0
+        starts = [int(np.argmax(np.abs(mono) >= 0.10 * pk))]
+
+    vals: list[float] = []
+    for idx0 in starts:
+        seg = mono[idx0 : min(mono.size, idx0 + win_len)]
+        if seg.size < 16:
+            continue
+        if float(np.sqrt(np.mean(seg * seg))) < 1e-6:
+            continue
+        n_fft = next_pow2(max(seg.size, 1024))
+        w = signal.windows.hann(seg.size, sym=False)
+        spec = np.fft.rfft(seg * w, n=n_fft)
+        pw = spec.real**2 + spec.imag**2
+        freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+        e_ultra = float(np.sum(pw[freqs >= 14000.0]))
+        e_tot = float(np.sum(pw[freqs >= 20.0]))
+        if e_tot > 1e-24:
+            vals.append(max(-120.0, 10.0 * math.log10(max(e_ultra, 1e-24) / e_tot)))
+    return round(float(np.median(vals)), 3) if vals else -120.0
+
+
+def compute_unpitched_hf_sustain_crest(mono: np.ndarray, sr: int) -> float:
+    """Linear crest factor (peak / rms) of 2.5-8 kHz band in sustain window."""
+    if sr <= 0 or mono.size < 32:
+        return 0.0
+    pk_idx = int(np.argmax(np.abs(mono)))
+    if abs(float(mono[pk_idx])) <= 1e-12:
+        return 0.0
+    s0 = pk_idx + int(round(0.080 * sr))
+    s1 = min(mono.size, pk_idx + int(round(0.600 * sr)))
+    if s1 <= s0 + 32:
+        s0, s1 = mono.size // 4, mono.size
+    if s1 <= s0 + 16:
+        return 0.0
+    bp = _zero_phase_butter(mono, sr, 2500.0, 8000.0)
+    seg = bp[s0:s1]
+    rms = float(np.sqrt(np.mean(seg * seg)))
+    if rms <= 1e-15:
+        return 0.0
+    return round(float(np.max(np.abs(seg)) / rms), 3)
+
+
+def _max_ncc_near_period(sig: np.ndarray, sr: int, f0: float) -> float:
+    t0 = sr / f0
+    lag_lo = max(1, int(math.floor(t0 * 0.97)))
+    lag_hi = max(lag_lo, int(math.ceil(t0 * 1.03)))
+    if lag_hi + 16 >= sig.size:
+        return 0.0
+    best = 0.0
+    for lag in range(lag_lo, lag_hi + 1):
+        a = sig[: sig.size - lag]
+        b = sig[lag:]
+        denom = math.sqrt(float(np.sum(a * a) * np.sum(b * b)))
+        if denom > 1e-24:
+            best = max(best, float(np.dot(a, b) / denom))
+    return float(min(1.0, max(0.0, best)))
+
+
+def _cycle_saw_minus_sine(seg: np.ndarray, sr: int, f0: float) -> float:
+    period = sr / f0
+    n_cyc = int(math.floor(seg.size / period))
+    if n_cyc < 1 or period < 4.0:
+        return 0.0
+    n_resamp = 128
+    max_h = min(16, max(1, int(math.floor(0.45 * sr / f0))))
+    saw_norm = math.sqrt(sum(1.0 / (k * k) for k in range(1, max_h + 1)))
+    ks = np.arange(1, max_h + 1, dtype=np.float64)
+    signs = np.where((ks % 2) == 1, 1.0, -1.0)
+    sk = signs / (ks * saw_norm)
+    phis = (2.0 * math.pi * np.arange(n_resamp, dtype=np.float64)) / n_resamp
+    k_phi = np.outer(phis, ks)
+    cos_kp = np.cos(k_phi)
+    sin_kp = np.sin(k_phi)
+
+    n_samp = min(7, n_cyc)
+    max_start = max(0.0, seg.size - period - 1.0)
+    grid_rel = period * (np.arange(n_resamp, dtype=np.float64) / n_resamp)
+    x_idx = np.arange(seg.size, dtype=np.float64)
+    scale = math.sqrt(2.0 / n_resamp)
+    diffs: list[float] = []
+    for ci in range(n_samp):
+        start = 0.0 if n_samp == 1 else max_start * (ci / (n_samp - 1))
+        cyc = np.interp(start + grid_rel, x_idx, seg)
+        cyc -= np.mean(cyc)
+        norm = float(np.linalg.norm(cyc))
+        if norm <= 1e-12:
+            continue
+        spec = np.fft.fft(cyc / norm)
+        corr_sine = min(1.0, scale * float(abs(spec[1])))
+        re_k = spec.real[1 : max_h + 1]
+        im_k = spec.imag[1 : max_h + 1]
+        saw_scores = np.abs(scale * ((cos_kp @ (sk * im_k)) - (sin_kp @ (sk * re_k))))
+        corr_saw = min(1.0, float(np.max(saw_scores)))
+        diffs.append(corr_saw - corr_sine)
+    return float(np.median(diffs)) if diffs else 0.0
+
+
+def _h4_plus_db_for_segment(seg: np.ndarray, sr: int, f0: float) -> float | None:
+    if seg.size < 32 or f0 <= 0.0:
+        return None
+    n_fft = next_pow2(max(seg.size, 1024))
+    w = signal.windows.hann(seg.size, sym=False)
+    spec = np.fft.rfft(seg * w, n=n_fft)
+    pw = spec.real**2 + spec.imag**2
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bin_hz = sr / n_fft
+    tol = max(1.5 * bin_hz, 0.03 * f0)
+    nyq_cap = 0.48 * sr
+    e_13 = 0.0
+    e_4p = 0.0
+    for k in range(1, 17):
+        fk = k * f0
+        if fk >= nyq_cap:
+            break
+        ek = float(np.sum(pw[(freqs >= fk - tol) & (freqs <= fk + tol)]))
+        if k <= 3:
+            e_13 += ek
+        else:
+            e_4p += ek
+    if e_13 <= 1e-24 and e_4p <= 1e-24:
+        return None
+    return max(-120.0, min(120.0, 10.0 * math.log10(max(e_4p, 1e-24) / max(e_13, 1e-24))))
+
+
+def compute_sustain_hygiene_metrics(
+    mono: np.ndarray,
+    sr: int,
+    f0_hz: float,
+    t0_s: float,
+    t1_s: float,
+) -> dict[str, float] | None:
+    """Per-note sustain anti-sawtooth, square-skew, periodicity, roughness, and HIR metrics."""
+    if sr <= 0 or f0_hz <= 0.0 or t1_s <= t0_s:
+        return None
+    i0 = max(0, int(round(t0_s * sr)))
+    i1 = min(mono.size, int(round(t1_s * sr)))
+    seg = mono[i0:i1]
+    if seg.size < max(64, int(math.ceil(2.0 * sr / f0_hz))):
+        return None
+    rms = float(np.sqrt(np.mean(seg * seg)))
+    if rms < 1e-5:
+        return None
+
+    n_fft = next_pow2(max(seg.size, 1024))
+    w = signal.windows.hann(seg.size, sym=False)
+    spec = np.fft.rfft(seg * w, n=n_fft)
+    pw = spec.real**2 + spec.imag**2
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bin_hz = sr / n_fft
+    tol = max(1.5 * bin_hz, 0.03 * f0_hz)
+    nyq_cap = 0.48 * sr
+
+    e_13 = e_4p = e_odd = e_even = 0.0
+    for k in range(1, 17):
+        fk = k * f0_hz
+        if fk >= nyq_cap:
+            break
+        ek = float(np.sum(pw[(freqs >= fk - tol) & (freqs <= fk + tol)]))
+        if k <= 3:
+            e_13 += ek
+        else:
+            e_4p += ek
+        if k >= 2:
+            if k % 2 == 1:
+                e_odd += ek
+            else:
+                e_even += ek
+
+    h4_db = max(-120.0, min(120.0, 10.0 * math.log10(max(e_4p, 1e-24) / max(e_13, 1e-24))))
+    oddev_db = max(-120.0, min(120.0, 10.0 * math.log10(max(e_odd, 1e-24) / max(e_even, 1e-24))))
+
+    hi_hz = min(20.5 * f0_hz, 0.45 * sr)
+    band_m = (freqs >= 0.5 * f0_hz) & (freqs <= hi_hz)
+    max_k = max(1, int(math.floor(hi_hz / f0_hz)))
+    h_idx = np.rint(freqs / f0_hz).astype(np.int64)
+    is_harm = band_m & (h_idx >= 1) & (h_idx <= max_k) & (np.abs(freqs - h_idx * f0_hz) <= tol)
+    e_harm = float(np.sum(pw[is_harm]))
+    e_inter = float(np.sum(pw[band_m & (~is_harm)]))
+    floor = max(e_harm + e_inter, 1e-24) * 1e-12
+    hir_db = max(-120.0, min(120.0, 10.0 * math.log10(max(e_harm, floor) / max(e_inter, floor))))
+
+    fc_hf = max(2.0 * f0_hz, 1200.0)
+    hf = _zero_phase_butter(seg, sr, fc_lo=fc_hf)
+    total_e = float(np.sum(seg * seg))
+    hf_e = float(np.sum(hf * hf))
+    if hf_e < total_e * 1e-8:
+        hf_wave_ncc = 0.0
+        hf_env_per = 0.0
+    else:
+        hf_wave_ncc = _max_ncc_near_period(hf, sr, f0_hz)
+        env = np.abs(signal.hilbert(hf))
+        env -= np.mean(env)
+        hf_env_per = _max_ncc_near_period(env, sr, f0_hz)
+
+    saw_minus_sine = _cycle_saw_minus_sine(seg, sr, f0_hz)
+
+    d_rms = float(np.sqrt(np.mean(np.diff(seg) ** 2))) * sr
+    neff = d_rms / max(2.0 * math.pi * f0_hz * rms, 1e-15)
+    zcr_hz = float(np.sum(np.signbit(seg[1:]) != np.signbit(seg[:-1]))) * (sr / max(1, seg.size - 1))
+    zcr_over_2f0 = zcr_hz / max(2.0 * f0_hz, 1e-12)
+
+    return {
+        "h4_plus_over_h1_3_db": h4_db,
+        "odd_over_even_db": oddev_db,
+        "cycle_saw_minus_sine": saw_minus_sine,
+        "hf_wave_ncc": hf_wave_ncc,
+        "hf_env_periodicity": hf_env_per,
+        "hir_db": hir_db,
+        "neff": neff,
+        "zcr_over_2f0": zcr_over_2f0,
+    }
+
+
+def evaluate_signal_hygiene(
+    cand: AudioData,
+    ref: AudioData | None,
+    notes: list[ScoreNote] | None,
+    mode: str,
+) -> dict[str, Any]:
+    """Compute v4 anti-sawtooth, anti-buzz, decay-clearing, ultrasonic, and stereo hygiene metrics."""
+    stereo = compute_stereo_field_hygiene(cand, ref)
+    onsets = sorted({round(n.seconds, 4) for n in notes}) if notes else None
+    att_u_c = compute_attack_ultrasonic_ratio_db(cand.mono, cand.sr, onsets)
+    att_u_r = compute_attack_ultrasonic_ratio_db(ref.mono, ref.sr, onsets) if ref is not None else None
+    crest_c = compute_unpitched_hf_sustain_crest(cand.mono, cand.sr)
+    crest_r = compute_unpitched_hf_sustain_crest(ref.mono, ref.sr) if ref is not None else None
+
+    keys = (
+        "h4_plus_over_h1_3_db",
+        "odd_over_even_db",
+        "cycle_saw_minus_sine",
+        "hf_wave_ncc",
+        "hf_env_periodicity",
+        "hir_db",
+        "neff",
+        "zcr_over_2f0",
+    )
+    cand_rows: list[dict[str, float]] = []
+    ref_rows: list[dict[str, float]] = []
+    cand_att_sus: list[float] = []
+    ref_att_sus: list[float] = []
+
+    if mode != "percussive" and notes:
+        eligible = [n for n in notes if (n.end - n.seconds) >= 0.25]
+        if not eligible:
+            eligible = [n for n in notes if (n.end - n.seconds) >= 0.18]
+        for nt in eligible[:32]:
+            f0 = midi_to_hz(nt.note)
+            if f0 < 40.0 or f0 > cand.sr * 0.22:
+                continue
+            dur = nt.end - nt.seconds
+            t0 = nt.seconds + (0.140 if dur >= 0.25 else 0.080)
+            t1 = min(nt.seconds + 0.360, nt.end - 0.010)
+            mc = compute_sustain_hygiene_metrics(cand.mono, cand.sr, f0, t0, t1)
+            if mc is None:
+                continue
+            if ref is not None:
+                mr = compute_sustain_hygiene_metrics(ref.mono, ref.sr, f0, t0, t1)
+                if mr is None:
+                    continue
+                ref_rows.append(mr)
+            cand_rows.append(mc)
+
+            ai0 = max(0, int(round(nt.seconds * cand.sr)))
+            ai1 = min(cand.mono.size, int(round((nt.seconds + min(0.060, dur)) * cand.sr)))
+            hc_att = _h4_plus_db_for_segment(cand.mono[ai0:ai1], cand.sr, f0)
+            if hc_att is not None:
+                if ref is not None:
+                    hr_att = _h4_plus_db_for_segment(ref.mono[ai0 : min(ref.mono.size, ai1)], ref.sr, f0)
+                    if hr_att is not None:
+                        cand_att_sus.append(mc["h4_plus_over_h1_3_db"] - hc_att)
+                        ref_att_sus.append(ref_rows[-1]["h4_plus_over_h1_3_db"] - hr_att)
+                else:
+                    cand_att_sus.append(mc["h4_plus_over_h1_3_db"] - hc_att)
+
+    sustain: dict[str, Any] = {"n_win": len(cand_rows)}
+    if cand_rows:
+        sustain["cand"] = {k: round(float(np.median([r[k] for r in cand_rows])), 4) for k in keys}
+        if ref_rows:
+            sustain["ref"] = {k: round(float(np.median([r[k] for r in ref_rows])), 4) for k in keys}
+            sustain["diff"] = {
+                k: round(sustain["cand"][k] - sustain["ref"][k], 4) for k in keys
+            }
+    if cand_att_sus:
+        c_as = float(np.median(cand_att_sus))
+        sustain["h4_att_to_sus_db"] = {"cand": round(c_as, 3)}
+        if ref_att_sus:
+            r_as = float(np.median(ref_att_sus))
+            sustain["h4_att_to_sus_db"].update(
+                {"ref": round(r_as, 3), "diff_db": round(c_as - r_as, 3)}
+            )
+
+    return {
+        "stereo": stereo,
+        "attack_ultrasonic_ratio_db": {
+            "cand": att_u_c,
+            "ref": att_u_r,
+            "diff_db": round(att_u_c - att_u_r, 3) if att_u_r is not None else None,
+        },
+        "unpitched_hf_sustain_crest": {
+            "cand": crest_c,
+            "ref": crest_r,
+            "diff": round(crest_c - crest_r, 3) if crest_r is not None else None,
+        },
+        "sustain": sustain,
+    }
+
+
 def evaluate(
     candidate_path: pathlib.Path,
     reference_path: pathlib.Path | None,
@@ -1129,6 +1546,9 @@ def evaluate(
     report["timbre_evolution"] = timbre
     report["artifacts"] = artifacts
 
+    signal_hygiene = evaluate_signal_hygiene(cand, ref, notes, mode)
+    report["signal_hygiene"] = signal_hygiene
+
     # Flat summary for easy benchmark table extraction
     summary: dict[str, Any] = {
         "mode": mode,
@@ -1139,6 +1559,9 @@ def evaluate(
         "dc_gate_pass": artifacts["dc_gate_pass"],
         "ultrasonic_gate_pass": artifacts["ultrasonic_gate_pass"],
         "centroid_bloom_ratio_cand": timbre["spectral_bloom"]["candidate"]["centroid_bloom_ratio"],
+        "stereo_iacc_mid": signal_hygiene["stereo"]["cand_iacc_mid_0_5_4k"],
+        "stereo_side_over_mid_db": signal_hygiene["stereo"]["cand_side_over_mid_db"],
+        "attack_ultrasonic_ratio_db": signal_hygiene["attack_ultrasonic_ratio_db"]["cand"],
     }
     if ref is not None:
         summary.update(
