@@ -635,6 +635,15 @@ impl ModalBank {
         }
         self.pitch_ratio = clamped;
         self.rebuild_discrete_tables();
+        self.sync_sav_from_state();
+    }
+
+    /// Retunes all modal frequencies by continuous multiplier `ratio` and returns the exact
+    /// mechanical stretching/stopping work (`J`) performed on ringing modes.
+    pub fn set_pitch_ratio_work_j(&mut self, ratio: f64) -> f64 {
+        let e_before = self.hamiltonian_energy_j();
+        self.set_pitch_ratio(ratio);
+        self.hamiltonian_energy_j() - e_before
     }
 
     /// Updates a single mode's continuous frequency in hertz and re-discretizes without allocating.

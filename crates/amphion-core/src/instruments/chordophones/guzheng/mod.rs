@@ -446,7 +446,7 @@ impl Instrument for Guzheng {
         st.last_pluck_seq = seq;
         st.last_pluck_sample = now;
         st.active_midi = note;
-        st.update_tension_bend(base_press, 0.0);
+        let bend_work_j = st.update_tension_bend(base_press, 0.0);
 
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
         let base_beta = self.params.get(P_PICK_DIST) + m.exciter_pos_delta * 0.08;
@@ -491,6 +491,7 @@ impl Instrument for Guzheng {
             slip_width_m: 0.0014,
         };
         st.trigger_pluck(&trigger, lossless);
+        self.engine.record_external_work_j(bend_work_j);
         self.engine.set_pitch_bend(bend);
     }
 

@@ -149,6 +149,7 @@ pub struct PluckedEngine {
     lossless_audit: bool,
     last_dissipated_j: f64,
     last_external_work_j: f64,
+    pending_external_work_j: f64,
     last_bridge_drive: (f64, f64),
     last_cavity_rad: f64,
 }
@@ -210,6 +211,7 @@ impl PluckedEngine {
             lossless_audit: false,
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
+            pending_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0),
             last_cavity_rad: 0.0,
         })
@@ -238,6 +240,15 @@ impl PluckedEngine {
     pub fn next_pluck_seq(&mut self) -> u64 {
         self.pluck_seq += 1;
         self.pluck_seq
+    }
+
+    /// Books exact external mechanical work (`J`) performed outside `step_frame_f64`
+    /// (e.g., left-hand tension-press / pitch-bend work on ringing strings).
+    #[inline]
+    pub fn record_external_work_j(&mut self, work_j: f64) {
+        if work_j.is_finite() {
+            self.pending_external_work_j += work_j;
+        }
     }
 
     /// Sets the most recently plucked string index (fallback for isolated pitch bend).
@@ -412,7 +423,7 @@ impl PluckedEngine {
 
         self.sample_counter += 1;
         self.last_dissipated_j += step_diss_j;
-        self.last_external_work_j += step_ext_work_j;
+        self.last_external_work_j += core::mem::take(&mut self.pending_external_work_j) + step_ext_work_j;
 
         let (rad_l, rad_r) = self.body.radiate_stereo(u_h_mid, fdn_lr);
         let (p_l, p_r) = self.rayleigh.process_stereo(rad_l, rad_r);
@@ -466,6 +477,7 @@ impl PluckedEngine {
         self.expression = 1.0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.pending_external_work_j = 0.0;
         self.last_bridge_drive = (0.0, 0.0);
         self.last_cavity_rad = 0.0;
     }
@@ -507,13 +519,15 @@ impl PluckedEngine {
             .find(|(_, st)| st.key_down)
             .map(|(i, _)| i)
             .unwrap_or_else(|| self.last_plucked_string.min(self.strings.len() - 1));
+        let mut work_j = 0.0_f64;
         for (i, st) in self.strings.iter_mut().enumerate() {
             if i == target_idx {
-                st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
+                work_j += st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
             } else if st.live_bend_semi != 0.0 {
-                st.update_tension_bend(st.base_press_semi, 0.0);
+                work_j += st.update_tension_bend(st.base_press_semi, 0.0);
             }
         }
+        self.pending_external_work_j += work_j;
     }
 
     /// Updates expression multiplier in `[0, 1]`.
@@ -542,7 +556,7 @@ impl PluckedEngine {
     /// Renders a stereo block in `f32`, resetting per-block dissipation and work ledgers.
     pub fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
         self.last_dissipated_j = 0.0;
-        self.last_external_work_j = 0.0;
+        self.last_external_work_j = core::mem::take(&mut self.pending_external_work_j);
         self.last_bridge_drive = (0.0, 0.0);
         self.last_cavity_rad = 0.0;
         let frames = out_left.len().min(out_right.len());
@@ -576,7 +590,7 @@ impl PluckedEngine {
             nonlinear_j,
             wave_j: self.body.fdn_energy_j(),
             dissipated_j: self.last_dissipated_j,
-            external_work_j: self.last_external_work_j,
+            external_work_j: self.last_external_work_j + self.pending_external_work_j,
         }
     }
 
