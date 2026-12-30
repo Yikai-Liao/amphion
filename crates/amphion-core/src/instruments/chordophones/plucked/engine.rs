@@ -17,6 +17,7 @@ use super::schur::PluckedSchurBridge;
 use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
 use crate::MacroParams;
 use crate::instruments::chordophones::bowed::couple_banks_cayley_2way;
+use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::math::simd;
 use crate::phs::{EnergyLedger, ModalAccess, ModalBank, PassiveSubsystem, PrimitiveUsageCounters};
 use fearless_simd::Level;
@@ -116,6 +117,8 @@ pub struct PluckedEngine {
     dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
     last_external_work_j: f64,
+    last_bridge_drive: (f64, f64),
+    last_cavity_rad: f64,
     simd_level: Level,
 }
 
@@ -139,7 +142,8 @@ impl PluckedEngine {
                 sample_rate_hz,
             )?);
         }
-        let body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
+        let mut body = PluckedResonator::new(cfg.body_profile, cfg.body_tuning, sample_rate_hz)?;
+        body.set_rayleigh_geometry(cfg.rayleigh_cfg.0, cfg.rayleigh_cfg.1);
         let rayleigh = RayleighNearfieldFilter::new(
             cfg.rayleigh_cfg.0,
             cfg.rayleigh_cfg.1,
@@ -170,6 +174,8 @@ impl PluckedEngine {
             dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
+            last_bridge_drive: (0.0, 0.0),
+            last_cavity_rad: 0.0,
             simd_level: Level::new(),
         })
     }
@@ -229,6 +235,45 @@ impl PluckedEngine {
         &self.strings
     }
 
+    /// Borrows the coupled soundboard resonator.
+    #[inline]
+    pub fn body(&self) -> &PluckedResonator {
+        &self.body
+    }
+
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`
+    /// summed across active bridge zones (Schur + causal axial impulses).
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.last_bridge_drive
+    }
+
+    /// Returns the most recent per-frame Helmholtz soundhole monopole radiation contribution
+    /// (`0.0` for sealed shells).
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.last_cavity_rad
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.body.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled soundbox.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        self.body.apply_body_bptt_preset(preset)
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        let lr = self.step_frame_f64();
+        (lr, self.last_bridge_drive)
+    }
+
     /// Mutably borrows all physical strings.
     #[inline]
     pub fn strings_mut(&mut self) -> &mut [PluckedString] {
@@ -248,6 +293,7 @@ impl PluckedEngine {
         plate_radius_m: f64,
         mic_distance_m: f64,
     ) {
+        self.body.set_rayleigh_geometry(plate_radius_m, mic_distance_m);
         self.body.apply_tuning(tuning);
         self.rayleigh
             .configure(plate_radius_m, mic_distance_m, self.sample_rate_hz);
@@ -297,27 +343,33 @@ impl PluckedEngine {
                 );
             }
         }
+        let mut drive_v_imp = 0.0_f64;
+        let mut drive_h_imp = 0.0_f64;
         for z in 0..n_zones {
             if !self.lossless_audit && axial_zone_n[z] != 0.0 {
-                let f_scaled = axial_zone_n[z] * c_bridge_v;
+                let f_scaled = axial_zone_n[z] * c_bridge_v.sqrt();
+                let fv = 0.85 * f_scaled;
+                let fh = 0.45 * f_scaled;
                 step_ext_work_j += apply_axial_impulse(
                     &mut self.body.top_bank,
                     &self.body.bridge_v_acc[z],
-                    0.85 * f_scaled,
+                    fv,
                     dt,
                     self.simd_level,
                 );
                 step_ext_work_j += apply_axial_impulse(
                     &mut self.body.top_bank,
                     &self.body.bridge_h_acc[z],
-                    0.45 * f_scaled,
+                    fh,
                     dt,
                     self.simd_level,
                 );
+                drive_v_imp += dt * fv;
+                drive_h_imp += dt * fh;
             }
             let lo = z * zone_size;
             let slice = &mut self.strings[lo..lo + zone_size];
-            self.bridge.couple_vertical_slice(
+            drive_v_imp += self.bridge.couple_vertical_slice(
                 slice,
                 &mut self.body.top_bank,
                 &self.body.bridge_v_acc[z],
@@ -325,7 +377,7 @@ impl PluckedEngine {
                 dt,
                 self.lossless_audit,
             );
-            self.bridge.couple_horizontal_slice(
+            drive_h_imp += self.bridge.couple_horizontal_slice(
                 slice,
                 &mut self.body.top_bank,
                 &self.body.bridge_h_acc[z],
@@ -334,8 +386,10 @@ impl PluckedEngine {
                 self.lossless_audit,
             );
         }
+        self.last_bridge_drive = (drive_v_imp, drive_h_imp);
 
         let (u_h_mid, bc_diss) = self.body.step_with_diss(dt);
+        self.last_cavity_rad = -self.body.cav_rad_scale() * u_h_mid;
         if !self.lossless_audit {
             step_diss_j += bc_diss;
         }
@@ -400,6 +454,8 @@ impl PluckedEngine {
         self.expression = 1.0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.last_bridge_drive = (0.0, 0.0);
+        self.last_cavity_rad = 0.0;
     }
 
     /// Releases held string(s) matching `note`, applying per-string passive damping rate.
@@ -475,6 +531,8 @@ impl PluckedEngine {
     pub fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
+        self.last_bridge_drive = (0.0, 0.0);
+        self.last_cavity_rad = 0.0;
         let frames = out_left.len().min(out_right.len());
         for f in 0..frames {
             let (l, r) = self.step_frame_f64();

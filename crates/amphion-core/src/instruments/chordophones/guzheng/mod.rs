@@ -12,12 +12,13 @@
 
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
-    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec,
+    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
     PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
-    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+    BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
+    PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
@@ -150,10 +151,10 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     bridge_h_ratio_cont: 0.26,
     dist_gain_num: 0.60,
     low_near_field: true,
-    low_pan_num: 0.08,
-    low_pan_max: 0.16,
-    cont_pan_num: 0.16,
-    cont_pan_max: 0.26,
+    low_pan_num: 0.12,
+    low_pan_max: 0.24,
+    cont_pan_num: 0.21,
+    cont_pan_max: 0.34,
     cont_start_from_last_low: false,
     cont_start_ratio: 5.8,
     cont_start_min_hz: 780.0,
@@ -175,14 +176,14 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_bridge_amp: 0.50,
     cont_rad_amp: 1.35,
     fdn_subspace_modes: 64,
-    fdn_port_angle: 0.032,
+    fdn_port_angle: 0.095,
     fdn_lp_hz: 5_200.0,
     fdn_primes_48k: [
         271.0, 317.0, 373.0, 431.0, 487.0, 547.0, 607.0, 661.0,
         727.0, 787.0, 853.0, 919.0, 991.0, 1061.0, 1123.0, 1181.0,
     ],
     fdn_rt60_clamp: (0.08, 0.85),
-    fdn_rad_mult: 1.6,
+    fdn_rad_mult: 4.5,
     cav_q_ratio: 0.65,
     cav_q_clamp: (4.0, 14.0),
     cav_a0_clamp_hz: (55.0, 145.0),
@@ -211,6 +212,20 @@ impl Guzheng {
             sample_rate_hz,
             BoundedParams::from_preset(preset, "guzheng", &GUZHENG_PARAM_BOUNDS)?,
         )
+    }
+
+    /// Constructs a [`Guzheng`] from a Stage-1 SI preset and optional Stage-2 passive
+    /// [`PassiveBodyBpttPreset`].
+    pub fn from_presets(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<Self, &'static str> {
+        let mut gz = Self::from_preset(sample_rate_hz, preset)?;
+        if let Some(bp) = bptt_preset {
+            gz.apply_body_bptt_preset(bp)?;
+        }
+        Ok(gz)
     }
 
     /// Constructs a [`Guzheng`] from explicit [`GuzhengPhysicalParams`].
@@ -253,6 +268,42 @@ impl Guzheng {
     /// Borrows the active pure-SI physical parameters.
     pub fn physical_params(&self) -> &GuzhengPhysicalParams {
         &self.params
+    }
+
+    /// Borrows the coupled soundboard resonator.
+    #[inline]
+    pub fn body(&self) -> &PluckedResonator {
+        self.engine.body()
+    }
+
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.engine.last_bridge_drive()
+    }
+
+    /// Returns the most recent per-frame Helmholtz soundhole monopole radiation contribution.
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.engine.last_cavity_rad()
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.engine.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled soundbox.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        self.engine.apply_body_bptt_preset(preset)
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        self.engine.step_frame_with_bridge_drive()
     }
 
     /// Steps one frame in `f64` precision.

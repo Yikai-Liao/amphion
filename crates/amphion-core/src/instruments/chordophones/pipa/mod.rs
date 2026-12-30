@@ -12,12 +12,13 @@
 
 use super::plucked::{
     BoundedParams, PluckedBodyProfile, PluckedBodyTuning, PluckedBridgeCoupling, PluckedCavityKind,
-    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec,
+    PluckedContinuumZone, PluckedEngine, PluckedEngineConfig, PluckedLowModeSpec, PluckedResonator,
     PluckedStringParams, PluckedStringSpec, PluckTriggerParams,
 };
 use crate::MacroParams;
 use crate::instruments::{
-    BodyGpuSpec, Instrument, PhysicalCalibrationPreset, PhysicalParamBound,
+    BodyGpuSpec, Instrument, PassiveBodyBaseline, PassiveBodyBpttPreset,
+    PhysicalCalibrationPreset, PhysicalParamBound,
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
@@ -56,7 +57,7 @@ pub type PipaPhysicalParams = BoundedParams<PIPA_PARAM_COUNT>;
 
 /// Strictly passive pure-SI calibration bounds for [`Pipa`] (zero `GRANDFATHERED_NON_SI` debt).
 pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
-    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.044, max: 0.150, default_value: 0.068, log_scale: false },
+    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.036, max: 0.145, default_value: 0.068, log_scale: false },
     PhysicalParamBound { name: "nail.contact_width_m", unit: "m", min: 0.00035, max: 0.0032, default_value: 0.0009, log_scale: true },
     PhysicalParamBound { name: "nail.force_min_n", unit: "N", min: 0.03, max: 0.30, default_value: 0.10, log_scale: true },
     PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 3.0, max: 18.0, default_value: 7.2, log_scale: true },
@@ -75,11 +76,11 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
     PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
-    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 440.0, max: 920.0, default_value: 640.0, log_scale: false },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 420.0, max: 680.0, default_value: 520.0, log_scale: false },
     PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.050, max: 0.220, default_value: 0.095, log_scale: true },
     PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 16.0, default_value: 8.5, log_scale: true },
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_000.0, max: 13_000.0, default_value: 6_800.0, log_scale: true },
-    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.065, max: 0.195, default_value: 0.115, log_scale: false },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.055, max: 0.185, default_value: 0.115, log_scale: false },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
 ];
 
@@ -136,11 +137,11 @@ const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     bridge_h_ratio_cont: 0.32,
     dist_gain_num: 0.65,
     low_near_field: false,
-    // Fixed-distance pear-shell stereo pan: 0.07 / 0.14 at r_mic = 0.52 m.
-    low_pan_num: 0.050_477_717_9,
-    low_pan_max: 0.07,
-    cont_pan_num: 0.100_955_435_7,
-    cont_pan_max: 0.14,
+    // Pear-shell stereo pan: 0.18 / 0.28 at PIPA_MIC_DISTANCE_M = 1.45 m.
+    low_pan_num: 0.216_748_702_4,
+    low_pan_max: 0.18,
+    cont_pan_num: 0.337_164_648_2,
+    cont_pan_max: 0.28,
     cont_start_from_last_low: true,
     cont_start_ratio: 1.12,
     cont_start_min_hz: 1_350.0,
@@ -162,14 +163,14 @@ const PIPA_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_bridge_amp: 0.56,
     cont_rad_amp: 1.65,
     fdn_subspace_modes: 64,
-    fdn_port_angle: 0.030,
+    fdn_port_angle: 0.088,
     fdn_lp_hz: 5_800.0,
     fdn_primes_48k: [
         263.0, 311.0, 367.0, 421.0, 479.0, 541.0, 599.0, 653.0,
         719.0, 773.0, 839.0, 907.0, 977.0, 1049.0, 1117.0, 1171.0,
     ],
     fdn_rt60_clamp: (0.06, 0.70),
-    fdn_rad_mult: 1.4,
+    fdn_rad_mult: 4.2,
     cav_q_ratio: 0.65,
     cav_q_clamp: (4.0, 14.0),
     cav_a0_clamp_hz: (55.0, 145.0),
@@ -200,6 +201,20 @@ impl Pipa {
         )
     }
 
+    /// Constructs a [`Pipa`] from a Stage-1 SI preset and optional Stage-2 passive
+    /// [`PassiveBodyBpttPreset`].
+    pub fn from_presets(
+        sample_rate_hz: f64,
+        preset: &PhysicalCalibrationPreset,
+        bptt_preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<Self, &'static str> {
+        let mut p = Self::from_preset(sample_rate_hz, preset)?;
+        if let Some(bp) = bptt_preset {
+            p.apply_body_bptt_preset(bp)?;
+        }
+        Ok(p)
+    }
+
     /// Constructs a [`Pipa`] from explicit [`PipaPhysicalParams`].
     pub fn with_params(
         sample_rate_hz: f64,
@@ -215,7 +230,7 @@ impl Pipa {
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 235.0),
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 290.0),
                 baffle_order: 2,
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),
@@ -239,6 +254,42 @@ impl Pipa {
     /// Borrows the active pure-SI physical parameters.
     pub fn physical_params(&self) -> &PipaPhysicalParams {
         &self.params
+    }
+
+    /// Borrows the coupled soundboard resonator.
+    #[inline]
+    pub fn body(&self) -> &PluckedResonator {
+        self.engine.body()
+    }
+
+    /// Returns the most recent per-frame coupled vertical & horizontal bridge impulses `(N * s)`.
+    #[inline]
+    pub fn last_bridge_drive(&self) -> (f64, f64) {
+        self.engine.last_bridge_drive()
+    }
+
+    /// Returns the most recent per-frame cavity monopole radiation contribution (`0.0`, sealed shell).
+    #[inline]
+    pub fn last_cavity_rad(&self) -> f64 {
+        self.engine.last_cavity_rad()
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] for Stage-2 BPTT calibration.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        self.engine.body_bptt_baseline()
+    }
+
+    /// Applies a strictly passive Stage-2 [`PassiveBodyBpttPreset`] onto the coupled soundbox.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        self.engine.apply_body_bptt_preset(preset)
+    }
+
+    /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
+    pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
+        self.engine.step_frame_with_bridge_drive()
     }
 
     /// Steps one frame in `f64` precision.

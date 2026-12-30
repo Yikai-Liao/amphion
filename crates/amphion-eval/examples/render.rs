@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin};
+use amphion_core::instruments::chordophones::{
+    BowedCello, ClassicalGuitar, ConcertViolin, Guzheng, Pipa,
+};
 use amphion_core::instruments::membranophones::SnareDrum;
 use amphion_core::instruments::{
     DefaultPresetSpec, Instrument, InstrumentId, PassiveBodyBpttPreset, PhysicalCalibrationPreset,
@@ -149,6 +151,26 @@ fn build_instrument(
             }
             return Ok(Box::new(g));
         }
+        InstrumentId::Guzheng => {
+            let mut gz = Guzheng::new(sr)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut gz, p)?;
+            }
+            if let Some(bp) = bptt {
+                gz.apply_body_bptt_preset(bp)?;
+            }
+            return Ok(Box::new(gz));
+        }
+        InstrumentId::Pipa => {
+            let mut pp = Pipa::new(sr)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut pp, p)?;
+            }
+            if let Some(bp) = bptt {
+                pp.apply_body_bptt_preset(bp)?;
+            }
+            return Ok(Box::new(pp));
+        }
         InstrumentId::SnareDrum => {
             let mut s = SnareDrum::new(sr)?;
             if let Some(p) = preset {
@@ -238,7 +260,11 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
         .or_else(|| {
             matches!(
                 spec.id,
-                InstrumentId::BowedCello | InstrumentId::ClassicalGuitar | InstrumentId::SnareDrum
+                InstrumentId::BowedCello
+                    | InstrumentId::ClassicalGuitar
+                    | InstrumentId::Guzheng
+                    | InstrumentId::Pipa
+                    | InstrumentId::SnareDrum
             )
             .then(|| format!("data/presets/{}_bptt.json", spec.name))
         });

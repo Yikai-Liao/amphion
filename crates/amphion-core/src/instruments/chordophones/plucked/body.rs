@@ -14,6 +14,8 @@
 //! - **Failure semantics**: `new` rejects `bridge_zones` outside `1..=3`, mismatched continuum
 //!   zone tables, insufficient `top_modes`, or invalid sample rates.
 
+use super::RayleighNearfieldFilter;
+use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
 use crate::math::simd;
 use crate::phs::{
     DiracJunction, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank, ModalBankSpec,
@@ -202,6 +204,8 @@ pub struct PluckedResonator {
     pub cavity: Option<HelmholtzCavityPort>,
     /// Close-mic studio `Fwht16` FDN with strict true-dry decoupling at `room_mix == 0.0`.
     pub room: SubspaceFdnCoupler,
+    /// Representative soundboard mode indices exported to Stage-2 BPTT.
+    pub fdn_modes: [usize; FDN_CHANNELS],
     /// Vertical bridge accesses across `1..=3` spatial soundboard zones.
     pub bridge_v_acc: Box<[ModalAccess]>,
     /// Horizontal rocking bridge accesses across `1..=3` spatial soundboard zones.
@@ -216,8 +220,30 @@ pub struct PluckedResonator {
     /// Right finite-distance radiation weights across `top_bank`.
     pub rad_r: Box<[f64]>,
     cav_rad_scale: f64,
+    plate_radius_m: f64,
+    mic_distance_m: f64,
+    last_room_mix: f64,
     sample_rate_hz: f64,
     simd_level: Level,
+    // Un-attenuated SI baseline operators (independent of live `room_mix` and Stage-2 BPTT overlay).
+    si_base_sigma: Box<[f64]>,
+    si_base_bv: Box<[Box<[f64]>]>,
+    si_base_bh: Box<[Box<[f64]>]>,
+    si_base_rad_l: Box<[f64]>,
+    si_base_rad_r: Box<[f64]>,
+    si_base_cav_rad_scale: f64,
+    si_base_fdn_phi: [f64; FDN_CHANNELS],
+    si_base_fdn_rt60_s: [f64; FDN_CHANNELS],
+    si_base_fdn_rad_l: [f64; FDN_CHANNELS],
+    si_base_fdn_rad_r: [f64; FDN_CHANNELS],
+    // Pre-allocated zero-RT-alloc Stage-2 passive BPTT multiplicative operator ratios.
+    bptt_active: bool,
+    bptt_sigma_ratio: Box<[f64]>,
+    bptt_adm_ratio: Box<[f64]>,
+    bptt_rad_ratio: Box<[f64]>,
+    bptt_fdn_phi_ratio: [f64; FDN_CHANNELS],
+    bptt_fdn_rt60_ratio: [f64; FDN_CHANNELS],
+    bptt_fdn_rad_ratio: [f64; FDN_CHANNELS],
 }
 
 impl PluckedResonator {
@@ -288,6 +314,14 @@ impl PluckedResonator {
         let bridge_h_raw: Vec<Box<[f64]>> = (0..profile.bridge_zones)
             .map(|_| vec![0.0; n_modes].into_boxed_slice())
             .collect();
+        let si_base_bv: Vec<Box<[f64]>> = (0..profile.bridge_zones)
+            .map(|_| vec![0.0; n_modes].into_boxed_slice())
+            .collect();
+        let si_base_bh: Vec<Box<[f64]>> = (0..profile.bridge_zones)
+            .map(|_| vec![0.0; n_modes].into_boxed_slice())
+            .collect();
+        let fdn_modes: [usize; FDN_CHANNELS] =
+            core::array::from_fn(|i| (i * 4).min(profile.fdn_subspace_modes.min(n_modes) - 1));
 
         let mut body = Self {
             profile,
@@ -300,14 +334,55 @@ impl PluckedResonator {
             top_bank,
             cavity,
             room,
+            fdn_modes,
             rad_l: vec![0.0; n_modes].into_boxed_slice(),
             rad_r: vec![0.0; n_modes].into_boxed_slice(),
             cav_rad_scale: 0.0,
+            plate_radius_m: 0.15,
+            mic_distance_m: tuning.mic_distance_m.clamp(0.25, 2.0),
+            last_room_mix: tuning.room_mix,
             sample_rate_hz,
             simd_level: Level::new(),
+            si_base_sigma: vec![16.0; n_modes].into_boxed_slice(),
+            si_base_bv: si_base_bv.into_boxed_slice(),
+            si_base_bh: si_base_bh.into_boxed_slice(),
+            si_base_rad_l: vec![0.0; n_modes].into_boxed_slice(),
+            si_base_rad_r: vec![0.0; n_modes].into_boxed_slice(),
+            si_base_cav_rad_scale: 0.0,
+            si_base_fdn_phi: [profile.fdn_port_angle; FDN_CHANNELS],
+            si_base_fdn_rt60_s: [tuning.room_rt60_s; FDN_CHANNELS],
+            si_base_fdn_rad_l: [0.0; FDN_CHANNELS],
+            si_base_fdn_rad_r: [0.0; FDN_CHANNELS],
+            bptt_active: false,
+            bptt_sigma_ratio: vec![1.0; n_modes].into_boxed_slice(),
+            bptt_adm_ratio: vec![1.0; n_modes].into_boxed_slice(),
+            bptt_rad_ratio: vec![1.0; n_modes].into_boxed_slice(),
+            bptt_fdn_phi_ratio: [1.0; FDN_CHANNELS],
+            bptt_fdn_rt60_ratio: [1.0; FDN_CHANNELS],
+            bptt_fdn_rad_ratio: [1.0; FDN_CHANNELS],
         };
         body.apply_tuning(tuning);
         Ok(body)
+    }
+
+    /// Borrows the underlying [`UnitaryFdnBank`] owned by [`Self::room`].
+    #[inline]
+    pub fn fdn(&self) -> &UnitaryFdnBank {
+        self.room.fdn()
+    }
+
+    /// Current soundhole monopole volume-velocity radiation scale (`0.0` for sealed shells).
+    #[inline]
+    pub fn cav_rad_scale(&self) -> f64 {
+        self.cav_rad_scale
+    }
+
+    /// Updates cached Rayleigh near-field geometry `(plate_radius_m, mic_distance_m)` used
+    /// when computing [`Self::body_bptt_baseline`].
+    #[inline]
+    pub fn set_rayleigh_geometry(&mut self, plate_radius_m: f64, mic_distance_m: f64) {
+        self.plate_radius_m = plate_radius_m.clamp(0.055, 0.45);
+        self.mic_distance_m = mic_distance_m.clamp(0.25, 2.0);
     }
 
     /// Number of spatial bridge zones (`1..=3`).
@@ -346,6 +421,8 @@ impl PluckedResonator {
         let m_top = tuning.top_mass_kg.max(0.03);
         let inv_sqrt_m = 1.0 / m_top.sqrt();
         let r_mic = tuning.mic_distance_m.clamp(0.25, 2.0);
+        self.mic_distance_m = r_mic;
+        self.last_room_mix = tuning.room_mix;
         let dist_gain = p.dist_gain_num / r_mic;
         let inv_sqrt_r = 1.0 / r_mic.sqrt();
 
@@ -488,33 +565,226 @@ impl PluckedResonator {
             },
         );
 
-        let fdn_modes: [usize; FDN_CHANNELS] =
+        self.fdn_modes =
             core::array::from_fn(|i| (i * 4).min(p.fdn_subspace_modes.min(p.top_modes) - 1));
-        let mut fdn_rl = [0.0_f64; FDN_CHANNELS];
-        let mut fdn_rr = [0.0_f64; FDN_CHANNELS];
+        self.si_base_sigma.copy_from_slice(&self.top_bank.sigma_s_inv[..p.top_modes]);
+        for z in 0..p.bridge_zones {
+            self.si_base_bv[z].copy_from_slice(&self.bridge_v_acc[z].phi[..p.top_modes]);
+            self.si_base_bh[z].copy_from_slice(&self.bridge_h_acc[z].phi[..p.top_modes]);
+        }
+        self.si_base_rad_l.copy_from_slice(&self.rad_l[..p.top_modes]);
+        self.si_base_rad_r.copy_from_slice(&self.rad_r[..p.top_modes]);
+        self.si_base_cav_rad_scale = self.cav_rad_scale;
+
         fill_fdn_radiation_weights(
-            &self.rad_l,
-            &self.rad_r,
-            &fdn_modes,
+            &self.si_base_rad_l,
+            &self.si_base_rad_r,
+            &self.fdn_modes,
             p.fdn_rad_mult,
             0.2,
             1.0,
-            &mut fdn_rl,
-            &mut fdn_rr,
+            &mut self.si_base_fdn_rad_l,
+            &mut self.si_base_fdn_rad_r,
         );
-        let fdn_phi = [p.fdn_port_angle; FDN_CHANNELS];
         for ch in 0..FDN_CHANNELS {
-            self.room.set_channel_rt60_seconds(
-                ch,
+            self.si_base_fdn_phi[ch] = p.fdn_port_angle;
+            self.si_base_fdn_rt60_s[ch] =
                 (tuning.room_rt60_s * (0.88 + 0.015 * ch as f64))
-                    .clamp(p.fdn_rt60_clamp.0, p.fdn_rt60_clamp.1),
-            );
+                    .clamp(p.fdn_rt60_clamp.0, p.fdn_rt60_clamp.1);
         }
-        self.room.set_port_angles(&fdn_phi);
-        self.room.set_radiation_weights(&fdn_rl, &fdn_rr);
-        self.room.set_room_mix(tuning.room_mix);
+        self.apply_bptt_overlay_and_finalize();
+    }
 
+    fn apply_bptt_overlay_and_finalize(&mut self) {
+        let p = self.profile;
+        let n_modes = p.top_modes;
+        if self.bptt_active {
+            for k in 0..n_modes {
+                self.top_bank.sigma_s_inv[k] =
+                    (self.si_base_sigma[k] * self.bptt_sigma_ratio[k]).clamp(0.5, 18_000.0);
+                let adm_r = self.bptt_adm_ratio[k];
+                for z in 0..p.bridge_zones {
+                    self.bridge_v_acc[z].phi[k] = self.si_base_bv[z][k] * adm_r;
+                    self.bridge_h_acc[z].phi[k] = self.si_base_bh[z][k] * adm_r;
+                }
+                let rad_r = self.bptt_rad_ratio[k];
+                self.rad_l[k] = self.si_base_rad_l[k] * rad_r;
+                self.rad_r[k] = self.si_base_rad_r[k] * rad_r;
+            }
+            let max_rt60 = p.fdn_rt60_clamp.1;
+            let mut fdn_phi = [0.0_f64; FDN_CHANNELS];
+            let mut fdn_rl = [0.0_f64; FDN_CHANNELS];
+            let mut fdn_rr = [0.0_f64; FDN_CHANNELS];
+            for ch in 0..FDN_CHANNELS {
+                fdn_phi[ch] =
+                    (self.si_base_fdn_phi[ch] * self.bptt_fdn_phi_ratio[ch]).clamp(0.0, 0.25);
+                let rt60 = (self.si_base_fdn_rt60_s[ch] * self.bptt_fdn_rt60_ratio[ch])
+                    .clamp(0.04, max_rt60);
+                self.room.set_channel_rt60_seconds(ch, rt60);
+                fdn_rl[ch] = self.si_base_fdn_rad_l[ch] * self.bptt_fdn_rad_ratio[ch];
+                fdn_rr[ch] = self.si_base_fdn_rad_r[ch] * self.bptt_fdn_rad_ratio[ch];
+            }
+            self.room.set_port_angles(&fdn_phi);
+            self.room.set_radiation_weights(&fdn_rl, &fdn_rr);
+            if self.cavity.is_some() {
+                let base_t1 = 0.5 * (self.si_base_rad_l[0] + self.si_base_rad_r[0]);
+                let cur_t1 = 0.5 * (self.rad_l[0] + self.rad_r[0]);
+                if base_t1.abs() > 1e-12 {
+                    self.cav_rad_scale =
+                        self.si_base_cav_rad_scale * (cur_t1 / base_t1).clamp(0.4, 2.5);
+                }
+            }
+        } else {
+            self.top_bank.sigma_s_inv[..n_modes].copy_from_slice(&self.si_base_sigma);
+            for z in 0..p.bridge_zones {
+                self.bridge_v_acc[z].phi[..n_modes].copy_from_slice(&self.si_base_bv[z]);
+                self.bridge_h_acc[z].phi[..n_modes].copy_from_slice(&self.si_base_bh[z]);
+            }
+            self.rad_l[..n_modes].copy_from_slice(&self.si_base_rad_l);
+            self.rad_r[..n_modes].copy_from_slice(&self.si_base_rad_r);
+            self.cav_rad_scale = self.si_base_cav_rad_scale;
+            self.room.set_port_angles(&self.si_base_fdn_phi);
+            for ch in 0..FDN_CHANNELS {
+                self.room
+                    .set_channel_rt60_seconds(ch, self.si_base_fdn_rt60_s[ch]);
+            }
+            self.room
+                .set_radiation_weights(&self.si_base_fdn_rad_l, &self.si_base_fdn_rad_r);
+        }
+        self.room.set_room_mix(self.last_room_mix);
         self.finalize_caches();
+    }
+
+    /// Captures the un-attenuated SI [`PassiveBodyBaseline`] (free of any Stage-2 BPTT overlay)
+    /// across all `top_modes`. Multi-zone instruments report sign-preserving RMS bridge admittance
+    /// across active zones.
+    pub fn body_bptt_baseline(&self) -> Result<PassiveBodyBaseline, &'static str> {
+        let p = self.profile;
+        let n_modes = p.top_modes;
+        let n_zones = p.bridge_zones;
+        let mut bw_v = Vec::with_capacity(n_modes);
+        let mut bw_h = Vec::with_capacity(n_modes);
+        let mut rad_l = Vec::with_capacity(n_modes);
+        let mut rad_r = Vec::with_capacity(n_modes);
+        let inv_z = 1.0 / n_zones as f64;
+        for k in 0..n_modes {
+            if n_zones == 1 {
+                bw_v.push(self.si_base_bv[0][k]);
+                bw_h.push(self.si_base_bh[0][k]);
+            } else {
+                let (mut sv, mut sh, mut sum_v, mut sum_h) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for z in 0..n_zones {
+                    let v = self.si_base_bv[z][k];
+                    let h = self.si_base_bh[z][k];
+                    sv += v * v;
+                    sh += h * h;
+                    sum_v += v;
+                    sum_h += h;
+                }
+                bw_v.push((sv * inv_z).sqrt().copysign(if sum_v < 0.0 { -1.0 } else { 1.0 }));
+                bw_h.push((sh * inv_z).sqrt().copysign(if sum_h < 0.0 { -1.0 } else { 1.0 }));
+            }
+            let eff = RayleighNearfieldFilter::nearfield_efficiency(
+                self.top_bank.freq_hz[k],
+                self.plate_radius_m,
+                self.mic_distance_m,
+            );
+            rad_l.push(self.si_base_rad_l[k] * eff);
+            rad_r.push(self.si_base_rad_r[k] * eff);
+        }
+        let mut fdn_gain = Vec::with_capacity(FDN_CHANNELS);
+        let sr = self.sample_rate_hz.max(1.0);
+        let fdn = self.room.fdn();
+        for ch in 0..FDN_CHANNELS {
+            let tau = fdn.lens[ch] as f64 / sr;
+            let rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
+            let g = (-6.907_755_278_982_137 * tau / rt60)
+                .exp()
+                .clamp(1e-6, 0.999_999_999);
+            fdn_gain.push(g);
+        }
+        Ok(PassiveBodyBaseline {
+            freq_hz: self.top_bank.freq_hz[..n_modes].to_vec(),
+            sigma_s_inv: self.si_base_sigma.to_vec(),
+            bw_v,
+            bw_h,
+            rad_l,
+            rad_r,
+            fdn_phi: self.si_base_fdn_phi.to_vec(),
+            fdn_gain,
+            fdn_rad_l: self.si_base_fdn_rad_l.to_vec(),
+            fdn_rad_r: self.si_base_fdn_rad_r.to_vec(),
+        })
+    }
+
+    /// Validates and caches a strictly passive Stage-2 [`PassiveBodyBpttPreset`] off the audio
+    /// thread so subsequent RT `apply_tuning`/`prepare` calls stay strictly allocation-free.
+    pub fn apply_body_bptt_preset(
+        &mut self,
+        preset: &PassiveBodyBpttPreset,
+    ) -> Result<(), &'static str> {
+        preset.validate()?;
+        let baseline = self.body_bptt_baseline()?;
+        let ops = preset.project(&baseline);
+        let n_modes = self.profile.top_modes;
+        let nm = n_modes.min(ops.sigma_s_inv.len());
+        for k in 0..nm {
+            let base_sig = baseline.sigma_s_inv[k].max(1e-9);
+            self.bptt_sigma_ratio[k] = (ops.sigma_s_inv[k] / base_sig).clamp(0.05, 20.0);
+            let base_bv = baseline.bw_v[k];
+            let base_bh = baseline.bw_h[k];
+            self.bptt_adm_ratio[k] = if base_bv.abs() > 1e-12 {
+                (ops.bw_v[k] / base_bv).clamp(0.05, 20.0)
+            } else if base_bh.abs() > 1e-12 {
+                (ops.bw_h[k] / base_bh).clamp(0.05, 20.0)
+            } else {
+                1.0
+            };
+            let base_rl = baseline.rad_l[k];
+            let base_rr = baseline.rad_r[k];
+            self.bptt_rad_ratio[k] = if base_rl.abs() > 1e-12 {
+                (ops.rad_l[k] / base_rl).clamp(0.05, 20.0)
+            } else if base_rr.abs() > 1e-12 {
+                (ops.rad_r[k] / base_rr).clamp(0.05, 20.0)
+            } else {
+                1.0
+            };
+        }
+        for k in nm..n_modes {
+            self.bptt_sigma_ratio[k] = 1.0;
+            self.bptt_adm_ratio[k] = 1.0;
+            self.bptt_rad_ratio[k] = 1.0;
+        }
+        let max_rt60 = self.profile.fdn_rt60_clamp.1;
+        let sr = self.sample_rate_hz.max(1.0);
+        let fdn = self.room.fdn();
+        for ch in 0..FDN_CHANNELS {
+            if ch < ops.fdn_gain.len() {
+                let base_phi = self.si_base_fdn_phi[ch].max(1e-9);
+                self.bptt_fdn_phi_ratio[ch] = (ops.fdn_phi[ch] / base_phi).clamp(0.0, 20.0);
+                let g = ops.fdn_gain[ch].clamp(1e-6, 0.999_999);
+                let tau = fdn.lens[ch] as f64 / sr;
+                let rt60 = (-6.907_755_278_982_137 * tau / g.ln()).clamp(0.04, max_rt60);
+                let base_rt60 = self.si_base_fdn_rt60_s[ch].max(1e-3);
+                self.bptt_fdn_rt60_ratio[ch] = (rt60 / base_rt60).clamp(0.05, 20.0);
+                let base_rl = self.si_base_fdn_rad_l[ch];
+                let base_rr = self.si_base_fdn_rad_r[ch];
+                self.bptt_fdn_rad_ratio[ch] = if base_rl.abs() > 1e-12 {
+                    (ops.fdn_rad_l[ch] / base_rl).clamp(0.05, 20.0)
+                } else if base_rr.abs() > 1e-12 {
+                    (ops.fdn_rad_r[ch] / base_rr).clamp(0.05, 20.0)
+                } else {
+                    1.0
+                };
+            } else {
+                self.bptt_fdn_phi_ratio[ch] = 1.0;
+                self.bptt_fdn_rt60_ratio[ch] = 1.0;
+                self.bptt_fdn_rad_ratio[ch] = 1.0;
+            }
+        }
+        self.bptt_active = true;
+        self.apply_bptt_overlay_and_finalize();
+        Ok(())
     }
 
     fn finalize_caches(&mut self) {

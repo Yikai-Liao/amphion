@@ -14,10 +14,11 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::instruments::chordophones::{
-    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
+    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
 };
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
 use amphion_core::instruments::chordophones::guitar::GuitarBody;
+use amphion_core::instruments::chordophones::plucked::PluckedResonator;
 use amphion_core::instruments::{
     DefaultPresetSpec, Instrument, InstrumentId, PhysicalCalibrationPreset, apply_preset,
 };
@@ -492,8 +493,9 @@ fn build_model_from_bowed_corpus(
     .map_err(str::to_string)
 }
 
-fn build_model_from_guitar_body(
-    body: &GuitarBody,
+fn build_modal_fdn_model(
+    src_fdn: &UnitaryFdnBank,
+    fdn_modes: &[usize],
     baseline: &PassiveBodyBaseline,
     sr_f: f64,
 ) -> Result<ModalFdnBpttModel, String> {
@@ -508,7 +510,6 @@ fn build_model_from_guitar_body(
         },
         sr_f,
     )?;
-    let src_fdn = body.fdn();
     let fc = src_fdn.channels;
     let mut delays = Vec::with_capacity(fc);
     let mut rt60s = Vec::with_capacity(fc);
@@ -528,7 +529,6 @@ fn build_model_from_guitar_body(
         fdn.rad_r[ch] = baseline.fdn_rad_r[ch];
     }
     let modal_rad = baseline.modal_rad_mono();
-    let coupled_modes = body.fdn_modes.to_vec();
     ModalFdnBpttModel::new(
         bank,
         nm,
@@ -537,9 +537,25 @@ fn build_model_from_guitar_body(
         baseline.bw_h.clone(),
         modal_rad,
         Some(fdn),
-        coupled_modes,
+        fdn_modes.to_vec(),
     )
     .map_err(str::to_string)
+}
+
+fn build_model_from_guitar_body(
+    body: &GuitarBody,
+    baseline: &PassiveBodyBaseline,
+    sr_f: f64,
+) -> Result<ModalFdnBpttModel, String> {
+    build_modal_fdn_model(body.fdn(), &body.fdn_modes, baseline, sr_f)
+}
+
+fn build_model_from_plucked_resonator(
+    body: &PluckedResonator,
+    baseline: &PassiveBodyBaseline,
+    sr_f: f64,
+) -> Result<ModalFdnBpttModel, String> {
+    build_modal_fdn_model(body.fdn(), &body.fdn_modes, baseline, sr_f)
 }
 
 fn dispatch_midi_event(inst: &mut dyn Instrument, ev: MidiEvent) {
@@ -668,6 +684,69 @@ fn capture_bowed_bridge_drive(
                     ev_idx += 1;
                 }
                 let (_, (dv, dh)) = g.step_frame_with_bridge_drive();
+                drive_v[f] = dv;
+                drive_h[f] = dh;
+            }
+            Ok(Some(BowedBridgeCapture {
+                model,
+                baseline,
+                base_bw_l: Vec::new(),
+                drive_v,
+                drive_h,
+                drive_l: Vec::new(),
+                aux_rad: Vec::new(),
+            }))
+        }
+        InstrumentId::Guzheng => {
+            let mut gz = Guzheng::new(sr_f)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut gz, p)?;
+            }
+            gz.prepare(sr_f, 128)?;
+            gz.reset();
+            let baseline = gz.body_bptt_baseline()?;
+            let model = build_model_from_plucked_resonator(gz.body(), &baseline, sr_f)?;
+            let mut ev_idx = 0_usize;
+            for f in 0..total_frames {
+                while ev_idx < events.len()
+                    && ((events[ev_idx].seconds * sr_f).round() as usize) <= f
+                {
+                    dispatch_midi_event(&mut gz, events[ev_idx]);
+                    ev_idx += 1;
+                }
+                let (_, (dv, dh)) = gz.step_frame_with_bridge_drive();
+                drive_v[f] = dv;
+                drive_h[f] = dh;
+                aux_rad[f] = gz.last_cavity_rad();
+            }
+            Ok(Some(BowedBridgeCapture {
+                model,
+                baseline,
+                base_bw_l: Vec::new(),
+                drive_v,
+                drive_h,
+                drive_l: Vec::new(),
+                aux_rad,
+            }))
+        }
+        InstrumentId::Pipa => {
+            let mut pp = Pipa::new(sr_f)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut pp, p)?;
+            }
+            pp.prepare(sr_f, 128)?;
+            pp.reset();
+            let baseline = pp.body_bptt_baseline()?;
+            let model = build_model_from_plucked_resonator(pp.body(), &baseline, sr_f)?;
+            let mut ev_idx = 0_usize;
+            for f in 0..total_frames {
+                while ev_idx < events.len()
+                    && ((events[ev_idx].seconds * sr_f).round() as usize) <= f
+                {
+                    dispatch_midi_event(&mut pp, events[ev_idx]);
+                    ev_idx += 1;
+                }
+                let (_, (dv, dh)) = pp.step_frame_with_bridge_drive();
                 drive_v[f] = dv;
                 drive_h[f] = dh;
             }
@@ -1215,16 +1294,22 @@ fn run(cli: CliArgs) -> Result<(), String> {
             master.len(),
             active_preset.as_ref(),
         )? {
+            let (src_label, drv_label) = match spec.id {
+                InstrumentId::Guzheng => ("live_plucked_resonator_128m", "real_bridge_vh+a0"),
+                InstrumentId::Pipa => ("live_plucked_resonator_128m", "real_bridge_vh_sealed"),
+                InstrumentId::ClassicalGuitar => ("live_guitar_body_128m", "real_bridge_vh"),
+                _ => ("live_bowed_corpus_128m", "real_bridge_3ch_vh_long_rosin+a0"),
+            };
             (
                 cap.model,
                 cap.baseline,
                 Some(cap.base_bw_l),
-                "live_bowed_corpus_128m",
+                src_label,
                 cap.drive_v,
                 cap.drive_h,
                 cap.drive_l,
                 cap.aux_rad,
-                "real_bridge_3ch_vh_long_rosin+a0",
+                drv_label,
             )
         } else if spec.name == "snare" {
             let (tap_v, tap_h, bundle) = record_snare_excitation_and_bundle(
@@ -1293,7 +1378,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         let n_parity = cli
             .bptt_parity_knots
             .unwrap_or(spec.default_bptt_parity_knots);
-        let bounds = if matches!(spec.name, "violin" | "guitar" | "cello") {
+        let bounds = if matches!(spec.name, "violin" | "guitar" | "cello" | "guzheng" | "pipa") {
             // Anchor lower sigma and upper FDN gain bounds strictly outside the SI baseline
             // so identity initialization has zero saturated/dead-gradient modes or FDN channels.
             let min_base_sig = baseline
@@ -1306,35 +1391,55 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 .iter()
                 .copied()
                 .fold(0.0_f64, f64::max);
-            let (f_max_hz, sig_floor, max_adm_log, max_rad_log, fdn_phi_max) = match spec.name {
-                "guitar" => (
-                    10_000.0,
-                    (0.65 * min_base_sig).clamp(4.0, 20.0),
-                    0.08,
-                    0.25,
-                    0.70,
-                ),
-                "cello" => (
-                    14_500.0,
-                    (0.85 * min_base_sig).clamp(24.0, 38.0),
-                    0.025,
-                    0.24,
-                    0.030,
-                ),
-                _ => (
-                    15_000.0,
-                    (0.85 * min_base_sig).clamp(15.0, 34.0),
-                    0.06,
-                    0.28,
-                    0.056,
-                ),
-            };
+            let (f_max_hz, sig_floor, max_adm_log, max_rad_log, fdn_phi_max, max_fdn_rad_log) =
+                match spec.name {
+                    "guitar" => (
+                        10_000.0,
+                        (0.65 * min_base_sig).clamp(4.0, 20.0),
+                        0.08,
+                        0.25,
+                        0.70,
+                        0.25,
+                    ),
+                    "guzheng" => (
+                        13_000.0,
+                        (0.65 * min_base_sig).clamp(4.0, 20.0),
+                        0.45,
+                        0.90,
+                        0.24,
+                        0.60,
+                    ),
+                    "pipa" => (
+                        14_000.0,
+                        (0.65 * min_base_sig).clamp(4.0, 20.0),
+                        0.45,
+                        0.90,
+                        0.24,
+                        0.60,
+                    ),
+                    "cello" => (
+                        14_500.0,
+                        (0.85 * min_base_sig).clamp(24.0, 38.0),
+                        0.025,
+                        0.24,
+                        0.030,
+                        0.25,
+                    ),
+                    _ => (
+                        15_000.0,
+                        (0.85 * min_base_sig).clamp(15.0, 34.0),
+                        0.06,
+                        0.28,
+                        0.056,
+                        0.25,
+                    ),
+                };
             PassiveBodyBpttBounds {
                 f_min_hz: spec.body_f_min_hz,
                 f_max_hz,
-                // Keep closed-loop bowed-string Schur bridge mobility stable (`max_admittance_log`)
-                // while allowing every mode across the corpus band (including rosin air) and
-                // close-mic FDN channel unsaturated gradients.
+                // Keep closed-loop string Schur bridge mobility stable (`max_admittance_log`)
+                // while allowing every mode across the body band and close-mic FDN channel
+                // unsaturated gradients.
                 sigma_min_s_inv: sig_floor,
                 max_admittance_log: max_adm_log,
                 max_rad_log,
@@ -1342,7 +1447,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 fdn_phi_max_rad: fdn_phi_max,
                 fdn_gain_min: 0.05,
                 fdn_gain_max: (max_base_gain + 0.05).clamp(0.88, 0.97),
-                max_fdn_rad_log: 0.25,
+                max_fdn_rad_log,
                 ..PassiveBodyBpttBounds::default()
             }
         } else {
@@ -1601,6 +1706,56 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 brk_s2.narrowband_comb_penalty,
                 brk_s2.dynamics_corr_penalty,
                 brk_s2.register_balance_penalty,
+            );
+        } else if spec.name == "guzheng" {
+            let mut gz_post = Guzheng::new(sr_f)?;
+            if let Some(ref p) = active_preset {
+                apply_preset_strict(spec, &mut gz_post, p)?;
+            }
+            gz_post.apply_body_bptt_preset(&s2_res.preset)?;
+            let rendered_s2 = render_instrument_events(&mut gz_post, &events, sr, master.len(), 128)?;
+            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
+            println!(
+                "[v3 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2} att={:.2} ovt={:.2}",
+                spec.name,
+                brk_s2.total_loss,
+                brk_s2.total_loss - brk.total_loss,
+                brk_s2.erb_mae_db,
+                brk_s2.octave10_mae_db,
+                brk_s2.stft_mae_db,
+                brk_s2.envelope_mae_db,
+                brk_s2.worst_1s_stft_penalty,
+                brk_s2.narrowband_comb_penalty,
+                brk_s2.dynamics_corr_penalty,
+                brk_s2.register_balance_penalty,
+                brk_s2.texture_hnr_penalty,
+                brk_s2.attack_transient_mae_db,
+                brk_s2.overtone_chime_mae_db,
+            );
+        } else if spec.name == "pipa" {
+            let mut pp_post = Pipa::new(sr_f)?;
+            if let Some(ref p) = active_preset {
+                apply_preset_strict(spec, &mut pp_post, p)?;
+            }
+            pp_post.apply_body_bptt_preset(&s2_res.preset)?;
+            let rendered_s2 = render_instrument_events(&mut pp_post, &events, sr, master.len(), 128)?;
+            let brk_s2 = evaluate_objective_breakdown(&master, &events, &rendered_s2.mono, &s1_cfg);
+            println!(
+                "[v3 Breakdown + Stage-2 BPTT | {}] total={:.3} (delta={:+.3}) | erb={:.2} oct10={:.2} stft={:.2} env={:.2} | w1s={:.2} comb={:.2} dyn={:.2} reg={:.2} tex={:.2} att={:.2} ovt={:.2}",
+                spec.name,
+                brk_s2.total_loss,
+                brk_s2.total_loss - brk.total_loss,
+                brk_s2.erb_mae_db,
+                brk_s2.octave10_mae_db,
+                brk_s2.stft_mae_db,
+                brk_s2.envelope_mae_db,
+                brk_s2.worst_1s_stft_penalty,
+                brk_s2.narrowband_comb_penalty,
+                brk_s2.dynamics_corr_penalty,
+                brk_s2.register_balance_penalty,
+                brk_s2.texture_hnr_penalty,
+                brk_s2.attack_transient_mae_db,
+                brk_s2.overtone_chime_mae_db,
             );
         }
         if let Some(ref out_bptt) = cli.out_stage2 {

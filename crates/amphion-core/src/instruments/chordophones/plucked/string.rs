@@ -14,8 +14,10 @@ use std::f64::consts::PI;
 const MAX_LIVE_DRAW_SECONDS: f64 = 0.011;
 /// Energy threshold below which an unplucked idle string sleeps in `O(1)` when not in lossless audit.
 const IDLE_SLEEP_ENERGY_J: f64 = 1.0e-22;
-/// Exponential decay constant (`s`) for the causal axial slip-release soundboard shockwave.
-const RELEASE_SHOCK_TAU_S: f64 = 0.0009;
+/// Fast/slow decay constants (`s`) for the causal 2-stage alpha-pulse axial slip-release
+/// soundboard shockwave (`f_shock = shock_slow_n - shock_fast_n`, peaking around `1.4 ms`).
+const RELEASE_SHOCK_TAU_FAST_S: f64 = 0.0007;
+const RELEASE_SHOCK_TAU_SLOW_S: f64 = 0.0032;
 /// Minimum active release-shock threshold (`N`) before silencing in `O(1)`.
 const RELEASE_SHOCK_EPS_N: f64 = 1.0e-9;
 
@@ -132,7 +134,8 @@ pub struct PluckedString {
     pluck_grain_phase: f64,
     pluck_asperity_depth: f64,
     last_pluck_force_n: f64,
-    release_shock_n: f64,
+    shock_slow_n: f64,
+    shock_fast_n: f64,
     pending_axial_bridge_force_n: f64,
     plant_steps_remaining: u16,
     plant_damp_s_inv: f64,
@@ -251,7 +254,8 @@ impl PluckedString {
             pluck_grain_phase: 0.0,
             pluck_asperity_depth: 0.14,
             last_pluck_force_n: 0.0,
-            release_shock_n: 0.0,
+            shock_slow_n: 0.0,
+            shock_fast_n: 0.0,
             pending_axial_bridge_force_n: 0.0,
             plant_steps_remaining: 0,
             plant_damp_s_inv: 1_400.0,
@@ -310,7 +314,8 @@ impl PluckedString {
         self.pluck_slide_m = 0.0;
         self.pluck_grain_phase = 0.0;
         self.last_pluck_force_n = 0.0;
-        self.release_shock_n = 0.0;
+        self.shock_slow_n = 0.0;
+        self.shock_fast_n = 0.0;
         self.pending_axial_bridge_force_n = 0.0;
         self.plant_steps_remaining = 0;
         self.pending_pluck = None;
@@ -335,7 +340,8 @@ impl PluckedString {
         self.awake
             || self.plant_steps_remaining > 0
             || self.pluck.engaged
-            || self.release_shock_n.abs() > RELEASE_SHOCK_EPS_N
+            || self.shock_slow_n.abs() > RELEASE_SHOCK_EPS_N
+            || self.shock_fast_n.abs() > RELEASE_SHOCK_EPS_N
     }
 
     /// Consumes the causal axial nail-scrape / slip-release bridge force (`N`) emitted by the
@@ -697,7 +703,8 @@ impl PluckedString {
         let w_v0 = self.vert_bank.current_port_displacement(&self.pluck_v_acc);
         let w_h0 = self.horiz_bank.current_port_displacement(&self.pluck_h_acc);
         self.last_pluck_force_n = 0.0;
-        self.release_shock_n = 0.0;
+        self.shock_slow_n = 0.0;
+        self.shock_fast_n = 0.0;
         self.pluck.trigger(pull_vel, angle, f_slip_n);
         self.pluck.finger_pos_m = cos_a * w_v0 + sin_a * w_h0;
     }
@@ -773,11 +780,14 @@ impl PluckedString {
                 let sav_after = self.horiz_bank.sav_energy_j();
                 ext_work_j += sav_after - sav_before;
                 if !lossless_audit && self.last_pluck_force_n > 0.0 {
-                    self.release_shock_n = 0.042 * self.last_pluck_force_n;
-                    self.pending_axial_bridge_force_n += self.release_shock_n;
-                    self.release_shock_n *= (-dt / RELEASE_SHOCK_TAU_S).exp();
+                    let amp = 0.075 * self.last_pluck_force_n;
+                    self.shock_slow_n += amp;
+                    self.shock_fast_n += amp;
+                    self.shock_slow_n *= (-dt / RELEASE_SHOCK_TAU_SLOW_S).exp();
+                    self.shock_fast_n *= (-dt / RELEASE_SHOCK_TAU_FAST_S).exp();
                 } else {
-                    self.release_shock_n = 0.0;
+                    self.shock_slow_n = 0.0;
+                    self.shock_fast_n = 0.0;
                 }
                 self.last_pluck_force_n = 0.0;
             }
@@ -785,11 +795,16 @@ impl PluckedString {
         }
 
         // 3. Strictly unforced passive free decay (optional fret buzz + DAFx25 SAV).
-        if !lossless_audit && self.release_shock_n.abs() > RELEASE_SHOCK_EPS_N {
-            self.pending_axial_bridge_force_n = self.release_shock_n;
-            self.release_shock_n *= (-dt / RELEASE_SHOCK_TAU_S).exp();
+        if !lossless_audit
+            && (self.shock_slow_n.abs() > RELEASE_SHOCK_EPS_N
+                || self.shock_fast_n.abs() > RELEASE_SHOCK_EPS_N)
+        {
+            self.pending_axial_bridge_force_n = self.shock_slow_n - self.shock_fast_n;
+            self.shock_slow_n *= (-dt / RELEASE_SHOCK_TAU_SLOW_S).exp();
+            self.shock_fast_n *= (-dt / RELEASE_SHOCK_TAU_FAST_S).exp();
         } else {
-            self.release_shock_n = 0.0;
+            self.shock_slow_n = 0.0;
+            self.shock_fast_n = 0.0;
         }
         let diss_v = if !self.fret_enabled {
             self.vert_bank.step_exact_simd_with_dissipation(None)
@@ -856,7 +871,8 @@ impl PluckedString {
         self.fret_bed.lossless_audit = enabled;
         if enabled {
             self.last_pluck_force_n = 0.0;
-            self.release_shock_n = 0.0;
+            self.shock_slow_n = 0.0;
+            self.shock_fast_n = 0.0;
             self.pending_axial_bridge_force_n = 0.0;
         }
     }

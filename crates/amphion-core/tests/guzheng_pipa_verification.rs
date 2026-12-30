@@ -7,7 +7,7 @@
 use amphion_core::MacroParams;
 use amphion_core::instruments::chordophones::plucked::RayleighNearfieldFilter;
 use amphion_core::instruments::chordophones::{Guzheng, Pipa};
-use amphion_core::instruments::Instrument;
+use amphion_core::instruments::{Instrument, PassiveBodyBpttBounds, PassiveBodyBpttPreset};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use std::f64::consts::TAU;
 
@@ -576,4 +576,206 @@ fn guzheng_set_macros_preserves_active_midi_for_chromatic_note_off() {
         "Guzheng set_macros(room_mix=0) broke note_off(67): after={after_dry:.3e} vs baseline={baseline:.3e} ({:.1}x)",
         after_dry / baseline
     );
+}
+
+#[test]
+fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
+    fn check_bptt<T: Instrument>(
+        label: &str,
+        inst: &mut T,
+        note: u8,
+        get_base: impl Fn(&T) -> Result<amphion_core::instruments::PassiveBodyBaseline, &'static str>,
+        apply_bptt: impl Fn(&mut T, &PassiveBodyBpttPreset) -> Result<(), &'static str>,
+    ) {
+        let render_phrase = |m: &mut T| -> (Vec<f32>, Vec<f32>) {
+            m.reset();
+            let mut out_l = Vec::with_capacity(48 * 128);
+            let mut out_r = Vec::with_capacity(48 * 128);
+            let mut l = [0.0_f32; 128];
+            let mut r = [0.0_f32; 128];
+            m.note_on(note, 0.82);
+            for _ in 0..48 {
+                m.process_block(&mut l, &mut r);
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+            (out_l, out_r)
+        };
+
+        let (base_l, base_r) = render_phrase(inst);
+        let baseline = get_base(inst).expect("body_bptt_baseline");
+        assert_eq!(baseline.n_modes(), 128, "{label}: expected 128 top modes");
+        assert_eq!(baseline.fdn_channels(), 16, "{label}: expected 16 FDN channels");
+        assert!(baseline.sigma_s_inv.iter().all(|&s| s.is_finite() && s > 0.0));
+
+        // 1. Identity BPTT preset must reproduce baseline output bit-identically in f32.
+        let id_preset = PassiveBodyBpttPreset::identity(
+            label,
+            &baseline,
+            16,
+            8,
+            PassiveBodyBpttBounds::default(),
+        )
+        .expect("identity BPTT preset");
+        apply_bptt(inst, &id_preset).expect("apply identity BPTT preset");
+        let (id_l, id_r) = render_phrase(inst);
+        let max_id_diff = base_l
+            .iter()
+            .zip(&id_l)
+            .chain(base_r.iter().zip(&id_r))
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+        assert!(
+            max_id_diff < 1e-6,
+            "{label}: identity BPTT preset differed from baseline by {max_id_diff:.3e}"
+        );
+        eprintln!("{label}_bptt: identity max_abs_diff={max_id_diff:.3e}");
+
+        // 2. Non-trivial passive BPTT preset alters timbre cleanly without NaN/Inf,
+        //    is idempotent on repeated application, obeys Theorems 1 & 2 (< 1e-10),
+        //    and stays strictly zero-alloc on the RT audio thread.
+        let mut active = id_preset;
+        for (i, v) in active.damp_knots.iter_mut().enumerate() {
+            *v = 0.25 * (i as f64 * 0.5).sin();
+        }
+        for (i, v) in active.admittance_knots.iter_mut().enumerate() {
+            *v = 0.20 * (i as f64 * 0.4).cos();
+        }
+        for (i, v) in active.rad_gain_knots.iter_mut().enumerate() {
+            *v = 0.30 * (i as f64 * 0.35 + 0.3).sin();
+        }
+        for (i, v) in active.rad_parity_knots.iter_mut().enumerate() {
+            *v = 0.15 * if i % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        for (ch, v) in active.fdn_phi_logits.iter_mut().enumerate() {
+            *v = 0.22 * (ch as f64 * 0.3).sin();
+        }
+        for (ch, v) in active.fdn_gain_logits.iter_mut().enumerate() {
+            *v = -0.15 + 0.02 * (ch as f64);
+        }
+        for (ch, v) in active.fdn_rad_log.iter_mut().enumerate() {
+            *v = 0.25 * (ch as f64 * 0.5).cos();
+        }
+
+        apply_bptt(inst, &active).expect("apply active BPTT preset");
+        let (mod1_l, mod1_r) = render_phrase(inst);
+        assert!(mod1_l.iter().chain(&mod1_r).all(|v| v.is_finite()));
+        let max_mod_diff = base_l
+            .iter()
+            .zip(&mod1_l)
+            .chain(base_r.iter().zip(&mod1_r))
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+        assert!(
+            max_mod_diff > 1e-4,
+            "{label}: non-trivial BPTT preset had negligible effect ({max_mod_diff:.3e})"
+        );
+
+        // Idempotency across repeated apply_body_bptt_preset() calls.
+        apply_bptt(inst, &active).expect("re-apply active BPTT preset");
+        let (mod2_l, mod2_r) = render_phrase(inst);
+        let max_repeat_diff = mod1_l
+            .iter()
+            .zip(&mod2_l)
+            .chain(mod1_r.iter().zip(&mod2_r))
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+        assert!(
+            max_repeat_diff == 0.0,
+            "{label}: repeated BPTT application drifted by {max_repeat_diff:.3e}"
+        );
+
+        assert_energy_theorems(&format!("{label}_bptt"), inst, note, 0.0);
+
+        let mut l = [0.0_f32; 128];
+        let mut r = [0.0_f32; 128];
+        let macros = MacroParams::default();
+        assert_no_alloc(|| {
+            inst.prepare(SR_48K, 128).unwrap();
+            inst.reset();
+            inst.set_macros(&macros);
+            inst.note_on(note, 0.8);
+            inst.process_block(&mut l, &mut r);
+            inst.note_off(note);
+            inst.process_block(&mut l, &mut r);
+        });
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+    }
+
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    check_bptt(
+        "guzheng",
+        &mut gz,
+        62,
+        Guzheng::body_bptt_baseline,
+        Guzheng::apply_body_bptt_preset,
+    );
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa");
+    check_bptt(
+        "pipa",
+        &mut pp,
+        50,
+        Pipa::body_bptt_baseline,
+        Pipa::apply_body_bptt_preset,
+    );
+
+    // Studio FDN presence & strict dry decoupling check.
+    let measure_fdn = |label: &str, inst: &mut dyn Instrument, notes: &[(usize, u8, f64)]| {
+        let render = |m: &mut dyn Instrument, room_mix: f64| -> (Vec<f32>, Vec<f32>, f64) {
+            m.reset();
+            m.set_macros(&MacroParams {
+                room_mix,
+                ..MacroParams::default()
+            });
+            let mut l = [0.0_f32; 128];
+            let mut r = [0.0_f32; 128];
+            let mut out_l = Vec::with_capacity(300 * 128);
+            let mut out_r = Vec::with_capacity(300 * 128);
+            let mut max_wave = 0.0_f64;
+            for blk in 0..300 {
+                for &(b, n, v) in notes {
+                    if blk == b {
+                        m.note_on(n, v);
+                    }
+                }
+                m.process_block(&mut l, &mut r);
+                max_wave = max_wave.max(m.energy_ledger().wave_j);
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+            (out_l, out_r, max_wave)
+        };
+        let (dry_l, dry_r, dry_wave) = render(inst, 0.0);
+        let (wet_l, wet_r, wet_wave) = render(inst, 0.5);
+        assert_eq!(dry_wave, 0.0, "{label}: room_mix=0.0 leaked FDN wave energy {dry_wave:.3e}");
+        assert!(wet_wave > 0.0, "{label}: room_mix=0.5 produced zero FDN wave energy");
+
+        let mut dry_sq = 0.0_f64;
+        let mut diff_sq = 0.0_f64;
+        let mut ll = 0.0_f64;
+        let mut rr = 0.0_f64;
+        let mut lr = 0.0_f64;
+        for i in 0..dry_l.len() {
+            let dl = f64::from(dry_l[i]);
+            let dr = f64::from(dry_r[i]);
+            let wl = f64::from(wet_l[i]);
+            let wr = f64::from(wet_r[i]);
+            dry_sq += dl * dl + dr * dr;
+            let el = wl - dl;
+            let er = wr - dr;
+            diff_sq += el * el + er * er;
+            ll += wl * wl;
+            rr += wr * wr;
+            lr += wl * wr;
+        }
+        let wet_dry_db = 10.0 * (diff_sq / dry_sq.max(1e-24)).log10();
+        let corr = lr / (ll * rr).sqrt().max(1e-24);
+        eprintln!("{label}: wet-dry={wet_dry_db:.2} dB, stereo_corr={corr:.3}, dry_wave={dry_wave:.1e}");
+        assert!(
+            wet_dry_db > -24.0,
+            "{label}: studio FDN too quiet at room_mix=0.5 (wet-dry={wet_dry_db:.2} dB <= -24 dB)"
+        );
+    };
+
+    let mut gz_fdn = Guzheng::new(SR_48K).expect("build Guzheng");
+    measure_fdn("guzheng", &mut gz_fdn, &[(0, 50, 0.80), (80, 62, 0.78), (160, 69, 0.82)]);
+    let mut pp_fdn = Pipa::new(SR_48K).expect("build Pipa");
+    measure_fdn("pipa", &mut pp_fdn, &[(0, 45, 0.82), (80, 52, 0.78), (160, 57, 0.84)]);
 }
