@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
+use amphion_core::instruments::chordophones::guitar::{
+    GUITAR_PARAM_BOUNDS, GUITAR_PARAM_COUNT, GuitarPhysicalParams,
+};
 use amphion_core::instruments::chordophones::{
     BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar,
 };
@@ -715,4 +718,102 @@ fn cello_helmholtz_wolf_stability_3ch_tap_and_bptt_contract() {
         cb.set_macros(&wet_macros);
         assert_lossless_conservation(&mut cb, 50, 0.80, true);
     }
+}
+
+#[test]
+fn guitar_strict_params_and_preset_validation() {
+    let mut theta = [0.0_f64; GUITAR_PARAM_COUNT];
+    GuitarPhysicalParams::default().write_slice(&mut theta);
+    assert!(GuitarPhysicalParams::from_slice(&theta).is_ok());
+    assert!(GuitarPhysicalParams::from_slice(&theta[..GUITAR_PARAM_COUNT - 1]).is_err());
+
+    let mut too_long = theta.to_vec();
+    too_long.push(0.0);
+    assert!(GuitarPhysicalParams::from_slice(&too_long).is_err());
+
+    let spec0 = &GUITAR_PARAM_BOUNDS[0];
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        spec0.min - 1e-4,
+        spec0.max + 1e-4,
+    ] {
+        let mut v = theta;
+        v[0] = bad;
+        assert!(
+            GuitarPhysicalParams::from_slice(&v).is_err(),
+            "from_slice must reject {bad}"
+        );
+    }
+
+    let k0 = spec0.name.to_string();
+    let mid0 = 0.5 * (spec0.min + spec0.max);
+    let k1 = GUITAR_PARAM_BOUNDS[1].name.to_string();
+
+    // Unknown key (even after a valid key).
+    let unknown = PhysicalCalibrationPreset {
+        instrument: "classical_guitar".into(),
+        params: vec![(k0.clone(), mid0), ("no.such_param".into(), 1.0)],
+        calibration_provenance: None,
+    };
+    assert!(GuitarPhysicalParams::from_preset(&unknown).is_err());
+
+    // Duplicate key.
+    let dup = PhysicalCalibrationPreset {
+        instrument: "guitar".into(),
+        params: vec![(k0.clone(), mid0), (k0.clone(), spec0.default_value)],
+        calibration_provenance: None,
+    };
+    assert!(GuitarPhysicalParams::from_preset(&dup).is_err());
+
+    // Non-finite and out-of-bounds values.
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        GUITAR_PARAM_BOUNDS[1].min - 1e-4,
+        GUITAR_PARAM_BOUNDS[1].max + 1e-4,
+    ] {
+        let bad_preset = PhysicalCalibrationPreset {
+            instrument: "guitar".into(),
+            params: vec![(k0.clone(), mid0), (k1.clone(), bad)],
+            calibration_provenance: None,
+        };
+        assert!(
+            GuitarPhysicalParams::from_preset(&bad_preset).is_err(),
+            "from_preset must reject {bad}"
+        );
+    }
+
+    // Both legacy "guitar" and canonical "classical_guitar" slugs work; omitted keys stay default.
+    for slug in ["guitar", "classical_guitar"] {
+        let ok_preset = PhysicalCalibrationPreset {
+            instrument: slug.into(),
+            params: vec![(k0.clone(), mid0)],
+            calibration_provenance: None,
+        };
+        let parsed = GuitarPhysicalParams::from_preset(&ok_preset).expect("valid partial preset");
+        assert!((parsed.pluck_distance_m - mid0).abs() <= 1e-12);
+        assert!((parsed.pluck_vel_shift_m - GUITAR_PARAM_BOUNDS[1].default_value).abs() <= 1e-12);
+    }
+
+    // Failed apply_physical_params leaves live state unchanged.
+    let mut guitar = ClassicalGuitar::new(SR_48K).expect("guitar");
+    let mut before = [0.0_f64; GUITAR_PARAM_COUNT];
+    guitar.get_physical_params(&mut before);
+    let mut bad_slice = before;
+    bad_slice[0] = f64::NAN;
+    assert!(guitar.apply_physical_params(&bad_slice).is_err());
+    let mut after = [0.0_f64; GUITAR_PARAM_COUNT];
+    guitar.get_physical_params(&mut after);
+    assert_eq!(after, before);
+
+    // Checked-in data/presets/guitar_calibrated.json passes ClassicalGuitar::from_preset strictly.
+    let text = std::fs::read_to_string(preset_path("guitar_calibrated.json"))
+        .expect("read guitar_calibrated.json");
+    let preset: PhysicalCalibrationPreset =
+        serde_json::from_str(&text).expect("parse guitar_calibrated.json");
+    assert_eq!(preset.instrument, "guitar");
+    ClassicalGuitar::from_preset(SR_48K, &preset).expect("ClassicalGuitar::from_preset");
 }

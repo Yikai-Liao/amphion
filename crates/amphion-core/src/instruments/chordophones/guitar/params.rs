@@ -4,6 +4,7 @@
 //! seconds, kilograms, hertz, radians) with zero dimensionless curve exponents or static EQ
 //! proxies.
 
+use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 
 /// Number of classical guitar strings (`E2, A2, D3, G3, B3, E4`).
@@ -421,45 +422,50 @@ impl Default for GuitarPhysicalParams {
 }
 
 impl GuitarPhysicalParams {
-    /// Decodes a parameter vector strictly clamped to [`GUITAR_PARAM_BOUNDS`].
+    /// Strictly validates and decodes a parameter vector against [`GUITAR_PARAM_BOUNDS`] and
+    /// cross-parameter pluck-force invariants.
     pub fn from_slice(theta: &[f64]) -> Result<Self, &'static str> {
-        if theta.len() != GUITAR_PARAM_COUNT {
-            return Err("guitar calibration parameter vector length mismatch");
+        validate_bounded_params(
+            theta,
+            &GUITAR_PARAM_BOUNDS,
+            "guitar calibration parameter vector length mismatch",
+        )?;
+        let force_min = theta[4];
+        let force_max = theta[5];
+        if force_max < force_min * 1.5 {
+            return Err("guitar pluck.force_max_n must be at least 1.5 * pluck.force_min_n");
         }
-        let s = |i: usize| GUITAR_PARAM_BOUNDS[i].sanitize(theta[i]);
-        let force_min = s(4);
-        let force_max = s(5).max(force_min * 1.5);
         Ok(Self {
-            pluck_distance_m: s(0),
-            pluck_vel_shift_m: s(1),
-            pluck_flesh_width_m: s(2),
-            pluck_nail_width_m: s(3),
+            pluck_distance_m: theta[0],
+            pluck_vel_shift_m: theta[1],
+            pluck_flesh_width_m: theta[2],
+            pluck_nail_width_m: theta[3],
             pluck_force_min_n: force_min,
             pluck_force_max_n: force_max,
-            pluck_stiffness_k: s(6),
-            pluck_damping_c: s(7),
-            pluck_release_time_s: s(8),
-            pluck_angle_apoyando: s(9),
-            pluck_angle_tirando: s(10),
-            string_damping_scale: s(11),
-            string_hf_loss_scale: s(12),
-            string_release_mute_s_inv: s(13),
-            string_pol_detune: s(14),
-            string_sav_alpha_scale: s(15),
-            fret_clearance_mm: s(16),
-            fret_stiffness_k: s(17),
-            bridge_lever_ratio: s(18),
-            body_a0_freq_hz: s(19),
-            body_t1_freq_hz: s(20),
-            body_back_freq_hz: s(21),
-            body_top_mass_kg: s(22),
-            body_damping_scale: s(23),
-            body_plate_radius_m: s(24),
-            body_mic_distance_m: s(25),
-            body_hf_rolloff_hz: s(26),
-            cavity_rad_mix: s(27),
-            room_fdn_rt60_s: s(28),
-            room_fdn_wet: s(29),
+            pluck_stiffness_k: theta[6],
+            pluck_damping_c: theta[7],
+            pluck_release_time_s: theta[8],
+            pluck_angle_apoyando: theta[9],
+            pluck_angle_tirando: theta[10],
+            string_damping_scale: theta[11],
+            string_hf_loss_scale: theta[12],
+            string_release_mute_s_inv: theta[13],
+            string_pol_detune: theta[14],
+            string_sav_alpha_scale: theta[15],
+            fret_clearance_mm: theta[16],
+            fret_stiffness_k: theta[17],
+            bridge_lever_ratio: theta[18],
+            body_a0_freq_hz: theta[19],
+            body_t1_freq_hz: theta[20],
+            body_back_freq_hz: theta[21],
+            body_top_mass_kg: theta[22],
+            body_damping_scale: theta[23],
+            body_plate_radius_m: theta[24],
+            body_mic_distance_m: theta[25],
+            body_hf_rolloff_hz: theta[26],
+            cavity_rad_mix: theta[27],
+            room_fdn_rt60_s: theta[28],
+            room_fdn_wet: theta[29],
         })
     }
 
@@ -501,15 +507,13 @@ impl GuitarPhysicalParams {
         out[..n].copy_from_slice(&vals[..n]);
     }
 
-    /// Applies a [`PhysicalCalibrationPreset`] by parameter name, preserving defaults for omitted keys.
+    /// Strictly applies a [`PhysicalCalibrationPreset`] by parameter name, preserving defaults
+    /// for omitted keys and rejecting unknown keys, duplicate keys, non-finite values, and
+    /// out-of-bounds values without mutating defaults on error.
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut theta = [0.0_f64; GUITAR_PARAM_COUNT];
         Self::default().write_slice(&mut theta);
-        for (name, val) in &preset.params {
-            if let Some(idx) = GUITAR_PARAM_BOUNDS.iter().position(|b| b.name == name) {
-                theta[idx] = GUITAR_PARAM_BOUNDS[idx].sanitize(*val);
-            }
-        }
+        merge_strict_preset_into_slice(preset, &GUITAR_PARAM_BOUNDS, &mut theta)?;
         Self::from_slice(&theta)
     }
 }
