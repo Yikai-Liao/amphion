@@ -69,12 +69,12 @@ pub fn build_guzheng_string_specs() -> [PluckedStringSpec; NUM_GUZHENG_STRINGS] 
 /// Strictly passive pure-SI calibration bounds for [`Guzheng`] (zero `GRANDFATHERED_NON_SI` debt).
 pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
     PhysicalParamBound { name: "pick.distance_ratio", unit: "ratio", min: 0.08, max: 0.28, default_value: 0.145, log_scale: false },
-    PhysicalParamBound { name: "pick.contact_width_m", unit: "m", min: 0.0008, max: 0.0065, default_value: 0.0022, log_scale: true },
+    PhysicalParamBound { name: "pick.contact_width_m", unit: "m", min: 0.00045, max: 0.0065, default_value: 0.0014, log_scale: true },
     PhysicalParamBound { name: "pick.force_min_n", unit: "N", min: 0.06, max: 0.35, default_value: 0.14, log_scale: true },
-    PhysicalParamBound { name: "pick.force_max_n", unit: "N", min: 2.0, max: 11.0, default_value: 5.2, log_scale: true },
-    PhysicalParamBound { name: "pick.stiffness_n_m", unit: "N/m", min: 600.0, max: 7_500.0, default_value: 2_400.0, log_scale: true },
-    PhysicalParamBound { name: "pick.damping_ns_m", unit: "N*s/m", min: 0.015, max: 0.30, default_value: 0.065, log_scale: true },
-    PhysicalParamBound { name: "pick.release_time_s", unit: "s", min: 0.0008, max: 0.0055, default_value: 0.0018, log_scale: true },
+    PhysicalParamBound { name: "pick.force_max_n", unit: "N", min: 2.0, max: 11.0, default_value: 5.4, log_scale: true },
+    PhysicalParamBound { name: "pick.stiffness_n_m", unit: "N/m", min: 600.0, max: 12_000.0, default_value: 3_200.0, log_scale: true },
+    PhysicalParamBound { name: "pick.damping_ns_m", unit: "N*s/m", min: 0.012, max: 0.30, default_value: 0.055, log_scale: true },
+    PhysicalParamBound { name: "pick.release_time_s", unit: "s", min: 0.00045, max: 0.0055, default_value: 0.0013, log_scale: true },
     PhysicalParamBound { name: "pick.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.58, log_scale: false },
     PhysicalParamBound { name: "pick.yaozhi_damp_s_inv", unit: "1/s", min: 120.0, max: 2_400.0, default_value: 620.0, log_scale: true },
     PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.18, max: 2.20, default_value: 0.52, log_scale: true },

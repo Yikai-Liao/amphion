@@ -74,7 +74,7 @@ impl RayleighNearfieldFilter {
             dc_alpha: 0.0,
             dc_l: 0.0,
             dc_r: 0.0,
-            dc_hz: dc_hz.clamp(15.0, 120.0),
+            dc_hz: dc_hz.clamp(15.0, 600.0),
         };
         f.configure(plate_radius_m, mic_distance_m, sr_hz);
         f

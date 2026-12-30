@@ -30,7 +30,7 @@ pub const PIPA_TOP_MODES: usize = 128;
 
 const PIPA_VERT_MODES: usize = 48;
 const PIPA_HORIZ_MODES: usize = 24;
-const PIPA_MIC_DISTANCE_M: f64 = 0.52;
+const PIPA_MIC_DISTANCE_M: f64 = 0.85;
 const OUTPUT_GAIN: f64 = 18.0;
 const LUNZHI_WINDOW_S: f64 = 0.145;
 
@@ -56,13 +56,13 @@ pub type PipaPhysicalParams = BoundedParams<PIPA_PARAM_COUNT>;
 
 /// Strictly passive pure-SI calibration bounds for [`Pipa`] (zero `GRANDFATHERED_NON_SI` debt).
 pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
-    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.055, max: 0.190, default_value: 0.105, log_scale: false },
-    PhysicalParamBound { name: "nail.contact_width_m", unit: "m", min: 0.0006, max: 0.0045, default_value: 0.0015, log_scale: true },
+    PhysicalParamBound { name: "nail.distance_m", unit: "m", min: 0.028, max: 0.135, default_value: 0.055, log_scale: false },
+    PhysicalParamBound { name: "nail.contact_width_m", unit: "m", min: 0.00035, max: 0.0032, default_value: 0.0009, log_scale: true },
     PhysicalParamBound { name: "nail.force_min_n", unit: "N", min: 0.06, max: 0.35, default_value: 0.15, log_scale: true },
-    PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 2.0, max: 10.5, default_value: 5.4, log_scale: true },
-    PhysicalParamBound { name: "nail.stiffness_n_m", unit: "N/m", min: 800.0, max: 9_500.0, default_value: 3_400.0, log_scale: true },
-    PhysicalParamBound { name: "nail.damping_ns_m", unit: "N*s/m", min: 0.012, max: 0.25, default_value: 0.052, log_scale: true },
-    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0006, max: 0.0045, default_value: 0.0013, log_scale: true },
+    PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 2.0, max: 10.5, default_value: 5.8, log_scale: true },
+    PhysicalParamBound { name: "nail.stiffness_n_m", unit: "N/m", min: 800.0, max: 12_000.0, default_value: 5_200.0, log_scale: true },
+    PhysicalParamBound { name: "nail.damping_ns_m", unit: "N*s/m", min: 0.010, max: 0.25, default_value: 0.042, log_scale: true },
+    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.00035, max: 0.0038, default_value: 0.00085, log_scale: true },
     PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.62, log_scale: false },
     PhysicalParamBound { name: "nail.lunzhi_damp_s_inv", unit: "1/s", min: 180.0, max: 3_200.0, default_value: 950.0, log_scale: true },
     PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.45, max: 6.50, default_value: 1.85, log_scale: true },
@@ -74,12 +74,12 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "fret.clearance_m", unit: "m", min: 0.0010, max: 0.0055, default_value: 0.0022, log_scale: true },
     PhysicalParamBound { name: "fret.stiffness_n_m", unit: "N/m", min: 8.0e4, max: 2.5e7, default_value: 2.4e6, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.30, max: 2.20, default_value: 1.05, log_scale: true },
-    PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.2e-3, max: 8.5e-3, default_value: 4.2e-3, log_scale: true },
-    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 340.0, max: 580.0, default_value: 440.0, log_scale: false },
-    PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.055, max: 0.240, default_value: 0.105, log_scale: true },
-    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 3.5, max: 16.0, default_value: 6.8, log_scale: true },
-    PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 2_200.0, max: 11_000.0, default_value: 5_200.0, log_scale: true },
-    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.095, max: 0.210, default_value: 0.145, log_scale: false },
+    PhysicalParamBound { name: "body.cavity_volume_m3", unit: "m^3", min: 2.0e-3, max: 7.5e-3, default_value: 3.6e-3, log_scale: true },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 400.0, max: 720.0, default_value: 540.0, log_scale: false },
+    PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.050, max: 0.220, default_value: 0.095, log_scale: true },
+    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 3.5, max: 16.0, default_value: 7.2, log_scale: true },
+    PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 2_500.0, max: 12_500.0, default_value: 6_800.0, log_scale: true },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.085, max: 0.200, default_value: 0.125, log_scale: false },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.10, max: 0.55, default_value: 0.28, log_scale: true },
 ];
 
@@ -110,14 +110,14 @@ const P_BODY_RAD: usize = 23;
 const P_ROOM_RT60: usize = 24;
 
 const PIPA_LOW_MODES: [PluckedLowModeSpec; 8] = [
-    PluckedLowModeSpec { freq_ratio: 0.86, q_rel: 1.00, zone_weights: [1.04, 0.0, 0.0], area_m2: 0.022, rad_weight: 1.35 },
-    PluckedLowModeSpec { freq_ratio: 1.18, q_rel: 0.94, zone_weights: [0.90, 0.0, 0.0], area_m2: 0.008, rad_weight: 1.65 },
-    PluckedLowModeSpec { freq_ratio: 1.48, q_rel: 0.90, zone_weights: [0.84, 0.0, 0.0], area_m2: 0.004, rad_weight: 1.72 },
-    PluckedLowModeSpec { freq_ratio: 1.82, q_rel: 0.86, zone_weights: [0.78, 0.0, 0.0], area_m2: 0.002, rad_weight: 1.60 },
-    PluckedLowModeSpec { freq_ratio: 2.20, q_rel: 0.84, zone_weights: [0.72, 0.0, 0.0], area_m2: 0.001, rad_weight: 1.48 },
-    PluckedLowModeSpec { freq_ratio: 2.62, q_rel: 0.82, zone_weights: [0.66, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.42 },
-    PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.80, zone_weights: [0.60, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.32 },
-    PluckedLowModeSpec { freq_ratio: 3.60, q_rel: 0.78, zone_weights: [0.54, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.20 },
+    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.04, 0.0, 0.0], area_m2: 0.048, rad_weight: 1.45 },
+    PluckedLowModeSpec { freq_ratio: 1.24, q_rel: 0.94, zone_weights: [0.92, 0.0, 0.0], area_m2: 0.018, rad_weight: 1.70 },
+    PluckedLowModeSpec { freq_ratio: 1.52, q_rel: 0.90, zone_weights: [0.86, 0.0, 0.0], area_m2: 0.008, rad_weight: 1.78 },
+    PluckedLowModeSpec { freq_ratio: 1.84, q_rel: 0.86, zone_weights: [0.80, 0.0, 0.0], area_m2: 0.003, rad_weight: 1.66 },
+    PluckedLowModeSpec { freq_ratio: 2.20, q_rel: 0.84, zone_weights: [0.74, 0.0, 0.0], area_m2: 0.001, rad_weight: 1.54 },
+    PluckedLowModeSpec { freq_ratio: 2.60, q_rel: 0.82, zone_weights: [0.68, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.46 },
+    PluckedLowModeSpec { freq_ratio: 3.06, q_rel: 0.80, zone_weights: [0.62, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.38 },
+    PluckedLowModeSpec { freq_ratio: 3.58, q_rel: 0.78, zone_weights: [0.56, 0.0, 0.0], area_m2: 0.000, rad_weight: 1.28 },
 ];
 
 const PIPA_CONT_ZONES: [PluckedContinuumZone; 1] = [
@@ -215,7 +215,7 @@ impl Pipa {
                 string_params: &st_params,
                 body_profile: &PIPA_BODY_PROFILE,
                 body_tuning: &body_tuning,
-                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 85.0),
+                rayleigh_cfg: (params.get(P_BODY_RAD), PIPA_MIC_DISTANCE_M, 285.0),
                 bridge_coupling: PluckedBridgeCoupling {
                     v_clamp: (0.05, 3.2),
                     h_ratio: 0.28,
@@ -391,7 +391,7 @@ impl Instrument for Pipa {
         let w_prim = self.params.get(P_NAIL_WIDTH) * w_mult;
         let w_edge = (0.42 * w_prim).max(0.0004);
         let raw_dist =
-            (self.params.get(P_NAIL_DIST) + m.exciter_pos_delta * 0.05 + pos_shift).clamp(0.035, 0.24);
+            (self.params.get(P_NAIL_DIST) + m.exciter_pos_delta * 0.05 + pos_shift).clamp(0.024, 0.20);
         let fret_len = st.spec.open_length_m
             * 2.0_f64.powf(-f64::from(note.saturating_sub(st.spec.open_midi)) / 12.0);
         let beta = (raw_dist / fret_len.max(0.14)).clamp(0.06, 0.45);
