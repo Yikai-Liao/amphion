@@ -1,0 +1,100 @@
+# Physical-Modeling Invariants & Cross-Instrument Parity
+
+This document is the binding engineering contract for Amphion's physical-modeling
+engines, calibration pipeline, VST3/CLAP multi-out topology, and CI/CD signal-hygiene
+gates. It supplements [primitive_proofs_and_error_bounds.md](./primitive_proofs_and_error_bounds.md)
+and is mechanically enforced by `crates/amphion-core/tests/workspace_invariants.rs`,
+`crates/amphion-eval/tests/signal_hygiene.rs`, and `scripts/audit_instrument.py` (v4).
+
+## 1. Six Ironclad Physical-Modeling Laws
+
+1. **Smooth $C^2$ Contact & Finite-Aperture Exciters**
+   - Every pluck, hammer, mallet, and bow contact force must obey continuous unloading
+     and finite spatial contact width (no 1-sample Heaviside release cliffs, no Dirac
+     edge spikes, no un-bandlimited super-Nyquist asperity modulation, and no open-loop
+     momentum-decoupled shock impulses written directly to resonator state).
+   - Contact exciters own an honest Hamiltonian potential (`hamiltonian_energy_j()`),
+     implicit midpoint mobility coupling, and deterministic release termination.
+
+2. **Mass-Normalized Continuum-Verified Nonlinearity & Continuity**
+   - Modal nonlinear potentials use exact mass-normalized coordinates ($x_k = q_k / \omega_k$):
+     for Kirchhoff–Carrier stretching, $\gamma_k = k_n^2 / \mu$ and
+     $\alpha = EA / (2L)$, verified against continuum potential energy and physical
+     forte pitch glide — never missing $1/\mu$ factors.
+   - Coupled string polarizations share symmetric tension energy (never one-sided
+     vertical-vs-horizontal SAV) and couple mode-by-mode ($k \leftrightarrow k$) via
+     energy-preserving rotations rather than rank-1 cross-mode velocity scrambling.
+   - All inter-subsystem junctions solve simultaneously via `DiracJunction::solve_schur_ports`
+     (no post-step `q` kicks or repeated `sync_sav_from_state` accounting patches).
+   - `ModalBank::set_pitch_ratio` preserves physical displacement ($x_k = q_k / \omega_k$)
+     across pitch-bend steps to eliminate zipper discontinuities.
+
+3. **Constant-Density Vibroacoustics & Retarded 3D Radiation**
+   - Replace ad-hoc golden-angle pseudo-random modal continua (`2.399_963_229_7`) and
+     unphysical high-frequency `rad_hf` shelf boosts with constant-density 2D orthotropic
+     plate/shell eigenmodes (FEM / Rayleigh–Ritz) and measured wood/shell roll-off.
+   - Replace 1st/2nd-order `RayleighNearfieldFilter` toy shelves with shared retarded 3D
+     surface Rayleigh quadrature (`phs::radiation`, modeled on
+     `keyboard/soundboard_fem/radiation.rs` and `chordophones/erhu/radiation.rs`).
+
+4. **Strict Separation of Body Diffusion vs Feed-Forward Room Reverb**
+   - Never disguise short (`5–25 ms`) 2-way coupled metallic comb-filter FDNs as room
+     reverb inside instrument resonators.
+   - Model instrument body acoustics cleanly up to Nyquist, then feed physical multi-mic
+     3D radiation into a **strictly feed-forward**, decorrelated, multi-band $T_{60}(f)$
+     room FDN (with true-dry `room_mix == 0.0` flushing `wave_j <= 1e-15`).
+
+5. **Full-Band Mode Parity & Signature Substructures**
+   - Never truncate horizontal string polarizations far below vertical (`n_horiz == n_vert`),
+     and cover `min(0.44 * sr, 16 kHz)` with physical bridge-width `sinc` and
+     bridge-inertia low-pass filtering (avoiding hard BLIT/Gibbs truncation brickwalls).
+   - Model each instrument's defining mechanical substructures rather than generic
+     aliases (e.g., Guzheng movable `雁柱` rocking bridge + left-side non-speaking tail
+     segments + 21-string sympathetic halo; Pipa pear-shell back + `相/品` fret geometry;
+     Erhu bridge + afterlength).
+
+6. **Native 48 kHz Multi-Piece Calibration & Anti-Goodhart Hygiene**
+   - All production calibrations must run at native `calib_sr = 48000 Hz` across
+     multi-piece datasets with held-out validation, never coarse `24 kHz` single clips.
+   - Loss functions and audits must include stereo decorrelation, sustain periodicity,
+     odd/even & `H4+` harmonic hygiene, partial decay ordering, and `0–20 ms` ultrasonic
+     attack checks so optimizers cannot satisfy LTAS averages with a buzzy sawtooth wall.
+   - Presets with bound-pinned stagnation require physics root-cause diagnosis before
+     re-tuning.
+
+## 2. Cross-Repo Capability Parity Matrix
+
+| Capability | Current Reference Implementation | Peer-Reviewed SOTA Anchor | Gap / Parity Status |
+| :--- | :--- | :--- | :--- |
+| **Retarded 3D multi-mic Rayleigh radiation** | `keyboard/soundboard_fem/radiation.rs` (Patch-Sinc FEM, Piano/Harpsichord); `chordophones/erhu/radiation.rs` (retarded face + aperture) | Retarded surface Rayleigh quadrature; multi-mic 3D spacing | **Gap (PR B)**: `plucked/{mod,body,engine}.rs`, `guitar/{mod,body}.rs` still use `RayleighNearfieldFilter`; `bowed/corpus.rs` & `plucked/body.rs` retain golden-angle continua |
+| **Continuous contact exciters** | `phs/exciter/piano_hammer.rs` (7-pt Itoh–Abe felt); `phs/exciter/friction.rs` (elasto-plastic bow); `phs/exciter/impact.rs` (`MalletContactSav` + C² `PluckExciter` in PR A) | van Walstijn et al. (*DAFx* 2024 / *JSV* 2024); Matusiak, Chatziioannou & van Walstijn (*Frontiers* 2025; *Acta Acustica* 2026); Cuzzucoli & Lombardo (*CMJ* 1999); Woodhouse (*Acta Acustica* 2004) | **Closing in PR A**: `PluckExciter` 1-sample cliff replaced with C² quintic bevel slip-off; **Gap**: aerophone jet/reed vortex noise (`~U^3`) |
+| **Mass-normalized continuum-verified SAV** | `phs/modal_sav.rs` (`QuarticStretching`, `FactoredAiryShell`, `apply_rsav_relaxation`); `erhu/` coupled system | Risse, Hélie & Bilbao (*DAFx* 2025) skew-symmetric drift regulation; Russo, Ducceschi & Bilbao (*POMA* 2025) r-SAV; EURASIP 2025 / Bilbao et al. (*JASA* 2023) | **Closing in PR A**: `1/mu` Kirchhoff–Carrier fix + symmetric 2-pol SAV in `plucked/string.rs` & `bowed/string.rs`; **Gap**: Gong Airy Galerkin triple integrals vs hash CSR |
+| **Bridge / afterlength / multi-string coupling** | `chordophones/erhu/{afterlength,bridge,felt,finger}.rs`; `phs/junction.rs` (`DiracJunction::solve_schur_ports`) | Weinreich (1977) coupled-string beating; DAFx26-era `yehu.h` compliant bow-hair Schur coupling | **Gap**: Guzheng lacks rocking `雁柱`, left-side tail segment, and 21-string sympathetic coupling; Pipa lacks curved pear-shell back + `相/品` fret geometry |
+| **Room / FDN reverb & stereo field** | `keyboard/piano/` wide stereo radiation; `phs/cavity_fdn.rs` (FWHT64/FWHT16/Givens8) | Schlecht & Habets (*IEEE TASLP* 2017/2020); Das et al. (*IEEE TASLP* 2026); Karjalainen (2007) velvet-noise / scattering FDN | **Gap (PR B)**: `guzheng`, `pipa`, `guitar`, `violin`, `cello`, `harpsichord`, `erhu` use short `5–25 ms` 2-way comb FDNs; `gong` hall FDN disables HF damping (`lp_cutoff_hz = 0.0`) |
+| **Signal hygiene & calibration** | `crates/amphion-eval/src/metrics/hygiene.rs`, `tests/signal_hygiene.rs`, `benchmarks/eval_acoustics.py`, `scripts/audit_instrument.py` (v4) | Multi-window HPSS, `f/f0` 0–600 ms waterfall, 2D MPS, IACC/S-M stereo, 48 kHz multi-piece calibration | **Enforced in PR A**; **Gap (PR B)**: recalibrate pre-v4 `24 kHz` presets at native `48 kHz` |
+
+## 3. VST3/CLAP Multi-Mic Multi-Out Architecture Standard
+
+All plugins exposing physical microphone perspectives MUST use explicit stereo bus pairs:
+
+- **Main Bus (Stereo)**: `Main Stereo` — balanced concert-ready blend of close/body/room
+  microphones (matches `master.wav` default target; respects `body.room_mix`).
+- **Aux Bus 1 (Stereo)**: `Aux Close` — near-field pluck/bow/hammer/bridge perspective.
+- **Aux Bus 2 (Stereo)**: `Aux Body` — soundboard/cavity/aperture stereo radiation pair.
+- **Aux Bus 3 (Stereo)**: `Aux Room` — strictly feed-forward hall/studio FDN stereo tail.
+
+**Hard rule**: Never cram independent microphone perspectives into surround layouts
+(`5.1`, `7.1`, or quad stems). Each physical mic pair is an independent stereo output bus.
+
+## 4. Shrinking Legacy Debt Register
+
+Enforced as shrink-only allowlists in `crates/amphion-core/tests/workspace_invariants.rs`
+(no new file or preset may be added; entries must trend to zero):
+
+| Debt Item | Current Allowlisted Files / Presets | Target Milestone |
+| :--- | :--- | :--- |
+| `RayleighNearfieldFilter` toy 1st/2nd-order shelf | `chordophones/plucked/{mod,body,engine}.rs`, `chordophones/guitar/{mod,body}.rs` | **PR B**: Replace with shared 3D retarded `phs::radiation` |
+| Golden-angle pseudo-random modal continuum (`2.399_963_229_7`) | `chordophones/plucked/body.rs`, `chordophones/bowed/corpus.rs` | **PR B**: Replace with constant-density 2D orthotropic plate/shell eigenmodes |
+| Excessive continuum HF tilt (`rad_hf_max > 3.0`) | `chordophones/guzheng/mod.rs` (`20.0`), `chordophones/pipa/mod.rs` (`22.0`), `chordophones/guitar/body.rs` (`26.0`) | **PR A Track 3** (lower to `2.2–2.8`), then delete allowlist |
+| Pre-v4 coarse calibration (`calib_sr < 48000`) | `data/presets/guzheng_calibrated.json` (`24000`), `data/presets/pipa_calibrated.json` (`24000`) | **PR B**: Recalibrate at native `48000 Hz` on multi-piece datasets |
+| Short (`5–25 ms`) 2-way comb FDNs & non-SI params | Tracked by `GRANDFATHERED_NON_SI` in `workspace_invariants.rs` | **PR B**: Migrate to strictly feed-forward multi-band decorrelated room FDN |

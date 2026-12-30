@@ -734,3 +734,213 @@ fn gitignore_and_benchmark_metadata_provenance_contracts_hold() {
         assert!(has_source, "{rel} missing master source provenance field");
     }
 }
+
+#[test]
+fn agents_md_references_physical_modeling_invariants_doc() {
+    let root = workspace_root();
+    let doc_path = root.join("docs/architecture/physical_modeling_invariants.md");
+    assert!(
+        doc_path.is_file(),
+        "missing docs/architecture/physical_modeling_invariants.md"
+    );
+    let doc = fs::read_to_string(&doc_path).expect("read physical_modeling_invariants.md");
+    for required in [
+        "Six Ironclad Physical-Modeling Laws",
+        "Cross-Repo Capability Parity Matrix",
+        "VST3/CLAP Multi-Mic Multi-Out Architecture Standard",
+        "Shrinking Legacy Debt Register",
+    ] {
+        assert!(
+            doc.contains(required),
+            "physical_modeling_invariants.md missing required section '{required}'"
+        );
+    }
+
+    let agents = fs::read_to_string(root.join("AGENTS.md")).expect("read AGENTS.md");
+    assert!(
+        agents.contains("docs/architecture/physical_modeling_invariants.md"),
+        "AGENTS.md must reference docs/architecture/physical_modeling_invariants.md"
+    );
+    assert!(
+        agents.contains("signal_hygiene") && agents.contains("audit_instrument.py"),
+        "AGENTS.md must reference signal_hygiene and audit_instrument.py v4 hygiene gates"
+    );
+}
+
+#[test]
+fn rayleigh_nearfield_filter_usage_is_strictly_shrink_only() {
+    let root = workspace_root();
+    // Shrinking debt: must reach 0 in PR B (migrate to shared 3D retarded `phs::radiation`).
+    let allowlist: BTreeSet<&str> = [
+        "crates/amphion-core/src/instruments/chordophones/plucked/mod.rs",
+        "crates/amphion-core/src/instruments/chordophones/plucked/body.rs",
+        "crates/amphion-core/src/instruments/chordophones/plucked/engine.rs",
+        "crates/amphion-core/src/instruments/chordophones/guitar/mod.rs",
+        "crates/amphion-core/src/instruments/chordophones/guitar/body.rs",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut files = Vec::new();
+    collect_files(&root.join("crates/amphion-core/src"), &[], &mut files);
+    let mut actual_files = BTreeSet::new();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let txt = fs::read_to_string(&path).expect("read core rs");
+        if txt
+            .lines()
+            .any(|l| strip_line_comments(l).contains("RayleighNearfieldFilter"))
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            actual_files.insert(rel);
+        }
+    }
+
+    let unexpected: Vec<&str> = actual_files
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| !allowlist.contains(rel))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "NEW RayleighNearfieldFilter usage forbidden (use shared 3D retarded phs::radiation): {unexpected:?}"
+    );
+}
+
+fn parse_rad_hf_max_literal(code: &str) -> Option<f64> {
+    for key in ["cont_rad_hf_max:", "rad_hf_max:"] {
+        if let Some(pos) = code.find(key) {
+            let rest = code[pos + key.len()..].trim();
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '_')
+                .filter(|c| *c != '_')
+                .collect();
+            if let Ok(val) = token.parse::<f64>() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn golden_angle_continuum_and_excessive_rad_hf_are_shrink_only() {
+    let root = workspace_root();
+    // Shrinking debt: must reach 0 in PR B (constant-density orthotropic eigenmodes).
+    let golden_allowlist: BTreeSet<&str> = [
+        "crates/amphion-core/src/instruments/chordophones/bowed/corpus.rs",
+        "crates/amphion-core/src/instruments/chordophones/plucked/body.rs",
+    ]
+    .into_iter()
+    .collect();
+    // Shrinking debt: must reach 0 once PR A Track 3 lowers rad_hf_max <= 3.0.
+    let rad_hf_allowlist: BTreeSet<&str> = [
+        "crates/amphion-core/src/instruments/chordophones/guitar/body.rs",
+        "crates/amphion-core/src/instruments/chordophones/guzheng/mod.rs",
+        "crates/amphion-core/src/instruments/chordophones/pipa/mod.rs",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut files = Vec::new();
+    collect_files(&root.join("crates/amphion-core/src"), &[], &mut files);
+    let mut actual_golden = BTreeSet::new();
+    let mut actual_rad_hf = BTreeSet::new();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let txt = fs::read_to_string(&path).expect("read core rs");
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        for line in txt.lines() {
+            let code = strip_line_comments(line);
+            if code.contains("2.399_963") && code.contains(".sin()") {
+                actual_golden.insert(rel.clone());
+            }
+            if let Some(val) = parse_rad_hf_max_literal(code)
+                && val > 3.0
+            {
+                actual_rad_hf.insert(rel.clone());
+            }
+        }
+    }
+
+    let unexpected_golden: Vec<&str> = actual_golden
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| !golden_allowlist.contains(rel))
+        .collect();
+    assert!(
+        unexpected_golden.is_empty(),
+        "NEW golden-angle pseudo-random continuum forbidden: {unexpected_golden:?}"
+    );
+    let unexpected_rad_hf: Vec<&str> = actual_rad_hf
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| !rad_hf_allowlist.contains(rel))
+        .collect();
+    assert!(
+        unexpected_rad_hf.is_empty(),
+        "NEW rad_hf_max > 3.0 continuum HF inversion forbidden: {unexpected_rad_hf:?}"
+    );
+}
+
+#[test]
+fn preset_calibration_sample_rate_48k_floor_is_shrink_only() {
+    let root = workspace_root();
+    // Shrinking debt: must reach 0 in PR B (recalibrate all presets natively at >= 48000 Hz).
+    let allowlist: BTreeSet<&str> = [
+        "data/presets/guzheng_calibrated.json",
+        "data/presets/pipa_calibrated.json",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut presets = Vec::new();
+    collect_files(&root.join("data/presets"), &[], &mut presets);
+    presets.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("json"));
+
+    let mut sub_48k = BTreeSet::new();
+    for path in presets {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&path).expect("read preset json");
+        for marker in ["calib_sr=", "\"calib_sr\":"] {
+            let mut search = raw.as_str();
+            while let Some(pos) = search.find(marker) {
+                let tail = search[pos + marker.len()..].trim_start();
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(sr) = digits.parse::<u32>()
+                    && sr < 48_000
+                {
+                    sub_48k.insert(rel.clone());
+                }
+                search = tail;
+            }
+        }
+    }
+
+    let unexpected: Vec<&str> = sub_48k
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| !allowlist.contains(rel))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "NEW preset calibrated below 48000 Hz is forbidden: {unexpected:?}"
+    );
+}

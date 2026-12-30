@@ -11,6 +11,8 @@
 //!   rates differ; [`evaluate_files`] propagates WAV/MIDI I/O errors.
 
 pub(crate) mod fft;
+/// Pure-Rust anti-sawtooth, anti-buzz, harmonic-decay, and stereo-field hygiene metrics.
+pub mod hygiene;
 /// Chroma cosine similarity and pitch cent error analysis.
 pub mod pitch;
 /// Spectral distance metrics (MR-STFT, 24-band ERB, 10-band octave Welch, 16-band parity).
@@ -20,6 +22,11 @@ pub mod temporal;
 /// Timbre centroid trajectory, per-note harmonic evolution, spectral bloom, and artifacts.
 pub mod timbre;
 
+pub use hygiene::{
+    StereoFieldHygiene, SustainHarmonicHygiene, attack_ultrasonic_ratio_db,
+    partial_decay_rates_db_per_s, spectral_centroid_over_f0, stereo_field_hygiene,
+    sustain_harmonic_hygiene, unpitched_hf_sustain_crest,
+};
 pub use pitch::{PitchFidelityReport, compute_pitch_fidelity};
 pub use spectral::{
     ACTIVE_FRAME_FLOOR, DistanceReport, Erb24Report, MrStftReport, MrStftScale, OCTAVE_10_BANDS,
