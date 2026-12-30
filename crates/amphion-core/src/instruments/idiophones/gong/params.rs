@@ -14,6 +14,8 @@ use crate::instruments::registry::validate_bounded_params;
 
 /// Number of model-driven calibratable physical SI parameters exposed by [`super::BronzeGong`].
 pub const GONG_PARAM_COUNT: usize = 16;
+/// Physical radius of the 28-inch gong shell in metres.
+pub const GONG_RADIUS_M: f64 = 0.355;
 
 /// Continuous physical SI parameters for the 28" orchestral bronze tam-tam.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,12 +30,12 @@ pub struct BronzeGongParams {
     pub damp_knee_hz: f64,
     /// High-frequency damping power-law exponent.
     pub damp_exponent: f64,
-    /// Dimensionless Monge-Ampere Airy coupling strength `C_nl` (`Gamma = C_nl * w_j * w_k`).
-    pub airy_gamma_scale: f64,
-    /// Frequency scaling exponent on Airy wavenumber law `(f_j*f_k/f_ref^2)^exp`.
-    pub airy_freq_exponent: f64,
-    /// Dimensionless shallow spherical shell linear curvature coupling `c_curv` (`kappa = c_curv * w_k`).
-    pub shell_curv_scale: f64,
+    /// Shallow-shell thickness in metres.
+    pub shell_thickness_m: f64,
+    /// Spherical curvature radius in metres.
+    pub shell_curvature_radius_m: f64,
+    /// Young's modulus in pascals.
+    pub shell_youngs_modulus_pa: f64,
     /// Heavy plush fleece tam-tam beater head mass (`kg`).
     pub mallet_mass_kg: f64,
     /// Hunt-Crossley fleece contact stiffness `K_H` (`N / m^p`).
@@ -61,9 +63,9 @@ impl Default for BronzeGongParams {
             sigma_base_s_inv: 0.74,
             damp_knee_hz: 600.0,
             damp_exponent: 1.42,
-            airy_gamma_scale: 12.15,
-            airy_freq_exponent: 0.50,
-            shell_curv_scale: 0.24,
+            shell_thickness_m: 0.0022,
+            shell_curvature_radius_m: 2.4,
+            shell_youngs_modulus_pa: 1.08e11,
             mallet_mass_kg: 0.18,
             mallet_stiffness_k: 4.5e7,
             mallet_exponent_p: 2.35,
@@ -119,28 +121,28 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         log_scale: false,
     },
     PhysicalParamBound {
-        name: "airy.gamma_scale",
-        unit: "ratio",
-        min: 0.03,
-        max: 45.0,
-        default_value: 12.15,
+        name: "shell.thickness_m",
+        unit: "m",
+        min: 0.0012,
+        max: 0.0045,
+        default_value: 0.0022,
         log_scale: true,
     },
     PhysicalParamBound {
-        name: "airy.freq_exponent",
-        unit: "ratio",
-        min: 0.30,
-        max: 1.12,
-        default_value: 0.50,
-        log_scale: false,
+        name: "shell.curvature_radius_m",
+        unit: "m",
+        min: GONG_RADIUS_M,
+        max: 8.0,
+        default_value: 2.4,
+        log_scale: true,
     },
     PhysicalParamBound {
-        name: "airy.shell_curv_scale",
-        unit: "ratio",
-        min: 0.0,
-        max: 0.85,
-        default_value: 0.24,
-        log_scale: false,
+        name: "shell.youngs_modulus_pa",
+        unit: "Pa",
+        min: 8.5e10,
+        max: 1.35e11,
+        default_value: 1.08e11,
+        log_scale: true,
     },
     PhysicalParamBound {
         name: "mallet.mass_kg",
@@ -219,9 +221,9 @@ impl BronzeGongParams {
         out[2] = self.sigma_base_s_inv;
         out[3] = self.damp_knee_hz;
         out[4] = self.damp_exponent;
-        out[5] = self.airy_gamma_scale;
-        out[6] = self.airy_freq_exponent;
-        out[7] = self.shell_curv_scale;
+        out[5] = self.shell_thickness_m;
+        out[6] = self.shell_curvature_radius_m;
+        out[7] = self.shell_youngs_modulus_pa;
         out[8] = self.mallet_mass_kg;
         out[9] = self.mallet_stiffness_k;
         out[10] = self.mallet_exponent_p;
@@ -245,9 +247,9 @@ impl BronzeGongParams {
             sigma_base_s_inv: theta[2],
             damp_knee_hz: theta[3],
             damp_exponent: theta[4],
-            airy_gamma_scale: theta[5],
-            airy_freq_exponent: theta[6],
-            shell_curv_scale: theta[7],
+            shell_thickness_m: theta[5],
+            shell_curvature_radius_m: theta[6],
+            shell_youngs_modulus_pa: theta[7],
             mallet_mass_kg: theta[8],
             mallet_stiffness_k: theta[9],
             mallet_exponent_p: theta[10],
