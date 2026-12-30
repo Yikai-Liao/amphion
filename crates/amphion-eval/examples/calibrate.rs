@@ -88,7 +88,7 @@ const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         name: "guzheng",
         id: InstrumentId::Guzheng,
-        bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
+        bench_dir: "benchmarks/chordophones/guzheng/pieces/01_shanglou_pluck",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 80.0,

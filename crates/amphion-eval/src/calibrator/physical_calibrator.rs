@@ -1,13 +1,15 @@
 //! Universal Lightweight `PhysicalCalibrator` (zero heavy neural networks).
 //!
 //! # Information Hiding & Contract
-//! - **Hides**: `std::thread::scope` multi-core parallel population evaluation reusing one
-//!   instrument per worker thread, Hansen `(\mu/\mu_w, \lambda)`-CMA-ES in bounded unit
-//!   coordinates, and optional pattern-search coordinate polish.
+//! - **Hides**: One persistent `std::thread::scope` worker pool reusing one instrument
+//!   instance per thread with lock-free dynamic work stealing across all CMA-ES generations
+//!   and coordinate-polish rounds, Hansen `(\mu/\mu_w, \lambda)`-CMA-ES in bounded unit
+//!   coordinates, and diagonal-combo pattern-search coordinate polish.
 //! - **Contract**: Operates on ANY [`Instrument`] via its dynamic `&[PhysicalParamBound]`
 //!   (arbitrary model-driven dimension `D` — zero fixed cap!), guarantees every evaluated
-//!   and exported parameter stays strictly inside passive physical bounds, and outputs a
-//!   JSON-serializable [`PhysicalCalibrationPreset`].
+//!   and exported parameter stays strictly inside passive physical bounds, preserves exact
+//!   candidate-index-ordered deterministic losses, and outputs a JSON-serializable
+//!   [`PhysicalCalibrationPreset`].
 //! - **Failure**: Returns `Err(String)` if target audio is empty or instrument exposes zero
 //!   calibratable physical parameter bounds.
 
@@ -20,6 +22,8 @@ use amphion_core::phs::{EnergyLedger, PrimitiveUsageCounters};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -217,6 +221,7 @@ impl PhysicalCalibrator {
         let initial_loss = self.eval_one(&mut probe, &init_si, target, &features);
 
         let (best_u, best_loss, evaluations, loss_history) = self.run_optimization(
+            &mut probe,
             &make_instrument,
             &specs,
             &init_u,
@@ -246,8 +251,10 @@ impl PhysicalCalibrator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_optimization<I, F>(
         &self,
+        probe: &mut I,
         make_instrument: &F,
         specs: &[PhysicalParamBound],
         init_u: &[f64],
@@ -267,19 +274,130 @@ impl PhysicalCalibrator {
         };
         let mut cma_cfg = CmaEsConfig::unit_box(dim, self.config.initial_sigma, self.config.seed);
         cma_cfg.lambda = pop_size;
-        let mut cma = CmaEs::new(cma_cfg, init_u).map_err(str::to_string)?;
+        let cma = CmaEs::new(cma_cfg, init_u).map_err(str::to_string)?;
 
+        let max_batch = if self.config.generations > 0 {
+            cma.lambda()
+                .max(if self.config.polish_rounds > 0 {
+                    dim * 2
+                } else {
+                    1
+                })
+        } else if self.config.polish_rounds > 0 {
+            dim * 2
+        } else {
+            1
+        };
+        let n_threads = self.resolve_threads(max_batch);
+
+        if n_threads <= 1 {
+            let mut eval_batch = |candidates: &[Vec<f64>]| -> Result<Vec<f64>, String> {
+                Ok(candidates
+                    .iter()
+                    .map(|u| self.eval_one(probe, &unit_to_si(u, specs), target, features))
+                    .collect())
+            };
+            return self.drive_optimization(cma, specs, init_u, initial_loss, &mut eval_batch);
+        }
+
+        let pool = EvalPool::new();
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_threads - 1);
+            for _ in 1..n_threads {
+                handles.push(scope.spawn(|| {
+                    let mut abort_guard = WorkerAbortGuard::new(&pool);
+                    let mut inst = make_instrument();
+                    let mut seen_epoch = 0_u64;
+                    loop {
+                        let batch = {
+                            let mut state = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while !state.done && state.epoch == seen_epoch {
+                                state = pool
+                                    .work_cv
+                                    .wait(state)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            if state.done {
+                                break;
+                            }
+                            seen_epoch = state.epoch;
+                            state.batch.clone()
+                        };
+                        if let Some(batch) = batch {
+                            self.run_batch_worker(&mut inst, specs, &batch, target, features, &pool);
+                        }
+                    }
+                    abort_guard.disarm();
+                }));
+            }
+
+            let result = {
+                let _shutdown = PoolShutdownGuard(&pool);
+                let mut eval_batch = |candidates: &[Vec<f64>]| -> Result<Vec<f64>, String> {
+                    if candidates.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let batch = Arc::new(EvalBatch::new(candidates.to_vec()));
+                    {
+                        let mut state = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.aborted {
+                            return Err("calibration worker thread panicked".into());
+                        }
+                        state.epoch += 1;
+                        state.batch = Some(Arc::clone(&batch));
+                        pool.work_cv.notify_all();
+                    }
+                    self.run_batch_worker(probe, specs, &batch, target, features, &pool);
+                    let mut state = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !state.aborted && batch.remaining.load(Ordering::Acquire) > 0 {
+                        state = pool
+                            .done_cv
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    state.batch = None;
+                    if state.aborted {
+                        return Err("calibration worker thread panicked".into());
+                    }
+                    drop(state);
+                    Ok(batch.collect_losses())
+                };
+                self.drive_optimization(cma, specs, init_u, initial_loss, &mut eval_batch)
+            };
+
+            let mut worker_panicked = false;
+            for handle in handles {
+                if handle.join().is_err() {
+                    worker_panicked = true;
+                }
+            }
+            if worker_panicked {
+                return Err("calibration worker thread panicked".into());
+            }
+            result
+        })
+    }
+
+    fn drive_optimization<E>(
+        &self,
+        mut cma: CmaEs,
+        specs: &[PhysicalParamBound],
+        init_u: &[f64],
+        initial_loss: f64,
+        eval_batch: &mut E,
+    ) -> Result<(Vec<f64>, f64, usize, Vec<f64>), String>
+    where
+        E: FnMut(&[Vec<f64>]) -> Result<Vec<f64>, String>,
+    {
         let mut best_u = init_u.to_vec();
         let mut best_loss = initial_loss;
         let mut evaluations = 1_usize;
         let mut loss_history = Vec::with_capacity(self.config.generations + 1);
         loss_history.push(best_loss);
 
-        let n_threads = self.resolve_threads(cma.lambda());
         for _gen in 0..self.config.generations {
             let pop = cma.ask();
-            let losses =
-                self.eval_population(make_instrument, specs, &pop, target, features, n_threads);
+            let losses = eval_batch(&pop)?;
             evaluations += pop.len();
             for (cand_u, &loss) in pop.iter().zip(&losses) {
                 if loss < best_loss {
@@ -292,15 +410,8 @@ impl PhysicalCalibrator {
         }
 
         if self.config.polish_rounds > 0 {
-            evaluations += self.coordinate_polish(
-                make_instrument,
-                specs,
-                &mut best_u,
-                &mut best_loss,
-                target,
-                features,
-                n_threads,
-            );
+            evaluations +=
+                self.coordinate_polish(specs, &mut best_u, &mut best_loss, eval_batch)?;
         }
         Ok((best_u, best_loss, evaluations, loss_history))
     }
@@ -334,97 +445,112 @@ impl PhysicalCalibrator {
         cap.clamp(1, work_items.max(1))
     }
 
-    fn eval_population<I, F>(
+    fn run_batch_worker(
         &self,
-        make_instrument: &F,
+        inst: &mut dyn Instrument,
         specs: &[PhysicalParamBound],
-        pop: &[Vec<f64>],
+        batch: &EvalBatch,
         target: &CalibrationTarget,
         features: &TargetFeatures,
-        n_threads: usize,
-    ) -> Vec<f64>
-    where
-        I: Instrument,
-        F: Fn() -> I + Sync,
-    {
-        if n_threads <= 1 || pop.len() <= 1 {
-            let mut inst = make_instrument();
-            return pop
-                .iter()
-                .map(|u| self.eval_one(&mut inst, &unit_to_si(u, specs), target, features))
-                .collect();
+        pool: &EvalPool,
+    ) {
+        loop {
+            let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= batch.candidates.len() {
+                break;
+            }
+            let loss = self.eval_one(
+                inst,
+                &unit_to_si(&batch.candidates[idx], specs),
+                target,
+                features,
+            );
+            batch.losses_bits[idx].store(loss.to_bits(), Ordering::Relaxed);
+            if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
+                pool.done_cv.notify_one();
+                break;
+            }
         }
-        let chunk_size = pop.len().div_ceil(n_threads);
-        thread::scope(|scope| {
-            let handles: Vec<_> = pop
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let mut inst = make_instrument();
-                        chunk
-                            .iter()
-                            .map(|u| {
-                                self.eval_one(&mut inst, &unit_to_si(u, specs), target, features)
-                            })
-                            .collect::<Vec<f64>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn coordinate_polish<I, F>(
+    fn coordinate_polish<E>(
         &self,
-        make_instrument: &F,
         specs: &[PhysicalParamBound],
         best_u: &mut [f64],
         best_loss: &mut f64,
-        target: &CalibrationTarget,
-        features: &TargetFeatures,
-        n_threads: usize,
-    ) -> usize
+        eval_batch: &mut E,
+    ) -> Result<usize, String>
     where
-        I: Instrument,
-        F: Fn() -> I + Sync,
+        E: FnMut(&[Vec<f64>]) -> Result<Vec<f64>, String>,
     {
         let mut step = self.config.polish_step0.clamp(1e-4, 0.25);
         let mut evals = 0_usize;
         for _round in 0..self.config.polish_rounds {
-            let mut probes = Vec::with_capacity(best_u.len() * 2);
-            for d in 0..best_u.len() {
+            let base_u = best_u.to_vec();
+            let base_loss = *best_loss;
+            let mut probes = Vec::with_capacity(base_u.len() * 2);
+            let mut probe_meta = Vec::with_capacity(base_u.len() * 2);
+            for d in 0..base_u.len() {
                 if specs[d].max <= specs[d].min {
                     continue;
                 }
                 for sign in [-1.0_f64, 1.0_f64] {
-                    let mut cand = best_u.to_vec();
+                    let mut cand = base_u.clone();
                     cand[d] = (cand[d] + sign * step).clamp(0.0, 1.0);
+                    let delta = cand[d] - base_u[d];
                     probes.push(cand);
+                    probe_meta.push((d, delta));
                 }
             }
             if probes.is_empty() {
                 break;
             }
-            let losses =
-                self.eval_population(make_instrument, specs, &probes, target, features, n_threads);
+            let losses = eval_batch(&probes)?;
             evals += probes.len();
             let mut improved = false;
-            for (cand, &loss) in probes.iter().zip(&losses) {
+            let mut best_dim_loss = vec![base_loss; base_u.len()];
+            let mut best_dim_delta = vec![0.0_f64; base_u.len()];
+            for ((cand, &(d, delta)), &loss) in probes.iter().zip(&probe_meta).zip(&losses) {
                 if loss < *best_loss {
                     *best_loss = loss;
                     best_u.copy_from_slice(cand);
                     improved = true;
+                }
+                if loss < best_dim_loss[d] {
+                    best_dim_loss[d] = loss;
+                    best_dim_delta[d] = delta;
+                }
+            }
+            let improving: Vec<(usize, f64)> = best_dim_delta
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(d, _)| best_dim_loss[d] < base_loss)
+                .collect();
+            if improving.len() >= 2 {
+                let mut combo_full = base_u.clone();
+                let mut combo_half = base_u;
+                for &(d, delta) in &improving {
+                    combo_full[d] = (combo_full[d] + delta).clamp(0.0, 1.0);
+                    combo_half[d] = (combo_half[d] + 0.5 * delta).clamp(0.0, 1.0);
+                }
+                let combos = [combo_full, combo_half];
+                let combo_losses = eval_batch(&combos)?;
+                evals += combos.len();
+                for (cand, &loss) in combos.iter().zip(&combo_losses) {
+                    if loss < *best_loss {
+                        *best_loss = loss;
+                        best_u.copy_from_slice(cand);
+                        improved = true;
+                    }
                 }
             }
             if !improved {
                 step *= 0.5;
             }
         }
-        evals
+        Ok(evals)
     }
 
     fn eval_one(
@@ -450,6 +576,98 @@ impl PhysicalCalibrator {
             return 1e6;
         }
         features.loss_against(&rendered.mono, &self.config)
+    }
+}
+
+struct EvalBatch {
+    candidates: Vec<Vec<f64>>,
+    losses_bits: Vec<AtomicU64>,
+    next_idx: AtomicUsize,
+    remaining: AtomicUsize,
+}
+
+impl EvalBatch {
+    fn new(candidates: Vec<Vec<f64>>) -> Self {
+        let len = candidates.len();
+        Self {
+            candidates,
+            losses_bits: (0..len).map(|_| AtomicU64::new(0)).collect(),
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(len),
+        }
+    }
+
+    fn collect_losses(&self) -> Vec<f64> {
+        self.losses_bits
+            .iter()
+            .map(|b| f64::from_bits(b.load(Ordering::Relaxed)))
+            .collect()
+    }
+}
+
+struct PoolState {
+    epoch: u64,
+    done: bool,
+    aborted: bool,
+    batch: Option<Arc<EvalBatch>>,
+}
+
+struct EvalPool {
+    lock: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+impl EvalPool {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(PoolState {
+                epoch: 0,
+                done: false,
+                aborted: false,
+                batch: None,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        }
+    }
+}
+
+struct WorkerAbortGuard<'a> {
+    pool: &'a EvalPool,
+    armed: bool,
+}
+
+impl<'a> WorkerAbortGuard<'a> {
+    fn new(pool: &'a EvalPool) -> Self {
+        Self { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WorkerAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.pool.lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.aborted = true;
+            state.done = true;
+            self.pool.work_cv.notify_all();
+            self.pool.done_cv.notify_all();
+        }
+    }
+}
+
+struct PoolShutdownGuard<'a>(&'a EvalPool);
+
+impl Drop for PoolShutdownGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.done = true;
+        state.batch = None;
+        self.0.work_cv.notify_all();
     }
 }
 
@@ -503,5 +721,230 @@ impl Instrument for BoxedInstrument {
     }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
         self.0.apply_physical_params(theta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::MidiEventKind;
+
+    const TEST_BOUNDS: [PhysicalParamBound; 2] = [
+        PhysicalParamBound {
+            name: "amp_a",
+            unit: "ratio",
+            min: 0.0,
+            max: 1.0,
+            default_value: 0.1,
+            log_scale: false,
+        },
+        PhysicalParamBound {
+            name: "amp_b",
+            unit: "ratio",
+            min: 0.0,
+            max: 1.0,
+            default_value: 0.1,
+            log_scale: false,
+        },
+    ];
+
+    struct CountingOsc {
+        params: [f64; 2],
+        sr: f64,
+        phase: f64,
+        active: bool,
+    }
+
+    impl CountingOsc {
+        fn new(params: [f64; 2]) -> Self {
+            Self {
+                params,
+                sr: 16_000.0,
+                phase: 0.0,
+                active: false,
+            }
+        }
+    }
+
+    impl Instrument for CountingOsc {
+        fn prepare(&mut self, sr: f64, _max_block_frames: usize) -> Result<(), &'static str> {
+            self.sr = sr;
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.phase = 0.0;
+            self.active = false;
+        }
+        fn note_on(&mut self, _note: u8, _velocity: f64) {
+            self.active = true;
+        }
+        fn note_off(&mut self, _note: u8) {
+            self.active = false;
+        }
+        fn set_pedal(&mut self, _pedal: f64) {}
+        fn set_pitch_bend(&mut self, _semitones: f64) {}
+        fn set_expression(&mut self, _value: f64) {}
+        fn set_macros(&mut self, _params: &MacroParams) {}
+        fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
+            let n = out_left.len().min(out_right.len());
+            let amp = (0.45 * self.params[0] + 0.45 * self.params[1]) as f32;
+            let inc = std::f64::consts::TAU * 440.0 / self.sr;
+            for i in 0..n {
+                let s = if self.active {
+                    amp * (self.phase.sin() as f32)
+                } else {
+                    0.0
+                };
+                self.phase += inc;
+                out_left[i] = s;
+                out_right[i] = s;
+            }
+        }
+        fn set_lossless_audit(&mut self, _enabled: bool) {}
+        fn energy_ledger(&self) -> EnergyLedger {
+            EnergyLedger::default()
+        }
+        fn primitive_usage(&self) -> PrimitiveUsageCounters {
+            PrimitiveUsageCounters::default()
+        }
+        fn body_gpu_spec(&self) -> Option<amphion_core::instruments::BodyGpuSpec> {
+            None
+        }
+        fn physical_param_specs(&self) -> &[PhysicalParamBound] {
+            &TEST_BOUNDS
+        }
+        fn get_physical_params(&self, out: &mut [f64]) {
+            out[..2].copy_from_slice(&self.params);
+        }
+        fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
+            if theta.len() != 2 {
+                return Err("expected 2 params");
+            }
+            self.params[0] = TEST_BOUNDS[0].sanitize(theta[0]);
+            self.params[1] = TEST_BOUNDS[1].sanitize(theta[1]);
+            Ok(())
+        }
+    }
+
+    fn test_target() -> CalibrationTarget {
+        let sr = 16_000_u32;
+        let events = vec![MidiEvent {
+            seconds: 0.0,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note: 69,
+                velocity: 100,
+            },
+        }];
+        let mut gt = CountingOsc::new([0.7, 0.7]);
+        let audio = render_instrument_events(&mut gt, &events, sr, 4_000, 128).unwrap();
+        CalibrationTarget::from_audio_and_events(audio, events)
+    }
+
+    #[test]
+    fn persistent_pool_reuses_workers_and_matches_single_thread_deterministically() {
+        let target = test_target();
+        let cfg_1 = CalibrationConfig {
+            generations: 3,
+            population_size: 14,
+            polish_rounds: 2,
+            max_threads: 1,
+            seed: 42,
+            ..CalibrationConfig::default()
+        };
+        let cfg_3 = CalibrationConfig {
+            max_threads: 3,
+            ..cfg_1.clone()
+        };
+        let built_1 = AtomicUsize::new(0);
+        let built_3 = AtomicUsize::new(0);
+        let res_1 = PhysicalCalibrator::new(cfg_1)
+            .calibrate(
+                "counting_osc",
+                || {
+                    built_1.fetch_add(1, Ordering::Relaxed);
+                    CountingOsc::new([0.1, 0.1])
+                },
+                &target,
+            )
+            .unwrap();
+        let res_3 = PhysicalCalibrator::new(cfg_3)
+            .calibrate(
+                "counting_osc",
+                || {
+                    built_3.fetch_add(1, Ordering::Relaxed);
+                    CountingOsc::new([0.1, 0.1])
+                },
+                &target,
+            )
+            .unwrap();
+        assert_eq!(built_1.load(Ordering::Relaxed), 1);
+        assert_eq!(built_3.load(Ordering::Relaxed), 3);
+        assert_eq!(res_1.evaluations, res_3.evaluations);
+        assert_eq!(res_1.final_loss.to_bits(), res_3.final_loss.to_bits());
+        assert_eq!(res_1.best_params, res_3.best_params);
+        assert_eq!(res_1.loss_history, res_3.loss_history);
+    }
+
+    #[test]
+    fn coordinate_polish_evaluates_and_selects_diagonal_combo_step() {
+        let cal = PhysicalCalibrator::new(CalibrationConfig {
+            polish_rounds: 1,
+            polish_step0: 0.1,
+            ..CalibrationConfig::default()
+        });
+        let mut best_u = [0.2_f64, 0.2_f64];
+        // Bowl centered at (0.3, 0.3): both +0.1 moves individually improve, and the
+        // simultaneous diagonal combo lands exactly on the minimum (0.3, 0.3) -> loss 0.0.
+        let loss_fn = |u: &[f64]| (u[0] - 0.3).powi(2) + (u[1] - 0.3).powi(2);
+        let mut best_loss = loss_fn(&best_u);
+        let mut eval_batch = |cands: &[Vec<f64>]| -> Result<Vec<f64>, String> {
+            Ok(cands.iter().map(|c| loss_fn(c)).collect())
+        };
+        let evals = cal
+            .coordinate_polish(&TEST_BOUNDS, &mut best_u, &mut best_loss, &mut eval_batch)
+            .unwrap();
+        assert_eq!(evals, 6); // 2*D single-coordinate probes + 2 combo probes (full & 0.5x)
+        assert!(best_loss < 1e-12, "expected exact diagonal hit, got {best_loss}");
+        assert!((best_u[0] - 0.3).abs() < 1e-12);
+        assert!((best_u[1] - 0.3).abs() < 1e-12);
+
+        // Coupled ridge where 0.5x damped combo beats full combo and both single-coord steps.
+        let mut best_u2 = [0.0_f64, 0.0_f64];
+        let ridge = |u: &[f64]| ((u[0] + u[1]) - 0.10).powi(2) + 0.1 * (u[0] - u[1]).powi(2);
+        let mut best_loss2 = ridge(&best_u2);
+        let mut eval_ridge = |cands: &[Vec<f64>]| -> Result<Vec<f64>, String> {
+            Ok(cands.iter().map(|c| ridge(c)).collect())
+        };
+        let evals2 = cal
+            .coordinate_polish(&TEST_BOUNDS, &mut best_u2, &mut best_loss2, &mut eval_ridge)
+            .unwrap();
+        assert_eq!(evals2, 6);
+        assert!(best_loss2 < 1e-12, "expected 0.5x combo hit, got {best_loss2}");
+        assert!((best_u2[0] - 0.05).abs() < 1e-12);
+        assert!((best_u2[1] - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn worker_panic_returns_error_without_deadlock() {
+        let target = test_target();
+        let built = AtomicUsize::new(0);
+        let res = PhysicalCalibrator::new(CalibrationConfig {
+            generations: 1,
+            population_size: 4,
+            polish_rounds: 0,
+            max_threads: 3,
+            ..CalibrationConfig::default()
+        })
+        .calibrate(
+            "panicking_osc",
+            || {
+                let n = built.fetch_add(1, Ordering::Relaxed);
+                assert!(n == 0, "simulated worker startup panic");
+                CountingOsc::new([0.1, 0.1])
+            },
+            &target,
+        );
+        assert!(res.is_err());
     }
 }
