@@ -17,7 +17,9 @@ use super::schur::PluckedSchurBridge;
 use super::string::{PluckedString, PluckedStringParams, PluckedStringSpec};
 use crate::MacroParams;
 use crate::instruments::chordophones::bowed::couple_banks_cayley_2way;
-use crate::phs::{EnergyLedger, PassiveSubsystem, PrimitiveUsageCounters};
+use crate::math::simd;
+use crate::phs::{EnergyLedger, ModalAccess, ModalBank, PassiveSubsystem, PrimitiveUsageCounters};
+use fearless_simd::Level;
 
 /// Normalized macro modifiers computed from [`MacroParams`].
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +82,8 @@ pub struct PluckedEngineConfig<'a> {
     pub body_tuning: &'a PluckedBodyTuning,
     /// Initial Rayleigh radiation parameters `(plate_radius_m, mic_distance_m, dc_hz)`.
     pub rayleigh_cfg: (f64, f64, f64),
+    /// Finite-baffle highpass order (`1` default, `>= 2` for small sealed bodies such as Pipa).
+    pub baffle_order: u8,
     /// Bridge and saddle coupling ratios.
     pub bridge_coupling: PluckedBridgeCoupling,
     /// Default fallback string index for isolated pitch bend after reset.
@@ -112,6 +116,7 @@ pub struct PluckedEngine {
     dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
     last_external_work_j: f64,
+    simd_level: Level,
 }
 
 impl PluckedEngine {
@@ -140,7 +145,8 @@ impl PluckedEngine {
             cfg.rayleigh_cfg.1,
             cfg.rayleigh_cfg.2,
             sample_rate_hz,
-        );
+        )
+        .with_baffle_order(cfg.baffle_order);
         let default_last = cfg.default_last_string.min(n_str - 1);
         Ok(Self {
             sample_rate_hz,
@@ -164,6 +170,7 @@ impl PluckedEngine {
             dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
+            simd_level: Level::new(),
         })
     }
 
@@ -264,11 +271,18 @@ impl PluckedEngine {
 
         let mut step_diss_j = 0.0_f64;
         let mut step_ext_work_j = 0.0_f64;
+        let n_zones = self.body.bridge_zones();
+        let zone_size = self.strings.len() / n_zones;
+        let mut axial_zone_n = [0.0_f64; 3];
 
-        for st in self.strings.iter_mut() {
+        for (idx, st) in self.strings.iter_mut().enumerate() {
             let (d, w) = st.step_local(dt, self.lossless_audit);
             step_diss_j += d;
             step_ext_work_j += w;
+            let f_ax = st.take_axial_bridge_force_n();
+            if !self.lossless_audit && f_ax != 0.0 {
+                axial_zone_n[idx / zone_size] += f_ax;
+            }
         }
         for st in self.strings.iter_mut() {
             if self.lossless_audit || st.is_active() {
@@ -283,9 +297,24 @@ impl PluckedEngine {
                 );
             }
         }
-        let n_zones = self.body.bridge_zones();
-        let zone_size = self.strings.len() / n_zones;
         for z in 0..n_zones {
+            if !self.lossless_audit && axial_zone_n[z] != 0.0 {
+                let f_scaled = axial_zone_n[z] * c_bridge_v;
+                step_ext_work_j += apply_axial_impulse(
+                    &mut self.body.top_bank,
+                    &self.body.bridge_v_acc[z],
+                    0.85 * f_scaled,
+                    dt,
+                    self.simd_level,
+                );
+                step_ext_work_j += apply_axial_impulse(
+                    &mut self.body.top_bank,
+                    &self.body.bridge_h_acc[z],
+                    0.45 * f_scaled,
+                    dt,
+                    self.simd_level,
+                );
+            }
             let lo = z * zone_size;
             let slice = &mut self.strings[lo..lo + zone_size];
             self.bridge.couple_vertical_slice(
@@ -487,4 +516,29 @@ impl PluckedEngine {
         }
         total
     }
+}
+
+/// Applies a causal axial bridge impulse `dt * force_n * phi` to a mass-normalized modal bank
+/// (`inv_mass == 1.0`), returning exact midpoint external work `dt * force_n * 0.5 * (v0 + v1)`.
+#[inline]
+fn apply_axial_impulse(
+    bank: &mut ModalBank,
+    acc: &ModalAccess,
+    force_n: f64,
+    dt: f64,
+    lvl: Level,
+) -> f64 {
+    if force_n == 0.0 || acc.eff_inv_mass <= 0.0 {
+        return 0.0;
+    }
+    let cn = bank.padded_len;
+    let v_before = simd::dot_f64(lvl, &acc.phi[..cn], &bank.p[..cn]);
+    let dt_f = dt * force_n;
+    let p = &mut bank.p[..cn];
+    let phi = &acc.phi[..cn];
+    for m in 0..cn {
+        p[m] += dt_f * phi[m];
+    }
+    let v_after = v_before + dt_f * acc.eff_inv_mass;
+    dt_f * 0.5 * (v_before + v_after)
 }

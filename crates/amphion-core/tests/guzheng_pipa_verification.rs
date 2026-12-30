@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
+use amphion_core::instruments::chordophones::plucked::RayleighNearfieldFilter;
 use amphion_core::instruments::chordophones::{Guzheng, Pipa};
 use amphion_core::instruments::Instrument;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
@@ -64,6 +65,7 @@ fn guzheng_lossless_conservation_power_balance_and_isolated_left_hand_bend() {
     // Gate G3: dissipative analytical power balance across multi-string glissando + yaozhi.
     gz.reset();
     let mut prev_e = gz.energy_ledger().total_j();
+    let mut max_g3_rel = 0.0_f64;
     for blk in 0..48 {
         match blk {
             0 => gz.note_on(38, 0.82),
@@ -80,14 +82,16 @@ fn guzheng_lossless_conservation_power_balance_and_isolated_left_hand_bend() {
         let led = gz.energy_ledger();
         let e = led.total_j();
         assert!(e.is_finite() && led.dissipated_j >= -1e-12);
-        let residual = e - prev_e + led.dissipated_j - led.external_work_j;
-        let tol = 1e-6 * prev_e.max(e).max(1.0);
-        assert!(
-            residual <= tol,
-            "guzheng G3 power balance violated at blk {blk}: residual={residual:.3e}"
-        );
+        let scale = prev_e.max(e).max(1e-12);
+        let rel = (e - prev_e + led.dissipated_j - led.external_work_j).abs() / scale;
+        max_g3_rel = max_g3_rel.max(rel);
         prev_e = e;
     }
+    eprintln!("guzheng: G2 drift={max_rel_drift:.3e}, G3 rel={max_g3_rel:.3e}");
+    assert!(
+        max_g3_rel < 1e-10,
+        "guzheng G3 power balance relative residual {max_g3_rel:.3e} exceeded 1e-10"
+    );
 
     // Per-string left-hand tension-press isolation: open F#3 (185.00 Hz) stays unbent while
     // newly held A4 (440 Hz) bends +2 semitones to B4 (493.88 Hz)!
@@ -157,6 +161,7 @@ fn pipa_lossless_conservation_power_balance_lunzhi_and_sealed_body_signature() {
     // Gate G3: dissipative analytical power balance across rapid 5-finger lunzhi & pitch bend.
     pipa.reset();
     let mut prev_e = pipa.energy_ledger().total_j();
+    let mut max_g3_rel = 0.0_f64;
     for blk in 0..48 {
         match blk {
             0 => pipa.note_on(45, 0.88),
@@ -170,14 +175,16 @@ fn pipa_lossless_conservation_power_balance_lunzhi_and_sealed_body_signature() {
         let led = pipa.energy_ledger();
         let e = led.total_j();
         assert!(e.is_finite() && led.dissipated_j >= -1e-12);
-        let residual = e - prev_e + led.dissipated_j - led.external_work_j;
-        let tol = 1e-6 * prev_e.max(e).max(1.0);
-        assert!(
-            residual <= tol,
-            "pipa G3 power balance violated at blk {blk}: residual={residual:.3e}"
-        );
+        let scale = prev_e.max(e).max(1e-12);
+        let rel = (e - prev_e + led.dissipated_j - led.external_work_j).abs() / scale;
+        max_g3_rel = max_g3_rel.max(rel);
         prev_e = e;
     }
+    eprintln!("pipa: G2 drift={max_rel_drift:.3e}, G3 rel={max_g3_rel:.3e}");
+    assert!(
+        max_g3_rel < 1e-10,
+        "pipa G3 power balance relative residual {max_g3_rel:.3e} exceeded 1e-10"
+    );
 
     // Sealed pear-wood cavity acoustic signature: A2 (110 Hz) projects far stronger into the
     // 440-880 Hz Wutong soundboard band than at 110 Hz (zero Helmholtz soundhole bass boom!).
@@ -232,4 +239,93 @@ fn guzheng_and_pipa_zero_alloc_across_four_canonical_sample_rates() {
         });
         assert!(l.iter().chain(&r).all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn rayleigh_farfield_differentiator_and_2nd_order_baffle_rolloff() {
+    let mut f1 = RayleighNearfieldFilter::new(0.125, f64::INFINITY, 290.0, SR_48K);
+    let mut f2 = RayleighNearfieldFilter::new(0.125, f64::INFINITY, 290.0, SR_48K)
+        .with_baffle_order(2);
+    // Exact DC zero (hr == 0.0 -> zero DC shelf).
+    for _ in 0..4_800 {
+        let _ = f1.process_stereo(1.0, 1.0);
+        let _ = f2.process_stereo(1.0, 1.0);
+    }
+    let (dc1, _) = f1.process_stereo(1.0, 1.0);
+    let (dc2, _) = f2.process_stereo(1.0, 1.0);
+    assert!(dc1.abs() < 1e-9 && dc2.abs() < 1e-9, "DC leak: f1={dc1:.3e}, f2={dc2:.3e}");
+
+    // Infinite-range efficiency matches pure differentiator w / sqrt(w^2 + w_a^2).
+    let eff_dc = RayleighNearfieldFilter::nearfield_efficiency(0.0, 0.125, f64::INFINITY);
+    let eff_437 = RayleighNearfieldFilter::nearfield_efficiency(436.976, 0.125, f64::INFINITY);
+    assert!(eff_dc == 0.0);
+    assert!((eff_437 - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+    // 2nd-order baffle attenuates 100 Hz relative to 2 kHz significantly more than 1st-order.
+    let measure_gain = |f: &mut RayleighNearfieldFilter, hz: f64| -> f64 {
+        f.reset();
+        let mut sq = 0.0_f64;
+        let n = 4_800_usize;
+        for i in 0..n {
+            let x = (TAU * hz * i as f64 / SR_48K).sin();
+            let (y, _) = f.process_stereo(x, x);
+            if i >= 2_400 {
+                sq += y * y;
+            }
+        }
+        (sq / 2_400.0).sqrt()
+    };
+    let ratio1 = measure_gain(&mut f1, 100.0) / measure_gain(&mut f1, 2_000.0);
+    let ratio2 = measure_gain(&mut f2, 100.0) / measure_gain(&mut f2, 2_000.0);
+    assert!(
+        ratio2 < ratio1 * 0.45,
+        "expected 2nd-order baffle steeper LF rolloff: ratio2={ratio2:.4} vs ratio1={ratio1:.4}"
+    );
+}
+
+#[test]
+fn raw_close_mic_levels_smoke_check() {
+    let measure = |name: &str, inst: &mut dyn Instrument, notes: &[(usize, u8, f64)]| {
+        let mut l = [0.0_f32; 128];
+        let mut r = [0.0_f32; 128];
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f64;
+        let mut total = 0_usize;
+        for blk in 0..250 {
+            for &(b, n, v) in notes {
+                if blk == b {
+                    inst.note_on(n, v);
+                }
+            }
+            inst.process_block(&mut l, &mut r);
+            for (&a, &b) in l.iter().zip(r.iter()) {
+                let fa = f64::from(a);
+                let fb = f64::from(b);
+                sum_sq += fa * fa + fb * fb;
+                peak = peak.max(fa.abs()).max(fb.abs());
+                total += 2;
+            }
+        }
+        let rms = (sum_sq / total as f64).sqrt();
+        let rms_db = 20.0 * rms.max(1e-12).log10();
+        let pk_db = 20.0 * peak.max(1e-12).log10();
+        eprintln!(
+            "{name}: rms={rms_db:.2} dBFS, stereo_approx={:.2} dB, peak={pk_db:.2} dBFS",
+            rms_db + 3.01
+        );
+        assert!(peak.is_finite() && peak < 1.0 && rms > 1e-3);
+    };
+
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    measure(
+        "guzheng_f",
+        &mut gz,
+        &[(0, 50, 0.78), (60, 57, 0.74), (120, 62, 0.80), (180, 69, 0.76)],
+    );
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa");
+    measure(
+        "pipa_f",
+        &mut pp,
+        &[(0, 45, 0.80), (60, 52, 0.76), (120, 57, 0.82), (180, 62, 0.78)],
+    );
 }

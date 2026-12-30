@@ -56,11 +56,15 @@ pub struct RayleighNearfieldFilter {
     dc_alpha: f64,
     dc_l: f64,
     dc_r: f64,
+    dc2_l: f64,
+    dc2_r: f64,
     dc_hz: f64,
+    baffle_2nd_order: bool,
 }
 
 impl RayleighNearfieldFilter {
-    /// Creates a new filter for radiator radius `plate_radius_m`, mic range `mic_distance_m`,
+    /// Creates a new filter for radiator radius `plate_radius_m`, mic range `mic_distance_m`
+    /// (`f64::INFINITY` selects true acoustic pressure differentiation `hr = 0`),
     /// finite-baffle DC cutoff `dc_hz`, and sample rate `sr_hz`.
     pub fn new(plate_radius_m: f64, mic_distance_m: f64, dc_hz: f64, sr_hz: f64) -> Self {
         let mut f = Self {
@@ -74,10 +78,21 @@ impl RayleighNearfieldFilter {
             dc_alpha: 0.0,
             dc_l: 0.0,
             dc_r: 0.0,
+            dc2_l: 0.0,
+            dc2_r: 0.0,
             dc_hz: dc_hz.clamp(15.0, 600.0),
+            baffle_2nd_order: false,
         };
         f.configure(plate_radius_m, mic_distance_m, sr_hz);
         f
+    }
+
+    /// Selects the cascaded finite-baffle highpass order (`1` default, `>= 2` adds a 2nd pole
+    /// for small sealed bodies such as Pipa so low frequencies roll off at +18 dB/oct with `hr = 0`).
+    #[inline]
+    pub fn with_baffle_order(mut self, order: u8) -> Self {
+        self.baffle_2nd_order = order >= 2;
+        self
     }
 
     /// Recomputes Tustin radiation and DC-zero coefficients without allocating.
@@ -86,9 +101,12 @@ impl RayleighNearfieldFilter {
         const C_AIR: f64 = 343.2;
         let dt = 1.0 / sr_hz.max(1.0);
         let a_eff = plate_radius_m.clamp(0.06, 0.45);
-        let r_mic = mic_distance_m.clamp(0.18, 2.5);
         let ha = 0.5 * (C_AIR / a_eff) * dt;
-        let hr = 0.5 * (C_AIR / r_mic) * dt;
+        let hr = if mic_distance_m.is_infinite() && mic_distance_m > 0.0 {
+            0.0
+        } else {
+            0.5 * (C_AIR / mic_distance_m.clamp(0.18, 2.5)) * dt
+        };
         let inv = 1.0 / (1.0 + ha);
         self.b0 = (1.0 + hr) * inv;
         self.b1 = (hr - 1.0) * inv;
@@ -105,6 +123,8 @@ impl RayleighNearfieldFilter {
         self.prev_y_r = 0.0;
         self.dc_l = 0.0;
         self.dc_r = 0.0;
+        self.dc2_l = 0.0;
+        self.dc2_r = 0.0;
     }
 
     /// Processes one stereo radiation sample `(rad_l, rad_r)` into acoustic pressure `(p_l, p_r)`.
@@ -118,7 +138,15 @@ impl RayleighNearfieldFilter {
         self.prev_y_r = y_r;
         self.dc_l += self.dc_alpha * (y_l - self.dc_l);
         self.dc_r += self.dc_alpha * (y_r - self.dc_r);
-        (y_l - self.dc_l, y_r - self.dc_r)
+        let hp1_l = y_l - self.dc_l;
+        let hp1_r = y_r - self.dc_r;
+        if self.baffle_2nd_order {
+            self.dc2_l += self.dc_alpha * (hp1_l - self.dc2_l);
+            self.dc2_r += self.dc_alpha * (hp1_r - self.dc2_r);
+            (hp1_l - self.dc2_l, hp1_r - self.dc2_r)
+        } else {
+            (hp1_l, hp1_r)
+        }
     }
 
     /// Exact finite-distance 3D spherical-wave Rayleigh radiation efficiency magnitude
@@ -128,7 +156,11 @@ impl RayleighNearfieldFilter {
         const C_AIR: f64 = 343.2;
         let w = TAU * freq_hz.max(0.0);
         let w_a = C_AIR / plate_radius_m.clamp(0.06, 0.45);
-        let w_r = C_AIR / mic_distance_m.clamp(0.18, 2.5);
+        let w_r = if mic_distance_m.is_infinite() && mic_distance_m > 0.0 {
+            0.0
+        } else {
+            C_AIR / mic_distance_m.clamp(0.18, 2.5)
+        };
         ((w * w + w_r * w_r) / (w * w + w_a * w_a)).sqrt()
     }
 }
