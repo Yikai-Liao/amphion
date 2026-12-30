@@ -1,4 +1,4 @@
-//! Renders any calibrated Amphion SOTA instrument against its benchmark MIDI score
+//! Renders any calibrated Amphion instrument against its benchmark MIDI score
 //! and loudness-matches the stereo output (scalar BS.1770-4 gain, `true_peak <= -0.6 dBTP`)
 //! to `master.wav`.
 
@@ -183,7 +183,7 @@ fn resolve_repo_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage: render_sota [instrument ...] [--repo-root PATH] [--bench-dir PATH] [--preset PATH] [--defaults] [--no-bptt] [--dry] [--out PATH]"
+    "Usage: render [instrument ...] [--repo-root PATH] [--bench-dir PATH] [--preset PATH] [--defaults] [--no-bptt] [--dry] [--out PATH]"
 }
 
 struct RenderOpts<'a> {

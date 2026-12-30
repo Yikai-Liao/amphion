@@ -1136,7 +1136,7 @@ fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central
         "2024-12-29T12:00:00Z"
     );
     let prov = CalibrationProvenance {
-        optimizer: "calibrate_sota:cma_es".into(),
+        optimizer: "calibrate:cma_es".into(),
         git_rev: "2c69f10".into(),
         dataset_sha256: sha256_hex(b"master+midi"),
         loss_before: 9.5,

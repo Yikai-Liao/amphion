@@ -77,7 +77,7 @@ impl PhysicalParamBound {
 /// Alias for [`PhysicalParamBound`] matching calibration spec terminology.
 pub type CalibratableParamSpec = PhysicalParamBound;
 
-/// Optimizer provenance metadata embedded by `calibrate_sota` in `*_calibrated.json`.
+/// Optimizer provenance metadata embedded by `calibrate` in `*_calibrated.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationProvenance {
     /// Optimizer algorithm and config summary (e.g., `"cma_es_gen20_pop16_polish2"`).
@@ -103,7 +103,7 @@ pub struct PhysicalCalibrationPreset {
     pub instrument: String,
     /// Ordered `(parameter_name, si_value)` pairs strictly inside passive bounds.
     pub params: Vec<(String, f64)>,
-    /// Optional automated optimizer provenance (populated by `calibrate_sota`).
+    /// Optional automated optimizer provenance (populated by `calibrate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_provenance: Option<CalibrationProvenance>,
 }

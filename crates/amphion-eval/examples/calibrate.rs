@@ -6,9 +6,9 @@
 //! explicitly overridden via `--threads`.
 //!
 //! Examples:
-//!   cargo run --release -p amphion-eval --example calibrate_sota -- \
+//!   cargo run --release -p amphion-eval --example calibrate -- \
 //!       violin --generations 12 --bptt-steps 40 --verify-fd --threads 2
-//!   cargo run --release -p amphion-eval --example calibrate_sota -- \
+//!   cargo run --release -p amphion-eval --example calibrate -- \
 //!       snare --stage1-only --generations 20 --out /tmp/snare_s1.json
 
 #![forbid(unsafe_code)]
@@ -199,7 +199,7 @@ fn default_safe_threads() -> usize {
 }
 
 fn usage() -> &'static str {
-    "Usage: calibrate_sota <instrument> [--repo-root PATH] [--bench-dir PATH] [--stage1-only|--stage2-only|--both] \
+    "Usage: calibrate <instrument> [--repo-root PATH] [--bench-dir PATH] [--stage1-only|--stage2-only|--both] \
      [--generations N] [--population N] [--polish N] [--sigma F] [--bptt-steps N] [--bptt-lr F] \
      [--bptt-knots N] [--bptt-parity-knots N] [--bptt-modes N] [--bptt-seconds F] \
      [--bptt-start F] [--bptt-l2 F] \
@@ -1123,7 +1123,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         };
         let optimizer_desc = if cli.calib_sr > 0 {
             format!(
-                "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2},calib_sr={})",
+                "calibrate:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2},calib_sr={})",
                 s1_cfg.generations,
                 s1_cfg.population_size,
                 s1_cfg.polish_rounds,
@@ -1134,7 +1134,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             )
         } else {
             format!(
-                "calibrate_sota:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2})",
+                "calibrate:cma_es(gen={},pop={},polish={},sigma={:.3},seed={},max_s={:.2})",
                 s1_cfg.generations,
                 s1_cfg.population_size,
                 s1_cfg.polish_rounds,
