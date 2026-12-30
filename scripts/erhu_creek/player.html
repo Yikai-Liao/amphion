@@ -51,7 +51,7 @@ const player=new Audio(),canvas=document.querySelector("canvas"),ctx=canvas.getC
 const seek=$("seek"), duration=85.513;
 let current=-1,offset=0,loopFrom=null,wanted=false,generation=0;
 const time=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0")+"."+Math.floor(t*10)%10;
-const labels={"v60-fixed":"V6 固定筒壁","v60-duo":"V6 合奏","midi":"旧版 MIDI 对照","long-soft":"长弓 · 柔和","long":"长弓","soft":"连弓 · 柔和","legato":"连弓","v62":"V6.2 原版","v61":"V6.1 琴码","v60":"V6.0","piano":"钢琴","duo":"二胡与钢琴","v61-duo":"V6.1 合奏","fixed":"固定筒壁","rigid-finger":"固定指端","separate":"单弦止音","front":"正面拾音","far":"侧面远距","v61-fixed":"V6.1 固定筒壁","v61-wrist":"V6.1 早期运弓","v61-old-bridge":"V6.1 旧琴码"};
+const labels={"window-276":"音窗 27.6%","window-503":"音窗 50.34%","window-720":"音窗 72%","test-touch":"试验琴 · 明亮","test-seat1":"试验琴 · 柔和","v60-fixed":"V6 固定筒壁","v60-duo":"V6 合奏","midi":"旧版 MIDI 对照","long-soft":"长弓 · 柔和","long":"长弓","soft":"连弓 · 柔和","legato":"连弓","v62":"V6.2 原版","v61":"V6.1 琴码","v60":"V6.0","piano":"钢琴","duo":"二胡与钢琴","v61-duo":"V6.1 合奏","fixed":"固定筒壁","rigid-finger":"固定指端","separate":"单弦止音","front":"正面拾音","far":"侧面远距","v61-fixed":"V6.1 固定筒壁","v61-wrist":"V6.1 早期运弓","v61-old-bridge":"V6.1 旧琴码"};
 function paint(t){
   const wave=tracks[current].wave,w=canvas.width,h=canvas.height,dx=w/wave.length,max=Math.max(...wave);
   ctx.clearRect(0,0,w,h);

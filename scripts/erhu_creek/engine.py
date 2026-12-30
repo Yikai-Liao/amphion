@@ -17,7 +17,7 @@ ERHU = "e5c3ec350945d0fe10e6b0cc78337e006f7f58bb"
 # The original accompaniment used a separate, older ConcertPiano build.
 PIANO = "b27707d7d77a2c801a67ec59f59c11acb9d5cdd8"
 MIDI = "2c69f10b0783e39cf4998cfe92ba14e0cef11658"
-REVISIONS = {"perform": ERHU, "piano": PIANO, "midi": MIDI}
+REVISIONS = {"perform": ERHU, "knock": ERHU, "piano": PIANO, "midi": MIDI}
 SOURCES = ("crates/amphion-core/Cargo.toml", "crates/amphion-core/src", "data/presets")
 CORE_WORKSPACE = """[workspace]
 resolver = "3"

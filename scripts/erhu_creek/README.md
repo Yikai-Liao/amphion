@@ -35,7 +35,20 @@ python scripts/erhu_creek/render.py --verify --out target/creek-compare
 | `v61-duo` | Creek-V6.1-Duo.wav | V6.1 和相同钢琴声部 |
 | `midi` | Creek-MIDI-2c69f10.wav | 当时的上游 MIDI 路径，同谱，使用旧核心及其原预设 |
 
-独奏名后加 `-dry` 可以关掉房间声。`fixed` 固定筒壁，`rigid-finger` 固定指端，`separate` 取消双弦共用指位，`front` 和 `far` 切换拾音位置。`--list` 列出所有文件。`--take all --jobs 2` 生成 28 轨，含 V6、钢琴、合奏及实验对照。完整重建建议预留 4 GB 空间和数十分钟。`--mp3` 额外调用带 libmp3lame 的 FFmpeg 输出 320 kb/s 文件。
+独奏名后加 `-dry` 可以关掉房间声。`fixed` 固定筒壁，`rigid-finger` 固定指端，`separate` 取消双弦共用指位，`front` 和 `far` 切换拾音位置。`--list` 列出所有文件。`--take all --jobs 2` 生成 33 份 WAV，含 V6、钢琴、合奏及实验对照。其中两份故意使用同一套动作和参数，作为复核基准。完整重建建议预留 4 GB 空间和数十分钟。`--mp3` 额外调用带 libmp3lame 的 FFmpeg 输出 320 kb/s 文件。
+
+## 琴筒和后窗怎么听
+
+下面两条命令互相独立。第一条生成五份长弓整曲干声。第二条从头计算单弓、分路声压和裸筒敲击。每条命令结束后，打开终端提示的 `index.html`。
+
+```sh
+python scripts/erhu_creek/render.py --take window-276 window-503 window-720 test-touch test-seat1 --jobs 2 --out target/creek-body
+python scripts/erhu_creek/resonator.py --jobs 2
+```
+
+- 前三份分别采用 27.6%、约 50.34%、72% 的后窗面积比例。`window-503` 和 `long-dry` 逐样本相同。按 2 和 4 比较同样传声条件下的原琴和试验琴，按 4 和 5 比较试验琴的两种辐射设置。建议听第 49 秒和 77 秒。
+- 拆听页从 E4 开始。先点「整琴」，再点「去后窗声」和「去木板声」。这两个按钮只静音声压分路，木板、琴皮和空气仍然相互作用。「木板放大试听」单独标注增益，放大信号不混入整琴。要固定筒壁再重算机械运动，用 `render.py --take legato-dry fixed`。
+- `resonator.py --study parts` 只做拆听。`--study sweep` 可选音高、弓速和八档开度，保持原电平。`--study bare` 用两个声压峰拟合试验琴。每次另用空目录，见[试验方法和限制](CALIBRATION.md#soundbox)。
 
 ## 怎么判断差在哪一步
 
@@ -71,5 +84,7 @@ python scripts/erhu_creek/render.py --take long-soft legato v61 midi --out targe
 ```
 
 Only the MIDI baseline uses the old stock preset. The session rebuilds the score, 1 kHz motion, body, observer, receiver geometry, bow and room settings before rendering. `--engine checkout` uses your local erhu code instead of the historical render engine. The piano and MIDI baseline always use their recorded revisions. All builds are isolated and leave the working tree intact. For `--take all` allow several GB and tens of minutes. FFmpeg is optional for `--mp3`.
+
+For the five dry soundbox takes use `--take window-276 window-503 window-720 test-touch test-seat1`. The middle opening is a deliberate copy of the `long-dry` configuration. The two trial takes use a separate soundbox fitted to two pressure peaks. Run `python scripts/erhu_creek/resonator.py` for the independent receiver paths, eight opening fractions and bare-body impulse tests. Open `target/erhu-creek/resonator-all/index.html`. Use the whole, skin, wall and rear paths at their recorded levels. The wall monitor has extra gain for listening only.
 
 Check `report.json` for the first mismatch. `--strict` requires exact reference MIDI, motion, float WAV and PCM24 hashes. A level comparison alone cannot establish identical timbre. Cross-platform numerical differences can affect the SHA-256 values. Run `python scripts/erhu_creek/test_session.py` for fast tests without synthesis. The optional [fit tools](CALIBRATION.md) are independent of playback.

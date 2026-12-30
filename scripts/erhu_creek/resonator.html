@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>琴筒拆听 · Amphion</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#173933;--quiet:#4c645c;--paper:#f6f3ea;--rule:#c6cdc1;--accent:#a64022;color-scheme:light}
+body{margin:auto;max-width:930px;padding:4vh 5vw;color:var(--ink);background:var(--paper);font:15px/1.65 system-ui,sans-serif}
+header,footer,#transport,nav,#choose{display:flex;flex-wrap:wrap;align-items:center;gap:9px}
+header,footer{font:12px/2 ui-monospace,monospace;justify-content:space-between}
+header{letter-spacing:.12em;border-bottom:1px solid;padding-bottom:12px}
+footer{margin-top:26px;border-top:1px solid var(--rule);padding-top:12px}
+h1{font:500 clamp(38px,6vw,64px)/1.3 Georgia,"Songti SC",serif;letter-spacing:.1em;margin:26px 0 16px}
+p{margin:16px 0;color:var(--quiet)}
+a,button,select{font:inherit;color:inherit}
+button,select{border:1px solid var(--rule);border-radius:6px;background:transparent;cursor:pointer;padding:9px 16px}
+button:hover,select:hover{border-color:var(--ink)}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+#choose{border-top:1px solid var(--rule);padding:16px 0}
+#choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:9px}
+#choices button{text-align:left;padding:14px 17px}
+small{font:13px/1.9 ui-monospace,monospace;display:block;opacity:.88}
+#transport{margin:20px 0;justify-content:space-between}
+#now{font-weight:600;color:var(--accent)}
+audio{width:min(100%,350px);height:44px}
+select{max-width:100%}
+@media(max-width:550px){body{padding-top:22px}#choices{grid-template-columns:repeat(2,minmax(0,1fr))}button,select{padding:8px 10px}#choices button{padding:12px 9px}small{font-size:11px}}
+</style>
+<header><b>AMPHION　/　ERHU</b><span>V6.2　·　48 kHz</span></header>
+<main>
+<h1>琴筒拆听</h1>
+<nav id="tabs" aria-label="试验"></nav>
+<p id="intro"></p>
+<div id="choose"></div>
+<div id="choices" aria-label="点选声音"></div>
+<div id="transport"><span id="now" role="status"></span><audio controls preload="metadata"></audio></div>
+<p id="note"></p>
+</main>
+<footer><span>点选播放　·　各通道来自同一次物理仿真</span><a id="report">测量记录 / JSON</a></footer>
+<script>
+const data=__STUDIES__;
+const $=id=>document.getElementById(id), audio=document.querySelector("audio");
+const modes={
+  parts:["拆听分路","琴皮、木板和筒内空气保持耦合。试着先听整琴，再听去掉后窗直达声的版本。","parts/paths.json"],
+  sweep:["音窗开度","同一根弦和同一档弓速下，只改后窗开度。所有片段保留原始电平。","sweep/sweep.json"],
+  bare:["裸筒敲击","拆去弦、琴码、弓和音垫，在原码脚位置施加一次微小冲量。所有敲击共用同一增益。","bare/knock.json"]
+};
+const pitches={62:"D4",64:"E4",66:"F♯4",67:"G4",69:"A4",71:"B4",73:"C♯5",74:"D5",76:"E5",78:"F♯5",79:"G5",81:"A5"};
+const db=v=>(v>0?"+":"")+v.toFixed(2)+" dB";
+let mode=Object.keys(data)[0],selected=0,serial=0;
+function button(root,label,detail,action){
+  const b=document.createElement("button");
+  b.type="button"; b.textContent=label;
+  if(detail){ const small=document.createElement("small");small.textContent=detail;b.append(small) }
+  root.append(b);b.onclick=action;return b;
+}
+function select(label,pairs,value,action){
+  const s=document.createElement("select");s.setAttribute("aria-label",label);
+  for(const [k,v] of pairs)s.add(new Option(v,k));
+  s.value=value;s.onchange=()=>action(s.value);$("choose").append(s);return s;
+}
+function listen(choices,idx,play){
+  const token=++serial;
+  selected=idx;
+  const [label,,path]=choices[idx];
+  Array.from($("choices").children).forEach((b,i)=>b.setAttribute("aria-pressed",i===idx));
+  audio.pause();audio.src=path;$("now").textContent=label;
+  if(play)audio.play().catch(()=>{if(token===serial)$("now").textContent="无法播放，请保留完整输出目录"});
+}
+function show(choices){
+  const list=$("choices");list.replaceChildren();
+  choices.forEach(([label,desc],i)=>button(list,label,desc,()=>listen(choices,i,true)));
+  listen(choices,selected,false);
+}
+function parts(){
+  const files=["sum","skin","wall","window","without-skin","without-wall","without-window","wall-monitor"];
+  const labels=["整琴","琴皮","木板","后窗","去琴皮声","去木板声","去后窗声","木板放大试听"];
+  const names=Object.keys(data.parts).map(k=>[k,(k.startsWith("main")?"主版":"试验琴")+"　"+pitches[k.split("-")[1]]]);
+  function update(k){
+    const r=data.parts[k];
+    show(files.map((file,i)=>[labels[i],i===7?"增益 "+db(r.monitor_gain_db):db(r.integrated_db[i]),"parts/"+k+"/"+file+".wav"]));
+    $("note").textContent="数值为弓段中部相对整琴的电平。木板放大声只供辨认，不参与混合。去掉后窗声后，第二次谐波变化 "+db(r.h2_delta_db[2])+"。";
+  }
+  update(select("琴体和音高",names,names[0][0],update).value);
+}
+function sweep(){
+  const keys=data.sweep.notes;
+  const pitch=select("音高",keys.map(k=>[k,pitches[k]]),"69",update);
+  const speed=select("速度",[[0,"慢弓"],[1,"快弓"]],"0",update);
+  function update(){
+    const i=Number(speed.value),idx=keys.indexOf(Number(pitch.value))+i*keys.length;
+    show([...data.sweep.rows].sort((a,b)=>a.fraction-b.fraction).map(r=>[
+      (100*r.fraction).toFixed(2)+"%",db(r.delta_from_72_db[pitch.value][i]),
+      "sweep/window-"+Math.round(r.fraction*10000)+"-"+idx+".wav"]));
+  }
+  $("note").textContent="以 72% 开口为基准。每次拉弓 0.86 秒，取中段均方根电平。百分比相对于模型筒口截面积。";update();
+}
+function bare(){
+  const labels={main:"主版",trial:"试验琴",rigid:"固定木板",rear276:"开口 27.6%",rear720:"开口 72%",open:"直筒出口"};
+  show(Object.entries(labels).map(([k,label])=>[label,data.bare[k].map(x=>x.toFixed(1)).join(" / ")+" Hz","bare/"+k+".wav"]));
+  $("note").textContent="显示两个声压峰的频率。试验琴按 462 和 900 Hz 拟合。第二个目标只用作膜振动的近似指标。";
+}
+function openMode(k){
+  mode=k;selected=0;
+  Object.keys(data).forEach((id,i)=>$("tabs").children[i].setAttribute("aria-pressed",id===k));
+  $("intro").textContent=modes[k][1]; $("report").href=modes[k][2];$("choose").replaceChildren();
+  ({parts,sweep,bare})[k]();
+}
+for(const k of Object.keys(data))button($("tabs"),modes[k][0],"",()=>openMode(k));
+openMode(mode);
+</script>
+</html>

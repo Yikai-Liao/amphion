@@ -281,11 +281,72 @@
       "radiation": "hall4",
       "room": 0,
       "wall_m": 0
+    },
+    "window-276": {
+      "output": "Creek-V6.2-Window276",
+      "motion": "swell1",
+      "source": "rear276-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "window-276"
+    },
+    "window-503": {
+      "output": "Creek-V6.2-Window503",
+      "motion": "swell1",
+      "source": "rear503-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "window-720": {
+      "output": "Creek-V6.2-Window720",
+      "motion": "swell1",
+      "source": "rear720-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "window-720"
+    },
+    "test-touch": {
+      "output": "Creek-V6.2-Test-touch",
+      "motion": "swell1",
+      "source": "probe-touch-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "two-peak"
+    },
+    "test-seat1": {
+      "output": "Creek-V6.2-Test-seat1",
+      "motion": "swell1",
+      "source": "probe-seat1-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0,
+      "variant": "two-peak"
     }
   },
   "duets": {
     "duo": "legato",
     "v61-duo": "v61",
     "v60-duo": "v60"
+  },
+  "body_variants": {
+    "window-276": {
+      "cavity.window_open_frac": 0.276
+    },
+    "window-720": {
+      "cavity.window_open_frac": 0.72
+    },
+    "two-peak": {
+      "skin.tension_n_m": 3619.642127,
+      "cavity.window_open_frac": 0.600137
+    }
   }
 }

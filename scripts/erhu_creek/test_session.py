@@ -9,12 +9,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import master
 import motion
 import numpy as np
-from synthesis import FRAMES, INPUTS, REF, SESSION, TAKES, controls, environment
-
-import master
 import render
+import resonator
+from synthesis import FRAMES, INPUTS, REF, SESSION, TAKES, controls, environment
 
 
 class Creek(unittest.TestCase):
@@ -118,6 +118,63 @@ class Creek(unittest.TestCase):
         self.assertNotEqual(master.verdict("long-soft", alternate)["status"], "exact")
         alternate["true_peak_db_x4"] += 1.0
         self.assertEqual(master.verdict("long-soft", alternate)["status"], "different")
+
+    def test_soundbox_comparisons(self):
+        baseline = TAKES["long-dry"]
+        self.assertEqual(REF["tracks"]["window-503"], REF["tracks"]["long-dry"])
+        for name in (
+            "window-276",
+            "window-503",
+            "window-720",
+            "test-touch",
+            "test-seat1",
+        ):
+            take = TAKES[name]
+            self.assertEqual(take["motion"], baseline["motion"])
+            self.assertEqual(take["body"], baseline["body"])
+            self.assertEqual(take["room"], 0)
+            if name.startswith("window"):
+                self.assertEqual(environment(take), environment(baseline))
+            if "variant" in take:
+                changes = SESSION["body_variants"][take["variant"]]
+                params = resonator.variant(
+                    resonator.CLOUD, self.folder / (name + ".json"), changes
+                )
+                measured = dict(
+                    json.loads(params.read_text(encoding="utf-8"))["params"]
+                )
+                self.assertEqual(measured, {**resonator.SPECS, **changes})
+        with self.assertRaises(ValueError):
+            resonator.variant(resonator.CLOUD, self.folder / "bad.json", {"unknown": 0})
+
+    def test_impulse_delays_and_polarity(self):
+        prefix = self.folder / "test-impulse"
+        taps = np.zeros((2, 88))
+        taps[0, 0], taps[1, 80] = 1, -2
+        desc = {
+            "front": taps.ravel().tolist(),
+            "rear": [3],
+            "delay": 2,
+            "fs": 48000,
+            "gain": 0.5,
+        }
+        prefix.with_suffix(".json").write_text(json.dumps(desc), encoding="utf-8")
+        state = np.zeros((5, 89), dtype="<f8")
+        state[0, [0, 80, 88]] = 1
+        state.tofile(prefix.with_suffix(".f64"))
+        pressure = resonator.split_pressure(prefix)
+        expected = np.array([[1, 0, 0], [-1, -2, 0], [0, 2, 3], [0, 0, -3], [0, 0, 0]])
+        np.testing.assert_array_equal(pressure, 24000 * expected)
+
+    def test_single_stroke_controls(self):
+        self.assertEqual(resonator.sweep_motion().shape, (24 * 860 + 1, 8))
+        for key in motion.NAMES:
+            trace = resonator.stroke(key)
+            ref = resonator.MEASURED["strokes"][f"main-{key}"]
+            self.assertEqual(trace.shape, (ref["duration_ms"] + 1, 8))
+            self.assertTrue(np.isfinite(trace).all())
+            np.testing.assert_array_equal(trace[:, 3], trace[:, 4])
+            self.assertLess(float(np.max(abs(trace[:, 1]))), 1.35)
 
     def test_measured_bow_profiles(self):
         fitted = motion.trends()

@@ -53,6 +53,21 @@ def environment(take):
     return env
 
 
+def variant(source: Path, dest: Path, changes):
+    """Keep the other preset values fixed for each soundbox experiment."""
+    spec = json.loads(source.read_text(encoding="utf-8"))
+    fixed = {row[0] for row in spec["params"]}
+    if not changes or not fixed.issuperset(changes):
+        raise ValueError(f"invalid soundbox parameter in {changes}")
+    for row in spec["params"]:
+        if row[0] in changes:
+            row[1] = float(changes[row[0]])
+    dest.write_text(
+        json.dumps(spec, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    return dest
+
+
 def render(binary: Path, key: str, folder: Path, dest: Path, cache: Path):
     if key == "midi":
         preset = cache / MIDI[:12] / "data/presets/erhu_calibrated.json"
@@ -66,13 +81,11 @@ def render(binary: Path, key: str, folder: Path, dest: Path, cache: Path):
         trace = folder / (take["motion"] + ".f64")
         if trace.stat().st_size != ((FRAMES // 48) + 1) * 64:
             raise ValueError(f"wrong motion length in {trace.name}")
-        cmd = [
-            binary,
-            trace,
-            dest,
-            INPUTS / (take["body"] + ".json"),
-            str(take["room"]),
-        ]
+        body = INPUTS / (take["body"] + ".json")
+        if "variant" in take:
+            changes = SESSION["body_variants"][take["variant"]]
+            body = variant(body, dest.with_suffix(".json"), changes)
+        cmd = [binary, trace, dest, body, str(take["room"])]
         env = environment(take)
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=True)
     info = json.loads(result.stdout)
