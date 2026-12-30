@@ -171,16 +171,10 @@ fn registry_create_validates_sr_bounds_and_spec_defaults() {
         assert!(InstrumentId::ConcertViolin.create(bad_sr).is_err());
     }
 
-    let strictly_aligned_today = [
-        InstrumentId::Harpsichord,
-        InstrumentId::ConcertViolin,
-        InstrumentId::BowedCello,
-        InstrumentId::ClassicalGuitar,
-        InstrumentId::Guzheng,
-        InstrumentId::Pipa,
-        InstrumentId::SnareDrum,
-        InstrumentId::Timpani,
-    ];
+    // Erhu is isolated solely due to active collaborator freeze on `erhu/` and `erhu_calibrated.json`.
+    // ConcertPiano's typed `DefaultPresetSpec::CanonicalPiano` constructor embeds the calibrated
+    // 166-dim Stage-1/Stage-2 vector, whose spec `default_value = 0.0` means "zero calibration delta".
+    let frozen_collaborator_exempt = [InstrumentId::Erhu, InstrumentId::ConcertPiano];
 
     for &id in InstrumentId::all() {
         let mut inst = id
@@ -194,7 +188,7 @@ fn registry_create_validates_sr_bounds_and_spec_defaults() {
         let mut live = vec![f64::NAN; specs.len()];
         inst.get_physical_params(&mut live);
 
-        if strictly_aligned_today.contains(&id) {
+        if !frozen_collaborator_exempt.contains(&id) {
             for (spec, &val) in specs.iter().zip(&live) {
                 assert!(
                     (val - spec.default_value).abs() <= 1e-9,
@@ -368,11 +362,15 @@ fn checked_in_healthy_calibration_presets_pass_strict_apply_preset() {
     let piano_spec = CanonicalDiscreteSpec::from_json_str(&piano_txt).unwrap();
     assert!(piano_spec.post_eq_bypass);
 
-    // Checked-in Stage-1 presets with canonical slugs on 274b3d0 pass strict apply_preset verbatim.
+    // All unfrozen Stage-1 presets MUST pass strict apply_preset verbatim (zero slug rewriting!).
+    // `Erhu` (`data/presets/erhu_calibrated.json`) stays isolated solely due to collaborator freeze.
     for id in [
+        InstrumentId::ConcertViolin,
         InstrumentId::BowedCello,
+        InstrumentId::ClassicalGuitar,
         InstrumentId::Guzheng,
         InstrumentId::Pipa,
+        InstrumentId::SnareDrum,
         InstrumentId::Timpani,
         InstrumentId::Marimba,
         InstrumentId::BronzeGong,
@@ -389,23 +387,35 @@ fn checked_in_healthy_calibration_presets_pass_strict_apply_preset() {
             .unwrap_or_else(|e| panic!("strict apply_preset failed for {rel}: {e}"));
         validate_physical_param_bounds(inst.as_ref())
             .unwrap_or_else(|v| panic!("post-preset violations for {rel}: {v:?}"));
+
+        // Checked-in Stage-2 BPTT overlays must apply cleanly through `dyn Instrument`.
+        if let Some(bptt_rel) = id.descriptor().default_bptt_relpath {
+            let bptt_txt = std::fs::read_to_string(root.join(bptt_rel))
+                .unwrap_or_else(|e| panic!("failed to read {bptt_rel}: {e}"));
+            let bptt: amphion_core::instruments::PassiveBodyBpttPreset =
+                serde_json::from_str(&bptt_txt)
+                    .unwrap_or_else(|e| panic!("failed to parse {bptt_rel}: {e}"));
+            assert_eq!(bptt.instrument, id.slug(), "{bptt_rel} slug mismatch");
+            inst.apply_body_bptt_preset(Some(&bptt))
+                .unwrap_or_else(|e| panic!("dyn apply_body_bptt_preset failed for {bptt_rel}: {e}"));
+            inst.apply_body_bptt_preset(None)
+                .unwrap_or_else(|e| panic!("dyn clear BPTT failed for {}: {e}", id.slug()));
+        }
     }
 
-    // Violin and Snare parameter payloads on 274b3d0 are strictly within passive bounds
-    // (their legacy short `"instrument"` JSON headers are normalized separately in data/presets/).
-    for id in [InstrumentId::ConcertViolin, InstrumentId::SnareDrum] {
-        let DefaultPresetSpec::Physical(rel) = id.descriptor().default_preset else {
-            panic!("{} must declare DefaultPresetSpec::Physical", id.slug());
-        };
-        let txt = std::fs::read_to_string(root.join(rel)).unwrap();
-        let mut preset: PhysicalCalibrationPreset = serde_json::from_str(&txt).unwrap();
-        preset.instrument = id.slug().to_string();
-        let mut inst = id.create(48_000.0).unwrap();
-        apply_preset(id, inst.as_mut(), &preset)
-            .unwrap_or_else(|e| panic!("strict apply_preset failed for {rel}: {e}"));
-        validate_physical_param_bounds(inst.as_ref())
-            .unwrap_or_else(|v| panic!("post-preset violations for {rel}: {v:?}"));
-    }
+    // `#[serde(deny_unknown_fields)]` rejects unknown JSON fields at the trust boundary.
+    assert!(serde_json::from_str::<PhysicalCalibrationPreset>(
+        r#"{"instrument":"timpani","params":[],"unexpected_field":1}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<MacroParams>(
+        r#"{"exciter_hardness":0.5,"exciter_position":0.5,"exciter_friction":0.5,"resonator_inharmonicity":0.5,"resonator_decay_time":0.5,"resonator_brightness":0.5,"resonator_detune_stereo":0.5,"body_coupling":0.5,"body_size":0.5,"body_nonlinearity":0.5,"room_mix":0.5,"perf_damping_pedal":0.0,"bogus":1.0}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<amphion_core::instruments::PassiveBodyBpttPreset>(
+        r#"{"instrument":"concert_violin","bounds":{"f_min_hz":100,"f_max_hz":10000,"rbf_width":0,"sigma_min_s_inv":1,"sigma_max_s_inv":100,"max_admittance_log":0.1,"max_rad_log":0.1,"fdn_phi_min_rad":0.001,"fdn_phi_max_rad":0.1,"fdn_gain_min":0.1,"fdn_gain_max":0.9,"max_fdn_rad_log":0.1},"damp_knots":[0],"admittance_knots":[0],"rad_gain_knots":[0],"rad_parity_knots":[],"fdn_phi_logits":[],"fdn_gain_logits":[],"fdn_rad_log":[],"bogus":1}"#
+    )
+    .is_err());
 }
 
 // ============================================================================

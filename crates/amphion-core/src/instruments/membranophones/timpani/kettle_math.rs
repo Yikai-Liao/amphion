@@ -177,7 +177,7 @@ pub(crate) fn fill_kettle_rad_weights(
             ref_freq_hz: 123.47,
         },
     );
-    const C_AIR: f64 = 343.2;
+    use crate::phs::C_AIR;
     for (k, m) in modes.iter().enumerate() {
         let f = bank.freq_hz[k];
         // Physical baffled-kettle acoustic radiation efficiency: kR / sqrt(1 + (kR)^2) keeps

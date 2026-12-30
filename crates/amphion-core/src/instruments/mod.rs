@@ -98,6 +98,7 @@ pub struct CalibrationProvenance {
 
 /// Compact JSON-serializable calibrated physical preset emitted by `amphion-eval`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysicalCalibrationPreset {
     /// Instrument identifier matching the recipe name (e.g., `"clarinet"`, `"erhu"`).
     pub instrument: String,

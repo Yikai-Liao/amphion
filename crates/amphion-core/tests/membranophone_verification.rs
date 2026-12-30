@@ -268,7 +268,7 @@ fn gate_g1_g5_bounds_presets_and_gpu_specs() {
     let mut snare = SnareDrum::new(SR_48K).expect("new snare");
     check_g1_bounds(&mut snare, "SnareDrum");
     let s_preset = snare.to_preset();
-    assert_eq!(s_preset.instrument, "snare");
+    assert_eq!(s_preset.instrument, "snare_drum");
     let s_rt = SnarePhysicalParams::from_preset(&s_preset).expect("snare preset round-trip");
     assert_eq!(s_rt, *snare.params());
     assert_eq!(snare.body_gpu_spec(), None);
@@ -288,7 +288,7 @@ fn gate_g1_g5_bounds_presets_and_gpu_specs() {
         let raw_preset: PhysicalCalibrationPreset =
             serde_json::from_str(&raw_txt).expect("parse snare_calibrated.json");
         assert_eq!(
-            raw_preset.instrument, "snare",
+            raw_preset.instrument, "snare_drum",
             "snare_calibrated.json instrument tag must match SnarePhysicalParams::to_preset()"
         );
         for (name, val) in &raw_preset.params {
@@ -586,7 +586,7 @@ fn membranophone_chassis_fmax_and_bptt_overlay_invariants() {
     // 2. PassiveBodyBpttPreset runtime overlay preserves strict Gate-G2, Gate-G3, and zero allocs!
     let mut snare = SnareDrum::new(SR_48K).expect("snare");
     let bptt = PassiveBodyBpttPreset {
-        instrument: "snare".to_string(),
+        instrument: "snare_drum".to_string(),
         bounds: PassiveBodyBpttBounds {
             f_min_hz: 120.0,
             f_max_hz: 14_000.0,
@@ -1113,7 +1113,7 @@ fn chassis_timpani_rhaouti_rayleigh_shell_cavity_and_bptt_contracts() {
 
     let mut s_adm = SnareDrum::new(SR_48K).expect("snare");
     let bptt_adm = PassiveBodyBpttPreset {
-        instrument: "snare".to_string(),
+        instrument: "snare_drum".to_string(),
         bounds: PassiveBodyBpttBounds {
             f_min_hz: 120.0,
             f_max_hz: 14_000.0,

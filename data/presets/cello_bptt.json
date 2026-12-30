@@ -1,5 +1,5 @@
 {
-  "instrument": "cello",
+  "instrument": "bowed_cello",
   "bounds": {
     "f_min_hz": 60.0,
     "f_max_hz": 14500.0,

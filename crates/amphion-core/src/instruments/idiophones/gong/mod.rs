@@ -54,6 +54,8 @@ pub struct BronzeGong {
     lossless_audit: bool,
     frame_counter: u64,
     last_dissipated_j: f64,
+    last_external_work_j: f64,
+    pending_ext_work_j: f64,
     output_gain: f64,
 }
 
@@ -105,6 +107,8 @@ impl BronzeGong {
             lossless_audit: false,
             frame_counter: 0,
             last_dissipated_j: 0.0,
+            last_external_work_j: 0.0,
+            pending_ext_work_j: 0.0,
             output_gain: 1.0,
         })
     }
@@ -204,7 +208,10 @@ impl BronzeGong {
     fn apply_control_mods_no_alloc(&mut self) {
         let size_pitch = 2.0_f64.powf((0.5 - self.macros.body_size) * 0.45);
         let bend_pitch = 2.0_f64.powf(self.pitch_bend_semi / 12.0);
+        let e_bank_before = self.bank.hamiltonian_energy_j();
         self.bank.set_pitch_ratio(size_pitch * bend_pitch);
+        self.bank.sync_sav_from_state();
+        self.pending_ext_work_j += self.bank.hamiltonian_energy_j() - e_bank_before;
 
         let decay_scale = (0.45 + 1.10 * self.macros.resonator_decay_time)
             * (1.0 + 0.25 * self.pedal);
@@ -215,8 +222,8 @@ impl BronzeGong {
         for k in 0..GONG_MODES.min(self.bank.padded_len) {
             self.bank.sigma_s_inv[k] = (self.design.sigma_s_inv[k] * inv_decay).clamp(0.12, 220.0);
             let f = self.design.freq_hz[k];
-            let kr = (std::f64::consts::TAU * f / 343.2) * 0.355;
-            let kr_p = kr.powf(1.55);
+            let kr = (std::f64::consts::TAU * f / crate::phs::C_AIR) * 0.355;
+            let kr_p = kr.powf(2.10);
             let rad_eff = kr_p / (1.0 + kr_p * kr_p).sqrt();
             let rel = (f / 250.0).max(0.28);
             let tilt = rel.powf(-exp);
@@ -284,12 +291,15 @@ impl BronzeGong {
         self.frame_counter += 1;
 
         let room_active = self.macros.room_mix > 1e-6;
-        let (fdn_l, fdn_r) = if room_active {
+        let ((fdn_l, fdn_r), fdn_diss) = if room_active {
             self.fdn
-                .step_coupled_modal(&mut self.bank.p, &self.fdn_coupled_modes)
+                .step_coupled_modal_with_dissipation(&mut self.bank.p, &self.fdn_coupled_modes)
         } else {
-            (0.0, 0.0)
+            ((0.0, 0.0), 0.0)
         };
+        if !self.lossless_audit {
+            diss += fdn_diss;
+        }
 
         // Passive subnormal flush every 32 frames eliminates x86-64 denormal CPU stalls.
         if !self.lossless_audit && self.frame_counter % 32 == 0 {
@@ -358,26 +368,42 @@ impl Instrument for BronzeGong {
         self.fdn.reset();
         self.frame_counter = 0;
         self.last_dissipated_j = 0.0;
+        self.last_external_work_j = 0.0;
+        self.pending_ext_work_j = 0.0;
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
         if !velocity.is_finite() || velocity <= 0.0 {
             return;
         }
-        let vel = velocity.clamp(0.01, 1.0);
+        let vel = velocity.clamp(0.0, 1.0);
+        let dyn_norm = (vel * self.expression).clamp(0.0, 1.0);
+        if dyn_norm <= 0.0 {
+            return;
+        }
         // Subtle musical pitch shift only if note differs far from canonical GM tam-tam (36).
         if note != 36 && note != 60 {
             let semi = (f64::from(note) - 36.0).clamp(-12.0, 24.0) * 0.25;
             let size_pitch = 2.0_f64.powf((0.5 - self.macros.body_size) * 0.45);
             let bend_pitch = 2.0_f64.powf((self.pitch_bend_semi + semi) / 12.0);
+            let e_bank_before = self.bank.hamiltonian_energy_j();
             self.bank.set_pitch_ratio(size_pitch * bend_pitch);
+            self.bank.sync_sav_from_state();
+            self.pending_ext_work_j += self.bank.hamiltonian_energy_j() - e_bank_before;
         }
-        let v_curved = vel.powf(self.params.velocity_curve);
-        let v_strike = 0.16 + 3.45 * v_curved;
+        // Physical SI Weber-Fechner dB-linear strike velocity mapping (matches Marimba).
+        const V_MIN_M_S: f64 = 0.16;
+        const V_MAX_M_S: f64 = 3.61;
+        let v_strike = V_MIN_M_S * (V_MAX_M_S / V_MIN_M_S).powf(dyn_norm);
         // Start mallet 1.5 mm clear of shell surface so approach + contact + rebound are physical.
+        let e_m_before = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
+            + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
         let w_now = self.bank.current_port_displacement(&self.mallet_access);
         self.mallet
             .strike_surface(w_now - 0.0015, v_strike, w_now);
+        let e_m_after = 0.5 * self.mallet.mass_kg * self.mallet.vel_m_s * self.mallet.vel_m_s
+            + 0.5 * self.mallet.r_sav * self.mallet.r_sav;
+        self.pending_ext_work_j += e_m_after - e_m_before;
     }
 
     fn note_off(&mut self, _note: u8) {}
@@ -409,11 +435,14 @@ impl Instrument for BronzeGong {
     }
 
     fn set_macros(&mut self, params: &MacroParams) {
-        let san = params.sanitized();
-        if san != self.macros {
+        if !params.is_valid() {
+            return;
+        }
+        let next = *params;
+        if next != self.macros {
             let was_active = self.macros.room_mix > 1e-6;
-            let now_active = san.room_mix > 1e-6;
-            self.macros = san;
+            let now_active = next.room_mix > 1e-6;
+            self.macros = next;
             if was_active != now_active {
                 self.fdn.reset();
             }
@@ -431,6 +460,8 @@ impl Instrument for BronzeGong {
             block_diss += d;
         }
         self.last_dissipated_j = block_diss;
+        self.last_external_work_j = self.pending_ext_work_j;
+        self.pending_ext_work_j = 0.0;
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {
@@ -450,7 +481,7 @@ impl Instrument for BronzeGong {
             nonlinear_j: bank_sav + mallet_sav,
             wave_j: self.fdn.hamiltonian_energy_j(),
             dissipated_j: self.last_dissipated_j,
-            external_work_j: 0.0,
+            external_work_j: self.last_external_work_j,
         }
     }
 

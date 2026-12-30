@@ -1,6 +1,6 @@
 //! Passive SI physical parameters, bounds, and JSON presets for [`super::SnareDrum`].
 
-use crate::instruments::idiophones::{merge_strict_preset_into_slice, validate_bounded_params};
+use crate::instruments::registry::{merge_strict_preset_into_slice, validate_bounded_params};
 use crate::instruments::{PhysicalCalibrationPreset, PhysicalParamBound};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -438,10 +438,11 @@ impl SnarePhysicalParams {
     }
 
     /// Strictly builds a [`SnarePhysicalParams`] from a [`PhysicalCalibrationPreset`]
-    /// (rejects unknown keys, duplicate keys, non-finite values, and out-of-bounds values).
+    /// (rejects wrong slug, unknown keys, duplicate keys, non-finite values, and OOB values).
     pub fn from_preset(preset: &PhysicalCalibrationPreset) -> Result<Self, &'static str> {
         let mut vals = Self::default().to_array();
-        merge_strict_preset_into_slice(preset, &SNARE_PARAM_SPECS, &mut vals)?;
+        merge_strict_preset_into_slice("snare_drum", preset, &SNARE_PARAM_SPECS, &mut vals)
+            .map_err(|_| "strict snare_drum preset validation failed")?;
         Self::from_slice(&vals)
     }
 
@@ -463,7 +464,7 @@ impl SnarePhysicalParams {
             .map(|(s, v)| (s.name.to_string(), v))
             .collect();
         PhysicalCalibrationPreset {
-            instrument: "snare".to_string(),
+            instrument: "snare_drum".to_string(),
             params,
             calibration_provenance: None,
         }

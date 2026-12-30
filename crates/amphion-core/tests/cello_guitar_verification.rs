@@ -78,7 +78,7 @@ fn assert_lossless_conservation(
     inst.reset();
     inst.set_lossless_audit(true);
     inst.set_pedal(1.0);
-    inst.set_expression(0.0);
+    inst.set_expression(if is_self_sustained { 0.0 } else { 1.0 });
     inst.note_on(note, velocity);
 
     let mut l = vec![0.0_f32; 128];
@@ -761,7 +761,7 @@ fn guitar_strict_params_and_preset_validation() {
 
     // Duplicate key.
     let dup = PhysicalCalibrationPreset {
-        instrument: "guitar".into(),
+        instrument: "classical_guitar".into(),
         params: vec![(k0.clone(), mid0), (k0.clone(), spec0.default_value)],
         calibration_provenance: None,
     };
@@ -776,7 +776,7 @@ fn guitar_strict_params_and_preset_validation() {
         GUITAR_PARAM_BOUNDS[1].max + 1e-4,
     ] {
         let bad_preset = PhysicalCalibrationPreset {
-            instrument: "guitar".into(),
+            instrument: "classical_guitar".into(),
             params: vec![(k0.clone(), mid0), (k1.clone(), bad)],
             calibration_provenance: None,
         };
@@ -786,17 +786,22 @@ fn guitar_strict_params_and_preset_validation() {
         );
     }
 
-    // Both legacy "guitar" and canonical "classical_guitar" slugs work; omitted keys stay default.
-    for slug in ["guitar", "classical_guitar"] {
-        let ok_preset = PhysicalCalibrationPreset {
-            instrument: slug.into(),
-            params: vec![(k0.clone(), mid0)],
-            calibration_provenance: None,
-        };
-        let parsed = GuitarPhysicalParams::from_preset(&ok_preset).expect("valid partial preset");
-        assert!((parsed.pluck_distance_m - mid0).abs() <= 1e-12);
-        assert!((parsed.pluck_vel_shift_m - GUITAR_PARAM_BOUNDS[1].default_value).abs() <= 1e-12);
-    }
+    // Legacy non-canonical "guitar" slug MUST be rejected; canonical "classical_guitar" succeeds.
+    let legacy_preset = PhysicalCalibrationPreset {
+        instrument: "guitar".into(),
+        params: vec![(k0.clone(), mid0)],
+        calibration_provenance: None,
+    };
+    assert!(GuitarPhysicalParams::from_preset(&legacy_preset).is_err());
+
+    let ok_preset = PhysicalCalibrationPreset {
+        instrument: "classical_guitar".into(),
+        params: vec![(k0.clone(), mid0)],
+        calibration_provenance: None,
+    };
+    let parsed = GuitarPhysicalParams::from_preset(&ok_preset).expect("valid partial preset");
+    assert!((parsed.pluck_distance_m - mid0).abs() <= 1e-12);
+    assert!((parsed.pluck_vel_shift_m - GUITAR_PARAM_BOUNDS[1].default_value).abs() <= 1e-12);
 
     // Failed apply_physical_params leaves live state unchanged.
     let mut guitar = ClassicalGuitar::new(SR_48K).expect("guitar");
@@ -809,11 +814,11 @@ fn guitar_strict_params_and_preset_validation() {
     guitar.get_physical_params(&mut after);
     assert_eq!(after, before);
 
-    // Checked-in data/presets/guitar_calibrated.json passes ClassicalGuitar::from_preset strictly.
+    // Checked-in data/presets/guitar_calibrated.json uses canonical slug and passes strictly.
     let text = std::fs::read_to_string(preset_path("guitar_calibrated.json"))
         .expect("read guitar_calibrated.json");
     let preset: PhysicalCalibrationPreset =
         serde_json::from_str(&text).expect("parse guitar_calibrated.json");
-    assert_eq!(preset.instrument, "guitar");
+    assert_eq!(preset.instrument, "classical_guitar");
     ClassicalGuitar::from_preset(SR_48K, &preset).expect("ClassicalGuitar::from_preset");
 }

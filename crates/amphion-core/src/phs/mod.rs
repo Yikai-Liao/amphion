@@ -57,6 +57,12 @@ pub use waveguide::{
 /// ports (`P <= 16`) strictly in stack registers with zero heap allocation.
 pub const MAX_SCHUR_PORTS: usize = 16;
 
+/// Single-authority ambient air density at 20 °C, 1 atm (`kg / m^3`).
+pub const RHO_AIR: f64 = 1.204;
+
+/// Single-authority speed of sound in dry air at 20 °C (`m / s`).
+pub const C_AIR: f64 = 343.2;
+
 /// Padding granularity (lanes) for adaptive `fearless_simd` loops (AVX2/AVX-512/NEON).
 pub const SIMD_PAD: usize = crate::math::SIMD_PAD_LANES;
 

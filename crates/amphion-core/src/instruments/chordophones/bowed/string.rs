@@ -319,7 +319,9 @@ impl BowedString {
         if !self.held && self.release_age_s > 0.12 {
             self.cur_pitch_midi = self.target_pitch_midi;
             self.bowed_bank.set_pitch_ratio(ratio);
+            self.bowed_bank.sync_sav_from_state();
             self.horiz_bank.set_pitch_ratio(ratio);
+            self.horiz_bank.sync_sav_from_state();
         }
         self.update_string_sigmas(profile, params, ratio);
         self.rebuild_accesses(profile, params, beta_offset, ratio);

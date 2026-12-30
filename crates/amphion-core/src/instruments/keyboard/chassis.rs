@@ -117,6 +117,7 @@ pub struct PluckedKeyboardEngine {
     damper_slew_tau_s: f64,
     room_wet_active: bool,
     pedal_hold: bool,
+    last_pedal_macro: f64,
     pitch_bend_semi: f64,
     expression: f64,
     macros: MacroParams,
@@ -201,6 +202,7 @@ impl PluckedKeyboardEngine {
             damper_slew_tau_s: cfg.damper_slew_tau_s.max(1e-4),
             room_wet_active: cfg.body_cfg.fdn_wet_mix > 1e-12,
             pedal_hold: false,
+            last_pedal_macro: 0.0,
             pitch_bend_semi: 0.0,
             expression: 1.0,
             macros: MacroParams::default(),
@@ -337,6 +339,7 @@ impl PluckedKeyboardEngine {
             v.reset();
         }
         self.pedal_hold = false;
+        self.last_pedal_macro = 0.0;
         self.jack_force_buf.fill(0.0);
         self.has_pending_jack = false;
         self.dc_blocker.reset();
@@ -401,9 +404,13 @@ impl PluckedKeyboardEngine {
         }
     }
 
-    /// Applies sanitized [`MacroParams`] strictly in place without allocating.
+    /// Applies validated normalized [`MacroParams`] strictly in place without allocating.
+    /// Rejects non-finite or out-of-bounds updates atomically without mutating state.
     pub fn set_macros(&mut self, params: &MacroParams) {
-        let p = params.sanitized();
+        if !params.is_valid() {
+            return;
+        }
+        let p = *params;
         self.macros = p;
         let d = |v: f64| v - 0.5;
         self.macro_mods = KeyboardMacroMods {
@@ -439,7 +446,10 @@ impl PluckedKeyboardEngine {
                 v.apply_decay_scale(sc, decay_scale, self.sample_rate_hz);
             }
         }
-        self.pedal_hold = p.perf_damping_pedal >= 0.5;
+        if (p.perf_damping_pedal - self.last_pedal_macro).abs() > 1e-12 {
+            self.last_pedal_macro = p.perf_damping_pedal;
+            self.pedal_hold = p.perf_damping_pedal >= 0.5;
+        }
     }
 
     /// Steps one frame in full `f64` precision with genuine Gate-G3 energy telemetry.

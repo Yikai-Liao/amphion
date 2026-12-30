@@ -107,10 +107,17 @@ impl SnareDrum {
         preset: Option<PassiveBodyBpttPreset>,
     ) -> Result<(), &'static str> {
         if let Some(ref p) = preset {
+            if p.instrument != "snare_drum" {
+                return Err("BPTT preset instrument slug mismatch");
+            }
             p.validate()?;
         }
+        let prev = self.bptt_preset.take();
         self.bptt_preset = preset;
-        self.apply_macro_state()?;
+        if let Err(e) = self.apply_macro_state() {
+            self.bptt_preset = prev;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -242,11 +249,14 @@ impl Instrument for SnareDrum {
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
-        if !velocity.is_finite() {
+        if !velocity.is_finite() || velocity <= 0.0 {
             return;
         }
         // Modulate impact velocity smoothly by normalized CC11 expression (`default = 1.0`).
-        let eff_vel = velocity * self.expression;
+        let eff_vel = (velocity * self.expression).clamp(0.0, 1.0);
+        if eff_vel <= 0.0 {
+            return;
+        }
         // Select alternating L/R strike position deterministically for realistic stroke nuance.
         let slot = (self.strike_count + usize::from(note % 4)) % STRIKE_SLOTS;
         if self.asm.stick.strike_head(&self.asm.batter, slot, eff_vel, 1.0e-5) {
@@ -284,8 +294,14 @@ impl Instrument for SnareDrum {
     }
 
     fn set_macros(&mut self, params: &MacroParams) {
-        self.macros = params.sanitized();
-        let _ = self.apply_macro_state();
+        if !params.is_valid() {
+            return;
+        }
+        let prev = self.macros;
+        self.macros = *params;
+        if self.apply_macro_state().is_err() {
+            self.macros = prev;
+        }
     }
 
     fn process_block(&mut self, out_left: &mut [f32], out_right: &mut [f32]) {
@@ -339,6 +355,13 @@ impl Instrument for SnareDrum {
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
         None
+    }
+
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        self.apply_bptt_preset(preset.cloned())
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

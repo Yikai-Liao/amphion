@@ -813,6 +813,70 @@ fn rayleigh_nearfield_filter_usage_is_strictly_shrink_only() {
     );
 }
 
+#[test]
+fn anti_backdoor_bans_dissipated_backsolve_duplicate_solvers_and_core_sanitize() {
+    let root = workspace_root();
+    let mut core_files = Vec::new();
+    collect_files(&root.join("crates/amphion-core/src"), &[], &mut core_files);
+    for path in core_files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_erhu_frozen = rel.starts_with("crates/amphion-core/src/instruments/chordophones/erhu/");
+        let txt = fs::read_to_string(&path).expect("read core rs");
+        let lines: Vec<&str> = txt.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let code = strip_line_comments(line);
+            // 1. Ban algebraic dissipated_j back-solving `(e_before - e_after)` outside frozen erhu/.
+            if !is_erhu_frozen && rel.starts_with("crates/amphion-core/src/instruments/") {
+                let win_start = idx.saturating_sub(4);
+                let context = lines[win_start..=idx]
+                    .iter()
+                    .map(|l| strip_line_comments(l))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let is_backsolve = context.contains("dissipated")
+                    && context.contains("e_before")
+                    && context.contains("e_after")
+                    && code.contains("e_before - e_after");
+                assert!(
+                    !is_backsolve,
+                    "algebraic dissipated_j back-solving forbidden at {rel}:{}",
+                    idx + 1
+                );
+            }
+            // 2. Ban duplicate `fn bessel_j(` outside math/geometry.rs (erhu/ frozen allowlist).
+            if code.contains("fn bessel_j(")
+                && rel != "crates/amphion-core/src/math/geometry.rs"
+                && !is_erhu_frozen
+            {
+                panic!("duplicate fn bessel_j outside math::geometry at {rel}:{}", idx + 1);
+            }
+            // 3. Ban duplicate `fn solve_3x3(` outside phs/junction.rs (erhu/ frozen allowlist).
+            if code.contains("fn solve_3x3(")
+                && rel != "crates/amphion-core/src/phs/junction.rs"
+                && !is_erhu_frozen
+            {
+                panic!("duplicate fn solve_3x3 outside phs::junction at {rel}:{}", idx + 1);
+            }
+            // 4. Ban `.sanitize(` backdoor usage inside instruments/ (use strict validation).
+            if rel.starts_with("crates/amphion-core/src/instruments/")
+                && code.contains(".sanitize(")
+            {
+                panic!(
+                    "PhysicalParamBound::sanitize backdoor forbidden inside amphion-core instruments at {rel}:{}",
+                    idx + 1
+                );
+            }
+        }
+    }
+}
+
 fn parse_rad_hf_max_literal(code: &str) -> Option<f64> {
     for key in ["cont_rad_hf_max:", "rad_hf_max:"] {
         if let Some(pos) = code.find(key) {

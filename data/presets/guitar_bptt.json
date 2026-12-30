@@ -1,5 +1,5 @@
 {
-  "instrument": "guitar",
+  "instrument": "classical_guitar",
   "bounds": {
     "f_min_hz": 80.0,
     "f_max_hz": 10000.0,

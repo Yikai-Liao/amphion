@@ -39,7 +39,7 @@ pub use marimba::{
     midi_note_to_hz,
 };
 
-use crate::instruments::{Instrument, PhysicalCalibrationPreset, PhysicalParamBound};
+use crate::instruments::{Instrument, InstrumentId, PhysicalCalibrationPreset, apply_preset};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,73 +74,18 @@ pub fn load_marimba_calibrated_preset() -> Result<PhysicalCalibrationPreset, &'s
     parse_calibration_preset(EMBEDDED_MARIMBA_PRESET_JSON)
 }
 
-/// Validates that `theta` matches `specs.len()` and every value is finite and inside `[min, max]`.
+/// Applies a named [`PhysicalCalibrationPreset`] strictly onto `inst`, delegating to
+/// [`crate::instruments::registry::apply_preset`] with canonical slug validation.
 ///
-/// Shared strict boundary helper for family `from_slice` decoders (can be hoisted alongside
-/// [`crate::instruments::registry::apply_preset`] when `registry.rs` is edited next).
-pub(crate) fn validate_bounded_params(
-    theta: &[f64],
-    specs: &[PhysicalParamBound],
-    len_err: &'static str,
-) -> Result<(), &'static str> {
-    if theta.len() != specs.len() {
-        return Err(len_err);
-    }
-    for (spec, &val) in specs.iter().zip(theta.iter()) {
-        if !spec.is_valid(val) {
-            return Err("calibration parameter value is non-finite or out of bounds");
-        }
-    }
-    Ok(())
-}
-
-/// Atomically merges `preset.params` into `theta` (initialized with defaults or live values).
-///
-/// Unconditionally rejects length mismatch, unknown parameter keys, duplicate parameter keys,
-/// non-finite values (`NaN`/`Inf`), and out-of-bounds values without mutating `theta` on error.
-/// Instrument-slug verification lives in [`crate::instruments::registry::apply_preset`] once
-/// caller presets carry canonical slugs.
-pub(crate) fn merge_strict_preset_into_slice(
-    preset: &PhysicalCalibrationPreset,
-    specs: &[PhysicalParamBound],
-    theta: &mut [f64],
-) -> Result<(), &'static str> {
-    if theta.len() != specs.len() {
-        return Err("calibration parameter vector length mismatch");
-    }
-    let mut staged = theta.to_vec();
-    let mut seen = vec![false; specs.len()];
-    for (name, val) in &preset.params {
-        let Some(idx) = specs.iter().position(|s| s.name == name.as_str()) else {
-            return Err("unknown calibration parameter in preset");
-        };
-        if seen[idx] {
-            return Err("duplicate calibration parameter in preset");
-        }
-        if !specs[idx].is_valid(*val) {
-            return Err("calibration parameter value is non-finite or out of bounds");
-        }
-        seen[idx] = true;
-        staged[idx] = *val;
-    }
-    theta.copy_from_slice(&staged);
-    Ok(())
-}
-
-/// Applies a named [`PhysicalCalibrationPreset`] strictly onto any [`Instrument`]
-/// (unconditionally rejects unknown keys, duplicate keys, non-finite values, and OOB values).
-///
-/// Thin forwarding wrapper retained for callers that have not yet migrated to
-/// [`crate::instruments::apply_preset`].
+/// Prefer calling [`crate::instruments::apply_preset`] directly with an explicit [`InstrumentId`]
+/// so cross-instrument sibling mismatches are always caught.
 pub fn apply_calibration_preset(
     inst: &mut dyn Instrument,
     preset: &PhysicalCalibrationPreset,
 ) -> Result<(), &'static str> {
-    let specs = inst.physical_param_specs();
-    let mut theta = vec![0.0_f64; specs.len()];
-    inst.get_physical_params(&mut theta);
-    merge_strict_preset_into_slice(preset, specs, &mut theta)?;
-    inst.apply_physical_params(&theta)
+    let id = InstrumentId::from_slug(&preset.instrument)
+        .ok_or("unknown canonical instrument slug in preset")?;
+    apply_preset(id, inst, preset).map_err(|_| "strict calibration preset validation failed")
 }
 
 #[cfg(test)]
@@ -198,19 +143,25 @@ mod tests {
         assert!(BowedPhysicalParams::from_slice_with_bounds(&b_vel, &custom_bounds).is_err());
 
         let bowed_unknown = PhysicalCalibrationPreset {
-            instrument: "violin".into(),
+            instrument: "concert_violin".into(),
             params: vec![("no.such_key".into(), 1.0)],
             calibration_provenance: None,
         };
-        assert!(BowedPhysicalParams::from_preset_with_bounds(&bowed_unknown, &VIOLIN_PARAM_BOUNDS).is_err());
+        assert!(BowedPhysicalParams::from_preset_with_bounds("concert_violin", &bowed_unknown, &VIOLIN_PARAM_BOUNDS).is_err());
 
         let k0 = VIOLIN_PARAM_BOUNDS[0].name.to_string();
         let bowed_dup = PhysicalCalibrationPreset {
-            instrument: "violin".into(),
+            instrument: "concert_violin".into(),
             params: vec![(k0.clone(), VIOLIN_PARAM_BOUNDS[0].default_value), (k0, VIOLIN_PARAM_BOUNDS[0].default_value)],
             calibration_provenance: None,
         };
-        assert!(BowedPhysicalParams::from_preset_with_bounds(&bowed_dup, &VIOLIN_PARAM_BOUNDS).is_err());
+        assert!(BowedPhysicalParams::from_preset_with_bounds("concert_violin", &bowed_dup, &VIOLIN_PARAM_BOUNDS).is_err());
+        let bowed_wrong_slug = PhysicalCalibrationPreset {
+            instrument: "concert_violin".into(),
+            params: vec![],
+            calibration_provenance: None,
+        };
+        assert!(BowedPhysicalParams::from_preset_with_bounds("bowed_cello", &bowed_wrong_slug, &VIOLIN_PARAM_BOUNDS).is_err());
 
         // Timpani & Snare: strict from_slice + from_preset rejections.
         let t_ok = TimpaniPhysicalParams::default().to_array();
@@ -241,23 +192,23 @@ mod tests {
         s_nan[0] = f64::NAN;
         assert!(SnarePhysicalParams::from_slice(&s_nan).is_err());
         let s_oob = PhysicalCalibrationPreset {
-            instrument: "snare".into(),
+            instrument: "snare_drum".into(),
             params: vec![(SNARE_PARAM_SPECS[0].name.into(), SNARE_PARAM_SPECS[0].max + 10.0)],
             calibration_provenance: None,
         };
         assert!(SnarePhysicalParams::from_preset(&s_oob).is_err());
 
-        // Atomic preservation in merge_strict_preset_into_slice on mid-list failure.
+        // Atomic preservation in registry::merge_strict_preset_into_slice on mid-list failure.
         let mut staged = s_ok;
         let partial_bad = PhysicalCalibrationPreset {
-            instrument: "snare".into(),
+            instrument: "snare_drum".into(),
             params: vec![
                 (SNARE_PARAM_SPECS[0].name.into(), SNARE_PARAM_SPECS[0].min),
                 (SNARE_PARAM_SPECS[1].name.into(), f64::INFINITY),
             ],
             calibration_provenance: None,
         };
-        assert!(merge_strict_preset_into_slice(&partial_bad, &SNARE_PARAM_SPECS, &mut staged).is_err());
+        assert!(crate::instruments::registry::merge_strict_preset_into_slice("snare_drum", &partial_bad, &SNARE_PARAM_SPECS, &mut staged).is_err());
         assert_eq!(staged, s_ok);
 
         // Forwarding wrapper apply_calibration_preset preserves strictness.

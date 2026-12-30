@@ -553,7 +553,7 @@ pub(crate) fn build_snare_bptt_bundle(
     ];
 
     MembranophoneBpttBundle {
-        instrument: "snare".to_string(),
+        instrument: "snare_drum".to_string(),
         freq_hz,
         sigma_s_inv,
         bw_v,

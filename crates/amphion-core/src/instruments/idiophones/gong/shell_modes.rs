@@ -268,7 +268,7 @@ pub(crate) fn build_radiation_vectors(
     bright_scale: f64,
     stereo_width: f64,
 ) -> (Vec<f64>, Vec<f64>) {
-    const C_AIR: f64 = 343.2;
+    use crate::phs::C_AIR;
     let exp = (params.rad_rolloff_exp / bright_scale.clamp(0.4, 2.5)).clamp(-0.4, 2.2);
     let width = stereo_width.clamp(0.0, 1.0);
     let mut rad_l = Vec::with_capacity(GONG_MODES);
@@ -596,7 +596,7 @@ pub fn build_gong_hall_fdn(
         FdnMixerKind::Fwht16,
         &delays,
         &rt60s,
-        0.0,
+        4_500.0,
         sample_rate_hz,
         192_000.0,
     )?;

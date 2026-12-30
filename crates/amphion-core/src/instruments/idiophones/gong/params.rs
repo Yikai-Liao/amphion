@@ -10,7 +10,7 @@
 //!   non-finite values, or out-of-bounds values.
 
 use crate::instruments::PhysicalParamBound;
-use crate::instruments::idiophones::validate_bounded_params;
+use crate::instruments::registry::validate_bounded_params;
 
 /// Number of model-driven calibratable physical SI parameters exposed by [`super::BronzeGong`].
 pub const GONG_PARAM_COUNT: usize = 16;
@@ -82,7 +82,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "Hz",
         min: 52.0,
         max: 86.0,
-        default_value: 69.5,
+        default_value: 70.5,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -90,7 +90,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "Hz",
         min: 4_500.0,
         max: 12_500.0,
-        default_value: 8_400.0,
+        default_value: 10_600.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -98,7 +98,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "1/s",
         min: 0.18,
         max: 3.5,
-        default_value: 0.55,
+        default_value: 0.74,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -106,7 +106,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "Hz",
         min: 220.0,
         max: 4_000.0,
-        default_value: 900.0,
+        default_value: 600.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -114,7 +114,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.35,
         max: 2.1,
-        default_value: 0.95,
+        default_value: 1.42,
         log_scale: false,
     },
     PhysicalParamBound {
@@ -122,7 +122,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.03,
         max: 45.0,
-        default_value: 11.4,
+        default_value: 12.15,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -178,7 +178,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "Hz",
         min: 90.0,
         max: 650.0,
-        default_value: 245.0,
+        default_value: 262.0,
         log_scale: true,
     },
     PhysicalParamBound {
@@ -186,7 +186,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "ratio",
         min: 0.9,
         max: 3.2,
-        default_value: 2.10,
+        default_value: 1.62,
         log_scale: false,
     },
     PhysicalParamBound {
@@ -194,7 +194,7 @@ pub const GONG_PARAM_SPECS: [PhysicalParamBound; GONG_PARAM_COUNT] = [
         unit: "ratio",
         min: -0.25,
         max: 1.65,
-        default_value: 1.08,
+        default_value: 1.24,
         log_scale: false,
     },
     PhysicalParamBound {

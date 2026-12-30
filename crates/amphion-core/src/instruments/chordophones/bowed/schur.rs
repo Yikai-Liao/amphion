@@ -548,7 +548,14 @@ fn predict_bow_3x3(
                 a3[i][j] = (if i == j { 1.0 } else { 0.0 }) + h * yz;
             }
         }
-        let w_pred = solve_3x3(a3, b3);
+        let mut ap = [[0.0_f64; crate::phs::MAX_SCHUR_PORTS]; crate::phs::MAX_SCHUR_PORTS];
+        let mut bp = [0.0_f64; crate::phs::MAX_SCHUR_PORTS];
+        for r in 0..3 {
+            ap[r][..3].copy_from_slice(&a3[r]);
+            bp[r] = b3[r];
+        }
+        crate::phs::junction::solve_dense_small(3, &mut ap, &mut bp);
+        let w_pred = [bp[0], bp[1], bp[2]];
         let v_hair_mid = if compliant {
             v_h_free
                 + (lin.z_bow[0] * w_pred[0]
@@ -681,35 +688,4 @@ fn commit_corpus_and_cavity(
     diss += dt_sub * r_h_eff * w[9] * w[9];
 
     (diss, w[9])
-}
-
-#[inline]
-fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
-    for col in 0..3 {
-        let diag = a[col][col];
-        if diag.abs() <= 1e-30 {
-            continue;
-        }
-        let inv = 1.0 / diag;
-        for r in (col + 1)..3 {
-            let f = a[r][col] * inv;
-            for c in (col + 1)..3 {
-                a[r][c] -= f * a[col][c];
-            }
-            b[r] -= f * b[col];
-        }
-    }
-    let mut x = [0.0_f64; 3];
-    for i in (0..3).rev() {
-        let mut s = b[i];
-        for c in (i + 1)..3 {
-            s -= a[i][c] * x[c];
-        }
-        x[i] = if a[i][i].abs() > 1e-30 {
-            s / a[i][i]
-        } else {
-            0.0
-        };
-    }
-    x
 }

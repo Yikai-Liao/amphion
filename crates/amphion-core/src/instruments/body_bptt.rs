@@ -280,6 +280,7 @@ impl PassiveBodyBpttGradients {
 /// JSON-serializable, strictly passive Stage-2 vibroacoustic BPTT preset usable by any
 /// Amphion instrument family (`membranophones`, `chordophones`, `idiophones`, `keyboard`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PassiveBodyBpttPreset {
     /// Instrument identifier (e.g., `"violin"`, `"snare"`, `"marimba"`).
     pub instrument: String,

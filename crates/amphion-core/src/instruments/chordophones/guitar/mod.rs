@@ -222,9 +222,19 @@ impl ClassicalGuitar {
         &mut self,
         preset: &PassiveBodyBpttPreset,
     ) -> Result<(), &'static str> {
+        if preset.instrument != "classical_guitar" {
+            return Err("BPTT preset instrument slug mismatch");
+        }
         let m = self.macro_modifiers();
         self.body
             .apply_bptt_preset(&self.params, m.size, m.mic_wet, preset)
+    }
+
+    /// Clears any active Stage-2 BPTT overlay and restores pure Stage-1 SI operators.
+    pub fn clear_body_bptt_preset(&mut self) {
+        let m = self.macro_modifiers();
+        self.body
+            .clear_bptt_preset(&self.params, m.size, m.mic_wet);
     }
 
     /// Returns `true` if any string is currently executing live finger planting or pluck draw.
@@ -457,7 +467,10 @@ impl Instrument for ClassicalGuitar {
         let m = self.macro_modifiers();
         let dist_off_m = m.exciter_pos_delta * 0.08;
         self.pluck_seq += 1;
-        let vel_eff = (velocity * self.expression.clamp(0.25, 1.35)).clamp(0.05, 1.0);
+        let vel_eff = (velocity * self.expression).clamp(0.0, 1.0);
+        if vel_eff <= 0.0 {
+            return;
+        }
         let vel_dist_shift_m = -self.params.pluck_vel_shift_m * (vel_eff - 0.50);
         let st = &mut self.strings[s_idx];
         let sparams = guitar_string_params(&self.params, st.spec.is_wound);
@@ -583,6 +596,19 @@ impl Instrument for ClassicalGuitar {
 
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> {
         None
+    }
+
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        match preset {
+            Some(p) => Self::apply_body_bptt_preset(self, p),
+            None => {
+                self.clear_body_bptt_preset();
+                Ok(())
+            }
+        }
     }
 
     fn physical_param_specs(&self) -> &[PhysicalParamBound] {

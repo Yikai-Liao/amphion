@@ -77,7 +77,11 @@ impl TimpaniHallFdn {
     ///
     /// Automatically creates both concert-hall stereo tail and passive cross-kettle sympathetic
     /// ring while conserving total energy `sum_k E_kettle[k] + E_fdn` to machine precision.
-    pub fn step_coupled_kettles(&mut self, kettles: &mut [CopperKettle; NUM_KETTLES]) -> (f64, f64) {
+    /// Returns `((out_l, out_r), dissipated_j)`.
+    pub fn step_coupled_kettles(
+        &mut self,
+        kettles: &mut [CopperKettle; NUM_KETTLES],
+    ) -> ((f64, f64), f64) {
         let mut port_p = [0.0_f64; TIMPANI_FDN_CHANNELS];
         for (k_idx, kettle) in kettles.iter().enumerate() {
             let base = k_idx * 4;
@@ -86,7 +90,9 @@ impl TimpaniHallFdn {
                 port_p[base + j] = kettle.membrane.p[m];
             }
         }
-        let (fl, fr) = self.fdn.step_coupled_modal(&mut port_p, &IDENTITY_16);
+        let ((fl, fr), diss_j) = self
+            .fdn
+            .step_coupled_modal_with_dissipation(&mut port_p, &IDENTITY_16);
         for (k_idx, kettle) in kettles.iter_mut().enumerate() {
             let base = k_idx * 4;
             for j in 0..4 {
@@ -94,7 +100,7 @@ impl TimpaniHallFdn {
                 kettle.membrane.p[m] = port_p[base + j];
             }
         }
-        (fl, fr)
+        ((fl, fr), diss_j)
     }
 
     pub fn reset(&mut self) {

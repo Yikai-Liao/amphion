@@ -855,7 +855,7 @@ fn violin_longitudinal_rosin_port_identity_bptt_symmetry_and_hygiene_fixes() {
     let bl_before = v_id.corpus().bridge_l_acc.phi.clone();
     let base = v_id.body_bptt_baseline().expect("baseline");
     let id_preset = PassiveBodyBpttPreset::identity(
-        "violin",
+        "concert_violin",
         &base,
         24,
         12,

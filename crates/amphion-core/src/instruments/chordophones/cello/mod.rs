@@ -117,6 +117,7 @@ pub const CELLO_PARAM_BOUNDS: [PhysicalParamBound; CELLO_PARAM_COUNT] = [
 
 /// Verified 4/4 Concert Cello geometric & acoustic profile (`A0=64, B1-=120, B1+=175, BH=1050 Hz`).
 pub const CELLO_PROFILE: BowedFamilyProfile = BowedFamilyProfile {
+    slug: "bowed_cello",
     strings: CELLO_STRING_SPECS,
     param_bounds: &CELLO_PARAM_BOUNDS,
     default_active_string: 2,
@@ -325,6 +326,18 @@ impl Instrument for BowedCello {
     fn energy_ledger(&self) -> EnergyLedger { self.0.energy_ledger() }
     fn primitive_usage(&self) -> PrimitiveUsageCounters { self.0.primitive_usage() }
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { self.0.body_gpu_spec() }
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        match preset {
+            Some(p) => self.0.apply_body_bptt_preset(p),
+            None => {
+                self.0.clear_body_bptt_preset();
+                Ok(())
+            }
+        }
+    }
     fn physical_param_specs(&self) -> &[PhysicalParamBound] { self.0.physical_param_specs() }
     fn get_physical_params(&self, out: &mut [f64]) { self.0.get_physical_params(out); }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {
