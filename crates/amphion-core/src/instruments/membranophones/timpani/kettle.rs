@@ -23,9 +23,9 @@ pub const KETTLE_MODES: usize = 160;
 pub const KETTLE_STRIKE_SLOTS: usize = 6;
 /// Nominal Mylar timpani head Berger modulus numerator calibrated to orchestral 5..12c glide.
 pub(crate) const BERGER_EH_TERM: f64 = 7.5e3;
-/// Condenser microphone sensitivity normalizing SI Pascals at 1.55 m ORTF into digital headroom
-/// (~133 dB SPL peak full-scale for concert orchestral timpani `ff`).
-const TIMPANI_MIC_SENS_INV_PA: f64 = 1.0 / 88.0;
+/// Condenser microphone sensitivity normalizing SI Pascals at 2.34 m front-overhead ORTF
+/// into digital headroom (~118 dB SPL peak full-scale for concert orchestral timpani `ff`).
+const TIMPANI_MIC_SENS_INV_PA: f64 = 1.0 / 16.0;
 const MAX_SR_HZ: f64 = 192_000.0;
 
 /// Complete physical model of one orchestral copper timpani kettle.
@@ -42,7 +42,6 @@ pub(crate) struct CopperKettle {
     rayleigh: ModalRayleighArray,
     pub ws: SchurPortWorkspace,
     pub g_berger: Box<[f64]>,
-    q_dyn_scratch: Box<[f64]>,
     pub base_f11_hz: f64,
     pub current_note: u8,
     pub pitch_ratio_note: f64,
@@ -101,7 +100,6 @@ impl CopperKettle {
             rayleigh,
             ws: SchurPortWorkspace::new(3),
             g_berger: vec![0.0_f64; padded].into_boxed_slice(),
-            q_dyn_scratch: vec![0.0_f64; KETTLE_MODES].into_boxed_slice(),
             base_f11_hz,
             current_note: geom.default_midi,
             pitch_ratio_note: 1.0,
@@ -344,25 +342,12 @@ impl CopperKettle {
 
         let u_h_mid = u_h0 - h * y_h * p_cav_mid;
         let aperture_flows = [-u_h_mid * params.radiation_cavity_mix];
-        // Include exact midpoint external forcing (cavity pressure, Berger tension, mallet)
-        // in Newton's 2nd law `dp/dt = -omega_k q_mid - 2 sigma_k p_mid + F_k` via
-        // `q_dyn = q_mid - F_k / omega_k`, eliminating spurious DC offset without any HPF.
-        for k in 0..KETTLE_MODES {
-            let w_k = self.membrane.omega_prewarped[k];
-            if w_k > 0.0 {
-                let f_k = p_cav_mid * self.area_acc.phi[k]
-                    - r_berger_mid * self.g_berger[k]
-                    + f_mallet * self.strike_accesses[slot].phi[k];
-                self.q_dyn_scratch[k] = self.membrane.q_mid[k] - f_k / w_k;
-            } else {
-                self.q_dyn_scratch[k] = 0.0;
-            }
-        }
-        let (pl_pa, pr_pa) = self.rayleigh.step_stereo(
-            &self.q_dyn_scratch,
-            &self.membrane.p_mid[..KETTLE_MODES],
-            &aperture_flows,
-        );
+        // Radiate exact causal discrete-time modal acceleration `(p_mid[n] - p_mid[n-1]) * sr`
+        // paired with alias-free Gauss-Legendre complex retarded surface transfers — avoiding
+        // raw mallet-contact Dirac spikes and sub-resonance forcing distortion with zero HPF.
+        let (pl_pa, pr_pa) = self
+            .rayleigh
+            .step_stereo_from_velocity(&self.membrane.p_mid[..KETTLE_MODES], &aperture_flows);
         (
             (
                 pl_pa * TIMPANI_MIC_SENS_INV_PA,

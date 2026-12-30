@@ -412,8 +412,13 @@ impl Instrument for Guzheng {
     }
 
     fn note_on(&mut self, note: u8, velocity: f64) {
+        self.note_on_channel(0, note, velocity);
+    }
+
+    fn note_on_channel(&mut self, channel: u8, note: u8, velocity: f64) {
+        let ch = channel & 0x0F;
         if !velocity.is_finite() || velocity <= 0.0 {
-            self.note_off(note);
+            self.note_off_channel(ch, note);
             return;
         }
         let (s_idx, base_press) = Self::allocate_string_and_press(note);
@@ -422,7 +427,7 @@ impl Instrument for Guzheng {
         let now = self.engine.sample_counter();
         let dt = self.engine.dt();
         let expr = self.engine.expression();
-        let bend = self.engine.pitch_bend_semi();
+        let bend = self.engine.channel_pitch_bend_semi(ch);
         let lossless = self.engine.lossless_audit();
         let prev_s = self.last_plucked_string;
         let dt_any = now.saturating_sub(self.last_any_pluck_sample) as f64 * dt;
@@ -448,12 +453,13 @@ impl Instrument for Guzheng {
         self.yaozhi_polarity = pol;
         self.last_plucked_string = s_idx;
         self.last_any_pluck_sample = now;
-        self.engine.set_last_plucked_string(s_idx);
+        self.engine.set_last_plucked_string_for_channel(ch, s_idx);
 
         let st = &mut self.engine.strings_mut()[s_idx];
         st.last_pluck_seq = seq;
         st.last_pluck_sample = now;
         st.active_midi = note;
+        st.active_channel = ch;
         let bend_work_j = st.update_tension_bend(base_press, 0.0);
 
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
@@ -515,7 +521,7 @@ impl Instrument for Guzheng {
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.record_external_work_j(bend_work_j);
-        self.engine.set_pitch_bend(bend);
+        self.engine.set_channel_pitch_bend(ch, bend);
     }
 
     fn note_off(&mut self, note: u8) {
@@ -525,8 +531,18 @@ impl Instrument for Guzheng {
         });
     }
 
+    fn note_off_channel(&mut self, channel: u8, note: u8) {
+        let base_rel = self.params.get(P_STR_REL);
+        self.engine.note_off_channel(channel, note, |st| {
+            base_rel * if st.base_press_semi.abs() > 0.05 { 1.0 } else { 0.28 }
+        });
+    }
+
     fn set_pedal(&mut self, pedal: f64) { self.engine.set_pedal(pedal); }
     fn set_pitch_bend(&mut self, semitones: f64) { self.engine.set_pitch_bend(semitones); }
+    fn set_channel_pitch_bend(&mut self, channel: u8, semitones: f64) {
+        self.engine.set_channel_pitch_bend(channel, semitones);
+    }
     fn set_expression(&mut self, value: f64) { self.engine.set_expression(value); }
     fn set_macros(&mut self, params: &MacroParams) {
         if self.engine.set_macros(params) {

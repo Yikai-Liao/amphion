@@ -499,6 +499,14 @@ impl Instrument for ConcertPiano {
         self.apply_sustain_pedal(pedal);
     }
 
+    fn set_sostenuto(&mut self, value: f64) {
+        ConcertPiano::set_sostenuto(self, value);
+    }
+
+    fn set_una_corda(&mut self, value: f64) {
+        ConcertPiano::set_una_corda(self, value);
+    }
+
     fn set_pitch_bend(&mut self, semitones: f64) {
         self.apply_pitch_bend_control(semitones);
     }

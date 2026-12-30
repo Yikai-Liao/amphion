@@ -7,14 +7,16 @@
 use super::params::{BowedFamilyProfile, BowedPhysicalParams, LOW_CORPUS_MODES, LowModeAnchor};
 use crate::instruments::chordophones::gpu_tables::ChordophoneGpuBodyTables;
 use crate::instruments::{PassiveBodyBaseline, PassiveBodyBpttPreset};
+use crate::math::simd;
 use crate::phs::radiation::{
-    AirMedium, AperturePort3D, Element3D, MicArrayPreset, ModalRayleighArray,
+    AirMedium, AperturePort3D, Element3D, MicArrayPreset, RayleighMicArray,
 };
 use crate::phs::{
     DiracJunction, EnergyLedger, FdnMixerKind, HelmholtzCavityPort, ModalAccess, ModalBank,
     ModalBankSpec, ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters, UnitaryFdnBank,
 };
 use crate::room::{FeedForwardRoom, RoomSpec};
+use fearless_simd::Level;
 use std::f64::consts::{E, PI, TAU};
 
 /// Number of arched-spruce/maple corpus shell modes (multiple of `SIMD_PAD = 8`).
@@ -41,8 +43,15 @@ pub struct BowedCorpus {
     /// Cold-path parameter/GPU export descriptor synced with `room` (`sin_port == 0.0` always).
     fdn_export: UnitaryFdnBank,
     /// 3D retarded Rayleigh–Sommerfeld ORTF stereo array covering arched spruce plate
-    /// modes and both symmetric f-hole monopole apertures.
-    rayleigh: ModalRayleighArray,
+    /// modes (finite-patch Fresnel-bandlimited `dv_e/dt` acceleration) and both symmetric f-hole apertures.
+    rayleigh: RayleighMicArray,
+    phi_elem_mode: Box<[f64]>,
+    elem_vel_buf: Box<[f64]>,
+    elem_lp_state: Box<[f64]>,
+    patch_tau_s: f64,
+    patch_lp_alpha: f64,
+    prev_u_out: f64,
+    simd_level: Level,
     /// Representative corpus mode indices used for Gate-G5 GPU table & BPTT surrogate export.
     pub fdn_modes: [usize; BOWED_FDN_CH],
     /// Bridge vertical-force modal access into `shell_bank`.
@@ -71,7 +80,6 @@ pub struct BowedCorpus {
     prev_u_h_mid: f64,
     // Pre-allocated RT-safe scratch buffers mapping live `rad_ratio` onto `rayleigh`.
     rayleigh_base_rad: Box<[f64]>,
-    rad_q_scratch: Box<[f64]>,
     rad_p_scratch: Box<[f64]>,
     // Un-attenuated SI baseline operators (independent of live `room_mix` and BPTT overlay).
     si_base_sigma: Box<[f64]>,
@@ -141,14 +149,15 @@ impl BowedCorpus {
             distance_m: geom.mic_dist_m,
         }
         .capsules()?;
-        let placeholder_phi = vec![0.0_f64; shell_bank.padded_len * geom.elements.len()];
-        let rayleigh = ModalRayleighArray::from_modal_bank(
-            &shell_bank,
+        let air = AirMedium::standard_20c();
+        let patch_area = geom.elements.first().map_or(1e-3, |e| e.area_m2);
+        let patch_tau_s = ((patch_area / PI).sqrt() / air.c_air).max(1e-6);
+        let patch_lp_alpha = (-1.0 / (sample_rate_hz * patch_tau_s)).exp();
+        let rayleigh = RayleighMicArray::new_with_max_sample_rate(
             &geom.elements,
-            &placeholder_phi,
             &geom.apertures,
             &placeholder_mics,
-            AirMedium::standard_20c(),
+            air,
             sample_rate_hz,
             max_sr,
         )?;
@@ -165,6 +174,13 @@ impl BowedCorpus {
             room,
             fdn_export,
             rayleigh,
+            phi_elem_mode: vec![0.0; PLATE_ELEMS * CORPUS_MODES].into_boxed_slice(),
+            elem_vel_buf: vec![0.0; PLATE_ELEMS].into_boxed_slice(),
+            elem_lp_state: vec![0.0; PLATE_ELEMS].into_boxed_slice(),
+            patch_tau_s,
+            patch_lp_alpha,
+            prev_u_out: 0.0,
+            simd_level: Level::new(),
             fdn_modes: profile.fdn_modes,
             bridge_v_acc,
             bridge_h_acc,
@@ -185,7 +201,6 @@ impl BowedCorpus {
             fhole_avg_dist_m: geom.fhole_avg_dist_m,
             prev_u_h_mid: 0.0,
             rayleigh_base_rad: vec![1.0; CORPUS_MODES].into_boxed_slice(),
-            rad_q_scratch: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             rad_p_scratch: vec![0.0; CORPUS_MODES].into_boxed_slice(),
             si_base_sigma: vec![10.0; CORPUS_MODES].into_boxed_slice(),
             si_base_bv: vec![0.0; CORPUS_MODES].into_boxed_slice(),
@@ -210,8 +225,8 @@ impl BowedCorpus {
         Ok(corpus)
     }
 
-    /// Rebuilds the 3D retarded [`ModalRayleighArray`] from live `shell_bank` modal
-    /// frequencies/damping and `si_base_rad_l/r`. Cold-path only (allocates).
+    /// Rebuilds the 3D retarded [`RayleighMicArray`] and modal surface velocity projection
+    /// matrix from live `shell_bank` frequencies and `si_base_rad_l/r`. Cold-path only (allocates).
     pub fn rebuild_rayleigh(&mut self, profile: &BowedFamilyProfile) -> Result<(), &'static str> {
         let geom = BowedPlateGeometry::from_profile(profile);
         let mics = MicArrayPreset::StereoORTF {
@@ -220,14 +235,26 @@ impl BowedCorpus {
         .capsules()?;
         let air = AirMedium::standard_20c();
         let n_elems = geom.elements.len();
-        let n_modes = self.shell_bank.padded_len;
-        let mut phi_mode_elem = vec![0.0_f64; n_modes * n_elems];
+        let patch_area = geom.elements.first().map_or(1e-3, |e| e.area_m2);
+        // Beranek finite-piston Fresnel diffraction time constant `tau = a_patch / c_0`
+        // (`a_patch = sqrt(dS / pi)`): exact `j*w` acceleration below `ka_patch = 1` and
+        // exact finite-patch plane-wave limit above `ka_patch = 1` (eliminates coarse-grid
+        // point-source `+6 dB/oct` inflation on low corpus modes driven above resonance).
+        let patch_tau_s = ((patch_area / PI).sqrt() / air.c_air).max(1e-6);
+        let dt = 1.0 / self.sample_rate_hz.max(1.0);
+        let patch_lp_alpha = (-dt / patch_tau_s).exp();
+        let mut phi_em = vec![0.0_f64; n_elems * CORPUS_MODES];
 
         let mut base_rad = vec![1.0_f64; CORPUS_MODES];
         for k in 0..CORPUS_MODES {
             let hz = self.shell_bank.freq_hz[k].max(1.0);
             let w = TAU * hz;
-            let sig = self.shell_bank.sigma_s_inv[k];
+            let (sn_h, cs_h) = (-w * dt).sin_cos();
+            let h_patch_mag = (patch_lp_alpha / patch_tau_s)
+                * ((1.0 - cs_h).hypot(-sn_h)
+                    / (1.0 - patch_lp_alpha * cs_h)
+                        .hypot(-patch_lp_alpha * sn_h)
+                        .max(1e-12));
             let target_rad = 0.5 * (self.si_base_rad_l[k] + self.si_base_rad_r[k]);
             base_rad[k] = target_rad.abs().max(1e-12);
             let target_pa_per_p = target_rad * self.si_pa_scale;
@@ -238,9 +265,10 @@ impl BowedCorpus {
                 raw[e] = plate_mode_shape(k, geom.uv[e][0], geom.uv[e][1]);
             }
 
-            // Compute actual unit-shape complex retarded transfer |p_avg / p_k| at ORTF pair
-            // so scaling preserves exact physical SI pressure gain while keeping genuine 3D
-            // retarded phase, ITD, ILD, and cardioid directivity across all 24 arched patches.
+            // Compute exact unit-shape complex retarded transfer `|H_patch(e^{jw dt}) * G_{k,m}|`
+            // at the ORTF pair so calibration gain holds identically at modal resonance while
+            // preserving genuine broadband 3D retarded ITD, ILD, cardioid directivity, and
+            // finite-patch Fresnel diffraction across all 24 arched patches.
             let mut mag_sum = 0.0_f64;
             for mic in &mics {
                 let r_bulk = dist3(geom.centroid_m, mic.pos_m);
@@ -258,9 +286,7 @@ impl BowedCorpus {
                     g_re += amp * cs;
                     g_im += amp * sn;
                 }
-                let w_vel = -w * g_im - 2.0 * sig * g_re;
-                let w_disp = -w * g_re;
-                mag_sum += w_vel.hypot(w_disp);
+                mag_sum += h_patch_mag * g_re.hypot(g_im);
             }
             let unit_pa = 0.5 * mag_sum;
             let scale = if unit_pa > 1e-18 {
@@ -268,16 +294,13 @@ impl BowedCorpus {
             } else {
                 0.0
             };
-            let row = &mut phi_mode_elem[k * n_elems..(k + 1) * n_elems];
             for e in 0..n_elems {
-                row[e] = raw[e] * scale;
+                phi_em[e * CORPUS_MODES + k] = raw[e] * scale;
             }
         }
 
-        let rayleigh = ModalRayleighArray::from_modal_bank(
-            &self.shell_bank,
+        let rayleigh = RayleighMicArray::new_with_max_sample_rate(
             &geom.elements,
-            &phi_mode_elem,
             &geom.apertures,
             &mics,
             air,
@@ -285,6 +308,12 @@ impl BowedCorpus {
             self.sample_rate_hz.max(MAX_AUDIO_SR_HZ),
         )?;
         self.rayleigh = rayleigh;
+        self.phi_elem_mode = phi_em.into_boxed_slice();
+        self.elem_vel_buf = vec![0.0; n_elems].into_boxed_slice();
+        self.elem_lp_state = vec![0.0; n_elems].into_boxed_slice();
+        self.patch_tau_s = patch_tau_s;
+        self.patch_lp_alpha = patch_lp_alpha;
+        self.prev_u_out = 0.0;
         self.rayleigh_base_rad.copy_from_slice(&base_rad);
         self.si_pa_scale = geom.si_pa_scale;
         self.fhole_avg_dist_m = geom.fhole_avg_dist_m;
@@ -327,6 +356,9 @@ impl BowedCorpus {
         self.shell_bank.prepare(core_sr)?;
         self.cavity.prepare(core_sr)?;
         self.rayleigh.prepare(sample_rate_hz)?;
+        self.patch_lp_alpha = (-1.0 / (sample_rate_hz * self.patch_tau_s.max(1e-6))).exp();
+        self.elem_lp_state.fill(0.0);
+        self.prev_u_out = 0.0;
         self.room.prepare(sample_rate_hz)?;
         self.fdn_export.prepare(sample_rate_hz)?;
         for ch in 0..BOWED_FDN_CH {
@@ -341,6 +373,8 @@ impl BowedCorpus {
         self.shell_bank.reset();
         self.cavity.reset();
         self.rayleigh.reset();
+        self.elem_lp_state.fill(0.0);
+        self.prev_u_out = 0.0;
         self.room.reset();
         self.fdn_export.reset();
         self.prev_u_h_mid = 0.0;
@@ -753,31 +787,19 @@ impl BowedCorpus {
     }
 
     /// Evaluates dry 3D retarded Rayleigh–Sommerfeld ORTF stereo acoustic pressure (in
-    /// normalized audio units via `1 / si_pa_scale`) from arched corpus modes + both
-    /// symmetric f-hole monopole apertures. Zero heap allocation.
-    ///
-    /// Includes the exact external modal forcing `(f_v, f_h, f_l, p_cav)` in Newton's
-    /// second law `a_k = -omega_k^2 x_k - 2 sigma_k v_k + F_k / m_k` via
-    /// `q_dyn = q - F_k / omega_k`, eliminating spurious forced-equilibrium DC offsets
-    /// under steady bowed-bridge traction without adding any high-pass filter.
+    /// normalized audio units via `1 / si_pa_scale`) from exact causal surface acceleration
+    /// `dv_e/dt` across the 24 arched spruce patches plus both symmetric f-hole monopole
+    /// apertures. Zero heap allocation, zero sub-resonance forcing inflation, zero DC offset.
     pub fn radiate_dry_stereo(
         &mut self,
         u_h_mid: f64,
         params: &BowedPhysicalParams,
-        f_v: f64,
-        f_h: f64,
-        f_l: f64,
     ) -> (f64, f64) {
         let u_out = -0.5 * params.cavity_rad_mix * u_h_mid;
         self.prev_u_h_mid = u_h_mid;
-        let apertures = [u_out, u_out];
-
-        let vol = self
-            .shell_bank
-            .current_port_displacement(&self.cavity_area_acc);
-        let p_cav = self.cavity.k_air * (self.cavity.q_h - vol);
-        let pr = self.shell_bank.pitch_ratio;
-        let has_force = f_v != 0.0 || f_h != 0.0 || f_l != 0.0 || p_cav != 0.0;
+        let du_out_dt = (u_out - self.prev_u_out) * self.sample_rate_hz;
+        self.prev_u_out = u_out;
+        let ap_accels = [du_out_dt, du_out_dt];
 
         let mut needs_scale = self.bptt_active;
         if !needs_scale {
@@ -789,32 +811,32 @@ impl BowedCorpus {
                 }
             }
         }
-        let (pl_pa, pr_pa) = if needs_scale || has_force {
+        let p_slice: &[f64] = if needs_scale {
             for k in 0..CORPUS_MODES {
                 let live_mag = 0.5 * (self.rad_l[k].abs() + self.rad_r[k].abs());
-                let ratio = if needs_scale {
-                    (live_mag / self.rayleigh_base_rad[k].max(1e-12)).clamp(0.0, 20.0)
-                } else {
-                    1.0
-                };
-                let w_k = (TAU * self.shell_bank.freq_hz[k] * pr).max(1.0);
-                let f_k = f_v * self.bridge_v_acc.phi[k]
-                    + f_h * self.bridge_h_acc.phi[k]
-                    + f_l * self.bridge_l_acc.phi[k]
-                    + p_cav * self.cavity_area_acc.phi[k];
-                let q_dyn = self.shell_bank.q[k] - f_k / w_k;
-                self.rad_q_scratch[k] = q_dyn * ratio;
+                let ratio = (live_mag / self.rayleigh_base_rad[k].max(1e-12)).clamp(0.0, 20.0);
                 self.rad_p_scratch[k] = self.shell_bank.p[k] * ratio;
             }
-            self.rayleigh
-                .step_stereo(&self.rad_q_scratch, &self.rad_p_scratch, &apertures)
+            &self.rad_p_scratch
         } else {
-            self.rayleigh.step_stereo(
-                &self.shell_bank.q[..CORPUS_MODES],
-                &self.shell_bank.p[..CORPUS_MODES],
-                &apertures,
-            )
+            &self.shell_bank.p[..CORPUS_MODES]
         };
+
+        let n_elems = self.elem_vel_buf.len();
+        let lvl = self.simd_level;
+        let alpha = self.patch_lp_alpha;
+        let one_minus_alpha = 1.0 - alpha;
+        let inv_tau = 1.0 / self.patch_tau_s.max(1e-9);
+        for e in 0..n_elems {
+            let row = &self.phi_elem_mode[e * CORPUS_MODES..(e + 1) * CORPUS_MODES];
+            let v_e = simd::dot_f64(lvl, row, p_slice);
+            let lp = alpha * self.elem_lp_state[e] + one_minus_alpha * v_e;
+            self.elem_lp_state[e] = lp;
+            self.elem_vel_buf[e] = (v_e - lp) * inv_tau;
+        }
+        let (pl_pa, pr_pa) = self
+            .rayleigh
+            .step_stereo_with_accel(&self.elem_vel_buf, &ap_accels);
         let inv_pa = 1.0 / self.si_pa_scale.max(1e-12);
         (pl_pa * inv_pa, pr_pa * inv_pa)
     }

@@ -1544,3 +1544,47 @@ fn guzheng_21_string_sympathetic_resonance_halo_and_gate_g2_g3() {
         "guzheng sympathetic lossless G2 drift {max_g2:.3e} >= 1e-12 (blk={max_g2_blk:.3e})"
     );
 }
+
+#[test]
+fn guzheng_and_pipa_per_channel_mpe_pitch_bend_isolates_channels() {
+    let mut gz = Guzheng::new(48_000.0).expect("guzheng");
+    gz.note_on_channel(1, 50, 0.8); // D3 on ch 1 (string 5)
+    gz.note_on_channel(2, 62, 0.8); // D4 on ch 2 (string 10)
+    gz.set_channel_pitch_bend(1, 2.5);
+    assert!(
+        (gz.strings()[5].live_bend_semi - 2.5).abs() < 1e-9,
+        "ch 1 string should receive +2.5 st MPE bend, got {}",
+        gz.strings()[5].live_bend_semi
+    );
+    assert!(
+        gz.strings()[10].live_bend_semi.abs() < 1e-9,
+        "ch 2 string must remain unbent by ch 1 bend, got {}",
+        gz.strings()[10].live_bend_semi
+    );
+    gz.set_channel_pitch_bend(2, -1.25);
+    assert!(
+        (gz.strings()[5].live_bend_semi - 2.5).abs() < 1e-9
+            && (gz.strings()[10].live_bend_semi + 1.25).abs() < 1e-9,
+        "independent ch 1 and ch 2 MPE bends must coexist cleanly"
+    );
+    gz.note_off_channel(2, 62);
+    assert!(gz.strings()[5].key_down && !gz.strings()[10].key_down);
+
+    let mut pp = Pipa::new(48_000.0).expect("pipa");
+    pp.note_on_channel(3, 50, 0.8); // D3 on ch 3
+    pp.note_on_channel(4, 57, 0.8); // A3 on ch 4
+    pp.set_channel_pitch_bend(3, 1.5);
+    let ch3_bent = pp
+        .strings()
+        .iter()
+        .filter(|s| s.active_channel == 3 && (s.live_bend_semi - 1.5).abs() < 1e-9)
+        .count();
+    let ch4_unbent = pp
+        .strings()
+        .iter()
+        .filter(|s| s.active_channel == 4 && s.live_bend_semi.abs() < 1e-9)
+        .count();
+    assert_eq!(ch3_bent, 1, "ch 3 pipa string should bend +1.5 st");
+    assert_eq!(ch4_unbent, 1, "ch 4 pipa string must remain unbent");
+}
+

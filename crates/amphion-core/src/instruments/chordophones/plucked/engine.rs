@@ -186,8 +186,10 @@ pub struct PluckedEngine {
     sample_counter: u64,
     pluck_seq: u64,
     last_plucked_string: usize,
+    last_channel_string: [Option<usize>; 16],
     pedal: f64,
     pitch_bend_semi: f64,
+    channel_bend_semi: [f64; 16],
     expression: f64,
     macros: MacroParams,
     lossless_audit: bool,
@@ -239,8 +241,10 @@ impl PluckedEngine {
             sample_counter: 0,
             pluck_seq: 0,
             last_plucked_string: default_last,
+            last_channel_string: [None; 16],
             pedal: 0.0,
             pitch_bend_semi: 0.0,
+            channel_bend_semi: [0.0; 16],
             expression: 1.0,
             macros: MacroParams::default(),
             lossless_audit: false,
@@ -296,6 +300,14 @@ impl PluckedEngine {
         self.last_plucked_string = idx.min(self.strings.len() - 1);
     }
 
+    /// Records the most recently plucked string index for MIDI `channel` (`0..16`).
+    #[inline]
+    pub fn set_last_plucked_string_for_channel(&mut self, channel: u8, idx: usize) {
+        let clamped = idx.min(self.strings.len() - 1);
+        self.last_plucked_string = clamped;
+        self.last_channel_string[(channel & 0x0F) as usize] = Some(clamped);
+    }
+
     /// Active expression multiplier (`[0, 1]`).
     #[inline]
     pub fn expression(&self) -> f64 {
@@ -306,6 +318,12 @@ impl PluckedEngine {
     #[inline]
     pub fn pitch_bend_semi(&self) -> f64 {
         self.pitch_bend_semi
+    }
+
+    /// Active per-channel MPE pitch bend in semitones (`[-12, 12]`).
+    #[inline]
+    pub fn channel_pitch_bend_semi(&self, channel: u8) -> f64 {
+        self.channel_bend_semi[(channel & 0x0F) as usize]
     }
 
     /// Whether Gate G2 lossless Hamiltonian audit mode is active.
@@ -516,8 +534,10 @@ impl PluckedEngine {
         self.sample_counter = 0;
         self.pluck_seq = 0;
         self.last_plucked_string = self.default_last_string;
+        self.last_channel_string = [None; 16];
         self.pedal = 0.0;
         self.pitch_bend_semi = 0.0;
+        self.channel_bend_semi = [0.0; 16];
         self.expression = 1.0;
         self.last_dissipated_j = 0.0;
         self.last_external_work_j = 0.0;
@@ -530,6 +550,25 @@ impl PluckedEngine {
     pub fn note_off(&mut self, note: u8, mut damp_rate_for: impl FnMut(&PluckedString) -> f64) {
         for st in self.strings.iter_mut() {
             if st.key_down && st.active_midi == note {
+                st.key_down = false;
+                if self.pedal < 0.5 && !self.lossless_audit {
+                    let rate = damp_rate_for(st);
+                    st.apply_release_damping(rate);
+                }
+            }
+        }
+    }
+
+    /// Releases held string(s) matching `(channel, note)`, applying per-string passive damping rate.
+    pub fn note_off_channel(
+        &mut self,
+        channel: u8,
+        note: u8,
+        mut damp_rate_for: impl FnMut(&PluckedString) -> f64,
+    ) {
+        let ch = channel & 0x0F;
+        for st in self.strings.iter_mut() {
+            if st.key_down && st.active_channel == ch && st.active_midi == note {
                 st.key_down = false;
                 if self.pedal < 0.5 && !self.lossless_audit {
                     let rate = damp_rate_for(st);
@@ -555,19 +594,46 @@ impl PluckedEngine {
             return;
         }
         self.pitch_bend_semi = semitones.clamp(-12.0, 12.0);
+        self.channel_bend_semi[0] = self.pitch_bend_semi;
+        self.apply_bend_to_channel_target(0, self.pitch_bend_semi, true);
+    }
+
+    /// Applies per-channel MPE pitch bend exclusively to the highest currently held string
+    /// owned by `channel` (falling back to the most recently plucked string on `channel`),
+    /// leaving strings on all other MIDI channels strictly unperturbed.
+    pub fn set_channel_pitch_bend(&mut self, channel: u8, semitones: f64) {
+        if !semitones.is_finite() {
+            return;
+        }
+        let ch = channel & 0x0F;
+        let clamped = semitones.clamp(-12.0, 12.0);
+        self.channel_bend_semi[ch as usize] = clamped;
+        if ch == 0 {
+            self.pitch_bend_semi = clamped;
+        }
+        self.apply_bend_to_channel_target(ch, clamped, ch == 0);
+    }
+
+    fn apply_bend_to_channel_target(&mut self, ch: u8, semi: f64, fallback_global: bool) {
         let target_idx = self
             .strings
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, st)| st.key_down)
+            .find(|(_, st)| st.key_down && st.active_channel == ch)
             .map(|(i, _)| i)
-            .unwrap_or_else(|| self.last_plucked_string.min(self.strings.len() - 1));
+            .or_else(|| {
+                self.last_channel_string[ch as usize]
+                    .filter(|&idx| idx < self.strings.len() && self.strings[idx].active_channel == ch)
+            })
+            .or_else(|| {
+                fallback_global.then_some(self.last_plucked_string.min(self.strings.len() - 1))
+            });
         let mut work_j = 0.0_f64;
         for (i, st) in self.strings.iter_mut().enumerate() {
-            if i == target_idx {
-                work_j += st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
-            } else if st.live_bend_semi != 0.0 {
+            if Some(i) == target_idx {
+                work_j += st.update_tension_bend(st.base_press_semi, semi);
+            } else if st.active_channel == ch && st.live_bend_semi != 0.0 {
                 work_j += st.update_tension_bend(st.base_press_semi, 0.0);
             }
         }

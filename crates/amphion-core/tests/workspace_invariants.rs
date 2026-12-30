@@ -893,13 +893,8 @@ fn parse_rad_hf_max_literal(code: &str) -> Option<f64> {
 #[test]
 fn golden_angle_continuum_and_excessive_rad_hf_are_shrink_only() {
     let root = workspace_root();
-    // Shrinking debt: must reach 0 in PR B (constant-density orthotropic eigenmodes).
-    let golden_allowlist: BTreeSet<&str> = [
-        "crates/amphion-core/src/instruments/chordophones/bowed/corpus.rs",
-        "crates/amphion-core/src/instruments/chordophones/plucked/body.rs",
-    ]
-    .into_iter()
-    .collect();
+    // Retired in PR B: strictly 0 allowlist — constant-density orthotropic plate/shell eigenmodes.
+    let golden_allowlist: BTreeSet<&str> = BTreeSet::new();
     // Enforced strictly at 0: no instrument may use rad_hf_max > 3.0 HF inversion.
     let rad_hf_allowlist: BTreeSet<&str> = BTreeSet::new();
 

@@ -6,11 +6,11 @@ use super::kettle::{BERGER_EH_TERM, KETTLE_MODES, KETTLE_STRIKE_SLOTS};
 use super::spec::{KettleGeometry, NUM_KETTLES, TimpaniPhysicalParams};
 use crate::instruments::membranophones::membrane_basis::{
     CircularMembraneMode, build_berger_gamma, build_broadband_circular_modes, build_point_access,
-    eval_mode_shape,
+    eval_rayleigh_surface_integral,
 };
 use crate::math::{pad_to_simd, simd};
 use crate::phs::radiation::{
-    AirMedium, AperturePort3D, Element3D, MicArrayPreset, ModalRayleighArray,
+    AirMedium, AperturePort3D, MicCapsuleSpec, ModalRayleighArray, PolarPattern,
 };
 use crate::phs::{
     DiracJunction, HelmholtzCavityPort, MAX_SCHUR_PORTS, MalletContactSav, ModalAccess, ModalBank,
@@ -26,11 +26,12 @@ const KETTLE_ARC_XY_M: [[f64; 2]; NUM_KETTLES] = [
     [0.40, -0.05],
     [1.10, 0.16],
 ];
-/// Overhead ORTF stereo pair height above drumhead plane (m).
-const TIMPANI_ORTF_HEIGHT_M: f64 = 1.55;
-/// Radial concentric rings and azimuthal divisions for exact circular drumhead quadrature.
-const RAD_RINGS: usize = 4;
-const RAD_AZIMUTH: usize = 16;
+/// Concert front-overhead ORTF stereo pair placement (`1.75 m` in front of arc, `1.55 m` high,
+/// `48.5°` off vertical normal — eliminates the dead-overhead `(1,1)` dipole null and L/R phase
+/// inversion while preserving genuine orchestral arc ITD/ILD localization).
+const TIMPANI_ORTF_Y_M: f64 = -1.75;
+const TIMPANI_ORTF_Z_M: f64 = 1.55;
+const TIMPANI_ORTF_HALF_BASE_M: f64 = 0.085;
 
 /// Builds 160 circular Bessel modes: 80 dense low/mid modes (preserving exact Rhaouti
 /// air-loaded `1:1.5:2:2.47:2.95` kettle harmonics) plus 80 high-order calfskin modes spanning
@@ -167,12 +168,14 @@ pub(crate) fn build_kettle_strikes(
         .into_boxed_slice()
 }
 
-/// Builds the 3D retarded Rayleigh–Sommerfeld overhead `StereoORTF` array for one copper
-/// kettle drumhead (64 polar surface patches) and its bottom pinhole vent monopole aperture.
+/// Builds the alias-free 3D retarded Rayleigh–Sommerfeld front-overhead `StereoORTF` array
+/// for one copper kettle drumhead and its bottom pinhole vent monopole aperture.
 ///
-/// Eliminates the legacy duplicate `kr / sqrt(1 + kr^2)` factor, hardcoded `(1,1)*=1.65` /
-/// `(0,1)=0` tweaks, and 70 Hz Butterworth HPF: natural baffled low-frequency rolloff,
-/// monopole radiation, ITD, ILD, and cardioid directivity all emerge physically.
+/// Uses adaptive composite 16-point Gauss–Legendre circular quadrature
+/// ([`eval_rayleigh_surface_integral`], `< 0.01 dB` up to `alpha >= 200`) so high-order
+/// calfskin modes undergo genuine physical nodal cancellation instead of coarse-grid aliasing,
+/// while the `48.5°` front-overhead ORTF placement captures strong in-phase `(1,1)` dipole bass
+/// and authentic orchestral left-to-right arc localization.
 pub(crate) fn build_kettle_rayleigh(
     geom: KettleGeometry,
     kettle_idx: usize,
@@ -182,52 +185,88 @@ pub(crate) fn build_kettle_rayleigh(
     max_sr: f64,
 ) -> Result<ModalRayleighArray, &'static str> {
     let [cx, cy] = KETTLE_ARC_XY_M[kettle_idx.min(NUM_KETTLES - 1)];
-    let n_elems = RAD_RINGS * RAD_AZIMUTH;
-    let mut elements = Vec::with_capacity(n_elems);
-    let mut r_thetas = Vec::with_capacity(n_elems);
+    let centroid_m = [cx, cy, 0.0];
     let r_max = geom.radius_m;
-    let d_theta = TAU / RAD_AZIMUTH as f64;
-    for ir in 0..RAD_RINGS {
-        let r0 = r_max * (ir as f64 / RAD_RINGS as f64);
-        let r1 = r_max * ((ir + 1) as f64 / RAD_RINGS as f64);
-        let r_mid = 0.5 * (r0 + r1);
-        let r_frac = r_mid / r_max;
-        let patch_area = 0.5 * (r1 * r1 - r0 * r0) * d_theta;
-        for ia in 0..RAD_AZIMUTH {
-            let theta = (ia as f64 + 0.5) * d_theta;
-            elements.push(Element3D {
-                pos_m: [cx + r_mid * theta.cos(), cy + r_mid * theta.sin(), 0.0],
-                normal_unit: [0.0, 0.0, 1.0],
-                area_m2: patch_area,
-            });
-            r_thetas.push((r_frac, theta));
-        }
-    }
+
+    // Front-overhead ORTF pair (`17 cm` spacing, ±55° outward cardioids aimed toward arc origin).
+    let fwd_len = TIMPANI_ORTF_Y_M.hypot(TIMPANI_ORTF_Z_M);
+    let fy = -TIMPANI_ORTF_Y_M / fwd_len;
+    let fz = -TIMPANI_ORTF_Z_M / fwd_len;
+    let (s55, c55) = 55.0_f64.to_radians().sin_cos();
+    let mics = [
+        MicCapsuleSpec {
+            pos_m: [-TIMPANI_ORTF_HALF_BASE_M, TIMPANI_ORTF_Y_M, TIMPANI_ORTF_Z_M],
+            aim_unit: [-s55, c55 * fy, c55 * fz],
+            pattern: PolarPattern::Cardioid,
+        },
+        MicCapsuleSpec {
+            pos_m: [TIMPANI_ORTF_HALF_BASE_M, TIMPANI_ORTF_Y_M, TIMPANI_ORTF_Z_M],
+            aim_unit: [s55, c55 * fy, c55 * fz],
+            pattern: PolarPattern::Cardioid,
+        },
+    ];
     let vent_aperture = [AperturePort3D {
         pos_m: [cx, cy, -0.52 * r_max],
         area_m2: PI * 0.005 * 0.005,
     }];
-    let mics = MicArrayPreset::StereoORTF {
-        distance_m: TIMPANI_ORTF_HEIGHT_M,
-    }
-    .capsules()?;
 
+    let air = AirMedium::standard_20c();
     let n_modes = modes.len();
-    let mut phi_mode_elem = vec![0.0_f64; n_modes * n_elems];
-    for k in 0..n_modes {
-        let w_mult = modes[k].weyl_mult.sqrt();
-        let row = &mut phi_mode_elem[k * n_elems..(k + 1) * n_elems];
-        for (e, &(rf, th)) in r_thetas.iter().enumerate() {
-            row[e] = eval_mode_shape(&modes[k], rf, th) * w_mult;
+    let n_mics = mics.len();
+    let mut g_re = vec![0.0_f64; n_mics * n_modes];
+    let mut g_im = vec![0.0_f64; n_mics * n_modes];
+
+    for (m_idx, mic) in mics.iter().enumerate() {
+        let dx = mic.pos_m[0] - cx;
+        let dy = mic.pos_m[1] - cy;
+        let dz = mic.pos_m[2];
+        let r_mic = dx.hypot(dy);
+        let z_mic = dz.max(0.05);
+        let dist = r_mic.hypot(z_mic);
+        let phi_mic = dy.atan2(dx);
+        let u_to_src = [-dx / dist, -dy / dist, -dz / dist];
+        let cos_theta = mic.aim_unit[0] * u_to_src[0]
+            + mic.aim_unit[1] * u_to_src[1]
+            + mic.aim_unit[2] * u_to_src[2];
+        let directivity = mic.pattern.gain(cos_theta);
+        // Exact Rayleigh I baffled circular head pressure factor: `(rho_0 / (2 pi)) * D(theta)`.
+        let base_coeff = (air.rho_air / (2.0 * PI)) * directivity;
+        let row = m_idx * n_modes;
+
+        for (k, mode) in modes.iter().enumerate() {
+            let f_hz = bank.freq_hz[k].max(1.0);
+            let k_wave = TAU * f_hz / air.c_air;
+            let az = if mode.m == 0 {
+                1.0
+            } else {
+                let ang = mode.m as f64 * phi_mic;
+                if mode.is_sine { ang.sin() } else { ang.cos() }
+            };
+            if az.abs() < 1e-12 {
+                continue;
+            }
+            let (z_re, z_im) = eval_rayleigh_surface_integral(
+                mode.m,
+                mode.alpha,
+                k_wave,
+                r_max,
+                r_mic,
+                z_mic,
+            );
+            let scale = base_coeff * az * mode.weyl_mult.sqrt();
+            g_re[row + k] = scale * z_re;
+            g_im[row + k] = scale * z_im;
         }
     }
-    ModalRayleighArray::from_modal_bank(
+
+    ModalRayleighArray::from_modal_transfer(
         bank,
-        &elements,
-        &phi_mode_elem,
+        centroid_m,
+        &g_re,
+        &g_im,
         &vent_aperture,
         &mics,
-        AirMedium::standard_20c(),
+        air,
         sr,
         max_sr,
     )

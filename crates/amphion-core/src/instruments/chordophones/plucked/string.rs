@@ -152,6 +152,8 @@ pub struct PluckedString {
     pub active_length_m: f64,
     /// Currently assigned MIDI note.
     pub active_midi: u8,
+    /// Currently assigned MIDI channel (`0..16`, for MPE per-channel pitch bend / release).
+    pub active_channel: u8,
     /// Current stopped fret offset (`0` for open string; `>0` for fretted Pipa/Guitar).
     pub active_fret: u8,
     /// Static tension-press semitone offset for Guzheng left-hand `按音` (`0.0` for open string).
@@ -274,6 +276,7 @@ impl PluckedString {
             n_horiz: nh,
             active_length_m: spec.open_length_m,
             active_midi: spec.open_midi,
+            active_channel: 0,
             active_fret: 0,
             base_press_semi: 0.0,
             live_bend_semi: 0.0,
@@ -332,6 +335,7 @@ impl PluckedString {
     /// Clears dynamic string, pluck, SAV, and barrier state without allocating.
     pub fn reset(&mut self, params: &PluckedStringParams, default_beta: f64) {
         self.key_down = false;
+        self.active_channel = 0;
         self.last_pluck_seq = 0;
         self.last_pluck_sample = 0;
         self.base_press_semi = 0.0;

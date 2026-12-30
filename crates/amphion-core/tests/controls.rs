@@ -365,4 +365,48 @@ fn controls_conformance_matrix_all_12_instruments() {
     }
     assert!(total_work > 0.0, "ConcertPiano energy_ledger reported 0 external_work_j");
     assert!(total_diss > 0.0, "ConcertPiano energy_ledger reported 0 dissipated_j");
+
+    // dyn Instrument::set_sostenuto & set_una_corda must forward cleanly onto ConcertPiano.
+    let mut p_dry: Box<dyn Instrument> = Box::new(piano());
+    let mut p_uc: Box<dyn Instrument> = Box::new(piano());
+    p_uc.set_una_corda(1.0);
+    p_dry.note_on(60, 0.85);
+    p_uc.note_on(60, 0.85);
+    let mut e_dry = 0.0_f64;
+    let mut e_uc = 0.0_f64;
+    for _ in 0..8 {
+        p_dry.process_block(&mut l, &mut r);
+        p_uc.process_block(&mut l2, &mut r2);
+        e_dry += rms_stereo(&l, &r).powi(2);
+        e_uc += rms_stereo(&l2, &r2).powi(2);
+    }
+    assert_ne!(
+        e_dry.to_bits(),
+        e_uc.to_bits(),
+        "dyn Instrument::set_una_corda failed to forward to ConcertPiano"
+    );
+
+    let mut p_no_sost: Box<dyn Instrument> = Box::new(piano());
+    let mut p_sost: Box<dyn Instrument> = Box::new(piano());
+    p_no_sost.note_on(60, 0.85);
+    p_sost.note_on(60, 0.85);
+    for _ in 0..4 {
+        p_no_sost.process_block(&mut l, &mut r);
+        p_sost.process_block(&mut l2, &mut r2);
+    }
+    p_sost.set_sostenuto(1.0);
+    p_no_sost.note_off(60);
+    p_sost.note_off(60);
+    let mut e_no_sost = 0.0_f64;
+    let mut e_sost = 0.0_f64;
+    for _ in 0..24 {
+        p_no_sost.process_block(&mut l, &mut r);
+        p_sost.process_block(&mut l2, &mut r2);
+        e_no_sost = rms_stereo(&l, &r);
+        e_sost = rms_stereo(&l2, &r2);
+    }
+    assert!(
+        e_sost > e_no_sost * 1.5,
+        "dyn Instrument::set_sostenuto failed to sustain held key (sost={e_sost:.3e}, off={e_no_sost:.3e})"
+    );
 }

@@ -750,3 +750,64 @@ fn givens_diff_gfdn8_is_dense_symmetric_involution_without_6d_unmixed_subspace()
     assert!(o2.sqrt() < 1e-14);
     assert!(tr2.abs() < 1e-13);
 }
+
+#[test]
+fn feedforward_room_set_rt60_preserves_shelf_state_and_modal_velocity_radiation_has_zero_dc() {
+    // 1. Live `set_rt60` must preserve PassiveShelf1 internal state without resetting tail energy.
+    let mut room = FeedForwardRoom::new(RoomSpec::studio_chamber(), SR_48K, 96_000.0).unwrap();
+    for n in 0..2400 {
+        let x = if n < 64 { (0.2 * n as f64).sin() } else { 0.0 };
+        let _ = room.process_stereo(x, -0.7 * x, 0.5);
+    }
+    let e_before = room.fdn_energy_j();
+    assert!(e_before > 1e-6, "expected live room tail before set_rt60");
+    room.set_rt60(0.46, 0.26, 1_800.0).unwrap();
+    let e_after = room.fdn_energy_j();
+    assert!(
+        (e_after - e_before).abs() / e_before < 0.05,
+        "set_rt60 jumped/zeroed room shelf energy: before={e_before:.6e}, after={e_after:.6e}"
+    );
+
+    // 2. `from_modal_transfer` + `step_stereo_from_velocity`: zero DC on constant displacement,
+    //    exact retarded pressure at resonance.
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![220.0],
+            sigma_s_inv: vec![1.0],
+            inv_mass: vec![1.0],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        SR_48K,
+    )
+    .unwrap();
+    let mics = MicArrayPreset::StereoORTF { distance_m: 1.0 }
+        .capsules()
+        .unwrap();
+    let mut arr = ModalRayleighArray::from_modal_transfer(
+        &bank,
+        [0.0, 0.0, 0.0],
+        &[0.12, 0.12],
+        &[0.02, -0.02],
+        &[],
+        &mics,
+        AirMedium::standard_20c(),
+        SR_48K,
+        96_000.0,
+    )
+    .unwrap();
+    let mut max_dc = 0.0_f64;
+    for _ in 0..400 {
+        let (l, r) = arr.step_stereo_from_velocity(&[0.0], &[]);
+        max_dc = max_dc.max(l.abs()).max(r.abs());
+    }
+    assert!(max_dc == 0.0, "zero velocity must radiate zero DC pressure");
+    let mut peak = 0.0_f64;
+    for n in 0..600 {
+        let v = (std::f64::consts::TAU * 220.0 * (n as f64 / SR_48K)).sin();
+        let (l, r) = arr.step_stereo_from_velocity(&[v], &[]);
+        peak = peak.max(l.abs()).max(r.abs());
+    }
+    assert!(peak > 100.0, "expected strong resonant pressure from dv/dt, got {peak}");
+}
+

@@ -381,14 +381,7 @@ impl BowedStringInstrument {
         let gain = self.profile.output_gain * bright_tilt;
         // Sample instantaneous monopole pressure BEFORE `radiate_dry_stereo` advances `prev_u_h_mid`.
         self.last_cavity_rad = self.corpus.cavity_rad_mono(u_h_mid, &self.params);
-        let inv_dt = self.sample_rate_hz;
-        let (rad_l, rad_r) = self.corpus.radiate_dry_stereo(
-            u_h_mid,
-            &self.params,
-            impulse_v * inv_dt,
-            impulse_h * inv_dt,
-            impulse_l * inv_dt,
-        );
+        let (rad_l, rad_r) = self.corpus.radiate_dry_stereo(u_h_mid, &self.params);
         let dry_l = rad_l * gain;
         let dry_r = rad_r * gain;
 

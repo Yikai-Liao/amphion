@@ -209,25 +209,18 @@ struct PassiveShelf1 {
 }
 
 impl PassiveShelf1 {
-    /// Designs the exact bilinear shelf matching `g0` at DC, `g_pi` at Nyquist, and
-    /// `sqrt(g0 * g_pi)` at `crossover_hz`.
-    fn design(g0: f64, g_pi: f64, crossover_hz: f64, sample_rate_hz: f64) -> Self {
+    /// Updates shelf filter coefficients in place while preserving internal allpass state
+    /// across live `set_rt60` updates.
+    fn update_coefficients(&mut self, g0: f64, g_pi: f64, crossover_hz: f64, sample_rate_hz: f64) {
         let g0 = g0.clamp(1e-6, 0.999_999);
         let g_pi = g_pi.clamp(1e-6, 0.999_999);
         let fc = crossover_hz.clamp(20.0, 0.45 * sample_rate_hz);
         let big_k = (PI * fc / sample_rate_hz).tan();
         let alpha = big_k * (g_pi / g0).sqrt();
-        let k = ((alpha - 1.0) / (alpha + 1.0)).clamp(-0.999_999, 0.999_999);
-        let a0 = 0.5 * (g0 + g_pi);
-        let a1 = 0.5 * (g0 - g_pi);
-        let g_max = g0.max(g_pi);
-        Self {
-            a0,
-            a1,
-            k,
-            g_max,
-            state: 0.0,
-        }
+        self.k = ((alpha - 1.0) / (alpha + 1.0)).clamp(-0.999_999, 0.999_999);
+        self.a0 = 0.5 * (g0 + g_pi);
+        self.a1 = 0.5 * (g0 - g_pi);
+        self.g_max = g0.max(g_pi);
     }
 
     #[inline]
@@ -658,7 +651,7 @@ impl FeedForwardRoom {
             // Exact proportional absorption per delay line: |G_i(w)| = 10^(-3 * tau_i / T60(w)).
             let g0 = 10.0_f64.powf(-3.0 * tau_i / rt_low);
             let g_pi = 10.0_f64.powf(-3.0 * tau_i / rt_high);
-            self.shelves[ch] = PassiveShelf1::design(g0, g_pi, fc, sr);
+            self.shelves[ch].update_coefficients(g0, g_pi, fc, sr);
         }
         // Sabine diffuse-to-direct RMS normalization (passive bounded input gain <= 0.85).
         let mean_tau = tau_sum / ROOM_FDN_CHANNELS as f64;

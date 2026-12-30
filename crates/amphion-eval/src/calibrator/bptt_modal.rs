@@ -1282,8 +1282,9 @@ impl ModalFdnBpttModel {
         let mut chk = FdChecker::new(self, drive_v, drive_h, drive_l, eps, &loss_and_dy);
         let m = 0_usize;
 
-        chk.run("sigma", m, grads.d_sigma[m], |mdl, s| {
-            mdl.bank.sigma_s_inv[m] += s * eps;
+        let sigma_eps = (eps * self.bank.sigma_s_inv[m].abs().max(1.0) * 10.0).min(1e-3);
+        chk.run_with_eps("sigma", m, grads.d_sigma[m], sigma_eps, |mdl, s| {
+            mdl.bank.sigma_s_inv[m] += s * sigma_eps;
             let _ = mdl.bank.prepare(mdl.sample_rate_hz);
         });
         chk.run("bw_v", m, grads.d_bw_v[m], |mdl, s| mdl.bw_v[m] += s * eps);
@@ -1450,6 +1451,17 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
         analytical: f64,
         perturb: P,
     ) {
+        self.run_with_eps(group, index, analytical, self.eps, perturb);
+    }
+
+    fn run_with_eps<P: Fn(&mut ModalFdnBpttModel, f64)>(
+        &mut self,
+        group: &str,
+        index: usize,
+        analytical: f64,
+        step_eps: f64,
+        perturb: P,
+    ) {
         let mut mp = self.model.clone();
         perturb(&mut mp, 1.0);
         let (lp, _) =
@@ -1458,7 +1470,7 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
         perturb(&mut mm, -1.0);
         let (lm, _) =
             (self.loss_and_dy)(&mm.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
-        let central_fd = (lp - lm) / (2.0 * self.eps);
+        let central_fd = (lp - lm) / (2.0 * step_eps);
         let rel_err =
             (analytical - central_fd).abs() / analytical.abs().max(central_fd.abs()).max(1e-8);
         self.max_rel_err = self.max_rel_err.max(rel_err);

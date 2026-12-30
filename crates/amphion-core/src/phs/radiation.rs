@@ -815,6 +815,11 @@ pub struct ModalRayleighArray {
     // Row-major `[mic * stride + mode]` SIMD-padded weights.
     w_vel: Box<[f64]>,
     w_disp: Box<[f64]>,
+    // Exact velocity-differentiated weights (`w_accel * dv/dt + w_quad * v`) for forced bodies.
+    w_accel: Box<[f64]>,
+    w_quad: Box<[f64]>,
+    prev_vel: Box<[f64]>,
+    dv_scratch: Box<[f64]>,
     // Per-mic bulk delay taps anchored at the area-weighted surface centroid.
     centroid_m: [f64; 3],
     bulk_taps: Box<[RetardedTap]>,
@@ -910,6 +915,141 @@ impl ModalRayleighArray {
             sample_rate_hz,
             max_sample_rate_hz,
         )
+    }
+
+    /// Builds a modal-basis retarded Rayleigh array directly from pre-integrated complex
+    /// retarded surface transfers `(g_re_mic_mode, g_im_mic_mode)` (row-major `[mic * n_modes + k]`,
+    /// e.g. from adaptive Gauss-Legendre circular membrane quadrature) paired with `bank`'s
+    /// coordinate convention, avoiding coarse-grid spatial aliasing on high-order modes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_modal_transfer(
+        bank: &ModalBank,
+        centroid_m: [f64; 3],
+        g_re_mic_mode: &[f64],
+        g_im_mic_mode: &[f64],
+        apertures: &[AperturePort3D],
+        mics: &[MicCapsuleSpec],
+        medium: AirMedium,
+        sample_rate_hz: f64,
+        max_sample_rate_hz: f64,
+    ) -> Result<Self, &'static str> {
+        validate_air_and_sr(medium, sample_rate_hz, max_sample_rate_hz)?;
+        validate_vec3(centroid_m, "ModalRayleighArray centroid_m")?;
+        let n_mics = mics.len();
+        if n_mics == 0 {
+            return Err("ModalRayleighArray requires at least one microphone capsule");
+        }
+        let n_modes = if g_re_mic_mode.len() == n_mics * bank.active_modes {
+            bank.active_modes
+        } else if g_re_mic_mode.len() == n_mics * bank.padded_len {
+            bank.padded_len
+        } else {
+            return Err("ModalRayleighArray transfer length must equal n_mics * active_modes or n_mics * padded_len");
+        };
+        if g_im_mic_mode.len() != g_re_mic_mode.len() {
+            return Err("ModalRayleighArray g_re and g_im lengths must match");
+        }
+        if g_re_mic_mode.iter().any(|v| !v.is_finite())
+            || g_im_mic_mode.iter().any(|v| !v.is_finite())
+        {
+            return Err("ModalRayleighArray modal transfer contains non-finite value");
+        }
+        let val_aps: Vec<AperturePort3D> = apertures
+            .iter()
+            .copied()
+            .map(AperturePort3D::validated)
+            .collect::<Result<_, _>>()?;
+        let val_mics: Vec<MicCapsuleSpec> = mics
+            .iter()
+            .copied()
+            .map(|m| m.validated().map(|(spec, _)| spec))
+            .collect::<Result<_, _>>()?;
+
+        let mut max_dist = 0.0_f64;
+        for mic in &val_mics {
+            let (d_bulk, _) = distance_and_unit_vec(centroid_m, mic.pos_m)?;
+            max_dist = max_dist.max(d_bulk);
+            for ap in &val_aps {
+                let (d_ap, _) = distance_and_unit_vec(ap.pos_m, mic.pos_m)?;
+                max_dist = max_dist.max(d_ap);
+            }
+        }
+        let ring_stride = required_ring_pow2(max_dist / medium.c_air * max_sample_rate_hz)?;
+        let stride = pad_to_simd(n_modes);
+        let mut w_vel = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let mut w_disp = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let mut w_accel = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let mut w_quad = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let unit_energy = bank.discretization != ModalDiscretization::ExactZoh;
+        let nyq_limit = 0.44 * sample_rate_hz;
+
+        for m in 0..n_mics {
+            let row_base = m * stride;
+            let in_base = m * n_modes;
+            for k in 0..n_modes {
+                let freq_hz = bank.freq_hz[k];
+                let w = freq_hz * std::f64::consts::TAU;
+                if w <= 0.0 || freq_hz >= nyq_limit {
+                    continue;
+                }
+                let g_re = g_re_mic_mode[in_base + k];
+                let g_im = g_im_mic_mode[in_base + k];
+                let sig = bank.sigma_s_inv[k];
+                let mass_scale = bank.inv_mass[k].sqrt();
+                w_accel[row_base + k] = g_re * mass_scale;
+                w_quad[row_base + k] = (-w * g_im) * mass_scale;
+                if unit_energy {
+                    w_vel[row_base + k] = (-w * g_im - 2.0 * sig * g_re) * mass_scale;
+                    w_disp[row_base + k] = (-w * g_re) * mass_scale;
+                } else {
+                    w_vel[row_base + k] = (-w * g_im - 2.0 * sig * g_re) * mass_scale;
+                    w_disp[row_base + k] = (-w * w * g_re) * mass_scale;
+                }
+            }
+        }
+
+        let mut arr = Self {
+            n_modes,
+            stride,
+            mics: val_mics.into_boxed_slice(),
+            apertures: val_aps.into_boxed_slice(),
+            medium,
+            sample_rate_hz,
+            max_sample_rate_hz,
+            w_vel,
+            w_disp,
+            w_accel,
+            w_quad,
+            prev_vel: vec![0.0_f64; stride].into_boxed_slice(),
+            dv_scratch: vec![0.0_f64; stride].into_boxed_slice(),
+            centroid_m,
+            bulk_taps: vec![
+                RetardedTap {
+                    delay_idx: 1,
+                    delay_samples: 1.0,
+                    weights: [0.0; 4],
+                };
+                n_mics
+            ]
+            .into_boxed_slice(),
+            aperture_taps: vec![
+                RetardedTap {
+                    delay_idx: 1,
+                    delay_samples: 1.0,
+                    weights: [0.0; 4],
+                };
+                n_mics * apertures.len()
+            ]
+            .into_boxed_slice(),
+            prev_aperture_flow: vec![0.0_f64; apertures.len()].into_boxed_slice(),
+            rings: vec![0.0_f64; n_mics * ring_stride].into_boxed_slice(),
+            ring_stride,
+            ring_mask: ring_stride - 1,
+            cursor: 0,
+            simd_level: Level::new(),
+        };
+        arr.prepare(sample_rate_hz)?;
+        Ok(arr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1148,8 @@ impl ModalRayleighArray {
         let stride = pad_to_simd(n_modes);
         let mut w_vel = vec![0.0_f64; n_mics * stride].into_boxed_slice();
         let mut w_disp = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let mut w_accel = vec![0.0_f64; n_mics * stride].into_boxed_slice();
+        let mut w_quad = vec![0.0_f64; n_mics * stride].into_boxed_slice();
         let rho = medium.rho_air;
         let c = medium.c_air;
         let nyq_limit = 0.44 * sample_rate_hz;
@@ -1047,6 +1189,8 @@ impl ModalRayleighArray {
                 }
                 let sig = sigma_s_inv[k];
                 let mass_scale = inv_mass.map_or(1.0, |im| im[k].sqrt());
+                w_accel[row_base + k] = g_re * mass_scale;
+                w_quad[row_base + k] = (-w * g_im) * mass_scale;
                 // Exact pressure decomposition for G * A_k where a_k = -w^2 x_k - 2 sig v_k:
                 //   p_k = (-w G_i - 2 sig G_r) v_k + (-w^2 G_r) x_k.
                 // In unit-energy (q, p) coordinates: v_k = p_k * sqrt(inv_m), x_k = q_k * sqrt(inv_m) / w.
@@ -1070,6 +1214,10 @@ impl ModalRayleighArray {
             max_sample_rate_hz,
             w_vel,
             w_disp,
+            w_accel,
+            w_quad,
+            prev_vel: vec![0.0_f64; stride].into_boxed_slice(),
+            dv_scratch: vec![0.0_f64; stride].into_boxed_slice(),
             centroid_m,
             bulk_taps: vec![
                 RetardedTap {
@@ -1143,6 +1291,8 @@ impl ModalRayleighArray {
     /// Clears all bulk/aperture delay rings and differentiator state without allocating.
     pub fn reset(&mut self) {
         self.rings.fill(0.0);
+        self.prev_vel.fill(0.0);
+        self.dv_scratch.fill(0.0);
         self.prev_aperture_flow.fill(0.0);
         self.cursor = 0;
     }
@@ -1247,6 +1397,89 @@ impl ModalRayleighArray {
     pub fn step_stereo(&mut self, disp: &[f64], vel: &[f64], aperture_flows: &[f64]) -> (f64, f64) {
         let mut lr = [0.0_f64; 2];
         self.step_mics(disp, vel, aperture_flows, &mut lr);
+        (lr[0], lr[1])
+    }
+
+    /// Advances one sample directly from modal velocities `vel` (or `bank.p` when built from
+    /// a [`ModalBank`]) using exact causal backward-difference modal acceleration
+    /// `dv_k/dt = (v_k[n] - v_k[n-1]) * sr` paired with quadrature phase `w_quad * v_k`.
+    ///
+    /// Eliminates free-oscillation sub-resonance forcing distortion and steady-force DC offset
+    /// on strongly forced resonators (mallet strikes, bowed bridges) with zero heap allocation.
+    pub fn step_mics_from_velocity(
+        &mut self,
+        vel: &[f64],
+        aperture_flows: &[f64],
+        out_pa: &mut [f64],
+    ) {
+        let n_mics = self.mics.len();
+        let n_out = out_pa.len().min(n_mics);
+        let n = self.n_modes.min(vel.len());
+        let sr = self.sample_rate_hz;
+        let stride = self.ring_stride;
+        let mask = self.ring_mask;
+        let cur = self.cursor;
+
+        for k in 0..n {
+            let v = vel[k];
+            self.dv_scratch[k] = (v - self.prev_vel[k]) * sr;
+            self.prev_vel[k] = v;
+        }
+        for m in 0..n_mics {
+            let base = m * self.stride;
+            let p_inst =
+                simd::dot_f64(self.simd_level, &self.w_accel[base..base + n], &self.dv_scratch[..n])
+                    + simd::dot_f64(self.simd_level, &self.w_quad[base..base + n], &vel[..n]);
+            if p_inst != 0.0 {
+                scatter_tap(
+                    &mut self.rings[m * stride..(m + 1) * stride],
+                    mask,
+                    cur,
+                    &self.bulk_taps[m],
+                    p_inst,
+                );
+            }
+        }
+
+        let n_a = aperture_flows.len().min(self.apertures.len());
+        for (a, &u) in aperture_flows.iter().enumerate().take(n_a) {
+            let u_dot = (u - self.prev_aperture_flow[a]) * sr;
+            self.prev_aperture_flow[a] = u;
+            if u_dot == 0.0 {
+                continue;
+            }
+            let row = &self.aperture_taps[a * n_mics..(a + 1) * n_mics];
+            for (m, tap) in row.iter().enumerate() {
+                scatter_tap(
+                    &mut self.rings[m * stride..(m + 1) * stride],
+                    mask,
+                    cur,
+                    tap,
+                    u_dot,
+                );
+            }
+        }
+
+        for (m, slot) in out_pa.iter_mut().take(n_out).enumerate() {
+            let idx = m * stride + cur;
+            *slot = self.rings[idx];
+            self.rings[idx] = 0.0;
+        }
+        for m in n_out..n_mics {
+            self.rings[m * stride + cur] = 0.0;
+        }
+        self.cursor = (cur + 1) & mask;
+    }
+
+    /// Convenience stereo wrapper for [`Self::step_mics_from_velocity`]. Zero heap allocation.
+    #[inline]
+    pub fn step_stereo_from_velocity(
+        &mut self,
+        vel: &[f64],
+        aperture_flows: &[f64],
+    ) -> (f64, f64) {
+        let mut lr = [0.0_f64; 2];
+        self.step_mics_from_velocity(vel, aperture_flows, &mut lr);
         (lr[0], lr[1])
     }
 }
