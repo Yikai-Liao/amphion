@@ -513,146 +513,242 @@ impl UnilateralBarrierBedSav {
     }
 }
 
-const DEFAULT_SLIP_WIDTH_M: f64 = 0.0008;
-const CANTILEVER_RES_HZ: f64 = 2_400.0;
-const MIN_TIP_MASS_KG: f64 = 2.0e-5;
-const MAX_TIP_MASS_KG: f64 = 2.0e-3;
+const DEFAULT_TIP_RADIUS_M: f64 = 0.0008;
+const DEFAULT_STRING_RADIUS_M: f64 = 0.0004;
+const DEFAULT_TIP_MASS_KG: f64 = 3.5e-4;
+const DEFAULT_MU_STATIC: f64 = 0.32;
+const DEFAULT_MU_KINETIC: f64 = 0.20;
+const DEFAULT_STRIBECK_VEL_M_S: f64 = 0.05;
+const DEFAULT_HERTZ_STIFFNESS: f64 = 2.5e7;
+const DEFAULT_BEVEL_ANGLE_RAD: f64 = 0.65;
+const DEFAULT_CONTACT_ETA_S_M: f64 = 0.20;
+const AXIAL_STIFFNESS_RATIO: f64 = 4.0;
+const STATIONARY_STALL_TIMEOUT_S: f64 = 0.010;
 const CONTACT_SAV_SHIFT_C0: f64 = 1.0e-12;
-const MIN_BEVEL_SLOPE: f64 = 1.25;
 
-/// Computes the physical effective tip mass (`kg`) of a flexural plectrum/nail cantilever.
+/// Computes exact static modal compliance `sum_{omega_k > 0} phi_k^2 / omega_k^2` (`m / N`).
 #[inline]
-fn cantilever_tip_mass_kg(stiffness_k: f64) -> f64 {
-    let omega_tip = std::f64::consts::TAU * CANTILEVER_RES_HZ;
-    (stiffness_k.max(1.0) / (omega_tip * omega_tip)).clamp(MIN_TIP_MASS_KG, MAX_TIP_MASS_KG)
+fn bank_static_compliance(bank: &ModalBank, access: &ModalAccess) -> f64 {
+    let start = access.window.start.min(bank.padded_len);
+    let end = access.window.end.min(bank.padded_len);
+    let mut sum = 0.0_f64;
+    for k in start..end {
+        let w = bank.omega_prewarped[k];
+        if w > 0.0 {
+            let s = access.phi[k] / w;
+            sum += s * s;
+        }
+    }
+    sum
 }
 
-/// Contact phase of [`PluckExciter`] across compliant cantilever draw and curved-bevel sliding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PluckPhase {
-    #[default]
-    Idle,
-    StickDraw,
-    BevelSlide,
-}
-
-/// 1-DOF compliant cantilever plectrum/nail/fingertip pluck exciter with a 2D smooth
-/// $C^\infty$ hyperbolic rounded-wedge bevel and unilateral Hertzian DEQ-SAV contact.
+/// 2-DOF compliant cantilever plectrum/nail/fingertip pluck exciter with true 2D
+/// `(vertical, horizontal)` rounded-nose capsule contact geometry, non-iterative
+/// chain-rule Hertzian DEQ-SAV normal contact, and regularized dynamic Coulomb/Stribeck
+/// tangential friction (Cuzzucoli & Lombardo CMJ 1999; Pavlidou ISMA 1997;
+/// Chadefaux et al. JASA 2013; Ducceschi–Bilbao–Russo DEQ-SAV 2020–2026).
 ///
-/// No prescribed unloading envelope `g(u)` is used: once the coupled stick-draw load
-/// reaches `slip_threshold_n`, the string slides physically along the convex bevel
-/// `y_bevel(s) = H_b * (sqrt(1 + (s / a_eff)^2) - 1)` while the normal rotates smoothly
-/// by `cos(theta(s)) = 1 / sqrt(1 + (y'_bevel(s))^2)`, unloading strictly by geometric
-/// contact separation under Newton's 3rd law (`+F` on string, `-F` on cantilever tip).
+/// A single unified 2D contact loop governs engagement, stick/slip draw, continuous
+/// normal/tangent polarization rotation around the curved tip nose of effective radius
+/// `R_eff = slip_width_m + string_radius_m`, smooth `C^2` Hertzian separation, and
+/// natural geometric detachment — with zero prescribed unloading envelopes `g(u)`,
+/// zero threshold phase switches, and zero kinematic slide proxies.
 #[derive(Clone, Debug)]
 pub struct PluckExciter {
-    /// Cantilever bending stiffness (`N / m`).
+    /// Cantilever bending stiffness `k_bend` along pull axis `e_parallel` (`N / m`).
     pub stiffness_k: f64,
-    /// Cantilever internal viscoelastic damping (`N * s / m`).
+    /// Cantilever internal viscoelastic damping (`N * s / m`, zeroed in lossless audit).
     pub damping_c: f64,
-    /// Static friction slip-onset threshold force (`N`).
+    /// Target peak static pluck force (`N`), setting physical lateral engagement offset `d_perp_0`.
     pub slip_threshold_n: f64,
-    /// Physical curved bevel/nail/flesh edge half-width / radius (`m`).
+    /// Physical curved plectrum/nail/fingertip nose radius `R_tip` (`m`).
     pub slip_width_m: f64,
+    /// Effective plectrum/nail/fingertip modal mass (`kg`).
+    pub tip_mass_kg: f64,
+    /// Physical string radius `r_s` (`m`).
+    pub string_radius_m: f64,
+    /// Static Coulomb friction coefficient `mu_s >= mu_k`.
+    pub friction_mu_static: f64,
+    /// Kinetic Coulomb friction coefficient `mu_k >= 0`.
+    pub friction_mu_kinetic: f64,
+    /// Stribeck velocity transition scale `v_s` (`m / s`).
+    pub stribeck_vel_m_s: f64,
+    /// Hertzian normal contact stiffness `K_H = (4/3) E* sqrt(R_eff)` (`N / m^(3/2)`).
+    pub contact_stiffness_hertz: f64,
+    /// Hunt–Crossley normal contact damping factor `eta` (`s / m`, zeroed in lossless audit).
+    pub contact_eta_s_m: f64,
+    /// Physical bevel/presentation rake angle relative to `e_perp` (`rad`).
+    pub bevel_angle_rad: f64,
     /// Pluck angle relative to top-plate normal (`0` = apoyando/vertical, `pi/2` = tirando/horizontal).
     pub pluck_angle_rad: f64,
-    /// Cantilever base hand/jack displacement along the pluck axis (`m`).
+    /// Scalar base travel along the pluck axis (`m`; callers may assign `cos(a)*w_v0 + sin(a)*w_h0`).
     pub finger_pos_m: f64,
-    /// Cantilever base hand/jack pull velocity (`m / s`).
+    /// Base hand/jack pull velocity along the pluck axis (`m / s`).
     pub finger_vel_m_s: f64,
     /// Whether the plectrum/tip is currently engaged against the string.
     pub engaged: bool,
-    /// Lossless audit flag (zeros cantilever and Hunt-Crossley contact damping).
+    /// Lossless audit flag (zeros cantilever damping, Hunt–Crossley damping, and sliding friction).
     pub lossless_audit: bool,
     /// Step execution counter for Gate G9 verification.
     pub steps_executed: u64,
-    phase: PluckPhase,
-    tip_disp_m: f64,
-    tip_vel_m_s: f64,
-    tip_mass_kg: f64,
-    tip_synced: bool,
-    slip_dir: f64,
-    slip_s_m: f64,
-    contact_delta0_m: f64,
-    bevel_eff_width_m: f64,
-    bevel_height_m: f64,
-    contact_kc: f64,
-    contact_eta: f64,
+    geometry_synced: bool,
+    ep_v: f64,
+    ep_h: f64,
+    eperp_v: f64,
+    eperp_h: f64,
+    b_v: f64,
+    b_h: f64,
+    base_v: f64,
+    base_h: f64,
+    tip_v: f64,
+    tip_h: f64,
+    tip_vv: f64,
+    tip_vh: f64,
     r_sav: f64,
+    stall_time_s: f64,
 }
 
 impl PluckExciter {
-    /// Creates an idle 1-DOF compliant cantilever bevel pluck exciter.
+    /// Creates an idle 2-DOF compliant cantilever rounded-nose pluck exciter with SI defaults.
     pub fn new(
         stiffness_k: f64,
         damping_c: f64,
         slip_threshold_n: f64,
         pluck_angle_rad: f64,
     ) -> Self {
-        let k_tip = stiffness_k.max(1.0);
         Self {
-            stiffness_k: k_tip,
+            stiffness_k: stiffness_k.max(1.0),
             damping_c: damping_c.max(0.0),
             slip_threshold_n: slip_threshold_n.max(1e-4),
-            slip_width_m: DEFAULT_SLIP_WIDTH_M,
+            slip_width_m: DEFAULT_TIP_RADIUS_M,
+            tip_mass_kg: DEFAULT_TIP_MASS_KG,
+            string_radius_m: DEFAULT_STRING_RADIUS_M,
+            friction_mu_static: DEFAULT_MU_STATIC,
+            friction_mu_kinetic: DEFAULT_MU_KINETIC,
+            stribeck_vel_m_s: DEFAULT_STRIBECK_VEL_M_S,
+            contact_stiffness_hertz: DEFAULT_HERTZ_STIFFNESS,
+            contact_eta_s_m: DEFAULT_CONTACT_ETA_S_M,
+            bevel_angle_rad: DEFAULT_BEVEL_ANGLE_RAD,
             pluck_angle_rad,
             finger_pos_m: 0.0,
             finger_vel_m_s: 0.0,
             engaged: false,
             lossless_audit: false,
             steps_executed: 0,
-            phase: PluckPhase::Idle,
-            tip_disp_m: 0.0,
-            tip_vel_m_s: 0.0,
-            tip_mass_kg: cantilever_tip_mass_kg(k_tip),
-            tip_synced: true,
-            slip_dir: 1.0,
-            slip_s_m: 0.0,
-            contact_delta0_m: 0.0,
-            bevel_eff_width_m: DEFAULT_SLIP_WIDTH_M,
-            bevel_height_m: DEFAULT_SLIP_WIDTH_M,
-            contact_kc: 0.0,
-            contact_eta: 0.0,
+            geometry_synced: true,
+            ep_v: 1.0,
+            ep_h: 0.0,
+            eperp_v: 0.0,
+            eperp_h: 1.0,
+            b_v: 0.0,
+            b_h: -1.0,
+            base_v: 0.0,
+            base_h: 0.0,
+            tip_v: 0.0,
+            tip_h: 0.0,
+            tip_vv: 0.0,
+            tip_vh: 0.0,
             r_sav: (2.0 * CONTACT_SAV_SHIFT_C0).sqrt(),
+            stall_time_s: 0.0,
         }
     }
 
-    /// Builder setting the physical curved bevel/nail/flesh edge width (`m`).
+    /// Builder setting the physical curved tip/nose radius `R_tip` (`m`).
     #[inline]
     pub fn with_slip_width_m(mut self, slip_width_m: f64) -> Self {
         self.slip_width_m = if slip_width_m.is_finite() {
             slip_width_m.clamp(5.0e-5, 0.010)
         } else {
-            DEFAULT_SLIP_WIDTH_M
+            DEFAULT_TIP_RADIUS_M
+        };
+        self
+    }
+
+    /// Builder setting effective plectrum/nail/fingertip modal mass (`kg`).
+    #[inline]
+    pub fn with_tip_mass_kg(mut self, tip_mass_kg: f64) -> Self {
+        self.tip_mass_kg = if tip_mass_kg.is_finite() {
+            tip_mass_kg.clamp(1.0e-6, 0.020)
+        } else {
+            DEFAULT_TIP_MASS_KG
+        };
+        self
+    }
+
+    /// Builder setting physical string radius `r_s` (`m`).
+    #[inline]
+    pub fn with_string_radius_m(mut self, string_radius_m: f64) -> Self {
+        self.string_radius_m = if string_radius_m.is_finite() {
+            string_radius_m.clamp(5.0e-5, 0.005)
+        } else {
+            DEFAULT_STRING_RADIUS_M
+        };
+        self
+    }
+
+    /// Builder setting static and kinetic Coulomb friction coefficients `(mu_s, mu_k)`.
+    #[inline]
+    pub fn with_friction(mut self, mu_static: f64, mu_kinetic: f64) -> Self {
+        let mk = if mu_kinetic.is_finite() {
+            mu_kinetic.clamp(0.0, 2.0)
+        } else {
+            DEFAULT_MU_KINETIC
+        };
+        let ms = if mu_static.is_finite() {
+            mu_static.clamp(mk, 2.5)
+        } else {
+            DEFAULT_MU_STATIC.max(mk)
+        };
+        self.friction_mu_static = ms;
+        self.friction_mu_kinetic = mk;
+        self
+    }
+
+    /// Builder setting Hertzian contact stiffness `K_H = (4/3) E* sqrt(R_eff)` (`N / m^(3/2)`).
+    #[inline]
+    pub fn with_contact_stiffness_hertz(mut self, k_hertz: f64) -> Self {
+        self.contact_stiffness_hertz = if k_hertz.is_finite() {
+            k_hertz.clamp(1.0e4, 1.0e10)
+        } else {
+            DEFAULT_HERTZ_STIFFNESS
+        };
+        self
+    }
+
+    /// Builder setting physical bevel/presentation rake angle relative to `e_perp` (`rad`).
+    #[inline]
+    pub fn with_bevel_angle_rad(mut self, bevel_angle_rad: f64) -> Self {
+        self.bevel_angle_rad = if bevel_angle_rad.is_finite() {
+            bevel_angle_rad.clamp(0.25, 1.25)
+        } else {
+            DEFAULT_BEVEL_ANGLE_RAD
         };
         self
     }
 
     /// Initiates a pluck draw at velocity `pull_vel_m_s` and angle `pluck_angle_rad`.
+    ///
+    /// Exact 2D engagement offset `d_perp_0` and relaxed tip position are computed lazily on
+    /// the first [`Self::step_dual_pol`] call from actual string static compliance, Hertzian
+    /// stiffness, cantilever stiffness, and live string displacement `(w_v0, w_h0)`.
     pub fn trigger(&mut self, pull_vel_m_s: f64, pluck_angle_rad: f64, slip_threshold_n: f64) {
         self.finger_pos_m = 0.0;
         self.finger_vel_m_s = pull_vel_m_s;
         self.pluck_angle_rad = pluck_angle_rad;
         self.slip_threshold_n = slip_threshold_n.max(1e-4);
         self.engaged = true;
-        self.phase = PluckPhase::StickDraw;
-        self.tip_disp_m = 0.0;
-        self.tip_vel_m_s = 0.0;
-        self.tip_mass_kg = cantilever_tip_mass_kg(self.stiffness_k);
-        // Sync tip to `finger_pos_m` on the first step so callers overriding
-        // `finger_pos_m = w_0` right after `trigger()` start relaxed at the string.
-        self.tip_synced = false;
-        self.slip_dir = if pull_vel_m_s < 0.0 { -1.0 } else { 1.0 };
-        self.slip_s_m = 0.0;
-        self.contact_delta0_m = 0.0;
-        self.bevel_eff_width_m = self.clamped_slip_width_m();
-        self.bevel_height_m = self.bevel_eff_width_m;
-        self.contact_kc = 0.0;
-        self.contact_eta = 0.0;
+        self.geometry_synced = false;
+        self.base_v = 0.0;
+        self.base_h = 0.0;
+        self.tip_v = 0.0;
+        self.tip_h = 0.0;
+        self.tip_vv = 0.0;
+        self.tip_vh = 0.0;
         self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+        self.stall_time_s = 0.0;
     }
 
-    /// Resets cantilever and contact state without allocation.
+    /// Resets 2-DOF cantilever and DEQ-SAV contact state without allocation.
     pub fn reset(&mut self) {
         self.finger_pos_m = 0.0;
         self.finger_vel_m_s = 0.0;
@@ -661,29 +757,139 @@ impl PluckExciter {
     }
 
     #[inline]
-    fn clamped_slip_width_m(&self) -> f64 {
+    fn clamped_tip_radius_m(&self) -> f64 {
         if self.slip_width_m.is_finite() {
             self.slip_width_m.clamp(5.0e-5, 0.010)
         } else {
-            DEFAULT_SLIP_WIDTH_M
+            DEFAULT_TIP_RADIUS_M
+        }
+    }
+
+    #[inline]
+    fn effective_radius_m(&self) -> f64 {
+        let r_str = if self.string_radius_m.is_finite() {
+            self.string_radius_m.clamp(5.0e-5, 0.005)
+        } else {
+            DEFAULT_STRING_RADIUS_M
+        };
+        self.clamped_tip_radius_m() + r_str
+    }
+
+    #[inline]
+    fn clamped_tip_mass_kg(&self) -> f64 {
+        if self.tip_mass_kg.is_finite() {
+            self.tip_mass_kg.clamp(1.0e-6, 0.020)
+        } else {
+            DEFAULT_TIP_MASS_KG
+        }
+    }
+
+    #[inline]
+    fn clamped_hertz_k(&self) -> f64 {
+        if self.contact_stiffness_hertz.is_finite() {
+            self.contact_stiffness_hertz.clamp(1.0e4, 1.0e10)
+        } else {
+            DEFAULT_HERTZ_STIFFNESS
         }
     }
 
     #[inline]
     fn clear_active_state(&mut self) {
-        self.phase = PluckPhase::Idle;
-        self.tip_disp_m = 0.0;
-        self.tip_vel_m_s = 0.0;
-        self.tip_synced = true;
-        self.slip_s_m = 0.0;
-        self.contact_delta0_m = 0.0;
-        self.contact_kc = 0.0;
-        self.contact_eta = 0.0;
+        self.geometry_synced = true;
+        self.base_v = 0.0;
+        self.base_h = 0.0;
+        self.tip_v = 0.0;
+        self.tip_h = 0.0;
+        self.tip_vv = 0.0;
+        self.tip_vh = 0.0;
         self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+        self.stall_time_s = 0.0;
     }
 
-    /// Advances one coupled implicit-midpoint cantilever + 2D curved-bevel unilateral DEQ-SAV
-    /// step against vertical and horizontal string polarizations.
+    fn init_contact_geometry(
+        &mut self,
+        vert_bank: &ModalBank,
+        vert_access: &ModalAccess,
+        horiz_bank: &ModalBank,
+        horiz_access: &ModalAccess,
+    ) {
+        let psi = if self.bevel_angle_rad.is_finite() {
+            self.bevel_angle_rad.clamp(0.25, 1.25)
+        } else {
+            DEFAULT_BEVEL_ANGLE_RAD
+        };
+        let (sp, cp) = psi.sin_cos();
+        let mu_k = if self.lossless_audit {
+            0.0
+        } else if self.friction_mu_kinetic.is_finite() {
+            self.friction_mu_kinetic.clamp(0.0, 2.0)
+        } else {
+            DEFAULT_MU_KINETIC
+        };
+        // Align the resultant bevel+friction draw force vector directly along `pluck_angle_rad`
+        // (while the curved nose subsequently rotates the force angle continuously in 2D).
+        let side = if self.pluck_angle_rad < 0.0 { -1.0 } else { 1.0 };
+        let delta_bevel = (sp - mu_k * cp).max(0.0).atan2((cp + mu_k * sp).max(1.0e-6));
+        let pull_angle = self.pluck_angle_rad - side * delta_bevel;
+        let (sin_a, cos_a) = pull_angle.sin_cos();
+        let dir_par = if self.finger_vel_m_s < 0.0 { -1.0 } else { 1.0 };
+        let ep_v = dir_par * cos_a;
+        let ep_h = dir_par * sin_a;
+        // Mirror transverse side for negative pluck angles so `+alpha` (tan/tuo) and `-alpha`
+        // (tiao/pi) induce exact opposite horizontal polarizations while keeping vertical > 0.
+        let eperp_v = -side * ep_h;
+        let eperp_h = side * ep_v;
+
+        self.ep_v = ep_v;
+        self.ep_h = ep_h;
+        self.eperp_v = eperp_v;
+        self.eperp_h = eperp_h;
+        self.b_v = sp * ep_v - cp * eperp_v;
+        self.b_h = sp * ep_h - cp * eperp_h;
+
+        let k_bend = self.stiffness_k.max(1.0);
+        let k_axial = AXIAL_STIFFNESS_RATIO * k_bend;
+        let c_v = bank_static_compliance(vert_bank, vert_access);
+        let c_h = bank_static_compliance(horiz_bank, horiz_access);
+        let c_perp_tot = eperp_v * eperp_v * c_v + eperp_h * eperp_h * c_h + 1.0 / k_axial;
+
+        let r_eff = self.effective_radius_m();
+        let k_hertz = self.clamped_hertz_k();
+        // Exact static balance along the bevel face yielding peak pull force `F_parallel == slip_threshold_n`.
+        let slope_ratio = ((sp - mu_k * cp) / (cp + mu_k * sp).max(1.0e-6)).max(0.08);
+        let f_n_est = self.slip_threshold_n / (cp + mu_k * sp).max(1.0e-6);
+        let delta_h = (f_n_est / k_hertz).powf(2.0 / 3.0);
+        let d_perp_raw = c_perp_tot * self.slip_threshold_n * slope_ratio - (r_eff - delta_h) * sp;
+        let (d_perp_0, d_par_0) = if d_perp_raw >= 0.0 {
+            (d_perp_raw, -(r_eff + d_perp_raw * sp) / cp)
+        } else {
+            // Shallow pluck grazing the rounded nose: C^1-continuous transition at `d_perp = -R_eff * sin(psi)`.
+            let overlap = (c_perp_tot * self.slip_threshold_n + delta_h).clamp(1.0e-6, 0.99 * r_eff);
+            let d_perp = -(r_eff - overlap);
+            let d_par = if d_perp >= -r_eff * sp {
+                -(r_eff + d_perp * sp) / cp
+            } else {
+                -(r_eff * r_eff - d_perp * d_perp).max(0.0).sqrt()
+            };
+            (d_perp, d_par)
+        };
+
+        let w_v0 = vert_bank.current_port_displacement(vert_access);
+        let w_h0 = horiz_bank.current_port_displacement(horiz_access);
+        self.base_v = w_v0 + d_par_0 * ep_v + d_perp_0 * eperp_v;
+        self.base_h = w_h0 + d_par_0 * ep_h + d_perp_0 * eperp_h;
+        self.tip_v = self.base_v;
+        self.tip_h = self.base_h;
+        self.tip_vv = 0.0;
+        self.tip_vh = 0.0;
+        self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+        self.stall_time_s = 0.0;
+        self.geometry_synced = true;
+    }
+
+    /// Advances one unified implicit-midpoint 2-DOF cantilever + 2D rounded-nose Hertzian
+    /// DEQ-SAV + regularized Stribeck/Coulomb friction step against vertical and horizontal
+    /// string polarizations.
     pub fn step_dual_pol(
         &mut self,
         vert_bank: &mut ModalBank,
@@ -693,195 +899,249 @@ impl PluckExciter {
         dt: f64,
     ) -> (f64, f64) {
         self.steps_executed += 1;
-        if !self.engaged || self.phase == PluckPhase::Idle {
-            self.engaged = false;
+        if !self.engaged {
             self.clear_active_state();
             vert_bank.step_exact_simd(None);
             horiz_bank.step_exact_simd(None);
             return (0.0, 0.0);
         }
 
-        if !self.tip_synced {
-            self.tip_disp_m = self.finger_pos_m;
-            self.tip_vel_m_s = 0.0;
-            self.tip_mass_kg = cantilever_tip_mass_kg(self.stiffness_k);
-            self.tip_synced = true;
+        if !self.geometry_synced {
+            self.init_contact_geometry(vert_bank, vert_access, horiz_bank, horiz_access);
         }
 
-        let (sin_a, cos_a) = self.pluck_angle_rad.sin_cos();
-        vert_bank.predict_midpoint_simd(dt);
-        horiz_bank.predict_midpoint_simd(dt);
-        let v_v_free = vert_bank.gather_port_velocity(vert_access);
-        let v_h_free = horiz_bank.gather_port_velocity(horiz_access);
-        let w_v_free = vert_bank.gather_port_displacement(vert_access);
-        let w_h_free = horiz_bank.gather_port_displacement(horiz_access);
-        let y_eff = cos_a * cos_a * vert_bank.port_mobility(vert_access, vert_access)
-            + sin_a * sin_a * horiz_bank.port_mobility(horiz_access, horiz_access);
+        if self.finger_vel_m_s.abs() <= 1.0e-9 {
+            self.stall_time_s += dt;
+            if self.stall_time_s >= STATIONARY_STALL_TIMEOUT_S {
+                self.engaged = false;
+                self.clear_active_state();
+                vert_bank.step_exact_simd(None);
+                horiz_bank.step_exact_simd(None);
+                return (0.0, 0.0);
+            }
+        } else {
+            self.stall_time_s = 0.0;
+        }
 
-        let w_free_w = cos_a * w_v_free + sin_a * w_h_free;
-        let v_free_w = cos_a * v_v_free + sin_a * v_h_free;
-        let k_tip = self.stiffness_k.max(1.0);
+        let h = 0.5 * dt;
+        let k_bend = self.stiffness_k.max(1.0);
+        let k_axial = AXIAL_STIFFNESS_RATIO * k_bend;
+        let m_tip = self.clamped_tip_mass_kg();
         let c_eff = if self.lossless_audit {
             0.0
         } else {
-            self.damping_c
+            self.damping_c.max(0.0)
         };
-        let m_tip = self.tip_mass_kg;
-        let h = 0.5 * dt;
+        let r_eff = self.effective_radius_m();
+        let k_hertz = self.clamped_hertz_k();
 
-        // Advance cantilever base coordinate `x_b` continuously along the pluck axis.
-        let xb_next = self.finger_pos_m + self.finger_vel_m_s * dt;
-        let xb_mid = 0.5 * (self.finger_pos_m + xb_next);
-        self.finger_pos_m = xb_next;
+        let (ep_v, ep_h) = (self.ep_v, self.ep_h);
+        let (eperp_v, eperp_h) = (self.eperp_v, self.eperp_h);
+        let v_pull_mag = self.finger_vel_m_s.abs();
+        let vb_v = v_pull_mag * ep_v;
+        let vb_h = v_pull_mag * ep_h;
 
-        // Unconstrained implicit-midpoint cantilever tip prediction.
-        let det_t = m_tip + h * c_eff + h * h * k_tip;
-        let vt_free_w = (m_tip * self.tip_vel_m_s
-            + h * k_tip * (xb_mid - self.tip_disp_m)
-            + h * c_eff * self.finger_vel_m_s)
-            / det_t;
-        let xt_free_w = self.tip_disp_m + h * vt_free_w;
-        let y_tip = h / det_t;
+        let base_mid_v = self.base_v + h * vb_v;
+        let base_mid_h = self.base_h + h * vb_h;
+        let base_next_v = self.base_v + dt * vb_v;
+        let base_next_h = self.base_h + dt * vb_h;
+        self.finger_pos_m += dt * self.finger_vel_m_s;
 
-        let f_axis = match self.phase {
-            PluckPhase::StickDraw => {
-                // Exact 2x2 coupled implicit-midpoint stick constraint (`x_tip_mid == w_mid`).
-                let denom = (h * y_tip + h * h * y_eff).max(1.0e-30);
-                let f_unc_w = (xt_free_w - w_free_w) / denom;
-                let f_applied = if f_unc_w.abs() >= self.slip_threshold_n {
-                    let sigma = if f_unc_w >= 0.0 { 1.0 } else { -1.0 };
-                    let f_peak = self.slip_threshold_n.copysign(f_unc_w);
-                    let vt_mid_w = vt_free_w - y_tip * f_peak;
-                    let xt_mid_w = self.tip_disp_m + h * vt_mid_w;
-                    let q_t0 = sigma * (xb_mid - xt_mid_w);
-                    let delta_0 = q_t0.max(0.5 * self.slip_threshold_n / k_tip).max(1.0e-5);
-                    let a_tip = self.clamped_slip_width_m();
-                    // Hertzian circle-contact chord half-width capped by physical bevel width.
-                    let a_eff = (2.0 * a_tip * delta_0).sqrt().min(a_tip);
-                    let h_bevel = delta_0.max(MIN_BEVEL_SLOPE * a_eff);
-                    let kc = self.slip_threshold_n / (delta_0 * delta_0.sqrt());
-                    let eta_c = if self.lossless_audit {
-                        0.0
-                    } else {
-                        (c_eff / self.slip_threshold_n.max(1.0e-4)) * 0.20
-                    };
-                    let v_c0 = 0.4 * self.slip_threshold_n * delta_0;
-                    self.phase = PluckPhase::BevelSlide;
-                    self.slip_dir = sigma;
-                    self.slip_s_m = 0.0;
-                    self.contact_delta0_m = delta_0;
-                    self.bevel_eff_width_m = a_eff;
-                    self.bevel_height_m = h_bevel;
-                    self.contact_kc = kc;
-                    self.contact_eta = eta_c;
-                    self.r_sav = (2.0 * (v_c0 + CONTACT_SAV_SHIFT_C0)).sqrt();
-                    f_peak
-                } else {
-                    f_unc_w
-                };
-                let vt_mid_w = vt_free_w - y_tip * f_applied;
-                let xt_mid_w = self.tip_disp_m + h * vt_mid_w;
-                self.tip_vel_m_s = 2.0 * vt_mid_w - self.tip_vel_m_s;
-                self.tip_disp_m = 2.0 * xt_mid_w - self.tip_disp_m;
-                f_applied
-            }
-            PluckPhase::BevelSlide => {
-                let sigma = self.slip_dir;
-                let vb_s = sigma * self.finger_vel_m_s;
-                let vt_free = sigma * vt_free_w;
-                let xt_free = sigma * xt_free_w;
-                let w_f = sigma * w_free_w;
-                let v_f = sigma * v_free_w;
-                let v_slide = (vb_s - v_f).abs().max(0.5 * vb_s.abs()).max(0.05);
-                let s_mid = self.slip_s_m + h * v_slide;
-                let u = s_mid / self.bevel_eff_width_m;
-                let rt = u.hypot(1.0);
-                // Cancellation-free hyperbolic rounded-wedge bevel: `H_b * (sqrt(1 + u^2) - 1)`.
-                let recess = self.bevel_height_m * (u * u / (1.0 + rt));
-                let dr_ds = (self.bevel_height_m / self.bevel_eff_width_m) * (u / rt);
-                let cos_th = 1.0 / dr_ds.hypot(1.0);
-                let delta_pred = (xt_free - w_f) + self.contact_delta0_m - recess;
+        // Anisotropic 2-DOF cantilever free midpoint prediction in `(e_parallel, e_perp)`.
+        let xt_par = self.tip_v * ep_v + self.tip_h * ep_h;
+        let xt_perp = self.tip_v * eperp_v + self.tip_h * eperp_h;
+        let vt_par = self.tip_vv * ep_v + self.tip_vh * ep_h;
+        let vt_perp = self.tip_vv * eperp_v + self.tip_vh * eperp_h;
+        let xbm_par = base_mid_v * ep_v + base_mid_h * ep_h;
+        let xbm_perp = base_mid_v * eperp_v + base_mid_h * eperp_h;
 
-                if delta_pred <= 0.0 {
-                    self.tip_vel_m_s = 2.0 * vt_free_w - self.tip_vel_m_s;
-                    self.tip_disp_m = 2.0 * xt_free_w - self.tip_disp_m;
-                    self.engaged = false;
-                    self.clear_active_state();
-                    vert_bank.reflect_state_simd();
-                    horiz_bank.reflect_state_simd();
-                    return (0.0, 0.0);
-                }
+        let det_par = m_tip + h * c_eff + h * h * k_bend;
+        let det_perp = m_tip + h * c_eff + h * h * k_axial;
+        let vtf_par = (m_tip * vt_par + h * k_bend * (xbm_par - xt_par) + h * c_eff * v_pull_mag)
+            / det_par;
+        let vtf_perp = (m_tip * vt_perp + h * k_axial * (xbm_perp - xt_perp)) / det_perp;
+        let xtf_par = xt_par + h * vtf_par;
+        let xtf_perp = xt_perp + h * vtf_perp;
+        let yt_par = h / det_par;
+        let yt_perp = h / det_perp;
 
-                // Exact chain-rule DEQ-SAV unilateral Hertzian + Hunt-Crossley midpoint solve.
-                let v_delta_0 = (vt_free - v_f) - dr_ds * v_slide;
-                let y_comb = y_tip + h * y_eff;
-                let dv = self.contact_kc * delta_pred * delta_pred.sqrt();
-                let v_pot = 0.4 * dv * delta_pred;
-                let g_star = dv / (2.0 * (v_pot + CONTACT_SAV_SHIFT_C0)).sqrt();
-                let r_hc = if self.lossless_audit {
-                    0.0
-                } else {
-                    self.contact_eta * dv
-                };
-                let yc = y_comb * cos_th;
-                let v_delta_mid =
-                    (v_delta_0 - yc * g_star * self.r_sav) / (1.0 + yc * (h * g_star * g_star + r_hc));
-                let r_mid = self.r_sav + h * g_star * v_delta_mid;
-                let f_n = g_star * r_mid + r_hc * v_delta_mid;
+        let xt_free_v = xtf_par * ep_v + xtf_perp * eperp_v;
+        let xt_free_h = xtf_par * ep_h + xtf_perp * eperp_h;
+        let vt_free_v = vtf_par * ep_v + vtf_perp * eperp_v;
+        let vt_free_h = vtf_par * ep_h + vtf_perp * eperp_h;
 
-                let detach = r_mid <= 0.0
-                    || f_n <= 0.0
-                    || (!self.lossless_audit
-                        && !van_walstijn_contact_guard(
-                            delta_pred,
-                            self.r_sav,
-                            r_mid,
-                            CONTACT_SAV_SHIFT_C0,
-                        ));
-                if detach {
-                    self.tip_vel_m_s = 2.0 * vt_free_w - self.tip_vel_m_s;
-                    self.tip_disp_m = 2.0 * xt_free_w - self.tip_disp_m;
-                    self.engaged = false;
-                    self.clear_active_state();
-                    vert_bank.reflect_state_simd();
-                    horiz_bank.reflect_state_simd();
-                    return (0.0, 0.0);
-                }
+        vert_bank.predict_midpoint_simd(dt);
+        horiz_bank.predict_midpoint_simd(dt);
+        let w_v_free = vert_bank.gather_port_displacement(vert_access);
+        let w_h_free = horiz_bank.gather_port_displacement(horiz_access);
+        let v_v_free = vert_bank.gather_port_velocity(vert_access);
+        let v_h_free = horiz_bank.gather_port_velocity(horiz_access);
+        let y_str_v = h * vert_bank.port_mobility(vert_access, vert_access);
+        let y_str_h = h * horiz_bank.port_mobility(horiz_access, horiz_access);
 
-                let f_applied = sigma * (cos_th * f_n);
-                self.r_sav += dt * g_star * v_delta_mid;
-                let vt_mid_w = vt_free_w - y_tip * f_applied;
-                let xt_mid_w = self.tip_disp_m + h * vt_mid_w;
-                self.tip_vel_m_s = 2.0 * vt_mid_w - self.tip_vel_m_s;
-                self.tip_disp_m = 2.0 * xt_mid_w - self.tip_disp_m;
-                self.slip_s_m += v_slide * dt;
-                f_applied
-            }
-            PluckPhase::Idle => unreachable!("handled above"),
+        // Exact 2D rounded-nose capsule SDF: ray `x_tip + s * b_hat`, `s >= 0`, radius `R_eff`.
+        let p_v = w_v_free - xt_free_v;
+        let p_h = w_h_free - xt_free_h;
+        let s_proj = (p_v * self.b_v + p_h * self.b_h).max(0.0);
+        let e_v = p_v - s_proj * self.b_v;
+        let e_h = p_h - s_proj * self.b_h;
+        let dist = e_v.hypot(e_h);
+        let delta_n = r_eff - dist;
+        let d_dot_ep = -(p_v * ep_v + p_h * ep_h);
+
+        let advance_free_tip = |exc: &mut Self| {
+            exc.tip_vv = 2.0 * vt_free_v - exc.tip_vv;
+            exc.tip_vh = 2.0 * vt_free_h - exc.tip_vh;
+            exc.tip_v = 2.0 * xt_free_v - exc.tip_v;
+            exc.tip_h = 2.0 * xt_free_h - exc.tip_h;
+            exc.base_v = base_next_v;
+            exc.base_h = base_next_h;
         };
 
-        let fv = cos_a * f_axis;
-        let fh = sin_a * f_axis;
+        if delta_n <= 0.0 || dist <= 1.0e-12 {
+            if delta_n <= 0.0 && d_dot_ep > 0.0 {
+                self.engaged = false;
+                self.clear_active_state();
+                vert_bank.reflect_state_simd();
+                horiz_bank.reflect_state_simd();
+                return (0.0, 0.0);
+            }
+            if !self.lossless_audit {
+                self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+            }
+            advance_free_tip(self);
+            vert_bank.reflect_state_simd();
+            horiz_bank.reflect_state_simd();
+            return (0.0, 0.0);
+        }
+
+        // Exact continuously rotating unit normal (tip -> string) and tangent on curved tip.
+        let n_v = e_v / dist;
+        let n_h = e_h / dist;
+        let t_v = -n_h;
+        let t_h = n_v;
+
+        let n_par = n_v * ep_v + n_h * ep_h;
+        let n_perp = n_v * eperp_v + n_h * eperp_h;
+        let y_nn = n_v * n_v * y_str_v
+            + n_h * n_h * y_str_h
+            + n_par * n_par * yt_par
+            + n_perp * n_perp * yt_perp;
+
+        // Exact chain-rule DEQ-SAV Hertzian normal contact + Hunt–Crossley dissipation.
+        let v_n0 = (vt_free_v - v_v_free) * n_v + (vt_free_h - v_h_free) * n_h;
+        let dv = k_hertz * delta_n * delta_n.sqrt();
+        let v_pot = 0.4 * dv * delta_n;
+        let g_star = dv / (2.0 * (v_pot + CONTACT_SAV_SHIFT_C0)).sqrt();
+        let eta_eff = if self.lossless_audit {
+            0.0
+        } else if self.contact_eta_s_m.is_finite() {
+            self.contact_eta_s_m.max(0.0)
+        } else {
+            0.0
+        };
+        let r_hc = eta_eff * dv;
+        let v_n_mid =
+            (v_n0 - y_nn * g_star * self.r_sav) / (1.0 + y_nn * (h * g_star * g_star + r_hc));
+        let r_mid = self.r_sav + h * g_star * v_n_mid;
+        let mut f_n = g_star * r_mid + r_hc * v_n_mid;
+        let mut f_t = 0.0_f64;
+
+        let guard_fail = r_mid <= 0.0
+            || f_n <= 0.0
+            || (!self.lossless_audit
+                && !van_walstijn_contact_guard(
+                    delta_n,
+                    self.r_sav,
+                    r_mid,
+                    CONTACT_SAV_SHIFT_C0,
+                ));
+        if guard_fail {
+            f_n = 0.0;
+            if !self.lossless_audit {
+                self.r_sav = (2.0 * CONTACT_SAV_SHIFT_C0).sqrt();
+            }
+            if d_dot_ep > 0.0 {
+                self.engaged = false;
+                self.clear_active_state();
+                vert_bank.reflect_state_simd();
+                horiz_bank.reflect_state_simd();
+                return (0.0, 0.0);
+            }
+        } else {
+            self.r_sav += dt * g_star * v_n_mid;
+            if !self.lossless_audit {
+                // Dynamic regularized Stribeck/Coulomb tangential stick-slip friction.
+                let t_par = t_v * ep_v + t_h * ep_h;
+                let t_perp = t_v * eperp_v + t_h * eperp_h;
+                let y_tn = t_v * n_v * y_str_v
+                    + t_h * n_h * y_str_h
+                    + t_par * n_par * yt_par
+                    + t_perp * n_perp * yt_perp;
+                let y_tt = t_v * t_v * y_str_v
+                    + t_h * t_h * y_str_h
+                    + t_par * t_par * yt_par
+                    + t_perp * t_perp * yt_perp;
+                let v_t0 = (vt_free_v - v_v_free) * t_v + (vt_free_h - v_h_free) * t_h;
+                let v_t_pred = v_t0 - y_tn * f_n;
+                let f_t_stick = v_t_pred / y_tt.max(1.0e-30);
+                let mu_k = self.friction_mu_kinetic.clamp(0.0, 2.0);
+                let mu_s = self.friction_mu_static.clamp(mu_k, 2.5);
+                let v_s = if self.stribeck_vel_m_s.is_finite() {
+                    self.stribeck_vel_m_s.max(1.0e-4)
+                } else {
+                    DEFAULT_STRIBECK_VEL_M_S
+                };
+                let ratio_v = v_t_pred / v_s;
+                let mu_v = mu_k + (mu_s - mu_k) * (-ratio_v * ratio_v).exp();
+                let f_t_lim = mu_v * f_n;
+                f_t = f_t_lim * (f_t_stick / f_t_lim.max(1.0e-12)).tanh();
+            }
+        }
+
+        // Newton's 3rd law: `+F` on strings, `-F` on 2-DOF cantilever tip.
+        let fv = f_n * n_v + f_t * t_v;
+        let fh = f_n * n_h + f_t * t_h;
+        let f_par = fv * ep_v + fh * ep_h;
+        let f_perp = fv * eperp_v + fh * eperp_h;
+        let vtm_par = vtf_par - yt_par * f_par;
+        let vtm_perp = vtf_perp - yt_perp * f_perp;
+        let xtm_par = xt_par + h * vtm_par;
+        let xtm_perp = xt_perp + h * vtm_perp;
+        let vtm_v = vtm_par * ep_v + vtm_perp * eperp_v;
+        let vtm_h = vtm_par * ep_h + vtm_perp * eperp_h;
+        let xtm_v = xtm_par * ep_v + xtm_perp * eperp_v;
+        let xtm_h = xtm_par * ep_h + xtm_perp * eperp_h;
+
+        self.tip_vv = 2.0 * vtm_v - self.tip_vv;
+        self.tip_vh = 2.0 * vtm_h - self.tip_vh;
+        self.tip_v = 2.0 * xtm_v - self.tip_v;
+        self.tip_h = 2.0 * xtm_h - self.tip_h;
+        self.base_v = base_next_v;
+        self.base_h = base_next_h;
+
         vert_bank.scatter_and_reflect_simd(vert_access, fv, dt);
         horiz_bank.scatter_and_reflect_simd(horiz_access, fh, dt);
         (fv, fh)
     }
 
-    /// Stored cantilever kinetic + bending potential + DEQ-SAV contact potential energy (`J`;
-    /// strictly `0.0` once detached).
+    /// Stored 2-DOF cantilever kinetic + anisotropic bending/axial potential + DEQ-SAV
+    /// Hertzian contact potential energy (`J`; strictly `0.0` once detached).
     #[inline]
     pub fn hamiltonian_energy_j(&self) -> f64 {
-        if !self.engaged || self.phase == PluckPhase::Idle {
+        if !self.engaged {
             return 0.0;
         }
-        let q_tip = self.finger_pos_m - self.tip_disp_m;
-        let e_tip = 0.5 * self.tip_mass_kg * self.tip_vel_m_s * self.tip_vel_m_s
-            + 0.5 * self.stiffness_k.max(1.0) * q_tip * q_tip;
-        let e_contact = if self.phase == PluckPhase::BevelSlide {
-            (0.5 * self.r_sav * self.r_sav - CONTACT_SAV_SHIFT_C0).max(0.0)
-        } else {
-            0.0
-        };
-        e_tip + e_contact
+        let m_tip = self.clamped_tip_mass_kg();
+        let k_bend = self.stiffness_k.max(1.0);
+        let k_axial = AXIAL_STIFFNESS_RATIO * k_bend;
+        let dv = self.base_v - self.tip_v;
+        let dh = self.base_h - self.tip_h;
+        let q_par = dv * self.ep_v + dh * self.ep_h;
+        let q_perp = dv * self.eperp_v + dh * self.eperp_h;
+        let ke = 0.5 * m_tip * (self.tip_vv * self.tip_vv + self.tip_vh * self.tip_vh);
+        let pe = 0.5 * (k_bend * q_par * q_par + k_axial * q_perp * q_perp);
+        let e_contact = (0.5 * self.r_sav * self.r_sav - CONTACT_SAV_SHIFT_C0).max(0.0);
+        ke + pe + e_contact
     }
 }

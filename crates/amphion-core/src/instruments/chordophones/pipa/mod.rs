@@ -482,6 +482,10 @@ impl Instrument for Pipa {
         } else {
             (0.000_90, (lunzhi_damp * 1.9).min(4_000.0), 1.0)
         };
+        let rho_str = if st.spec.is_wound { 5_200.0 } else { 2_400.0 };
+        let string_radius_m = (st.spec.linear_mass_kg_m / (std::f64::consts::PI * rho_str))
+            .sqrt()
+            .clamp(8.0e-5, 2.0e-3);
         let trigger = PluckTriggerParams {
             velocity: vel_eff,
             beta,
@@ -498,6 +502,12 @@ impl Instrument for Pipa {
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
             slip_width_m: 0.00050,
+            tip_mass_kg: 1.2e-4,
+            friction_mu_static: 0.28,
+            friction_mu_kinetic: 0.18,
+            contact_stiffness_hertz: 1.5e8,
+            string_radius_m,
+            bevel_angle_rad: 0.60,
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.record_external_work_j(fret_work_j + bend_work_j);
