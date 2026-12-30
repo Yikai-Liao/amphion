@@ -64,12 +64,12 @@ pub const PIPA_PARAM_BOUNDS: [PhysicalParamBound; PIPA_PARAM_COUNT] = [
     PhysicalParamBound { name: "nail.force_max_n", unit: "N", min: 3.0, max: 18.0, default_value: 7.2, log_scale: true },
     PhysicalParamBound { name: "nail.stiffness_n_m", unit: "N/m", min: 800.0, max: 12_000.0, default_value: 5_200.0, log_scale: true },
     PhysicalParamBound { name: "nail.damping_ns_m", unit: "N*s/m", min: 0.010, max: 0.25, default_value: 0.042, log_scale: true },
-    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0010, max: 0.0060, default_value: 0.0024, log_scale: true },
-    PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.15, max: 1.45, default_value: 0.65, log_scale: false },
+    PhysicalParamBound { name: "nail.release_time_s", unit: "s", min: 0.0008, max: 0.0032, default_value: 0.0018, log_scale: true },
+    PhysicalParamBound { name: "nail.angle_rad", unit: "rad", min: 0.25, max: 0.95, default_value: 0.58, log_scale: false },
     PhysicalParamBound { name: "nail.lunzhi_damp_s_inv", unit: "1/s", min: 180.0, max: 3_200.0, default_value: 950.0, log_scale: true },
-    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.80, max: 10.0, default_value: 2.40, log_scale: true },
-    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 0.60, max: 12.0, default_value: 2.20, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.10, max: 5.00, default_value: 0.45, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 1.80, max: 12.0, default_value: 3.40, log_scale: true },
+    PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 1.20, max: 12.0, default_value: 2.80, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.55, max: 6.00, default_value: 1.20, log_scale: true },
     PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.50, max: 48.0, default_value: 12.0, log_scale: true },
     PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0020, default_value: 0.00055, log_scale: true },
     PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.25, default_value: 0.48, log_scale: true },
@@ -527,6 +527,18 @@ impl Instrument for Pipa {
     fn energy_ledger(&self) -> EnergyLedger { self.engine.energy_ledger() }
     fn primitive_usage(&self) -> PrimitiveUsageCounters { self.engine.primitive_usage() }
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { None }
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        match preset {
+            Some(p) => self.engine.apply_body_bptt_preset(p),
+            None => {
+                self.engine.clear_body_bptt_preset();
+                Ok(())
+            }
+        }
+    }
     fn physical_param_specs(&self) -> &[PhysicalParamBound] { &PIPA_PARAM_BOUNDS }
     fn get_physical_params(&self, out: &mut [f64]) { self.params.write_slice(out); }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {

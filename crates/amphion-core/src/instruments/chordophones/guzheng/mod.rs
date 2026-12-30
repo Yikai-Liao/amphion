@@ -69,7 +69,7 @@ pub fn build_guzheng_string_specs() -> [PluckedStringSpec; NUM_GUZHENG_STRINGS] 
 
 /// Strictly passive pure-SI calibration bounds for [`Guzheng`] (zero `GRANDFATHERED_NON_SI` debt).
 pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
-    PhysicalParamBound { name: "pick.distance_ratio", unit: "ratio", min: 0.08, max: 0.28, default_value: 0.145, log_scale: false },
+    PhysicalParamBound { name: "pick.distance_ratio", unit: "ratio", min: 0.125, max: 0.28, default_value: 0.17, log_scale: false },
     PhysicalParamBound { name: "pick.contact_width_m", unit: "m", min: 0.00045, max: 0.0065, default_value: 0.0014, log_scale: true },
     PhysicalParamBound { name: "pick.force_min_n", unit: "N", min: 0.04, max: 0.35, default_value: 0.14, log_scale: true },
     PhysicalParamBound { name: "pick.force_max_n", unit: "N", min: 2.5, max: 14.0, default_value: 6.2, log_scale: true },
@@ -78,16 +78,16 @@ pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
     PhysicalParamBound { name: "pick.release_time_s", unit: "s", min: 0.0010, max: 0.0065, default_value: 0.0022, log_scale: true },
     PhysicalParamBound { name: "pick.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.58, log_scale: false },
     PhysicalParamBound { name: "pick.yaozhi_damp_s_inv", unit: "1/s", min: 120.0, max: 2_400.0, default_value: 620.0, log_scale: true },
-    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.75, max: 4.20, default_value: 1.65, log_scale: true },
+    PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 1.25, max: 4.80, default_value: 2.10, log_scale: true },
     PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 1.10, max: 9.00, default_value: 2.80, log_scale: true },
-    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.25, max: 4.50, default_value: 0.85, log_scale: true },
+    PhysicalParamBound { name: "string.hf_loss_s_inv_khz2", unit: "1/(s*kHz^2)", min: 0.85, max: 6.50, default_value: 1.80, log_scale: true },
     PhysicalParamBound { name: "string.release_damp_s_inv", unit: "1/s", min: 0.05, max: 12.0, default_value: 0.85, log_scale: true },
     PhysicalParamBound { name: "string.pol_detune_ratio", unit: "ratio", min: 0.0001, max: 0.0018, default_value: 0.00045, log_scale: true },
     PhysicalParamBound { name: "string.axial_ea_ratio", unit: "ratio", min: 0.08, max: 1.20, default_value: 0.42, log_scale: true },
     PhysicalParamBound { name: "bridge.lever_ratio", unit: "ratio", min: 0.25, max: 1.80, default_value: 0.82, log_scale: true },
     PhysicalParamBound { name: "bridge.treble_coupling_ratio", unit: "ratio", min: 0.75, max: 2.50, default_value: 1.35, log_scale: false },
     PhysicalParamBound { name: "body.a0_freq_hz", unit: "Hz", min: 72.0, max: 118.0, default_value: 88.0, log_scale: false },
-    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 110.0, max: 220.0, default_value: 148.0, log_scale: false },
+    PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 135.0, max: 260.0, default_value: 185.0, log_scale: false },
     PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.14, max: 0.65, default_value: 0.26, log_scale: true },
     PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 22.0, default_value: 9.5, log_scale: true },
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_200.0, max: 12_500.0, default_value: 6_500.0, log_scale: true },
@@ -520,6 +520,18 @@ impl Instrument for Guzheng {
     fn energy_ledger(&self) -> EnergyLedger { self.engine.energy_ledger() }
     fn primitive_usage(&self) -> PrimitiveUsageCounters { self.engine.primitive_usage() }
     fn body_gpu_spec(&self) -> Option<BodyGpuSpec> { None }
+    fn apply_body_bptt_preset(
+        &mut self,
+        preset: Option<&PassiveBodyBpttPreset>,
+    ) -> Result<(), &'static str> {
+        match preset {
+            Some(p) => self.engine.apply_body_bptt_preset(p),
+            None => {
+                self.engine.clear_body_bptt_preset();
+                Ok(())
+            }
+        }
+    }
     fn physical_param_specs(&self) -> &[PhysicalParamBound] { &GUZHENG_PARAM_BOUNDS }
     fn get_physical_params(&self, out: &mut [f64]) { self.params.write_slice(out); }
     fn apply_physical_params(&mut self, theta: &[f64]) -> Result<(), &'static str> {

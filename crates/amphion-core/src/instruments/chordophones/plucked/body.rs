@@ -787,6 +787,19 @@ impl PluckedResonator {
         Ok(())
     }
 
+    /// Clears any active Stage-2 [`PassiveBodyBpttPreset`] overlay and restores the
+    /// un-attenuated SI baseline operators with zero heap allocations.
+    pub fn clear_body_bptt_preset(&mut self) {
+        self.bptt_sigma_ratio.fill(1.0);
+        self.bptt_adm_ratio.fill(1.0);
+        self.bptt_rad_ratio.fill(1.0);
+        self.bptt_fdn_phi_ratio.fill(1.0);
+        self.bptt_fdn_rt60_ratio.fill(1.0);
+        self.bptt_fdn_rad_ratio.fill(1.0);
+        self.bptt_active = false;
+        self.apply_bptt_overlay_and_finalize();
+    }
+
     fn finalize_caches(&mut self) {
         let p = self.profile;
         let n_modes = p.top_modes;

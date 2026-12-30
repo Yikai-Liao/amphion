@@ -682,6 +682,68 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             "{label}: repeated BPTT application drifted by {max_repeat_diff:.3e}"
         );
 
+        // Trait-object apply_body_bptt_preset(Some(&p)) followed by None restores Stage-1 output.
+        let dyn_inst: &mut dyn Instrument = inst;
+        dyn_inst
+            .apply_body_bptt_preset(Some(&active))
+            .expect("dyn apply active BPTT preset");
+        let (dyn_mod_l, dyn_mod_r) = {
+            dyn_inst.reset();
+            let mut out_l = Vec::with_capacity(48 * 128);
+            let mut out_r = Vec::with_capacity(48 * 128);
+            let mut l = [0.0_f32; 128];
+            let mut r = [0.0_f32; 128];
+            dyn_inst.note_on(note, 0.82);
+            for _ in 0..48 {
+                dyn_inst.process_block(&mut l, &mut r);
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+            (out_l, out_r)
+        };
+        let dyn_match_diff = mod1_l
+            .iter()
+            .zip(&dyn_mod_l)
+            .chain(mod1_r.iter().zip(&dyn_mod_r))
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+        assert!(
+            dyn_match_diff == 0.0,
+            "{label}: dyn apply_body_bptt_preset(Some) differed from inherent call by {dyn_match_diff:.3e}"
+        );
+        dyn_inst
+            .apply_body_bptt_preset(None)
+            .expect("dyn clear BPTT preset");
+        let (cleared_l, cleared_r) = {
+            dyn_inst.reset();
+            let mut out_l = Vec::with_capacity(48 * 128);
+            let mut out_r = Vec::with_capacity(48 * 128);
+            let mut l = [0.0_f32; 128];
+            let mut r = [0.0_f32; 128];
+            dyn_inst.note_on(note, 0.82);
+            for _ in 0..48 {
+                dyn_inst.process_block(&mut l, &mut r);
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+            (out_l, out_r)
+        };
+        let max_clear_diff = base_l
+            .iter()
+            .zip(&cleared_l)
+            .chain(base_r.iter().zip(&cleared_r))
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+        assert!(
+            max_clear_diff < 1e-7,
+            "{label}: dyn apply_body_bptt_preset(None) failed to restore Stage-1 output (diff={max_clear_diff:.3e})"
+        );
+        // Zero-alloc check for dyn clear.
+        assert_no_alloc(|| {
+            let dyn_rt: &mut dyn Instrument = inst;
+            dyn_rt.apply_body_bptt_preset(None).unwrap();
+        });
+        // Re-apply active BPTT preset so energy/RT checks below exercise the active overlay.
+        apply_bptt(inst, &active).expect("re-apply active BPTT preset after clear check");
+
         assert_energy_theorems(&format!("{label}_bptt"), inst, note, 0.0);
 
         let mut l = [0.0_f32; 128];

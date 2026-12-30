@@ -268,6 +268,12 @@ impl PluckedEngine {
         self.body.apply_body_bptt_preset(preset)
     }
 
+    /// Clears any active Stage-2 [`PassiveBodyBpttPreset`] overlay and restores Stage-1 SI
+    /// operators with zero heap allocations.
+    pub fn clear_body_bptt_preset(&mut self) {
+        self.body.clear_body_bptt_preset();
+    }
+
     /// Steps one frame returning `((out_l, out_r), (bridge_impulse_v, bridge_impulse_h))`.
     pub fn step_frame_with_bridge_drive(&mut self) -> ((f64, f64), (f64, f64)) {
         let lr = self.step_frame_f64();

@@ -317,9 +317,20 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
         _ => ref_lvl.rms_dbfs - raw_lvl.rms_dbfs,
     };
     let max_peak_gain_db = -0.60 - raw_lvl.true_peak_dbtp;
-    let applied_db = gain_db.min(max_peak_gain_db);
-    let scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
-    let out_lvl = measure_levels(&scaled);
+    let mut applied_db = gain_db.min(max_peak_gain_db);
+    let mut scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
+    let mut out_lvl = measure_levels(&scaled);
+    if applied_db < max_peak_gain_db
+        && let (Some(ol), Some(rl)) = (out_lvl.integrated_lufs, ref_lvl.integrated_lufs)
+        && (ol - rl).abs() > 0.10
+    {
+        let delta_db = (rl - ol).min(-0.60 - out_lvl.true_peak_dbtp);
+        if delta_db.is_finite() && delta_db.abs() > 1e-6 {
+            applied_db += delta_db;
+            scaled = raw.scaled(10.0_f64.powf(applied_db / 20.0));
+            out_lvl = measure_levels(&scaled);
+        }
+    }
 
     let out_path = opts.out_override.map(PathBuf::from).unwrap_or_else(|| {
         let out_rel = if opts.dry_only {
