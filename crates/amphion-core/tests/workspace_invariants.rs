@@ -948,13 +948,8 @@ fn golden_angle_continuum_and_excessive_rad_hf_are_shrink_only() {
 #[test]
 fn preset_calibration_sample_rate_48k_floor_is_shrink_only() {
     let root = workspace_root();
-    // Shrinking debt: must reach 0 in PR B (recalibrate all presets natively at >= 48000 Hz).
-    let allowlist: BTreeSet<&str> = [
-        "data/presets/guzheng_calibrated.json",
-        "data/presets/pipa_calibrated.json",
-    ]
-    .into_iter()
-    .collect();
+    // Retired in PR B: strictly 0 allowlist — all presets calibrated natively at >= 48000 Hz.
+    let allowlist: BTreeSet<&str> = BTreeSet::new();
 
     let mut presets = Vec::new();
     collect_files(&root.join("data/presets"), &[], &mut presets);
