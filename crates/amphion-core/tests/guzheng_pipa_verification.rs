@@ -329,3 +329,251 @@ fn raw_close_mic_levels_smoke_check() {
         &[(0, 45, 0.80), (60, 52, 0.76), (120, 57, 0.82), (180, 62, 0.78)],
     );
 }
+
+fn assert_energy_theorems(label: &str, inst: &mut dyn Instrument, note: u8, bend_semi: f64) {
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+
+    // Gate G2: lossless Hamiltonian conservation (< 1e-10).
+    inst.reset();
+    inst.set_lossless_audit(true);
+    inst.note_on(note, 0.82);
+    inst.set_pitch_bend(bend_semi);
+    for _ in 0..8 {
+        inst.process_block(&mut l, &mut r);
+    }
+    let e0 = inst.energy_ledger().total_j();
+    assert!(e0.is_finite() && e0 > 1e-10, "{label}: lossless energy too small ({e0:.3e})");
+    let mut max_g2_drift = 0.0_f64;
+    for _ in 0..32 {
+        inst.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let e = inst.energy_ledger().total_j();
+        max_g2_drift = max_g2_drift.max((e - e0).abs() / e0);
+    }
+    inst.set_lossless_audit(false);
+    assert!(
+        max_g2_drift < 1e-10,
+        "{label}: G2 drift {max_g2_drift:.3e} exceeded 1e-10"
+    );
+
+    // Gate G3: dissipative analytical power balance (< 1e-10).
+    inst.reset();
+    let mut prev_e = inst.energy_ledger().total_j();
+    let mut max_g3_rel = 0.0_f64;
+    for blk in 0..40 {
+        if blk == 0 {
+            inst.note_on(note, 0.85);
+            inst.set_pitch_bend(bend_semi);
+        } else if blk == 16 {
+            inst.note_on(note, 0.78);
+        } else if blk == 28 {
+            inst.note_off(note);
+        }
+        inst.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        let led = inst.energy_ledger();
+        let e = led.total_j();
+        assert!(e.is_finite() && led.dissipated_j >= -1e-12);
+        let scale = prev_e.max(e).max(1e-12);
+        let rel = (e - prev_e + led.dissipated_j - led.external_work_j).abs() / scale;
+        max_g3_rel = max_g3_rel.max(rel);
+        prev_e = e;
+    }
+    eprintln!("{label}: G2 drift={max_g2_drift:.3e}, G3 rel={max_g3_rel:.3e}");
+    assert!(
+        max_g3_rel < 1e-10,
+        "{label}: G3 power balance relative residual {max_g3_rel:.3e} exceeded 1e-10"
+    );
+}
+
+#[test]
+fn nyquist_culled_conservation_and_sr_roundtrip_recovery() {
+    // 1. Fixed 48 kHz high-register +2st bends push upper partials across Nyquist.
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    assert_energy_theorems("guzheng_48k_D6_+2st", &mut gz, 86, 2.0);
+
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa");
+    assert_energy_theorems("pipa_48k_A4_+2st", &mut pp, 69, 2.0);
+
+    // 2. Downshift 48k -> 24k must preserve exact G2 & G3 (< 1e-10) on culled modes.
+    pp.prepare(24_000.0, 128).unwrap();
+    assert_energy_theorems("pipa_24k_A3", &mut pp, 57, 0.0);
+    gz.prepare(24_000.0, 128).unwrap();
+    assert_energy_theorems("guzheng_24k_D6", &mut gz, 86, 0.0);
+
+    // 3. Round-trip 48k -> 24k -> 48k must restore upper modes above 24k Nyquist (10.56 kHz)
+    //    and preserve exact G2 & G3 (< 1e-10).
+    let measure_hf_mag = |inst: &mut dyn Instrument, note: u8, sr_hz: f64, f_hz: f64| -> f64 {
+        inst.reset();
+        inst.set_macros(&MacroParams {
+            room_mix: 0.0,
+            ..MacroParams::default()
+        });
+        inst.note_on(note, 0.88);
+        let mut l = [0.0_f32; 128];
+        let mut r = [0.0_f32; 128];
+        let mut buf = Vec::with_capacity(2_048);
+        for _ in 0..16 {
+            inst.process_block(&mut l, &mut r);
+            buf.extend_from_slice(&l);
+        }
+        goertzel_mag(&buf, f_hz, sr_hz)
+    };
+
+    let mut gz_ref = Guzheng::new(SR_48K).expect("build reference Guzheng");
+    let gz_hf_freq = 440.0 * 2.0_f64.powf((86.0 - 69.0) / 12.0) * 10.0; // ~11.75 kHz (> 0.44 * 24k)
+    let gz_hf_ref = measure_hf_mag(&mut gz_ref, 86, SR_48K, gz_hf_freq);
+    gz.prepare(SR_48K, 128).unwrap();
+    let gz_hf_restored = measure_hf_mag(&mut gz, 86, SR_48K, gz_hf_freq);
+    eprintln!("guzheng HF {gz_hf_freq:.1} Hz: ref={gz_hf_ref:.3e}, restored={gz_hf_restored:.3e}");
+    assert!(
+        gz_hf_ref > 1e-7 && (gz_hf_restored - gz_hf_ref).abs() / gz_hf_ref < 1e-4,
+        "guzheng upper mode {gz_hf_freq:.1} Hz failed to recover after 48k->24k->48k: ref={gz_hf_ref:.3e}, restored={gz_hf_restored:.3e}"
+    );
+    assert_energy_theorems("guzheng_roundtrip_48k_D6_+2st", &mut gz, 86, 2.0);
+
+    let mut pp_ref = Pipa::new(SR_48K).expect("build reference Pipa");
+    let pp_hf_freq = 440.0 * 2.0_f64.powf((69.0 - 69.0) / 12.0) * 26.0; // ~11.44 kHz (> 0.44 * 24k)
+    let pp_hf_ref = measure_hf_mag(&mut pp_ref, 69, SR_48K, pp_hf_freq);
+    pp.prepare(SR_48K, 128).unwrap();
+    let pp_hf_restored = measure_hf_mag(&mut pp, 69, SR_48K, pp_hf_freq);
+    eprintln!("pipa HF {pp_hf_freq:.1} Hz: ref={pp_hf_ref:.3e}, restored={pp_hf_restored:.3e}");
+    assert!(
+        pp_hf_ref > 1e-7 && (pp_hf_restored - pp_hf_ref).abs() / pp_hf_ref < 1e-4,
+        "pipa upper mode {pp_hf_freq:.1} Hz failed to recover after 48k->24k->48k: ref={pp_hf_ref:.3e}, restored={pp_hf_restored:.3e}"
+    );
+    assert_energy_theorems("pipa_roundtrip_48k_A4_+2st", &mut pp, 69, 2.0);
+}
+
+#[test]
+fn pitch_bend_handoff_clears_lower_string_bend() {
+    let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+
+    // Exact verifier repro: A3 (57) bent +2st -> D5 (74) plucked -> bend(0) -> note_off(74).
+    gz.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    gz.note_on(57, 0.85);
+    for _ in 0..8 {
+        gz.process_block(&mut l, &mut r);
+    }
+    gz.set_pitch_bend(2.0);
+    for _ in 0..8 {
+        gz.process_block(&mut l, &mut r);
+    }
+    gz.note_on(74, 0.85);
+    gz.set_pitch_bend(0.0);
+    gz.note_off(74);
+    let mut tail = Vec::with_capacity(16_384);
+    for _ in 0..128 {
+        gz.process_block(&mut l, &mut r);
+        tail.extend_from_slice(&l);
+    }
+    let a3 = goertzel_mag(&tail, 220.0, SR_48K);
+    let b3 = goertzel_mag(&tail, 246.942, SR_48K);
+    assert!(
+        a3 > b3 * 5.0,
+        "guzheng lower A3 stayed bent after bend handoff + zeroing: A3={a3:.3e}, B3={b3:.3e}"
+    );
+
+    // Also verify handoff clears A3 immediately on note_on(74) even while bend remains +2st.
+    gz.reset();
+    gz.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    gz.note_on(57, 0.85);
+    for _ in 0..8 {
+        gz.process_block(&mut l, &mut r);
+    }
+    gz.set_pitch_bend(2.0);
+    for _ in 0..8 {
+        gz.process_block(&mut l, &mut r);
+    }
+    gz.note_on(74, 0.85);
+    gz.note_off(74);
+    tail.clear();
+    for _ in 0..128 {
+        gz.process_block(&mut l, &mut r);
+        tail.extend_from_slice(&l);
+    }
+    let a3_handoff = goertzel_mag(&tail, 220.0, SR_48K);
+    let b3_handoff = goertzel_mag(&tail, 246.942, SR_48K);
+    assert!(
+        a3_handoff > b3_handoff * 5.0,
+        "guzheng lower A3 stayed bent when higher D5 took over +2st bend: A3={a3_handoff:.3e}, B3={b3_handoff:.3e}"
+    );
+
+    // Verify Pipa lower A2 (45) returns cleanly to 110 Hz after handoff to E4 (64).
+    let mut pp = Pipa::new(SR_48K).expect("build Pipa");
+    pp.set_macros(&MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    });
+    pp.note_on(45, 0.85);
+    for _ in 0..8 {
+        pp.process_block(&mut l, &mut r);
+    }
+    pp.set_pitch_bend(2.0);
+    for _ in 0..8 {
+        pp.process_block(&mut l, &mut r);
+    }
+    pp.note_on(64, 0.85);
+    pp.set_pitch_bend(0.0);
+    pp.note_off(64);
+    tail.clear();
+    for _ in 0..128 {
+        pp.process_block(&mut l, &mut r);
+        tail.extend_from_slice(&l);
+    }
+    let a2 = goertzel_mag(&tail, 110.0, SR_48K);
+    let b2 = goertzel_mag(&tail, 123.471, SR_48K);
+    assert!(
+        a2 > b2 * 5.0,
+        "pipa lower A2 stayed bent after bend handoff + zeroing: A2={a2:.3e}, B2={b2:.3e}"
+    );
+}
+
+#[test]
+fn guzheng_set_macros_preserves_active_midi_for_chromatic_note_off() {
+    let measure_residual = |call_set_macros: Option<MacroParams>| -> f64 {
+        let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
+        let mut l = [0.0_f32; 128];
+        let mut r = [0.0_f32; 128];
+        gz.note_on(67, 0.85); // Chromatic G4 pressed on F#4 (66) string
+        for _ in 0..12 {
+            gz.process_block(&mut l, &mut r);
+        }
+        if let Some(m) = call_set_macros {
+            gz.set_macros(&m);
+        }
+        gz.note_off(67);
+        for _ in 0..200 {
+            gz.process_block(&mut l, &mut r);
+        }
+        gz.energy_ledger().total_j()
+    };
+
+    let baseline = measure_residual(None);
+    let after_default = measure_residual(Some(MacroParams::default()));
+    let after_dry = measure_residual(Some(MacroParams {
+        room_mix: 0.0,
+        ..MacroParams::default()
+    }));
+
+    assert!(baseline > 0.0 && baseline.is_finite());
+    assert!(
+        after_default < baseline * 1.5,
+        "Guzheng set_macros(default) broke note_off(67): after={after_default:.3e} vs baseline={baseline:.3e} ({:.1}x)",
+        after_default / baseline
+    );
+    assert!(
+        after_dry < baseline * 1.5,
+        "Guzheng set_macros(room_mix=0) broke note_off(67): after={after_dry:.3e} vs baseline={baseline:.3e} ({:.1}x)",
+        after_dry / baseline
+    );
+}

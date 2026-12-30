@@ -208,6 +208,9 @@ pub struct PluckedResonator {
     pub bridge_h_acc: Box<[ModalAccess]>,
     /// Effective monopole piston area access (`m^2 / sqrt(kg)`) for Helmholtz coupling.
     pub top_area_acc: ModalAccess,
+    bridge_v_raw: Box<[Box<[f64]>]>,
+    bridge_h_raw: Box<[Box<[f64]>]>,
+    top_area_raw: Box<[f64]>,
     /// Left finite-distance radiation weights across `top_bank`.
     pub rad_l: Box<[f64]>,
     /// Right finite-distance radiation weights across `top_bank`.
@@ -279,11 +282,21 @@ impl PluckedResonator {
             .map(|_| ModalAccess::from_normalized(&zt, top_bank.padded_len))
             .collect();
 
+        let bridge_v_raw: Vec<Box<[f64]>> = (0..profile.bridge_zones)
+            .map(|_| vec![0.0; n_modes].into_boxed_slice())
+            .collect();
+        let bridge_h_raw: Vec<Box<[f64]>> = (0..profile.bridge_zones)
+            .map(|_| vec![0.0; n_modes].into_boxed_slice())
+            .collect();
+
         let mut body = Self {
             profile,
             bridge_v_acc: bridge_v_acc.into_boxed_slice(),
             bridge_h_acc: bridge_h_acc.into_boxed_slice(),
             top_area_acc: ModalAccess::from_normalized(&zt, top_bank.padded_len),
+            bridge_v_raw: bridge_v_raw.into_boxed_slice(),
+            bridge_h_raw: bridge_h_raw.into_boxed_slice(),
+            top_area_raw: vec![0.0; n_modes].into_boxed_slice(),
             top_bank,
             cavity,
             room,
@@ -305,12 +318,13 @@ impl PluckedResonator {
 
     /// Re-discretizes top plate, optional cavity, and studio FDN without heap allocation.
     pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
-        self.sample_rate_hz = sample_rate_hz;
         self.top_bank.prepare(sample_rate_hz)?;
         if let Some(cav) = &mut self.cavity {
             cav.prepare(sample_rate_hz)?;
         }
         self.room.prepare(sample_rate_hz)?;
+        self.sample_rate_hz = sample_rate_hz;
+        self.sync_active_caches();
         Ok(())
     }
 
@@ -505,29 +519,59 @@ impl PluckedResonator {
 
     fn finalize_caches(&mut self) {
         let p = self.profile;
+        let n_modes = p.top_modes;
+        for z in 0..p.bridge_zones {
+            self.bridge_v_raw[z].copy_from_slice(&self.bridge_v_acc[z].phi[..n_modes]);
+            self.bridge_h_raw[z].copy_from_slice(&self.bridge_h_acc[z].phi[..n_modes]);
+        }
+        self.top_area_raw.copy_from_slice(&self.top_area_acc.phi[..n_modes]);
         let _ = self.top_bank.prepare(self.sample_rate_hz);
-        for k in 0..self.top_bank.padded_len {
-            if self.top_bank.omega_prewarped[k] <= 0.0 {
-                for z in 0..p.bridge_zones {
+        self.sync_active_caches();
+    }
+
+    /// Masks un-culled bridge and cavity-area geometric accesses against live
+    /// `top_bank.omega_prewarped[k] > 0.0` and recomputes effective inverse inertias
+    /// with zero heap allocation.
+    pub fn sync_active_caches(&mut self) {
+        let p = self.profile;
+        let n_modes = p.top_modes;
+        let padded = self.top_bank.padded_len;
+        let n_low = p.low_modes.len();
+        for z in 0..p.bridge_zones {
+            let mut ev = 0.0_f64;
+            let mut eh = 0.0_f64;
+            for k in 0..n_modes {
+                if self.top_bank.omega_prewarped[k] > 0.0 {
+                    let bv = self.bridge_v_raw[z][k];
+                    let bh = self.bridge_h_raw[z][k];
+                    self.bridge_v_acc[z].phi[k] = bv;
+                    self.bridge_h_acc[z].phi[k] = bh;
+                    ev += bv * bv;
+                    eh += bh * bh;
+                } else {
                     self.bridge_v_acc[z].phi[k] = 0.0;
                     self.bridge_h_acc[z].phi[k] = 0.0;
                 }
+            }
+            self.bridge_v_acc[z].phi[n_modes..padded].fill(0.0);
+            self.bridge_h_acc[z].phi[n_modes..padded].fill(0.0);
+            self.bridge_v_acc[z].eff_inv_mass = ev;
+            self.bridge_h_acc[z].eff_inv_mass = eh;
+            self.bridge_v_acc[z].window = 0..padded;
+            self.bridge_h_acc[z].window = 0..padded;
+        }
+        let mut ea = 0.0_f64;
+        for k in 0..n_low {
+            if self.top_bank.omega_prewarped[k] > 0.0 {
+                let a = self.top_area_raw[k];
+                self.top_area_acc.phi[k] = a;
+                ea += a * a;
+            } else {
                 self.top_area_acc.phi[k] = 0.0;
             }
         }
-        for z in 0..p.bridge_zones {
-            self.bridge_v_acc[z].eff_inv_mass =
-                self.bridge_v_acc[z].phi.iter().map(|v| v * v).sum();
-            self.bridge_h_acc[z].eff_inv_mass =
-                self.bridge_h_acc[z].phi.iter().map(|v| v * v).sum();
-            self.bridge_v_acc[z].window = 0..self.top_bank.padded_len;
-            self.bridge_h_acc[z].window = 0..self.top_bank.padded_len;
-        }
-        let n_low = p.low_modes.len();
-        self.top_area_acc.eff_inv_mass = self.top_area_acc.phi[..n_low]
-            .iter()
-            .map(|v| v * v)
-            .sum();
+        self.top_area_acc.phi[n_low..padded].fill(0.0);
+        self.top_area_acc.eff_inv_mass = ea;
         self.top_area_acc.window = 0..n_low;
     }
 

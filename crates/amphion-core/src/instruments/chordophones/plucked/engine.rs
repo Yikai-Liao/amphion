@@ -439,8 +439,13 @@ impl PluckedEngine {
             .find(|(_, st)| st.key_down)
             .map(|(i, _)| i)
             .unwrap_or_else(|| self.last_plucked_string.min(self.strings.len() - 1));
-        self.strings[target_idx]
-            .update_tension_bend(self.strings[target_idx].base_press_semi, self.pitch_bend_semi);
+        for (i, st) in self.strings.iter_mut().enumerate() {
+            if i == target_idx {
+                st.update_tension_bend(st.base_press_semi, self.pitch_bend_semi);
+            } else if st.live_bend_semi != 0.0 {
+                st.update_tension_bend(st.base_press_semi, 0.0);
+            }
+        }
     }
 
     /// Updates expression multiplier in `[0, 1]`.

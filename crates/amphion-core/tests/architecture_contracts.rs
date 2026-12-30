@@ -371,6 +371,8 @@ fn checked_in_healthy_calibration_presets_pass_strict_apply_preset() {
     // Checked-in Stage-1 presets with canonical slugs on 274b3d0 pass strict apply_preset verbatim.
     for id in [
         InstrumentId::BowedCello,
+        InstrumentId::Guzheng,
+        InstrumentId::Pipa,
         InstrumentId::Timpani,
         InstrumentId::Marimba,
         InstrumentId::BronzeGong,

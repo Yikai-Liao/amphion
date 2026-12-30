@@ -53,7 +53,7 @@ const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         name: "guzheng",
         id: InstrumentId::Guzheng,
-        bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
+        bench_dir: "benchmarks/chordophones/guzheng/pieces/01_shanglou_pluck",
         out_wav: "renders/amphion_guzheng_sota.wav",
     },
     TargetSpec {

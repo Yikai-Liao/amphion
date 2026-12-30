@@ -220,7 +220,8 @@ pub fn utc_timestamp_now_iso8601() -> String {
     utc_timestamp_iso8601_from_unix_secs(secs)
 }
 
-/// Resolves the current git HEAD commit SHA in `repo_root`, falling back to `"unknown"`.
+/// Resolves the current git HEAD commit SHA in `repo_root`, appending `"-dirty"` when
+/// tracked files under `crates/` have uncommitted modifications, or falling back to `"unknown"`.
 pub fn resolve_git_rev(repo_root: &Path) -> String {
     let Ok(out) = Command::new("git")
         .arg("-C")
@@ -231,8 +232,23 @@ pub fn resolve_git_rev(repo_root: &Path) -> String {
         return "unknown".to_string();
     };
     if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
+            let dirty = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args([
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                    "--",
+                    "crates/",
+                ])
+                .output()
+                .is_ok_and(|st| st.status.success() && !st.stdout.is_empty());
+            if dirty {
+                s.push_str("-dirty");
+            }
             return s;
         }
     }
@@ -259,4 +275,58 @@ pub fn build_calibration_provenance(
         evaluations,
         timestamp_utc: utc_timestamp_now_iso8601(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_git_rev;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn resolve_git_rev_tags_only_tracked_changes_under_crates() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("amphion_prov_git_test_{unique}"));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(repo.join("crates")).unwrap();
+        fs::create_dir_all(repo.join("data/presets")).unwrap();
+        fs::write(repo.join("crates/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        fs::write(repo.join("data/presets/p.json"), "{}\n").unwrap();
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["add", "crates/lib.rs", "data/presets/p.json"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let clean = resolve_git_rev(&repo);
+        assert_eq!(clean.len(), 12, "expected 12-char sha, got {clean:?}");
+        assert!(!clean.ends_with("-dirty"));
+
+        // Untracked files under crates/ and tracked changes outside crates/ must not mark dirty.
+        fs::write(repo.join("crates/untracked.rs"), "// tmp\n").unwrap();
+        fs::write(repo.join("data/presets/p.json"), "{\"x\":1}\n").unwrap();
+        assert_eq!(resolve_git_rev(&repo), clean);
+
+        // Tracked modification under crates/ must append -dirty.
+        fs::write(repo.join("crates/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        assert_eq!(resolve_git_rev(&repo), format!("{clean}-dirty"));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

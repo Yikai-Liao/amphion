@@ -312,7 +312,9 @@ impl Guzheng {
         let w_prim = self.params.get(P_PICK_WIDTH);
         let w_edge = (0.45 * w_prim).max(0.0004);
         for st in self.engine.strings_mut() {
+            let saved_midi = st.active_midi;
             st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.55);
+            st.active_midi = saved_midi;
             st.update_tension_bend(st.base_press_semi, st.live_bend_semi);
         }
         self.engine.set_bridge_lever_ratio(self.params.get(P_BR_LEVER));
@@ -369,7 +371,7 @@ impl Instrument for Guzheng {
         st.last_pluck_seq = seq;
         st.last_pluck_sample = now;
         st.active_midi = note;
-        st.update_tension_bend(base_press, bend);
+        st.update_tension_bend(base_press, 0.0);
 
         let vel_eff = (velocity * expr.clamp(0.25, 1.35)).clamp(0.05, 1.0);
         let beta = (self.params.get(P_PICK_DIST)
@@ -402,6 +404,7 @@ impl Instrument for Guzheng {
             asperity_depth: if st.spec.is_wound { 0.16 } else { 0.10 },
         };
         st.trigger_pluck(&trigger, lossless);
+        self.engine.set_pitch_bend(bend);
     }
 
     fn note_off(&mut self, note: u8) {

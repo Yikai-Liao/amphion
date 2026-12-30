@@ -153,6 +153,13 @@ pub struct PluckedString {
     pub bridge_v_beta: Box<[f64]>,
     /// Exact continuum horizontal bridge-slope force weights.
     pub bridge_h_beta: Box<[f64]>,
+    pluck_v_raw: Box<[f64]>,
+    pluck_h_raw: Box<[f64]>,
+    fret_raw: Box<[f64]>,
+    bridge_v_beta_raw: Box<[f64]>,
+    bridge_h_beta_raw: Box<[f64]>,
+    pol_v_raw: Box<[f64]>,
+    pol_h_raw: Box<[f64]>,
     /// Cached unscaled vertical bridge-slope admittance `sum bridge_v_beta[k]^2`.
     pub bridge_v_y: f64,
     /// Cached unscaled horizontal bridge-slope admittance `sum bridge_h_beta[k]^2`.
@@ -259,6 +266,13 @@ impl PluckedString {
             fret_acc: [ModalAccess::from_normalized(&zv, nv.next_multiple_of(8))],
             bridge_v_beta: vec![0.0; nv].into_boxed_slice(),
             bridge_h_beta: vec![0.0; nh].into_boxed_slice(),
+            pluck_v_raw: vec![0.0; nv].into_boxed_slice(),
+            pluck_h_raw: vec![0.0; nh].into_boxed_slice(),
+            fret_raw: vec![0.0; nv].into_boxed_slice(),
+            bridge_v_beta_raw: vec![0.0; nv].into_boxed_slice(),
+            bridge_h_beta_raw: vec![0.0; nh].into_boxed_slice(),
+            pol_v_raw: vec![0.0; nv].into_boxed_slice(),
+            pol_h_raw: vec![0.0; nh].into_boxed_slice(),
             bridge_v_y: 0.0,
             bridge_h_y: 0.0,
             pol_v_acc: ModalAccess::from_normalized(&zv, nv.next_multiple_of(8)),
@@ -274,9 +288,10 @@ impl PluckedString {
 
     /// Re-discretizes string modal banks for `sample_rate_hz` without heap allocation.
     pub fn prepare(&mut self, sample_rate_hz: f64) -> Result<(), &'static str> {
-        self.sample_rate_hz = sample_rate_hz;
         self.vert_bank.prepare(sample_rate_hz)?;
         self.horiz_bank.prepare(sample_rate_hz)?;
+        self.sample_rate_hz = sample_rate_hz;
+        self.sync_active_caches();
         Ok(())
     }
 
@@ -348,8 +363,13 @@ impl PluckedString {
         self.base_press_semi = base_press_semi.clamp(-4.0, 7.0);
         self.live_bend_semi = live_bend_semi.clamp(-12.0, 12.0);
         let ratio = 2.0_f64.powf((self.base_press_semi + self.live_bend_semi) / 12.0);
+        let prev_v = self.vert_bank.pitch_ratio;
+        let prev_h = self.horiz_bank.pitch_ratio;
         self.vert_bank.set_pitch_ratio(ratio);
         self.horiz_bank.set_pitch_ratio(ratio);
+        if self.vert_bank.pitch_ratio != prev_v || self.horiz_bank.pitch_ratio != prev_h {
+            self.sync_active_caches();
+        }
     }
 
     /// Retunes this string for a fretted MIDI note (`fret = midi - open_midi`) or open string
@@ -423,8 +443,8 @@ impl PluckedString {
         self.rebuild_accesses(beta, b_eff, primary_width_m, edge_width_m, edge_share);
     }
 
-    /// Rebuilds distributed pluck accesses, fret barrier access, continuum bridge-slope vectors,
-    /// and polarization cross-coupling accesses strictly in place.
+    /// Rebuilds un-culled geometric pluck, fret, bridge-slope, and polarization vectors
+    /// and synchronizes active Nyquist-masked caches strictly in place.
     pub fn rebuild_accesses(
         &mut self,
         beta: f64,
@@ -441,74 +461,100 @@ impl PluckedString {
         let a_edge = edge_share.clamp(0.0, 0.90);
         let a_prim = 1.0 - a_edge;
         let bridge_scale = (2.0 * self.spec.tension_n / len).sqrt();
+        let x_fret = self.fret_x_ratio;
 
-        self.pluck_v_acc.phi.fill(0.0);
-        self.pluck_h_acc.phi.fill(0.0);
-        self.fret_acc[0].phi.fill(0.0);
-        self.pol_v_acc.phi.fill(0.0);
-        self.pol_h_acc.phi.fill(0.0);
-        self.bridge_v_beta.fill(0.0);
-        self.bridge_h_beta.fill(0.0);
+        self.fret_raw.fill(0.0);
+        for k in 0..self.n_vert {
+            let n = (k + 1) as f64;
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let kw_p = n * PI * w_prim / len;
+            let kw_e = n * PI * w_edge / len;
+            let w_patch =
+                a_prim * (-0.5 * kw_p * kw_p).exp() + a_edge * (-0.5 * kw_e * kw_e).exp();
+            self.pluck_v_raw[k] = norm * (PI * n * beta).sin() * w_patch;
+            if self.fret_enabled {
+                self.fret_raw[k] = norm * (PI * n * x_fret).sin();
+            }
+            let stiff_corr = (1.0 + b_eff * n * n).sqrt();
+            self.bridge_v_beta_raw[k] = sign * bridge_scale / stiff_corr;
+            self.pol_v_raw[k] = sign * (0.20 / n.powf(0.25));
+        }
+        for k in 0..self.n_horiz {
+            let n = (k + 1) as f64;
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let kw_p = n * PI * w_prim / len;
+            let kw_e = n * PI * w_edge / len;
+            let w_patch =
+                a_prim * (-0.5 * kw_p * kw_p).exp() + a_edge * (-0.5 * kw_e * kw_e).exp();
+            self.pluck_h_raw[k] = norm * (PI * n * beta).sin() * w_patch;
+            let stiff_corr = (1.0 + b_eff * n * n).sqrt();
+            self.bridge_h_beta_raw[k] = sign * bridge_scale / stiff_corr;
+            self.pol_h_raw[k] = sign * (0.20 / n.powf(0.25));
+        }
+        self.sync_active_caches();
+    }
 
+    /// Masks un-culled geometric coupling vectors against live `omega_prewarped[k] > 0.0`
+    /// and recomputes bridge admittances, access norms, and fret displacement bounds with
+    /// zero heap allocation.
+    pub fn sync_active_caches(&mut self) {
         let (mut ev_p, mut eh_p, mut ef, mut ev_pol, mut eh_pol) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut y_bv, mut y_bh, mut fret_bound_sq) = (0.0, 0.0, 0.0);
-        let x_fret = self.fret_x_ratio;
+        let v_pad = self.vert_bank.padded_len;
+        let h_pad = self.horiz_bank.padded_len;
 
         for k in 0..self.n_vert {
             let w = self.vert_bank.omega_prewarped[k];
-            if w <= 0.0 {
-                continue;
+            if w > 0.0 {
+                let sp = self.pluck_v_raw[k];
+                let bv = self.bridge_v_beta_raw[k];
+                let spol = self.pol_v_raw[k];
+                self.pluck_v_acc.phi[k] = sp;
+                self.bridge_v_beta[k] = bv;
+                self.pol_v_acc.phi[k] = spol;
+                ev_p += sp * sp;
+                y_bv += bv * bv;
+                ev_pol += spol * spol;
+                if self.fret_enabled {
+                    let sf = self.fret_raw[k];
+                    self.fret_acc[0].phi[k] = sf;
+                    ef += sf * sf;
+                    let disp_w = sf / w;
+                    fret_bound_sq += disp_w * disp_w;
+                } else {
+                    self.fret_acc[0].phi[k] = 0.0;
+                }
+            } else {
+                self.pluck_v_acc.phi[k] = 0.0;
+                self.bridge_v_beta[k] = 0.0;
+                self.pol_v_acc.phi[k] = 0.0;
+                self.fret_acc[0].phi[k] = 0.0;
             }
-            let n = (k + 1) as f64;
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let kw_p = n * PI * w_prim / len;
-            let kw_e = n * PI * w_edge / len;
-            let w_patch =
-                a_prim * (-0.5 * kw_p * kw_p).exp() + a_edge * (-0.5 * kw_e * kw_e).exp();
-            let sp = norm * (PI * n * beta).sin() * w_patch;
-            self.pluck_v_acc.phi[k] = sp;
-            ev_p += sp * sp;
-
-            if self.fret_enabled {
-                let sf = norm * (PI * n * x_fret).sin();
-                self.fret_acc[0].phi[k] = sf;
-                ef += sf * sf;
-                let disp_w = sf / w;
-                fret_bound_sq += disp_w * disp_w;
-            }
-
-            let stiff_corr = (1.0 + b_eff * n * n).sqrt();
-            let bv = sign * bridge_scale / stiff_corr;
-            self.bridge_v_beta[k] = bv;
-            y_bv += bv * bv;
-
-            let spol = sign * (0.20 / n.powf(0.25));
-            self.pol_v_acc.phi[k] = spol;
-            ev_pol += spol * spol;
         }
+        self.pluck_v_acc.phi[self.n_vert..v_pad].fill(0.0);
+        self.fret_acc[0].phi[self.n_vert..v_pad].fill(0.0);
+        self.pol_v_acc.phi[self.n_vert..v_pad].fill(0.0);
+
         for k in 0..self.n_horiz {
-            if self.horiz_bank.omega_prewarped[k] <= 0.0 {
-                continue;
+            if self.horiz_bank.omega_prewarped[k] > 0.0 {
+                let sp = self.pluck_h_raw[k];
+                let bh = self.bridge_h_beta_raw[k];
+                let spol = self.pol_h_raw[k];
+                self.pluck_h_acc.phi[k] = sp;
+                self.bridge_h_beta[k] = bh;
+                self.pol_h_acc.phi[k] = spol;
+                eh_p += sp * sp;
+                y_bh += bh * bh;
+                eh_pol += spol * spol;
+            } else {
+                self.pluck_h_acc.phi[k] = 0.0;
+                self.bridge_h_beta[k] = 0.0;
+                self.pol_h_acc.phi[k] = 0.0;
             }
-            let n = (k + 1) as f64;
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let kw_p = n * PI * w_prim / len;
-            let kw_e = n * PI * w_edge / len;
-            let w_patch =
-                a_prim * (-0.5 * kw_p * kw_p).exp() + a_edge * (-0.5 * kw_e * kw_e).exp();
-            let sp = norm * (PI * n * beta).sin() * w_patch;
-            self.pluck_h_acc.phi[k] = sp;
-            eh_p += sp * sp;
-
-            let stiff_corr = (1.0 + b_eff * n * n).sqrt();
-            let bh = sign * bridge_scale / stiff_corr;
-            self.bridge_h_beta[k] = bh;
-            y_bh += bh * bh;
-
-            let spol = sign * (0.20 / n.powf(0.25));
-            self.pol_h_acc.phi[k] = spol;
-            eh_pol += spol * spol;
         }
+        self.pluck_h_acc.phi[self.n_horiz..h_pad].fill(0.0);
+        self.pol_h_acc.phi[self.n_horiz..h_pad].fill(0.0);
+
         self.bridge_v_y = y_bv;
         self.bridge_h_y = y_bh;
         self.fret_disp_bound = fret_bound_sq.sqrt();
@@ -517,11 +563,11 @@ impl PluckedString {
         self.fret_acc[0].eff_inv_mass = ef;
         self.pol_v_acc.eff_inv_mass = ev_pol;
         self.pol_h_acc.eff_inv_mass = eh_pol;
-        self.pluck_v_acc.window = 0..self.vert_bank.padded_len;
-        self.pluck_h_acc.window = 0..self.horiz_bank.padded_len;
-        self.fret_acc[0].window = 0..self.vert_bank.padded_len;
-        self.pol_v_acc.window = 0..self.vert_bank.padded_len;
-        self.pol_h_acc.window = 0..self.horiz_bank.padded_len;
+        self.pluck_v_acc.window = 0..v_pad;
+        self.pluck_h_acc.window = 0..h_pad;
+        self.fret_acc[0].window = 0..v_pad;
+        self.pol_v_acc.window = 0..v_pad;
+        self.pol_h_acc.window = 0..h_pad;
     }
 
     /// Applies passive release damping on `note_off` (strictly increasing `sigma_s_inv`).
