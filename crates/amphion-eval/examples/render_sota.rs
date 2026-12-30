@@ -5,12 +5,12 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::MacroParams;
-use amphion_core::instruments::chordophones::{
-    BowedCello, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
+use amphion_core::instruments::chordophones::{BowedCello, ClassicalGuitar, ConcertViolin};
+use amphion_core::instruments::membranophones::SnareDrum;
+use amphion_core::instruments::{
+    DefaultPresetSpec, Instrument, InstrumentId, PassiveBodyBpttPreset, PhysicalCalibrationPreset,
+    apply_preset,
 };
-use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
-use amphion_core::instruments::membranophones::{SnareDrum, Timpani};
-use amphion_core::instruments::{Instrument, PassiveBodyBpttPreset, PhysicalCalibrationPreset};
 use amphion_eval::{
     load_wav, measure_levels, parse_midi_events, render_instrument_events, write_wav_f32,
 };
@@ -20,150 +20,139 @@ use std::path::{Path, PathBuf};
 
 struct TargetSpec {
     name: &'static str,
+    id: InstrumentId,
     bench_dir: &'static str,
     out_wav: &'static str,
-    preset_path: &'static str,
-    bptt_preset_path: Option<&'static str>,
 }
 
 const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         name: "violin",
+        id: InstrumentId::ConcertViolin,
         bench_dir: "benchmarks/chordophones/violin",
         out_wav: "renders/amphion_violin_sota.wav",
-        preset_path: "data/presets/violin_calibrated.json",
-        bptt_preset_path: Some("data/presets/violin_bptt.json"),
     },
     TargetSpec {
         name: "cello",
+        id: InstrumentId::BowedCello,
         bench_dir: "benchmarks/chordophones/bowed_cello",
         out_wav: "renders/amphion_cello_sota.wav",
-        preset_path: "data/presets/cello_calibrated.json",
-        bptt_preset_path: Some("data/presets/cello_bptt.json"),
     },
     TargetSpec {
         name: "erhu",
+        id: InstrumentId::Erhu,
         bench_dir: "benchmarks/chordophones/erhu",
         out_wav: "renders/amphion_erhu_sota.wav",
-        preset_path: "data/presets/erhu_calibrated.json",
-        bptt_preset_path: None,
     },
     TargetSpec {
         name: "guitar",
+        id: InstrumentId::ClassicalGuitar,
         bench_dir: "benchmarks/chordophones/classical_guitar",
         out_wav: "renders/amphion_guitar_sota.wav",
-        preset_path: "data/presets/guitar_calibrated.json",
-        bptt_preset_path: Some("data/presets/guitar_bptt.json"),
     },
     TargetSpec {
         name: "guzheng",
+        id: InstrumentId::Guzheng,
         bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
         out_wav: "renders/amphion_guzheng_sota.wav",
-        preset_path: "data/presets/guzheng_calibrated.json",
-        bptt_preset_path: None,
     },
     TargetSpec {
         name: "pipa",
+        id: InstrumentId::Pipa,
         bench_dir: "benchmarks/chordophones/pipa/pieces/01_dalangtaosha_pluck",
         out_wav: "renders/amphion_pipa_sota.wav",
-        preset_path: "data/presets/pipa_calibrated.json",
-        bptt_preset_path: None,
     },
     TargetSpec {
         name: "snare",
+        id: InstrumentId::SnareDrum,
         bench_dir: "benchmarks/membranophones/snare_drum",
         out_wav: "renders/amphion_snare_sota.wav",
-        preset_path: "data/presets/snare_calibrated.json",
-        bptt_preset_path: Some("data/presets/snare_bptt.json"),
     },
     TargetSpec {
         name: "timpani",
+        id: InstrumentId::Timpani,
         bench_dir: "benchmarks/membranophones/timpani",
         out_wav: "renders/amphion_timpani_sota.wav",
-        preset_path: "data/presets/timpani_calibrated.json",
-        bptt_preset_path: None,
     },
     TargetSpec {
         name: "marimba",
+        id: InstrumentId::Marimba,
         bench_dir: "benchmarks/idiophones/marimba",
         out_wav: "renders/amphion_marimba_sota.wav",
-        preset_path: "data/presets/marimba_calibrated.json",
-        bptt_preset_path: None,
     },
     TargetSpec {
         name: "gong",
+        id: InstrumentId::BronzeGong,
         bench_dir: "benchmarks/idiophones/bronze_gong",
         out_wav: "renders/amphion_gong_sota.wav",
-        preset_path: "data/presets/gong_calibrated.json",
-        bptt_preset_path: None,
     },
 ];
 
+fn apply_preset_strict(
+    spec: &TargetSpec,
+    inst: &mut dyn Instrument,
+    preset: &PhysicalCalibrationPreset,
+) -> Result<(), String> {
+    let slug = spec.id.slug();
+    if preset.instrument != slug && preset.instrument != spec.name {
+        return Err(format!(
+            "preset instrument mismatch: expected '{slug}' (or '{}'), found '{}'",
+            spec.name, preset.instrument
+        ));
+    }
+    let normalized = if preset.instrument == slug {
+        preset.clone()
+    } else {
+        PhysicalCalibrationPreset {
+            instrument: slug.to_string(),
+            params: preset.params.clone(),
+            calibration_provenance: preset.calibration_provenance.clone(),
+        }
+    };
+    apply_preset(spec.id, inst, &normalized).map_err(|e| e.to_string())
+}
+
 fn build_instrument(
-    name: &str,
+    spec: &TargetSpec,
     sr: f64,
     preset: Option<&PhysicalCalibrationPreset>,
     bptt: Option<&PassiveBodyBpttPreset>,
 ) -> Result<Box<dyn Instrument>, String> {
-    let mut inst: Box<dyn Instrument> = match name {
-        "violin" => {
-            let mut v = if let Some(p) = preset {
-                ConcertViolin::from_presets(sr, p, bptt)?
-            } else {
-                let mut v = ConcertViolin::new(sr)?;
-                if let Some(bp) = bptt {
-                    v.apply_body_bptt_preset(bp)?;
-                }
-                v
-            };
-            let _ = &mut v;
+    let mut inst: Box<dyn Instrument> = match spec.id {
+        InstrumentId::ConcertViolin => {
+            let mut v = ConcertViolin::new(sr)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut v, p)?;
+            }
+            if let Some(bp) = bptt {
+                v.apply_body_bptt_preset(bp)?;
+            }
             return Ok(Box::new(v));
         }
-        "cello" => {
-            let c = if let Some(p) = preset {
-                BowedCello::from_presets(sr, p, bptt)?
-            } else {
-                let mut c = BowedCello::new(sr)?;
-                if let Some(bp) = bptt {
-                    c.apply_body_bptt_preset(bp)?;
-                }
-                c
-            };
+        InstrumentId::BowedCello => {
+            let mut c = BowedCello::new(sr)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut c, p)?;
+            }
+            if let Some(bp) = bptt {
+                c.apply_body_bptt_preset(bp)?;
+            }
             return Ok(Box::new(c));
         }
-        "erhu" => Box::new(Erhu::new(sr)?),
-        "guitar" => {
-            let g = if let Some(p) = preset {
-                ClassicalGuitar::from_presets(sr, p, bptt)?
-            } else {
-                let mut g = ClassicalGuitar::new(sr)?;
-                if let Some(bp) = bptt {
-                    g.apply_body_bptt_preset(bp)?;
-                }
-                g
-            };
+        InstrumentId::ClassicalGuitar => {
+            let mut g = ClassicalGuitar::new(sr)?;
+            if let Some(p) = preset {
+                apply_preset_strict(spec, &mut g, p)?;
+            }
+            if let Some(bp) = bptt {
+                g.apply_body_bptt_preset(bp)?;
+            }
             return Ok(Box::new(g));
         }
-        "guzheng" => {
-            let gz = if let Some(p) = preset {
-                Guzheng::from_preset(sr, p)?
-            } else {
-                Guzheng::new(sr)?
-            };
-            return Ok(Box::new(gz));
-        }
-        "pipa" => {
-            let pp = if let Some(p) = preset {
-                Pipa::from_preset(sr, p)?
-            } else {
-                Pipa::new(sr)?
-            };
-            return Ok(Box::new(pp));
-        }
-        "snare" => {
+        InstrumentId::SnareDrum => {
             let mut s = SnareDrum::new(sr)?;
             if let Some(p) = preset {
-                apply_calibration_preset(&mut s, p)?;
+                apply_preset_strict(spec, &mut s, p)?;
             }
             if let Some(bp) = bptt {
                 s.apply_bptt_preset(Some(bp.clone()))
@@ -171,13 +160,10 @@ fn build_instrument(
             }
             return Ok(Box::new(s));
         }
-        "timpani" => Box::new(Timpani::new(sr)?),
-        "marimba" => Box::new(Marimba::new(sr)?),
-        "gong" => Box::new(BronzeGong::new(sr)?),
-        other => return Err(format!("unknown instrument '{other}'")),
+        id => id.create(sr)?,
     };
     if let Some(p) = preset {
-        apply_calibration_preset(inst.as_mut(), p)?;
+        apply_preset_strict(spec, inst.as_mut(), p)?;
     }
     Ok(inst)
 }
@@ -225,7 +211,15 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
         let preset_path = match opts.preset_override {
             Some(p) if p.is_absolute() => p.to_path_buf(),
             Some(p) => opts.repo_root.join(p),
-            None => opts.repo_root.join(spec.preset_path),
+            None => match spec.id.descriptor().default_preset {
+                DefaultPresetSpec::Physical(rel) => opts.repo_root.join(rel),
+                other => {
+                    return Err(format!(
+                        "instrument '{}' has non-physical default preset spec {other:?}; pass --preset or --defaults",
+                        spec.id.slug()
+                    ));
+                }
+            },
         };
         let preset_txt = fs::read_to_string(&preset_path)
             .map_err(|e| format!("read preset {}: {e}", preset_path.display()))?;
@@ -236,8 +230,20 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
     } else {
         None
     };
+    let bptt_rel = spec
+        .id
+        .descriptor()
+        .default_bptt_relpath
+        .map(str::to_string)
+        .or_else(|| {
+            matches!(
+                spec.id,
+                InstrumentId::BowedCello | InstrumentId::ClassicalGuitar | InstrumentId::SnareDrum
+            )
+            .then(|| format!("data/presets/{}_bptt.json", spec.name))
+        });
     let bptt_preset = if !opts.skip_preset && !opts.skip_bptt {
-        if let Some(rel) = spec.bptt_preset_path {
+        if let Some(rel) = bptt_rel {
             let path = opts.repo_root.join(rel);
             if path.exists() {
                 let txt = fs::read_to_string(&path)
@@ -257,7 +263,7 @@ fn render_one(spec: &TargetSpec, opts: &RenderOpts<'_>) -> Result<(), String> {
     };
 
     let mut inst = build_instrument(
-        spec.name,
+        spec,
         f64::from(sr),
         si_preset.as_ref(),
         bptt_preset.as_ref(),

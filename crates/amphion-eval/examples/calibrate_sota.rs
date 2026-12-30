@@ -14,12 +14,13 @@
 #![forbid(unsafe_code)]
 
 use amphion_core::instruments::chordophones::{
-    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu, Guzheng, Pipa,
+    BowedCello, ChordophoneGpuBodyTables, ClassicalGuitar, ConcertViolin, Erhu,
 };
 use amphion_core::instruments::chordophones::bowed::BowedCorpus;
 use amphion_core::instruments::chordophones::guitar::GuitarBody;
-use amphion_core::instruments::idiophones::{BronzeGong, Marimba, apply_calibration_preset};
-use amphion_core::instruments::{Instrument, PhysicalCalibrationPreset};
+use amphion_core::instruments::{
+    DefaultPresetSpec, Instrument, InstrumentId, PhysicalCalibrationPreset, apply_preset,
+};
 use amphion_core::phs::{
     FdnMixerKind, ModalBank, ModalBankSpec, ModalDiscretization, UnitaryFdnBank,
 };
@@ -30,7 +31,7 @@ use amphion_eval::{
     Stage2BodyBpttCalibrator, Stage2BpttConfig, build_calibration_provenance,
     evaluate_objective_breakdown, load_wav, parse_midi_events, render_instrument_events,
 };
-use amphion_core::instruments::membranophones::{MembranophoneBpttBundle, SnareDrum, Timpani};
+use amphion_core::instruments::membranophones::{MembranophoneBpttBundle, SnareDrum};
 use std::env;
 use std::f64::consts::PI;
 use std::fs;
@@ -39,9 +40,8 @@ use std::time::Instant;
 
 struct TargetSpec {
     name: &'static str,
-    canonical_slug: &'static str,
+    id: InstrumentId,
     bench_dir: &'static str,
-    preset_path: &'static str,
     default_bptt_knots: usize,
     default_bptt_parity_knots: usize,
     body_f_min_hz: f64,
@@ -51,9 +51,8 @@ struct TargetSpec {
 const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         name: "violin",
-        canonical_slug: "concert_violin",
+        id: InstrumentId::ConcertViolin,
         bench_dir: "benchmarks/chordophones/violin",
-        preset_path: "data/presets/violin_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 180.0,
@@ -61,9 +60,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "cello",
-        canonical_slug: "bowed_cello",
+        id: InstrumentId::BowedCello,
         bench_dir: "benchmarks/chordophones/bowed_cello",
-        preset_path: "data/presets/cello_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 60.0,
@@ -71,9 +69,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "erhu",
-        canonical_slug: "erhu",
+        id: InstrumentId::Erhu,
         bench_dir: "benchmarks/chordophones/erhu",
-        preset_path: "data/presets/erhu_calibrated.json",
         default_bptt_knots: 16,
         default_bptt_parity_knots: 8,
         body_f_min_hz: 240.0,
@@ -81,9 +78,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "guitar",
-        canonical_slug: "classical_guitar",
+        id: InstrumentId::ClassicalGuitar,
         bench_dir: "benchmarks/chordophones/classical_guitar",
-        preset_path: "data/presets/guitar_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 80.0,
@@ -91,9 +87,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "guzheng",
-        canonical_slug: "guzheng",
+        id: InstrumentId::Guzheng,
         bench_dir: "benchmarks/chordophones/guzheng/pieces/05_guzhengtech99_live",
-        preset_path: "data/presets/guzheng_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 80.0,
@@ -101,9 +96,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "pipa",
-        canonical_slug: "pipa",
+        id: InstrumentId::Pipa,
         bench_dir: "benchmarks/chordophones/pipa/pieces/01_dalangtaosha_pluck",
-        preset_path: "data/presets/pipa_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 12,
         body_f_min_hz: 300.0,
@@ -111,9 +105,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "snare",
-        canonical_slug: "snare_drum",
+        id: InstrumentId::SnareDrum,
         bench_dir: "benchmarks/membranophones/snare_drum",
-        preset_path: "data/presets/snare_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 8,
         body_f_min_hz: 120.0,
@@ -121,9 +114,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "timpani",
-        canonical_slug: "timpani",
+        id: InstrumentId::Timpani,
         bench_dir: "benchmarks/membranophones/timpani",
-        preset_path: "data/presets/timpani_calibrated.json",
         default_bptt_knots: 16,
         default_bptt_parity_knots: 6,
         body_f_min_hz: 55.0,
@@ -131,9 +123,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "marimba",
-        canonical_slug: "marimba",
+        id: InstrumentId::Marimba,
         bench_dir: "benchmarks/idiophones/marimba",
-        preset_path: "data/presets/marimba_calibrated.json",
         default_bptt_knots: 16,
         default_bptt_parity_knots: 6,
         body_f_min_hz: 65.0,
@@ -141,9 +132,8 @@ const TARGETS: &[TargetSpec] = &[
     },
     TargetSpec {
         name: "gong",
-        canonical_slug: "bronze_gong",
+        id: InstrumentId::BronzeGong,
         bench_dir: "benchmarks/idiophones/bronze_gong",
-        preset_path: "data/presets/gong_calibrated.json",
         default_bptt_knots: 24,
         default_bptt_parity_knots: 10,
         body_f_min_hz: 45.0,
@@ -415,26 +405,38 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     }))
 }
 
+fn apply_preset_strict(
+    spec: &TargetSpec,
+    inst: &mut dyn Instrument,
+    preset: &PhysicalCalibrationPreset,
+) -> Result<(), String> {
+    let slug = spec.id.slug();
+    if preset.instrument != slug && preset.instrument != spec.name {
+        return Err(format!(
+            "preset instrument mismatch: expected '{slug}' (or '{}'), found '{}'",
+            spec.name, preset.instrument
+        ));
+    }
+    let normalized = if preset.instrument == slug {
+        preset.clone()
+    } else {
+        PhysicalCalibrationPreset {
+            instrument: slug.to_string(),
+            params: preset.params.clone(),
+            calibration_provenance: preset.calibration_provenance.clone(),
+        }
+    };
+    apply_preset(spec.id, inst, &normalized).map_err(|e| e.to_string())
+}
+
 fn build_instrument(
-    name: &str,
+    spec: &TargetSpec,
     sr: f64,
     warm_preset: Option<&PhysicalCalibrationPreset>,
 ) -> Result<Box<dyn Instrument>, String> {
-    let mut inst: Box<dyn Instrument> = match name {
-        "violin" => Box::new(ConcertViolin::new(sr)?),
-        "cello" => Box::new(BowedCello::new(sr)?),
-        "erhu" => Box::new(Erhu::new(sr)?),
-        "guitar" => Box::new(ClassicalGuitar::new(sr)?),
-        "guzheng" => Box::new(Guzheng::new(sr)?),
-        "pipa" => Box::new(Pipa::new(sr)?),
-        "snare" => Box::new(SnareDrum::new(sr)?),
-        "timpani" => Box::new(Timpani::new(sr)?),
-        "marimba" => Box::new(Marimba::new(sr)?),
-        "gong" => Box::new(BronzeGong::new(sr)?),
-        other => return Err(format!("unknown instrument '{other}'")),
-    };
+    let mut inst = spec.id.create(sr)?;
     if let Some(p) = warm_preset {
-        apply_calibration_preset(inst.as_mut(), p)?;
+        apply_preset_strict(spec, inst.as_mut(), p)?;
     }
     Ok(inst)
 }
@@ -568,7 +570,7 @@ struct BowedBridgeCapture {
 }
 
 fn capture_bowed_bridge_drive(
-    name: &str,
+    spec: &TargetSpec,
     sr: u32,
     events: &[MidiEvent],
     total_frames: usize,
@@ -579,11 +581,11 @@ fn capture_bowed_bridge_drive(
     let mut drive_h = vec![0.0_f64; total_frames];
     let mut drive_l = vec![0.0_f64; total_frames];
     let mut aux_rad = vec![0.0_f64; total_frames];
-    match name {
-        "violin" => {
+    match spec.id {
+        InstrumentId::ConcertViolin => {
             let mut v = ConcertViolin::new(sr_f)?;
             if let Some(p) = preset {
-                apply_calibration_preset(&mut v, p)?;
+                apply_preset_strict(spec, &mut v, p)?;
             }
             v.prepare(sr_f, 128)?;
             v.reset();
@@ -614,10 +616,10 @@ fn capture_bowed_bridge_drive(
                 aux_rad,
             }))
         }
-        "cello" => {
+        InstrumentId::BowedCello => {
             let mut c = BowedCello::new(sr_f)?;
             if let Some(p) = preset {
-                apply_calibration_preset(&mut c, p)?;
+                apply_preset_strict(spec, &mut c, p)?;
             }
             c.prepare(sr_f, 128)?;
             c.reset();
@@ -648,10 +650,10 @@ fn capture_bowed_bridge_drive(
                 aux_rad,
             }))
         }
-        "guitar" => {
+        InstrumentId::ClassicalGuitar => {
             let mut g = ClassicalGuitar::new(sr_f)?;
             if let Some(p) = preset {
-                apply_calibration_preset(&mut g, p)?;
+                apply_preset_strict(spec, &mut g, p)?;
             }
             g.prepare(sr_f, 128)?;
             g.reset();
@@ -684,33 +686,33 @@ fn capture_bowed_bridge_drive(
 }
 
 fn extract_chordophone_gpu_tables(
-    name: &str,
+    spec: &TargetSpec,
     sr: f64,
     preset: Option<&PhysicalCalibrationPreset>,
 ) -> Result<Option<ChordophoneGpuBodyTables>, String> {
     let apply = |inst: &mut dyn Instrument| -> Result<(), String> {
         if let Some(p) = preset {
-            apply_calibration_preset(inst, p)?;
+            apply_preset_strict(spec, inst, p)?;
         }
         Ok(())
     };
-    match name {
-        "violin" => {
+    match spec.id {
+        InstrumentId::ConcertViolin => {
             let mut v = ConcertViolin::new(sr)?;
             apply(&mut v)?;
             Ok(Some(v.gpu_body_tables()))
         }
-        "cello" => {
+        InstrumentId::BowedCello => {
             let mut c = BowedCello::new(sr)?;
             apply(&mut c)?;
             Ok(Some(c.gpu_body_tables()))
         }
-        "erhu" => {
+        InstrumentId::Erhu => {
             let mut e = Erhu::new(sr)?;
             apply(&mut e)?;
             Ok(Some(e.gpu_body_tables()))
         }
-        "guitar" => {
+        InstrumentId::ClassicalGuitar => {
             let mut g = ClassicalGuitar::new(sr)?;
             apply(&mut g)?;
             Ok(Some(g.gpu_body_tables()))
@@ -720,6 +722,7 @@ fn extract_chordophone_gpu_tables(
 }
 
 fn record_snare_excitation_and_bundle(
+    spec: &TargetSpec,
     sr: u32,
     preset: Option<&PhysicalCalibrationPreset>,
     events: &[MidiEvent],
@@ -728,7 +731,7 @@ fn record_snare_excitation_and_bundle(
     let sr_f = f64::from(sr);
     let mut snare = SnareDrum::new(sr_f)?;
     if let Some(p) = preset {
-        apply_calibration_preset(&mut snare, p)?;
+        apply_preset_strict(spec, &mut snare, p)?;
     }
     snare.prepare(sr_f, 128).map_err(str::to_string)?;
     snare.reset();
@@ -913,14 +916,14 @@ fn resample_audio_buffer(src: &AudioBuffer, dst_sr: u32) -> AudioBuffer {
 }
 
 fn eval_native_loss(
-    name: &str,
+    spec: &TargetSpec,
     sr: u32,
     preset: Option<&PhysicalCalibrationPreset>,
     master: &AudioBuffer,
     events: &[MidiEvent],
     cfg: &CalibrationConfig,
 ) -> Result<f64, String> {
-    let mut inst = build_instrument(name, f64::from(sr), preset)?;
+    let mut inst = build_instrument(spec, f64::from(sr), preset)?;
     let rendered = render_instrument_events(inst.as_mut(), events, sr, master.len(), cfg.block_size)?;
     Ok(evaluate_objective_breakdown(master, events, &rendered.mono, cfg).total_loss)
 }
@@ -973,11 +976,18 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let mut active_preset: Option<PhysicalCalibrationPreset> = if cli.use_defaults {
         None
     } else {
-        let path = cli
-            .init_preset
-            .clone()
-            .unwrap_or_else(|| repo_root.join(spec.preset_path));
-        if path.exists() {
+        let default_preset_path = match spec.id.descriptor().default_preset {
+            DefaultPresetSpec::Physical(rel) => Some(repo_root.join(rel)),
+            DefaultPresetSpec::None => None,
+            other => {
+                return Err(format!(
+                    "instrument '{}' has non-physical default preset spec {other:?}; pass --init-preset or --defaults",
+                    spec.id.slug()
+                ));
+            }
+        };
+        let path = cli.init_preset.clone().or(default_preset_path);
+        if let Some(path) = path.filter(|p| p.exists()) {
             let txt = fs::read_to_string(&path)
                 .map_err(|e| format!("failed reading preset {}: {e}", path.display()))?;
             Some(
@@ -990,14 +1000,14 @@ fn run(cli: CliArgs) -> Result<(), String> {
     };
 
     // Validate initial instrument + warm preset up front (never panic inside worker threads).
-    if let Err(err) = build_instrument(spec.name, sr_f, active_preset.as_ref()) {
+    if let Err(err) = build_instrument(spec, sr_f, active_preset.as_ref()) {
         if cli.init_preset.is_none() && active_preset.is_some() {
             eprintln!(
                 "[Stage-1 SI | {}] warning: default preset invalid ({err}); falling back to SI defaults (pass --init-preset to fail strictly)",
                 spec.name
             );
             active_preset = None;
-            build_instrument(spec.name, sr_f, None)?;
+            build_instrument(spec, sr_f, None)?;
         } else {
             return Err(format!("invalid initial preset for '{}': {err}", spec.name));
         }
@@ -1016,14 +1026,13 @@ fn run(cli: CliArgs) -> Result<(), String> {
     }
 
     if cli.run_stage1 {
-        let name = spec.name;
         let native_target = CalibrationTarget::from_audio_and_events(master.clone(), events.clone());
         let mut res = if cli.calib_sr > 0 {
             let coarse_sr = cli.calib_sr;
             let coarse_sr_f = f64::from(coarse_sr);
-            build_instrument(name, coarse_sr_f, active_preset.as_ref())?;
+            build_instrument(spec, coarse_sr_f, active_preset.as_ref())?;
             let native_init_loss =
-                eval_native_loss(name, sr, active_preset.as_ref(), &master, &events, &s1_cfg)?;
+                eval_native_loss(spec, sr, active_preset.as_ref(), &master, &events, &s1_cfg)?;
 
             let t_coarse = Instant::now();
             let coarse_master = resample_audio_buffer(&master, coarse_sr);
@@ -1045,8 +1054,8 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 coarse_cfg.max_threads
             );
             let coarse_res = PhysicalCalibrator::new(coarse_cfg).calibrate_boxed(
-                spec.canonical_slug,
-                move || build_instrument(name, coarse_sr_f, warm_coarse.as_ref()).expect("build instrument"),
+                spec.id.slug(),
+                move || build_instrument(spec, coarse_sr_f, warm_coarse.as_ref()).expect("build instrument"),
                 &coarse_target,
             )?;
             let coarse_s = t_coarse.elapsed().as_secs_f64();
@@ -1061,7 +1070,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
 
             let t_polish = Instant::now();
             let native_coarse_loss =
-                eval_native_loss(name, sr, Some(&coarse_res.preset), &master, &events, &s1_cfg)?;
+                eval_native_loss(spec, sr, Some(&coarse_res.preset), &master, &events, &s1_cfg)?;
             let warm_native = if native_coarse_loss <= native_init_loss {
                 Some(coarse_res.preset)
             } else {
@@ -1080,8 +1089,8 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 spec.name, sr, polish_cfg.polish_rounds, polish_cfg.max_threads
             );
             let mut native_res = PhysicalCalibrator::new(polish_cfg).calibrate_boxed(
-                spec.canonical_slug,
-                move || build_instrument(name, sr_f, warm_native.as_ref()).expect("build instrument"),
+                spec.id.slug(),
+                move || build_instrument(spec, sr_f, warm_native.as_ref()).expect("build instrument"),
                 &native_target,
             )?;
             let polish_s = t_polish.elapsed().as_secs_f64();
@@ -1107,8 +1116,8 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 s1_cfg.max_threads
             );
             cal.calibrate_boxed(
-                spec.canonical_slug,
-                move || build_instrument(name, sr_f, warm.as_ref()).expect("build instrument"),
+                spec.id.slug(),
+                move || build_instrument(spec, sr_f, warm.as_ref()).expect("build instrument"),
                 &native_target,
             )?
         };
@@ -1164,7 +1173,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
     }
 
     // Evaluate full v3 perceptual objective breakdown (including 0..60 ms attack & f/f0 overtone loss).
-    let mut inst = build_instrument(spec.name, sr_f, active_preset.as_ref())?;
+    let mut inst = build_instrument(spec, sr_f, active_preset.as_ref())?;
     let rendered = render_instrument_events(inst.as_mut(), &events, sr, master.len(), 128)?;
     let brk = evaluate_objective_breakdown(&master, &events, &rendered.mono, &s1_cfg);
     println!(
@@ -1200,7 +1209,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             full_aux_rad,
             drive_label,
         ) = if let Some(cap) = capture_bowed_bridge_drive(
-            spec.name,
+            spec,
             sr,
             &events,
             master.len(),
@@ -1219,6 +1228,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             )
         } else if spec.name == "snare" {
             let (tap_v, tap_h, bundle) = record_snare_excitation_and_bundle(
+                spec,
                 sr,
                 active_preset.as_ref(),
                 &events,
@@ -1237,7 +1247,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 "genuine_stick_and_wire_tap",
             )
         } else if let Some(tbl) =
-            extract_chordophone_gpu_tables(spec.name, sr_f, active_preset.as_ref())?
+            extract_chordophone_gpu_tables(spec, sr_f, active_preset.as_ref())?
         {
             let (m, b) =
                 ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr_f, cli.bptt_modes)?;
@@ -1501,7 +1511,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         if spec.name == "violin" {
             let mut v_post = ConcertViolin::new(sr_f)?;
             if let Some(ref p) = active_preset {
-                apply_calibration_preset(&mut v_post, p)?;
+                apply_preset_strict(spec, &mut v_post, p)?;
             }
             v_post.apply_body_bptt_preset(&s2_res.preset)?;
             let rendered_s2 = render_instrument_events(&mut v_post, &events, sr, master.len(), 128)?;
@@ -1524,7 +1534,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         } else if spec.name == "cello" {
             let mut c_post = BowedCello::new(sr_f)?;
             if let Some(ref p) = active_preset {
-                apply_calibration_preset(&mut c_post, p)?;
+                apply_preset_strict(spec, &mut c_post, p)?;
             }
             c_post.apply_body_bptt_preset(&s2_res.preset)?;
             let rendered_s2 = render_instrument_events(&mut c_post, &events, sr, master.len(), 128)?;
@@ -1547,7 +1557,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         } else if spec.name == "snare" {
             let mut s_full = SnareDrum::new(sr_f)?;
             if let Some(ref p) = active_preset {
-                apply_calibration_preset(&mut s_full, p)?;
+                apply_preset_strict(spec, &mut s_full, p)?;
             }
             s_full
                 .apply_bptt_preset(Some(s2_res.preset.clone()))
@@ -1573,7 +1583,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         } else if spec.name == "guitar" {
             let mut g_post = ClassicalGuitar::new(sr_f)?;
             if let Some(ref p) = active_preset {
-                apply_calibration_preset(&mut g_post, p)?;
+                apply_preset_strict(spec, &mut g_post, p)?;
             }
             g_post.apply_body_bptt_preset(&s2_res.preset)?;
             let rendered_s2 = render_instrument_events(&mut g_post, &events, sr, master.len(), 128)?;
