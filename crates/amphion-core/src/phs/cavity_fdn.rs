@@ -36,7 +36,8 @@ pub enum FdnMixerKind {
     Fwht64,
     /// 16-channel Fast Walsh-Hadamard Transform (`||H_16||_2 == 1`).
     Fwht16,
-    /// 8-channel 2-group Givens-Householder reflector (Das et al. IEEE TASLP 2026).
+    /// 8-channel 2-group Hadamard-Givens symmetric orthogonal involution
+    /// (Das, Schlecht & Välimäki, *IEEE TASLP* 2021).
     GivensDiffGfdn8 {
         /// Cosine of planar inter-group coupling angle `alpha`.
         couple_cos: f64,
@@ -1137,16 +1138,18 @@ pub fn apply_unitary_mixer(mixer: FdnMixerKind, y: &mut [f64]) {
             let norm = couple_cos.hypot(couple_sin).max(1e-15);
             let ca = couple_cos / norm;
             let sa = couple_sin / norm;
-            let s0 = 0.5 * (y[0] + y[1] + y[2] + y[3]);
-            let s1 = 0.5 * (y[4] + y[5] + y[6] + y[7]);
-            let proj = ca * s0 + sa * s1;
-            let d0 = -ca * proj;
-            let d1 = -sa * proj;
-            for v in &mut y[0..4] {
-                *v += d0;
-            }
-            for v in &mut y[4..8] {
-                *v += d1;
+            // Two full 4x4 normalized Hadamard blocks (H_4 / 2) coupled by symmetric
+            // inter-group orthogonal reflection [[ca*I_4, sa*I_4], [sa*I_4, -ca*I_4]]
+            // (Das, Schlecht & Välimäki, IEEE TASLP 2021). Eliminates the unmixed 6D
+            // subspace of the former rank-1 Householder reflector while preserving
+            // exact symmetric involution M = M^T = M^-1 (||M^T M - I|| < 1e-14).
+            let mut g0 = [y[0], y[1], y[2], y[3]];
+            let mut g1 = [y[4], y[5], y[6], y[7]];
+            fwht_ortho(&mut g0, 4, 0.5);
+            fwht_ortho(&mut g1, 4, 0.5);
+            for i in 0..4 {
+                y[i] = ca * g0[i] + sa * g1[i];
+                y[4 + i] = sa * g0[i] - ca * g1[i];
             }
         }
     }
