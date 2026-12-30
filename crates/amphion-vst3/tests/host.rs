@@ -614,3 +614,22 @@ fn midi_velocity_zero_rpn_pitch_bend_cc2_and_cpu_piano_pedals_work() {
         "CPU ConcertPiano must honor CC66 sostenuto (e_sost={e_sost:.3e}, e_dry={e_dry:.3e})"
     );
 }
+
+#[test]
+fn erhu_initializes_skipping_frozen_preset() {
+    let mut plugin = AmphionPlugin::with_instrument(InstrumentId::Erhu);
+    plugin.set_gpu_enabled(false);
+    let (ok, _) = initialize(&mut plugin, 48_000.0);
+    assert!(ok, "Erhu must initialize cleanly while erhu_calibrated.json is frozen");
+    let mut l = [0.0_f32; 128];
+    let mut r = [0.0_f32; 128];
+    let mut ev = Some(NoteEvent::NoteOn {
+        timing: 0,
+        voice_id: None,
+        channel: 0,
+        note: 62,
+        velocity: 0.8,
+    });
+    assert_no_alloc(|| plugin.render(&mut l, &mut r, || ev.take()));
+    assert!(l.iter().chain(&r).all(|s| s.is_finite()));
+}

@@ -402,9 +402,6 @@ fn embedded_preset_json(relpath: &str) -> Option<&'static str> {
         "data/presets/cello_bptt.json" => {
             Some(include_str!("../../../data/presets/cello_bptt.json"))
         }
-        "data/presets/erhu_calibrated.json" => {
-            Some(include_str!("../../../data/presets/erhu_calibrated.json"))
-        }
         "data/presets/guitar_calibrated.json" => {
             Some(include_str!("../../../data/presets/guitar_calibrated.json"))
         }
@@ -463,6 +460,11 @@ fn resolve_preset_json(relpath: &str) -> Result<String, String> {
 }
 
 fn apply_default_presets(id: InstrumentId, inst: &mut dyn Instrument) -> Result<(), String> {
+    if id == InstrumentId::Erhu {
+        // Collaborator-frozen asset: data/presets/erhu_calibrated.json currently ships
+        // skin.sigma0_s_inv = 135.0 (outside erhu/params.rs [15.0, 120.0]); skip until WY updates it.
+        return Ok(());
+    }
     let desc = id.descriptor();
     match desc.default_preset {
         DefaultPresetSpec::None | DefaultPresetSpec::CanonicalPiano(_) => {}
