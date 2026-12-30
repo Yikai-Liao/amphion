@@ -31,8 +31,6 @@ pub const GUZHENG_TOP_MODES: usize = 128;
 /// Spatial `雁柱` bridge zones along the 1.63 m soundboard (7 strings per zone -> 8-port Schur).
 pub const GUZHENG_BRIDGE_ZONES: usize = 3;
 
-const GUZHENG_VERT_MODES: usize = 48;
-const GUZHENG_HORIZ_MODES: usize = 16;
 const GUZHENG_CAVITY_VOL_M3: f64 = 0.038;
 const OUTPUT_GAIN: f64 = 16.0;
 const YAOZHI_WINDOW_S: f64 = 0.135;
@@ -61,7 +59,7 @@ pub fn build_guzheng_string_specs() -> [PluckedStringSpec; NUM_GUZHENG_STRINGS] 
             linear_mass_kg_m: tension_n / (c_wave * c_wave),
             tension_n,
             inharm_b: 1.2e-5 * (5.2_f64).powf(u),
-            axial_ea_n: 4_400.0 - 2_550.0 * u,
+            axial_ea_n: 19_500.0 - 11_500.0 * u,
             is_wound: i < 14,
         }
     })
@@ -76,7 +74,7 @@ pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
     PhysicalParamBound { name: "pick.stiffness_n_m", unit: "N/m", min: 600.0, max: 12_000.0, default_value: 3_200.0, log_scale: true },
     PhysicalParamBound { name: "pick.damping_ns_m", unit: "N*s/m", min: 0.012, max: 0.30, default_value: 0.055, log_scale: true },
     PhysicalParamBound { name: "pick.release_time_s", unit: "s", min: 0.0010, max: 0.0065, default_value: 0.0022, log_scale: true },
-    PhysicalParamBound { name: "pick.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.58, log_scale: false },
+    PhysicalParamBound { name: "pick.angle_rad", unit: "rad", min: 0.15, max: 1.25, default_value: 0.55, log_scale: false },
     PhysicalParamBound { name: "pick.yaozhi_damp_s_inv", unit: "1/s", min: 120.0, max: 2_400.0, default_value: 620.0, log_scale: true },
     PhysicalParamBound { name: "string.sigma0_s_inv", unit: "1/s", min: 0.85, max: 4.20, default_value: 1.55, log_scale: true },
     PhysicalParamBound { name: "string.sigma1_s_inv_khz", unit: "1/(s*kHz)", min: 1.05, max: 9.00, default_value: 2.40, log_scale: true },
@@ -89,9 +87,9 @@ pub const GUZHENG_PARAM_BOUNDS: [PhysicalParamBound; GUZHENG_PARAM_COUNT] = [
     PhysicalParamBound { name: "body.a0_freq_hz", unit: "Hz", min: 72.0, max: 118.0, default_value: 88.0, log_scale: false },
     PhysicalParamBound { name: "body.t1_freq_hz", unit: "Hz", min: 120.0, max: 235.0, default_value: 165.0, log_scale: false },
     PhysicalParamBound { name: "body.top_mass_kg", unit: "kg", min: 0.14, max: 0.65, default_value: 0.26, log_scale: true },
-    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 22.0, default_value: 9.5, log_scale: true },
+    PhysicalParamBound { name: "body.q_factor", unit: "ratio", min: 4.5, max: 32.0, default_value: 14.0, log_scale: true },
     PhysicalParamBound { name: "body.hf_rolloff_hz", unit: "Hz", min: 3_200.0, max: 12_500.0, default_value: 6_500.0, log_scale: true },
-    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.12, max: 0.34, default_value: 0.21, log_scale: false },
+    PhysicalParamBound { name: "body.plate_radius_m", unit: "m", min: 0.12, max: 0.48, default_value: 0.36, log_scale: false },
     PhysicalParamBound { name: "body.mic_distance_m", unit: "m", min: 0.28, max: 1.50, default_value: 0.62, log_scale: true },
     PhysicalParamBound { name: "room.rt60_s", unit: "s", min: 0.14, max: 0.65, default_value: 0.36, log_scale: true },
 ];
@@ -123,9 +121,9 @@ const P_BODY_MIC: usize = 23;
 const P_ROOM_RT60: usize = 24;
 
 const GUZHENG_LOW_MODES: [PluckedLowModeSpec; 8] = [
-    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.72, 0.34], area_m2: 0.068, rad_weight: 0.58 },
-    PluckedLowModeSpec { freq_ratio: 1.42, q_rel: 0.96, zone_weights: [0.88, 0.94, 0.48], area_m2: 0.022, rad_weight: 0.95 },
-    PluckedLowModeSpec { freq_ratio: 1.94, q_rel: 0.92, zone_weights: [0.64, 1.02, 0.68], area_m2: 0.014, rad_weight: 1.35 },
+    PluckedLowModeSpec { freq_ratio: 1.00, q_rel: 1.00, zone_weights: [1.05, 0.72, 0.34], area_m2: 0.068, rad_weight: 1.35 },
+    PluckedLowModeSpec { freq_ratio: 1.42, q_rel: 0.96, zone_weights: [0.88, 0.94, 0.48], area_m2: 0.022, rad_weight: 1.55 },
+    PluckedLowModeSpec { freq_ratio: 1.94, q_rel: 0.92, zone_weights: [0.64, 1.02, 0.68], area_m2: 0.014, rad_weight: 1.65 },
     PluckedLowModeSpec { freq_ratio: 2.48, q_rel: 0.88, zone_weights: [0.58, 0.86, 0.82], area_m2: 0.008, rad_weight: 1.55 },
     PluckedLowModeSpec { freq_ratio: 3.08, q_rel: 0.86, zone_weights: [0.52, 0.82, 0.92], area_m2: 0.005, rad_weight: 1.75 },
     PluckedLowModeSpec { freq_ratio: 3.76, q_rel: 0.84, zone_weights: [0.46, 0.78, 0.98], area_m2: 0.003, rad_weight: 1.85 },
@@ -145,7 +143,7 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     low_modes: &GUZHENG_LOW_MODES,
     continuum_zones: &GUZHENG_CONT_ZONES,
     low_freq_clamp_hz: (60.0, 12_000.0),
-    low_q_floor: 3.5,
+    low_q_floor: 8.0,
     low_sigma_clamp: (8.0, 4_500.0),
     bridge_h_ratio_low: 0.28,
     bridge_h_ratio_cont: 0.26,
@@ -164,15 +162,15 @@ const GUZHENG_BODY_PROFILE: PluckedBodyProfile = PluckedBodyProfile {
     cont_q_scale: 0.92,
     cont_q_hf_drop: 0.28,
     cont_q_ref_hz: 2_400.0,
-    cont_q_floor: 4.0,
+    cont_q_floor: 10.0,
     cont_sigma_clamp: (28.0, 9_500.0),
     cont_wood_lp_exp: 0.65,
     cont_bridge_lp_hz: 7_800.0,
     cont_bridge_lp_exp: 0.25,
     cont_coinc_hz: 2_100.0,
-    cont_coinc_exp: 0.38,
-    cont_rad_hf_exp: 0.75,
-    cont_rad_hf_max: 20.0,
+    cont_coinc_exp: 0.17,
+    cont_rad_hf_exp: 0.30,
+    cont_rad_hf_max: 2.2,
     cont_bridge_amp: 0.50,
     cont_rad_amp: 1.35,
     fdn_subspace_modes: 64,
@@ -241,8 +239,6 @@ impl Guzheng {
         let engine = PluckedEngine::new(
             PluckedEngineConfig {
                 string_specs: &specs,
-                n_vert: GUZHENG_VERT_MODES,
-                n_horiz: GUZHENG_HORIZ_MODES,
                 string_params: &st_params,
                 body_profile: &GUZHENG_BODY_PROFILE,
                 body_tuning: &body_tuning,
@@ -371,10 +367,10 @@ impl Guzheng {
         let st_params = Self::string_params(&self.params);
         let beta = (self.params.get(P_PICK_DIST) + m.exciter_pos_delta * 0.08).clamp(0.06, 0.42);
         let w_prim = self.params.get(P_PICK_WIDTH);
-        let w_edge = (0.45 * w_prim).max(0.0004);
+        let w_edge = (0.78 * w_prim).max(0.0006);
         for st in self.engine.strings_mut() {
             let saved_midi = st.active_midi;
-            st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.55);
+            st.tune_fretted(st.spec.open_midi, &st_params, m.inharm, m.decay, beta, w_prim, w_edge, 0.22);
             st.active_midi = saved_midi;
             st.update_tension_bend(st.base_press_semi, st.live_bend_semi);
         }
@@ -468,11 +464,11 @@ impl Instrument for Guzheng {
         } else {
             (0.001_10, (yaozhi_damp * 1.8).min(3_200.0), 1.0)
         };
-        let base_edge = (0.42 + 0.36 * vel_eff) * m.hardness.clamp(0.5, 1.8);
+        let base_edge = (0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8);
         let edge_share = if is_guazou {
-            (base_edge + 0.08).clamp(0.22, 0.88)
+            (base_edge + 0.02).clamp(0.08, 0.25)
         } else {
-            base_edge.clamp(0.22, 0.84)
+            base_edge.clamp(0.08, 0.25)
         };
         let mag = (self.params.get(P_PICK_ANGLE) + if is_yaozhi { 0.10 * pol } else { 0.0 })
             .clamp(0.12, 1.35);
@@ -481,7 +477,7 @@ impl Instrument for Guzheng {
             velocity: vel_eff,
             beta,
             primary_width_m: w_prim,
-            edge_width_m: (0.42 * w_prim).max(0.0004),
+            edge_width_m: (0.78 * w_prim).max(0.0006),
             edge_share,
             force_min_n: self.params.get(P_PICK_FMIN),
             force_max_n: self.params.get(P_PICK_FMAX),
@@ -492,7 +488,7 @@ impl Instrument for Guzheng {
             plant_duration_s: plant_dur,
             plant_damp_s_inv: plant_damp,
             inharm_mod: m.inharm,
-            asperity_depth: if st.spec.is_wound { 0.16 } else { 0.10 },
+            slip_width_m: 0.0014,
         };
         st.trigger_pluck(&trigger, lossless);
         self.engine.set_pitch_bend(bend);

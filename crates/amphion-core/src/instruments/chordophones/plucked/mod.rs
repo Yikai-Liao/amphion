@@ -6,10 +6,10 @@
 //! # Information Hiding & Invariants
 //! - **Hides**: 2-polarization stiff-string `ModalBank` setup with Risse-Hélie-Bilbao (DAFx25)
 //!   drift-regulated `QuarticStretching` SAV, live real-time viscoelastic `PluckExciter` draw &
-//!   passive preparation planting, deterministic `C^1` keratin/tortoiseshell micro-asperity,
-//!   Cauchy-Schwarz clear-skip `UnilateralBarrierBedSav` fret barriers, stack-resident
-//!   conservative `DiracJunction::solve_schur_ports` bridge-slope coupling, unified open-Helmholtz
-//!   vs sealed-air-spring soundbox physics (`PluckedResonator`), strict pure-SI bounded parameter
+//!   passive preparation planting, Cauchy-Schwarz clear-skip `UnilateralBarrierBedSav` fret
+//!   barriers, stack-resident conservative `DiracJunction::solve_schur_ports` bridge-slope
+//!   coupling, energy-preserving mode-paired polarization exchange, unified open-Helmholtz vs
+//!   sealed-air-spring soundbox physics (`PluckedResonator`), strict pure-SI bounded parameter
 //!   validation (`BoundedParams`), and causal Kinsler & Frey 3D spherical-wave Rayleigh radiation.
 //! - **Contract**: Zero heap allocations in RT audio stepping (`step_local`, `couple_*`,
 //!   `step_frame_f64`, `process_stereo`); exact Theorem 1 lossless conservation (`< 1e-10`)
@@ -33,7 +33,7 @@ pub use body::{
 };
 pub use engine::{
     PluckedBridgeCoupling, PluckedEngine, PluckedEngineConfig, PluckedMacroMods,
-    plucked_macro_mods,
+    plucked_macro_mods, recommended_string_modes,
 };
 pub use params::{BoundedParams, default_param_array, parse_bounded_preset, validate_param_slice};
 pub use schur::PluckedSchurBridge;
@@ -190,26 +190,4 @@ impl RayleighNearfieldFilter {
         Self::nearfield_efficiency(f, plate_radius_m, mic_distance_m)
             * (f / f.hypot(dc_hz.max(1.0))).powi(i32::from(baffle_order.clamp(1, 2)))
     }
-}
-
-/// Deterministic 3-octave `C^1` cubic-Hermite spatial micro-asperity profile in `[-1, 1]`
-/// modeling keratin/tortoiseshell pick contact across nylon-wound steel or extruded strings.
-#[inline]
-pub fn spatial_nail_asperity(u: f64) -> f64 {
-    fn hash_signed(i: i64) -> f64 {
-        let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^= x >> 31;
-        ((x >> 11) as f64) * (2.0 / ((1_u64 << 53) as f64)) - 1.0
-    }
-    fn oct(x: f64, seed: i64) -> f64 {
-        let i0 = x.floor() as i64;
-        let t = x - (i0 as f64);
-        let s = t * t * (3.0 - 2.0 * t);
-        let a = hash_signed(i0.wrapping_add(seed));
-        let b = hash_signed(i0.wrapping_add(1).wrapping_add(seed));
-        a + (b - a) * s
-    }
-    0.55 * oct(u, 17) + 0.30 * oct(2.03 * u, 9_137) + 0.15 * oct(4.11 * u, 41_893)
 }

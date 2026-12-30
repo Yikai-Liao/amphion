@@ -23,11 +23,11 @@ pub use params::{
 /// Alias to the shared 2-polarization stiff plucked string powering [`ClassicalGuitar`].
 pub type GuitarString = PluckedString;
 
-use super::bowed::couple_banks_cayley_2way;
 use super::gpu_tables::ChordophoneGpuBodyTables;
+use super::plucked::engine::couple_mode_paired_polarization;
 use super::plucked::{
     PluckTriggerParams, PluckedMacroMods, PluckedSchurBridge, PluckedString, PluckedStringParams,
-    PluckedStringSpec, RayleighNearfieldFilter, plucked_macro_mods,
+    PluckedStringSpec, RayleighNearfieldFilter, plucked_macro_mods, recommended_string_modes,
 };
 use crate::MacroParams;
 use crate::instruments::{
@@ -36,10 +36,6 @@ use crate::instruments::{
 };
 use crate::phs::{EnergyLedger, PrimitiveUsageCounters};
 
-/// Vertical-polarization modes per classical guitar string (multiple of `SIMD_PAD = 8`).
-const GUITAR_VERT_MODES: usize = 56;
-/// Horizontal-polarization modes carrying DAFx25 drift-regulated SAV (multiple of `SIMD_PAD = 8`).
-const GUITAR_HORIZ_MODES: usize = 24;
 /// Nominal concert output level scaling (headroom-preserving close-mic VST3 output ~ -18 LUFS).
 const OUTPUT_GAIN: f64 = 18.0;
 
@@ -98,7 +94,6 @@ pub struct ClassicalGuitar {
     expression: f64,
     macros: MacroParams,
     lossless_audit: bool,
-    dirac_counters: PrimitiveUsageCounters,
     last_dissipated_j: f64,
     last_external_work_j: f64,
     last_bridge_drive: (f64, f64),
@@ -145,14 +140,16 @@ impl ClassicalGuitar {
         for &spec in &GUITAR_STRING_SPECS {
             let pspec = to_plucked_spec(spec);
             let sparams = guitar_string_params(&params, pspec.is_wound);
+            let n_modes = recommended_string_modes(pspec.open_freq_hz, sample_rate_hz);
             let mut st = PluckedString::new(
                 pspec,
                 &sparams,
-                GUITAR_VERT_MODES,
-                GUITAR_HORIZ_MODES,
+                n_modes,
+                n_modes,
                 sample_rate_hz,
             )?;
             let beta = pluck_beta(&params, 0.0, pspec.open_length_m);
+            let nail_w = params.pluck_nail_width_m.clamp(0.75 * params.pluck_flesh_width_m, params.pluck_flesh_width_m);
             st.tune_fretted(
                 pspec.open_midi,
                 &sparams,
@@ -160,7 +157,7 @@ impl ClassicalGuitar {
                 1.0,
                 beta,
                 params.pluck_flesh_width_m,
-                params.pluck_nail_width_m,
+                nail_w,
                 0.22,
             );
             // Idle unplucked strings rest gently under guitarist thumb/palm damping until plucked.
@@ -188,7 +185,6 @@ impl ClassicalGuitar {
             expression: 1.0,
             macros: MacroParams::default(),
             lossless_audit: false,
-            dirac_counters: PrimitiveUsageCounters::default(),
             last_dissipated_j: 0.0,
             last_external_work_j: 0.0,
             last_bridge_drive: (0.0, 0.0),
@@ -336,15 +332,7 @@ impl ClassicalGuitar {
         }
         for st in self.strings.iter_mut() {
             if self.lossless_audit || st.is_active() {
-                couple_banks_cayley_2way(
-                    &mut st.vert_bank,
-                    &st.pol_v_acc,
-                    &mut st.horiz_bank,
-                    &st.pol_h_acc,
-                    kappa_vh,
-                    dt,
-                    &mut self.dirac_counters,
-                );
+                couple_mode_paired_polarization(st, kappa_vh, dt);
             }
         }
         let imp_v = self.bridge.couple_vertical_slice(
@@ -389,6 +377,10 @@ impl ClassicalGuitar {
         for st in self.strings.iter_mut() {
             let sparams = guitar_string_params(&self.params, st.spec.is_wound);
             let beta = pluck_beta(&self.params, dist_off_m, st.active_length_m);
+            let nail_w = self
+                .params
+                .pluck_nail_width_m
+                .clamp(0.75 * self.params.pluck_flesh_width_m, self.params.pluck_flesh_width_m);
             st.tune_fretted(
                 st.active_midi,
                 &sparams,
@@ -396,7 +388,7 @@ impl ClassicalGuitar {
                 m.decay,
                 beta,
                 self.params.pluck_flesh_width_m,
-                self.params.pluck_nail_width_m,
+                nail_w,
                 0.22,
             );
             if !st.key_down && !self.lossless_audit {
@@ -475,8 +467,8 @@ impl Instrument for ClassicalGuitar {
         let beta = pluck_beta(&self.params, dist_off_m + vel_dist_shift_m, fret_len.clamp(0.14, 0.72));
         let digit_scale = if st.spec.is_wound { 1.35 } else { 1.0 };
         let flesh_w = self.params.pluck_flesh_width_m * digit_scale;
-        let nail_w = (self.params.pluck_nail_width_m * digit_scale).min(flesh_w);
-        let nail_share = ((0.35 + 0.33 * vel_eff) * m.hardness.clamp(0.5, 2.0)).clamp(0.18, 0.70);
+        let nail_w = (self.params.pluck_nail_width_m * digit_scale).clamp(0.75 * flesh_w, flesh_w);
+        let nail_share = ((0.14 + 0.10 * vel_eff) * m.hardness.clamp(0.5, 1.8)).clamp(0.08, 0.25);
         st.tune_fretted(note, &sparams, m.inharm, m.decay, beta, flesh_w, nail_w, nail_share);
         st.update_tension_bend(0.0, self.pitch_bend_semi);
         let angle = if st.spec.is_wound {
@@ -499,7 +491,7 @@ impl Instrument for ClassicalGuitar {
             plant_duration_s: 0.0016,
             plant_damp_s_inv: 2_600.0,
             inharm_mod: m.inharm,
-            asperity_depth: if st.spec.is_wound { 0.18 } else { 0.11 },
+            slip_width_m: 0.0018,
         };
         st.trigger_pluck(&trigger, self.lossless_audit);
     }
@@ -581,8 +573,7 @@ impl Instrument for ClassicalGuitar {
     }
 
     fn primitive_usage(&self) -> PrimitiveUsageCounters {
-        let mut total = self.dirac_counters;
-        total.merge(self.bridge.usage_counters());
+        let mut total = self.bridge.usage_counters();
         total.merge(self.body.usage_counters());
         for st in self.strings.iter() {
             total.merge(st.usage_counters());
