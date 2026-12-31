@@ -396,8 +396,8 @@ impl ElastoPlasticBowRibbon {
         let decay = (-dt / tau).exp();
         let p_heat = heat_j.max(0.0) / dt;
         let dt_k = (self.contact_temp_k - self.t_ambient_k).max(0.0);
-        let next_dt_k = (dt_k * decay + (1.0 - decay) * self.thermal_res_k_per_w * p_heat)
-            .clamp(0.0, 120.0);
+        let next_dt_k =
+            (dt_k * decay + (1.0 - decay) * self.thermal_res_k_per_w * p_heat).clamp(0.0, 120.0);
         self.contact_temp_k = self.t_ambient_k + next_dt_k;
     }
 
@@ -436,8 +436,9 @@ impl ElastoPlasticBowRibbon {
                 let z_ba = self.breakaway_ratio * z_ss;
                 let alpha = dupont_alpha(zj, vr, z_ba, z_ss);
                 let g = alpha * vr.abs() / z_ss;
-                // Theorem 2 exact passivity bound: sigma_1* <= 4 * sigma_0 / (gamma* + eps).
-                let s1 = self.sigma_1_base.min(4.0 * self.sigma_0 / (g + 1e-12));
+                let sigma1_max = 4.0 * self.sigma_0 / (g + 1e-12);
+                let ratio = self.sigma_1_base / sigma1_max.max(1e-12);
+                let s1 = self.sigma_1_base / (1.0 + ratio * ratio).sqrt();
                 (g, s1, sigma2_eff)
             };
             let denom = 1.0 + h * gamma;
@@ -746,9 +747,43 @@ fn spatial_cell_val(idx: i64, seed: u64) -> f64 {
 fn spatial_value_noise_c1(x_m: f64, cell_m: f64, seed: u64) -> f64 {
     let u_scaled = x_m / cell_m.max(1e-9);
     let i0 = u_scaled.floor() as i64;
-    let frac = u_scaled - (i0 as f64);
+    let frac = u_scaled - i0 as f64;
     let t = frac * frac * (3.0 - 2.0 * frac);
     let v0 = spatial_cell_val(i0, seed);
     let v1 = spatial_cell_val(i0.wrapping_add(1), seed);
     v0 + t * (v1 - v0)
+}
+
+#[cfg(test)]
+mod smooth_reversal_tests {
+    use super::*;
+
+    #[test]
+    fn effective_damping_is_c1_across_velocity_reversal() {
+        let ribbon = ElastoPlasticBowRibbon::new(1);
+        let mut z_bow = [0.0; MAX_RIBBON_POINTS];
+        let mut f_mem = [0.0; MAX_RIBBON_POINTS];
+        let mut gamma = [0.0; MAX_RIBBON_POINTS];
+        let mut sigma1 = [0.0; MAX_RIBBON_POINTS];
+        let eval = |v: f64,
+                    z: &mut [f64; MAX_RIBBON_POINTS],
+                    f: &mut [f64; MAX_RIBBON_POINTS],
+                    g: &mut [f64; MAX_RIBBON_POINTS],
+                    s: &mut [f64; MAX_RIBBON_POINTS]| {
+            ribbon.evaluate_passive_port_full(&[v; MAX_RIBBON_POINTS], 1.0 / 48_000.0, z, f, g, s);
+            (f[0], s[0])
+        };
+        let h = 1e-5;
+        let (fm, sm) = eval(-h, &mut z_bow, &mut f_mem, &mut gamma, &mut sigma1);
+        let (f0, s0) = eval(0.0, &mut z_bow, &mut f_mem, &mut gamma, &mut sigma1);
+        let (fp, sp) = eval(h, &mut z_bow, &mut f_mem, &mut gamma, &mut sigma1);
+        assert!([fm, f0, fp, sm, s0, sp].iter().all(|x| x.is_finite()));
+        let left = (f0 - fm) / h;
+        let right = (fp - f0) / h;
+        assert!(
+            (left - right).abs() < 1e-2,
+            "force derivative kink: {left} vs {right}"
+        );
+        assert!(((s0 - sm) / h - (sp - s0) / h).abs() < 1e-2);
+    }
 }

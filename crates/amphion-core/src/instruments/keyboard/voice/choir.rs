@@ -8,66 +8,12 @@ use super::super::piano_spec::MAX_PARTIALS;
 use super::super::string_scale::{PluckedChoirScale, PluckedKeyScale};
 use super::KeyboardMacroMods;
 use crate::math::simd;
+pub(crate) use crate::math::simd::{axpy_f64, weighted_energy_f64};
 use crate::phs::{
     DiracJunction, ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization, PassiveSubsystem,
     PluckExciter, PortExciter, PrimitiveUsageCounters,
 };
-use fearless_simd::{Level, dispatch, prelude::*};
-use fearless_simd_macros::simd;
 use std::f64::consts::PI;
-
-/// Adaptive-width SIMD `y[i] += alpha * x[i]` for branchless bridge/harp modal scatter.
-#[inline]
-pub(crate) fn axpy_f64(level: Level, alpha: f64, x: &[f64], y: &mut [f64]) {
-    dispatch!(level, simd => axpy_f64_impl(simd, alpha, x, y));
-}
-
-#[simd]
-fn axpy_f64_impl<S: Simd>(simd: S, alpha: f64, x: &[f64], y: &mut [f64]) {
-    let lanes = S::f64s::LEN;
-    let n = x.len().min(y.len());
-    let vec_end = (n / lanes) * lanes;
-    let va = S::f64s::splat(simd, alpha);
-    let mut i = 0;
-    while i < vec_end {
-        let vx = S::f64s::from_slice(simd, &x[i..i + lanes]);
-        let vy = S::f64s::from_slice(simd, &y[i..i + lanes]);
-        (vy + va * vx).store_slice(&mut y[i..i + lanes]);
-        i += lanes;
-    }
-    while i < n {
-        y[i] += alpha * x[i];
-        i += 1;
-    }
-}
-
-/// Adaptive-width SIMD `sum_i w[i] * (q[i]^2 + p[i]^2)` for exact precomputed Cayley dissipation.
-#[inline]
-pub(crate) fn weighted_energy_f64(level: Level, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
-    dispatch!(level, simd => weighted_energy_f64_impl(simd, w, q, p))
-}
-
-#[simd]
-fn weighted_energy_f64_impl<S: Simd>(simd: S, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
-    let lanes = S::f64s::LEN;
-    let n = w.len().min(q.len()).min(p.len());
-    let vec_end = (n / lanes) * lanes;
-    let mut acc = S::f64s::splat(simd, 0.0);
-    let mut i = 0;
-    while i < vec_end {
-        let vw = S::f64s::from_slice(simd, &w[i..i + lanes]);
-        let vq = S::f64s::from_slice(simd, &q[i..i + lanes]);
-        let vp = S::f64s::from_slice(simd, &p[i..i + lanes]);
-        acc += vw * (vq * vq + vp * vp);
-        i += lanes;
-    }
-    let mut total: f64 = acc.as_slice().iter().copied().sum();
-    while i < n {
-        total += w[i] * (q[i] * q[i] + p[i] * p[i]);
-        i += 1;
-    }
-    total
-}
 
 /// Per-frame physical result returned by [`PluckedKeyVoice::step`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -194,8 +140,7 @@ pub(crate) fn couple_choir_bridge_axis(
         return 0.0;
     }
 
-    let (f_mid, vsb_mid) =
-        DiracJunction::cayley_2way_counted(counters, a_inv, b_inv, f0, v_sb, dt);
+    let (f_mid, vsb_mid) = DiracJunction::cayley_2way_counted(counters, a_inv, b_inv, f0, v_sb, dt);
 
     let dt_v = dt * vsb_mid;
     let simd_level = board.simd_level();
@@ -557,7 +502,11 @@ impl PluckedKeyVoice {
         }
     }
 
-    pub(crate) fn update_pluck_position_in_place(&mut self, sc: &PluckedKeyScale, beta_offset: f64) {
+    pub(crate) fn update_pluck_position_in_place(
+        &mut self,
+        sc: &PluckedKeyScale,
+        beta_offset: f64,
+    ) {
         if (self.pluck_beta_offset - beta_offset).abs() <= 1e-9 {
             return;
         }
@@ -657,7 +606,11 @@ impl PluckedKeyVoice {
         if !self.active {
             return res;
         }
-        let target_damp = if self.key_down || pedal_hold { 0.0 } else { 1.0 };
+        let target_damp = if self.key_down || pedal_hold {
+            0.0
+        } else {
+            1.0
+        };
         self.damper_engage += (target_damp - self.damper_engage) * damper_slew;
         if self.jack_fall_armed {
             if self.jack_fall_countdown == 0 {
@@ -689,16 +642,10 @@ impl PluckedKeyVoice {
                         + fh_p * s1[0].gather_port_velocity(&self.pluck_h_acc));
                 main_engaged = pl.engaged;
             } else {
-                res.dissipated_j += step_cayley_bank_fast(
-                    &mut self.main_slots[0],
-                    &self.main_diss_w[0],
-                    lossless,
-                );
-                res.dissipated_j += step_cayley_bank_fast(
-                    &mut self.main_slots[1],
-                    &self.main_diss_w[1],
-                    lossless,
-                );
+                res.dissipated_j +=
+                    step_cayley_bank_fast(&mut self.main_slots[0], &self.main_diss_w[0], lossless);
+                res.dissipated_j +=
+                    step_cayley_bank_fast(&mut self.main_slots[1], &self.main_diss_w[1], lossless);
             }
         }
 
@@ -707,12 +654,7 @@ impl PluckedKeyVoice {
         if let Some((v_pull4, ang4, slip4)) = self.octave_pending {
             if self.octave_stagger_left == 0 {
                 self.octave_pending = None;
-                if let (
-                    Some(os),
-                    Some(PortExciter::PluckExciter(pl4)),
-                    Some(ov),
-                    Some(oh),
-                ) = (
+                if let (Some(os), Some(PortExciter::PluckExciter(pl4)), Some(ov), Some(oh)) = (
                     &self.octave_slots,
                     &mut self.octave_pluck,
                     &self.oct_v_acc,
@@ -729,13 +671,7 @@ impl PluckedKeyVoice {
             }
         }
         if self.octave_active
-            && let (
-                Some(os),
-                Some(ow),
-                Some(PortExciter::PluckExciter(pl4)),
-                Some(ov),
-                Some(oh),
-            ) = (
+            && let (Some(os), Some(ow), Some(PortExciter::PluckExciter(pl4)), Some(ov), Some(oh)) = (
                 &mut self.octave_slots,
                 &self.oct_diss_w,
                 &mut self.octave_pluck,
@@ -876,8 +812,8 @@ impl PluckedKeyVoice {
     }
 
     pub(crate) fn energies(&self) -> (f64, f64) {
-        let mut lin = self.main_slots[0].hamiltonian_energy_j()
-            + self.main_slots[1].hamiltonian_energy_j();
+        let mut lin =
+            self.main_slots[0].hamiltonian_energy_j() + self.main_slots[1].hamiltonian_energy_j();
         if let Some(ref os) = self.octave_slots {
             lin += os[0].hamiltonian_energy_j() + os[1].hamiltonian_energy_j();
         }

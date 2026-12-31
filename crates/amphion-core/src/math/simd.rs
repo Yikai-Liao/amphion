@@ -110,6 +110,36 @@ fn dot_f32_impl<S: Simd>(simd: S, a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
+/// Computes `sum_i w[i] * (q[i]^2 + p[i]^2)` using adaptive-width `f64s` SIMD lanes.
+#[inline]
+pub fn weighted_energy_f64(level: Level, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
+    debug_assert_eq!(w.len(), q.len());
+    debug_assert_eq!(q.len(), p.len());
+    dispatch!(level, simd => weighted_energy_f64_impl(simd, w, q, p))
+}
+
+#[simd]
+fn weighted_energy_f64_impl<S: Simd>(simd: S, w: &[f64], q: &[f64], p: &[f64]) -> f64 {
+    let lanes = S::f64s::LEN;
+    let n = w.len().min(q.len()).min(p.len());
+    let vec_end = (n / lanes) * lanes;
+    let mut acc = S::f64s::splat(simd, 0.0);
+    let mut i = 0;
+    while i < vec_end {
+        let vw = S::f64s::from_slice(simd, &w[i..i + lanes]);
+        let vq = S::f64s::from_slice(simd, &q[i..i + lanes]);
+        let vp = S::f64s::from_slice(simd, &p[i..i + lanes]);
+        acc += vw * (vq * vq + vp * vp);
+        i += lanes;
+    }
+    let mut total: f64 = acc.as_slice().iter().copied().sum();
+    while i < n {
+        total += w[i] * (q[i] * q[i] + p[i] * p[i]);
+        i += 1;
+    }
+    total
+}
+
 /// Computes `sum_i a[i] * b[i] * c[i]` using adaptive-width `f64s` SIMD lanes.
 #[inline]
 pub fn dot3_f64(level: Level, a: &[f64], b: &[f64], c: &[f64]) -> f64 {
