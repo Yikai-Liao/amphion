@@ -7,11 +7,14 @@ use crate::math::{exact_oscillator_zoh_2x2, pad_to_simd, simd};
 use crate::phs::modal_sav::pad_nonlinearity;
 use crate::phs::{ModalDiscretization, PassiveSubsystem, PrimitiveUsageCounters};
 use core::ops::Range;
-use fearless_simd::{Level, dispatch, prelude::*};
-use fearless_simd_macros::simd;
-use std::f64::consts::TAU;
+use fearless_simd::Level;
+use std::f64::consts::{PI, TAU};
 
 pub use crate::phs::modal_sav::ModalNonlinearity;
+
+const MAX_EXACT_STRAIN_MODES: usize = 192;
+// Resolve the leading quartic strain energy of the highest supported spatial mode.
+const MAX_EXACT_STRAIN_GRID: usize = 4 * MAX_EXACT_STRAIN_MODES;
 
 /// Continuous physical specification used to construct a [`ModalBank`].
 #[derive(Clone, Debug)]
@@ -137,6 +140,12 @@ pub struct ModalBank {
     pub steps_executed: u64,
     /// Nonlinear SAV step counter for Gate G9 primitive-path verification.
     pub sav_steps_executed: u64,
+    dq_mid: Box<[f64]>,
+    dp_mid: Box<[f64]>,
+    q_base: Box<[f64]>,
+    p_base: Box<[f64]>,
+    q_mid_synced: Box<[f64]>,
+    p_mid_synced: Box<[f64]>,
     sample_rate_hz: f64,
     simd_level: Level,
     active_mask_hash: u64,
@@ -198,6 +207,12 @@ impl ModalBank {
             pitch_ratio: 1.0,
             steps_executed: 0,
             sav_steps_executed: 0,
+            dq_mid: z(),
+            dp_mid: z(),
+            q_base: z(),
+            p_base: z(),
+            q_mid_synced: vec![f64::NAN; padded_len].into_boxed_slice(),
+            p_mid_synced: z(),
             sample_rate_hz,
             simd_level: Level::new(),
             active_mask_hash: 0,
@@ -245,20 +260,27 @@ impl ModalBank {
         eff
     }
 
-    /// Pass 1 (PLIM-SAV-PH): SIMD midpoint predictor `A_0^{-1} b^n` into `(q_mid, p_mid)`.
+    /// Pass 1 (PLIM-SAV-PH) computes `x_mid = x + A_0^{-1} (I - A_0) x`.
+    /// Solving for the midpoint increment avoids repeatedly rounding the near-identity
+    /// contribution through the denominator. Scratch storage and SIMD kernels are shared
+    /// by all audit and damping configurations.
     #[inline]
     pub fn predict_midpoint_simd(&mut self, dt: f64) {
-        simd::predict_midpoint_f64(
-            self.simd_level,
-            dt,
-            &self.omega_prewarped,
-            &self.sigma_eff,
-            &self.inv_mid_denom,
-            &self.q,
-            &self.p,
-            &mut self.q_mid,
-            &mut self.p_mid,
-        );
+        for k in 0..self.padded_len {
+            let hw = 0.5 * dt * self.omega_prewarped[k];
+            let inv = self.inv_mid_denom[k];
+            let loss = hw * hw + dt * self.sigma_eff[k];
+            let dq = (hw * self.p[k] - hw * hw * self.q[k]) * inv;
+            let dp = (-hw * self.q[k] - loss * self.p[k]) * inv;
+            self.dq_mid[k] = dq;
+            self.dp_mid[k] = dp;
+            self.q_mid[k] = self.q[k] + dq;
+            self.p_mid[k] = self.p[k] + dp;
+        }
+        self.q_base.copy_from_slice(&self.q);
+        self.p_base.copy_from_slice(&self.p);
+        self.q_mid_synced.copy_from_slice(&self.q_mid);
+        self.p_mid_synced.copy_from_slice(&self.p_mid);
     }
 
     /// Computes symmetric port mobility `Y_ab = sum_k phi_a[k] * phi_b[k] * inv_mid_denom[k]`.
@@ -334,6 +356,7 @@ impl ModalBank {
         if start >= end {
             return;
         }
+        let synced = self.q_mid == self.q_mid_synced && self.p_mid == self.p_mid_synced;
         simd::scatter_midpoint_f64(
             self.simd_level,
             dt,
@@ -344,6 +367,22 @@ impl ModalBank {
             &mut self.q_mid[start..end],
             &mut self.p_mid[start..end],
         );
+        simd::scatter_midpoint_f64(
+            self.simd_level,
+            dt,
+            force,
+            &self.omega_prewarped[start..end],
+            &self.inv_mid_denom[start..end],
+            &access.phi[start..end],
+            &mut self.dq_mid[start..end],
+            &mut self.dp_mid[start..end],
+        );
+        if synced {
+            self.q_mid_synced[start..end].copy_from_slice(&self.q_mid[start..end]);
+            self.p_mid_synced[start..end].copy_from_slice(&self.p_mid[start..end]);
+        } else {
+            self.q_mid_synced[0] = f64::NAN;
+        }
     }
 
     /// Scatters an arbitrary modal force profile `phi` into `(q_mid, p_mid)` via adaptive SIMD.
@@ -351,13 +390,11 @@ impl ModalBank {
     /// Culled modes (`omega_prewarped[k] == 0`, `inv_mid_denom[k] == 0`) are masked automatically.
     #[inline]
     pub fn scatter_slice_midpoint_simd(&mut self, phi: &[f64], force: f64, dt: f64) {
-        if force == 0.0 {
-            return;
-        }
         let n = self.padded_len.min(phi.len());
         if n == 0 {
             return;
         }
+        let synced = self.q_mid == self.q_mid_synced && self.p_mid == self.p_mid_synced;
         simd::scatter_midpoint_f64(
             self.simd_level,
             dt,
@@ -368,6 +405,22 @@ impl ModalBank {
             &mut self.q_mid[..n],
             &mut self.p_mid[..n],
         );
+        simd::scatter_midpoint_f64(
+            self.simd_level,
+            dt,
+            force,
+            &self.omega_prewarped[..n],
+            &self.inv_mid_denom[..n],
+            &phi[..n],
+            &mut self.dq_mid[..n],
+            &mut self.dp_mid[..n],
+        );
+        if synced {
+            self.q_mid_synced[..n].copy_from_slice(&self.q_mid[..n]);
+            self.p_mid_synced[..n].copy_from_slice(&self.p_mid[..n]);
+        } else {
+            self.q_mid_synced[0] = f64::NAN;
+        }
     }
 
     /// Gathers exact `q_mid` boundary-slope effort `scale * sum_k beta_k * q_mid_k` via SIMD.
@@ -388,9 +441,9 @@ impl ModalBank {
     pub fn bridge_slope_mobility(&self, beta: &[f64], scale: f64, dt: f64) -> f64 {
         let n = self.padded_len.min(beta.len());
         let mut sum = 0.0_f64;
-        for k in 0..n {
+        for (k, &beta_k) in beta.iter().enumerate().take(n) {
             if self.omega_prewarped[k] > 0.0 {
-                let b = beta[k] * scale;
+                let b = beta_k * scale;
                 sum += b * b * (1.0 + dt * self.sigma_eff[k]) * self.inv_mid_denom[k];
             }
         }
@@ -410,10 +463,10 @@ impl ModalBank {
     ) -> f64 {
         let n = self.padded_len.min(beta.len()).min(vel_phi.len());
         let mut sum = 0.0_f64;
-        for k in 0..n {
+        for (k, &beta_k) in beta.iter().enumerate().take(n) {
             let w = self.omega_prewarped[k];
             if w > 0.0 {
-                sum += (beta[k] * scale) * vel_phi[k] * (half_dt * w) * self.inv_mid_denom[k];
+                sum += (beta_k * scale) * vel_phi[k] * (half_dt * w) * self.inv_mid_denom[k];
             }
         }
         sum
@@ -421,6 +474,9 @@ impl ModalBank {
 
     /// Scatters a boundary-slope Schur reaction `lam` through the exact midpoint adjoint into
     /// `(q_mid, p_mid)`, automatically skipping Nyquist-culled modes (`omega_prewarped[k] <= 0`).
+    /// Applying `A_0^{-1} = inv_mid_denom * [[1 + dt * sigma_eff, h * w], [-h * w, 1]]`
+    /// to the `q`-port slope reaction `[h * lam * scale * beta_k, 0]^T` yields
+    /// `(dq, dp) = (d_sig * sc, -(h * w) * sc)`, keeping the midpoint coordinates consistent.
     #[inline]
     pub fn scatter_bridge_slope(&mut self, beta: &[f64], scale: f64, lam: f64, dt: f64) {
         if lam == 0.0 || scale == 0.0 {
@@ -429,14 +485,23 @@ impl ModalBank {
         let n = self.padded_len.min(beta.len());
         let h = 0.5 * dt;
         let h_v_scale = h * lam * scale;
-        for k in 0..n {
+        let synced = self.q_mid == self.q_mid_synced && self.p_mid == self.p_mid_synced;
+        for (k, &beta_k) in beta.iter().enumerate().take(n) {
             let w = self.omega_prewarped[k];
             if w > 0.0 {
                 let d_sig = 1.0 + dt * self.sigma_eff[k];
-                let sc = h_v_scale * beta[k] * self.inv_mid_denom[k];
+                let sc = h_v_scale * beta_k * self.inv_mid_denom[k];
+                self.dq_mid[k] += d_sig * sc;
+                self.dp_mid[k] -= (h * w) * sc;
                 self.q_mid[k] += d_sig * sc;
                 self.p_mid[k] -= (h * w) * sc;
             }
+        }
+        if synced {
+            self.q_mid_synced.copy_from_slice(&self.q_mid);
+            self.p_mid_synced.copy_from_slice(&self.p_mid);
+        } else {
+            self.q_mid_synced[0] = f64::NAN;
         }
     }
 
@@ -444,13 +509,25 @@ impl ModalBank {
     #[inline]
     pub fn reflect_state_simd(&mut self) {
         self.steps_executed += 1;
-        simd::reflect_state_f64(
-            self.simd_level,
-            &mut self.q,
-            &mut self.p,
-            &self.q_mid,
-            &self.p_mid,
-        );
+        if self.q == self.q_base
+            && self.p == self.p_base
+            && self.q_mid == self.q_mid_synced
+            && self.p_mid == self.p_mid_synced
+        {
+            simd::axpy_f64(self.simd_level, 2.0, &self.dq_mid, &mut self.q);
+            simd::axpy_f64(self.simd_level, 2.0, &self.dp_mid, &mut self.p);
+        } else {
+            simd::reflect_state_f64(
+                self.simd_level,
+                &mut self.q,
+                &mut self.p,
+                &self.q_mid,
+                &self.p_mid,
+            );
+        }
+        if !self.q_mid_synced.is_empty() {
+            self.q_mid_synced[0] = f64::NAN;
+        }
     }
 
     /// Pass 3 (single-port fast path): scatters `force` into `(q_mid, p_mid)` and reflects state.
@@ -563,11 +640,8 @@ impl ModalBank {
                 let one_m_e2_cos2 = one_m_e2 + e2 * (2.0 * s_wd * s_wd);
                 let inv_w02 = 1.0 / (w0 * w0);
                 let i_const = 0.5 * (a * a + b * b) * one_m_e2;
-                let i_cos = 0.5
-                    * sig
-                    * (a * a - b * b)
-                    * inv_w02
-                    * (sig * one_m_e2_cos2 + wd * e2 * sin2);
+                let i_cos =
+                    0.5 * sig * (a * a - b * b) * inv_w02 * (sig * one_m_e2_cos2 + wd * e2 * sin2);
                 let i_sin = sig * a * b * inv_w02 * (wd * one_m_e2_cos2 - sig * e2 * sin2);
                 total += (m * (i_const + i_cos + i_sin)).max(0.0);
             } else if sig > w0 + 1e-12 {
@@ -710,6 +784,8 @@ impl ModalBank {
         self.inv_mid_denom[k] = 0.0;
         (self.a_qq[k], self.a_qp[k], self.a_pq[k], self.a_pp[k]) = (0.0, 0.0, 0.0, 0.0);
         (self.zoh_q[k], self.zoh_v[k], self.q[k], self.p[k]) = (0.0, 0.0, 0.0, 0.0);
+        self.dq_mid[k] = 0.0;
+        self.dp_mid[k] = 0.0;
         (self.q_mid[k], self.p_mid[k]) = (0.0, 0.0);
     }
 
@@ -768,6 +844,11 @@ impl PassiveSubsystem for ModalBank {
         self.p.fill(0.0);
         self.q_mid.fill(0.0);
         self.p_mid.fill(0.0);
+        self.dq_mid.fill(0.0);
+        self.dp_mid.fill(0.0);
+        if !self.q_mid_synced.is_empty() {
+            self.q_mid_synced[0] = f64::NAN;
+        }
         self.sync_sav_from_state();
     }
 
@@ -794,17 +875,19 @@ impl PassiveSubsystem for ModalBank {
     }
 }
 
-/// Shared mass-normalized 2-polarization Kirchhoff–Carrier quartic axial-tension SAV
-/// (Ducceschi & Bilbao *JSV* 2019; Risse, Hélie & Bilbao *DAFx* 2025).
+/// Shared mass-normalized 2-polarization exact transverse-strain SAV
+/// (Ducceschi, Russo & Webb, *Proc. DAFx* 2026, Eqs. 4-19).
 ///
-/// # Potential & Information Hiding
-/// Enforces the exact coupled axial-stretching potential
-/// `V(q_v, q_h) = (alpha / 4) * (S_v + S_h)^2` with
-/// `S_b = sum_{omega_b[k] > 0} gamma_b[k] * (q_b[k] / omega_b[k])^2` and a single scalar
-/// auxiliary variable `r_sav = sqrt(2 * (V + shift_c0))`, capturing the physical
-/// `2 * S_v * S_h` cross-polarization tension coupling (whirling pitch glide & energy transfer).
-/// Hides SIMD gradient assembly, DAFx25 skew-symmetric drift regulation, and active-mode
-/// masking across retuning and Nyquist culling.
+/// # Potential and information hiding
+/// Integrates `V = (EA_eff - T_0) / 2 * integral (sqrt(1 + z_v^2 + z_h^2) - 1)^2 dx`
+/// using midpoint spatial quadrature, where `z_b` is the displacement slope. Every active
+/// finite-frequency coordinate with positive prepared omega participates, including
+/// coordinates retaining zero basis columns. The `N`-point midpoint rule on `[0, 1]` integrates
+/// `cos(2 * r * pi * xi)` without aliasing for `1 <= r < N` (odd harmonics vanish by
+/// symmetry). Thus `N >= 4 * M` de-aliases the strain Taylor series through sextic order
+/// (`r_max = 3 * M < 4 * M`) for all `M <= 192`, and converges the full non-polynomial
+/// integrand and gradient on physical string slope profiles. A shared scalar `r_sav = sqrt(2 * (V + shift_c0))` couples both polarizations.
+/// Hides basis assembly, SIMD midpoint operations, drift regulation and active-mode masking.
 ///
 /// # Contract
 /// Both coupled [`ModalBank`]s must use `PrewarpedCayley` or `RationalCayley` unit-energy
@@ -812,25 +895,27 @@ impl PassiveSubsystem for ModalBank {
 /// [`Self::step_dual_pol`] or
 /// [`crate::phs::UnilateralBarrierBedSav::step_bed_with_coupled_quartic_sav`] preserves the
 /// discrete Hamiltonian `H_v + H_h + 0.5 * r_sav^2` to machine precision (`< 1e-12`) with zero
-/// heap allocation.
+/// heap allocation. Rebuild geometry after changing the banks' modal basis.
 ///
-/// # Failure Semantics
-/// [`Self::new`] rejects negative or non-finite `alpha`/`drift_lambda`, non-positive or
-/// non-finite `shift_c0`, or negative/non-finite `gamma` entries.
+/// # Failure semantics
+/// [`Self::new`] rejects non-finite parameters, `EA_eff < T_0`, non-positive tension,
+/// mass density, length or energy shift, negative drift gain, and active coordinates
+/// beyond the exact-strain basis capacity.
 #[derive(Clone, Debug)]
 pub struct CoupledQuarticSav {
-    /// Nonlinear axial stretching stiffness `alpha >= 0` (`EA_eff / (2 * L)`).
-    pub alpha: f64,
     /// Strict positivity shift `C_0 > 0` (`J`).
     pub shift_c0: f64,
     /// Risse–Hélie–Bilbao (*DAFx* 2025) skew-symmetric drift-regulator gain `lambda >= 0`.
     pub drift_lambda: f64,
-    /// Vertical-polarization modal strain weights `gamma_v[k] >= 0` (SIMD-padded).
-    pub gamma_v: Box<[f64]>,
-    /// Horizontal-polarization modal strain weights `gamma_h[k] >= 0` (SIMD-padded).
-    pub gamma_h: Box<[f64]>,
     g_v_scratch: Box<[f64]>,
     g_h_scratch: Box<[f64]>,
+    exact_g: f64,
+    exact_h_grid: f64,
+    exact_grid_points: usize,
+    exact_modes_v: usize,
+    exact_modes_h: usize,
+    exact_rx_v: Box<[f64]>,
+    exact_rx_h: Box<[f64]>,
     /// Single shared scalar auxiliary variable `r_sav = sqrt(2 * (V + C_0))`.
     pub r_sav: f64,
     /// Step execution counter for Gate G9 primitive verification.
@@ -838,66 +923,213 @@ pub struct CoupledQuarticSav {
 }
 
 impl CoupledQuarticSav {
-    /// Constructs a validated, SIMD-padded [`CoupledQuarticSav`] initialized at rest.
+    /// Constructs the exact transverse-strain SAV at rest from finite SI geometry.
+    /// Requires `EA_eff >= tension_n > 0`, positive density, length and energy shift,
+    /// and a non-negative drift gain. Invalid geometry returns an error.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        alpha: f64,
+        ea_eff: f64,
+        tension_n: f64,
+        linear_mass_kg_m: f64,
+        length_m: f64,
         shift_c0: f64,
         drift_lambda: f64,
-        gamma_v: &[f64],
-        gamma_h: &[f64],
+        bank_v: &ModalBank,
+        bank_h: &ModalBank,
     ) -> Result<Self, &'static str> {
-        if !alpha.is_finite()
-            || alpha < 0.0
-            || !shift_c0.is_finite()
+        if !shift_c0.is_finite()
             || shift_c0 <= 0.0
             || !drift_lambda.is_finite()
             || drift_lambda < 0.0
         {
-            return Err("CoupledQuarticSav requires finite alpha >= 0, shift_c0 > 0, drift_lambda >= 0");
+            return Err("exact-strain SAV requires finite shift_c0 > 0 and drift_lambda >= 0");
         }
-        if gamma_v.iter().chain(gamma_h).any(|&g| !g.is_finite() || g < 0.0) {
-            return Err("CoupledQuarticSav gamma weights must be finite and non-negative");
-        }
-        let len_v = pad_to_simd(gamma_v.len());
-        let len_h = pad_to_simd(gamma_h.len());
-        let mut gv = vec![0.0_f64; len_v].into_boxed_slice();
-        let mut gh = vec![0.0_f64; len_h].into_boxed_slice();
-        gv[..gamma_v.len()].copy_from_slice(gamma_v);
-        gh[..gamma_h.len()].copy_from_slice(gamma_h);
-        Ok(Self {
-            alpha,
+        let mut sav = Self {
             shift_c0,
             drift_lambda,
-            gamma_v: gv,
-            gamma_h: gh,
-            g_v_scratch: vec![0.0_f64; len_v].into_boxed_slice(),
-            g_h_scratch: vec![0.0_f64; len_h].into_boxed_slice(),
+            g_v_scratch: vec![0.0; bank_v.padded_len.max(MAX_EXACT_STRAIN_MODES)]
+                .into_boxed_slice(),
+            g_h_scratch: vec![0.0; bank_h.padded_len.max(MAX_EXACT_STRAIN_MODES)]
+                .into_boxed_slice(),
+            exact_g: 0.0,
+            exact_h_grid: 0.0,
+            exact_grid_points: 0,
+            exact_modes_v: 0,
+            exact_modes_h: 0,
+            exact_rx_v: vec![0.0; MAX_EXACT_STRAIN_GRID * MAX_EXACT_STRAIN_MODES]
+                .into_boxed_slice(),
+            exact_rx_h: vec![0.0; MAX_EXACT_STRAIN_GRID * MAX_EXACT_STRAIN_MODES]
+                .into_boxed_slice(),
             r_sav: (2.0 * shift_c0).sqrt(),
             steps_executed: 0,
-        })
+        };
+        sav.set_exact_strain_geometry(
+            ea_eff,
+            tension_n,
+            linear_mass_kg_m,
+            length_m,
+            bank_v,
+            bank_h,
+        )?;
+        Ok(sav)
     }
 
-    /// Updates `alpha` and strain weights `(gamma_v, gamma_h)` in place without allocating.
-    pub fn set_geometry(&mut self, alpha: f64, gamma_v: &[f64], gamma_h: &[f64]) {
-        if alpha.is_finite() && alpha >= 0.0 {
-            self.alpha = alpha;
+    /// Updates pointwise geometrically exact transverse strain from validated SI geometry.
+    /// Builds the spatial basis in place and rejects excess active modal order before
+    /// changing geometry. Inactive coordinates preserve their original spatial indices.
+    pub fn set_exact_strain_geometry(
+        &mut self,
+        ea_eff: f64,
+        tension_n: f64,
+        linear_mass_kg_m: f64,
+        length_m: f64,
+        bank_v: &ModalBank,
+        bank_h: &ModalBank,
+    ) -> Result<(), &'static str> {
+        let g = ea_eff - tension_n;
+        if !ea_eff.is_finite()
+            || !tension_n.is_finite()
+            || tension_n <= 0.0
+            || !linear_mass_kg_m.is_finite()
+            || !length_m.is_finite()
+            || linear_mass_kg_m <= 0.0
+            || length_m <= 0.0
+            || !g.is_finite()
+            || g < 0.0
+            || !self.shift_c0.is_finite()
+            || self.shift_c0 <= 0.0
+        {
+            return Err(
+                "exact-strain geometry requires finite non-negative G and positive SI geometry/shift",
+            );
         }
-        self.gamma_v.fill(0.0);
-        for (dst, &src) in self.gamma_v.iter_mut().zip(gamma_v) {
-            *dst = if src.is_finite() && src >= 0.0 { src } else { 0.0 };
+        let active_mode_span = |bank: &ModalBank| {
+            bank.freq_hz
+                .iter()
+                .zip(&bank.omega_prewarped)
+                .rposition(|(f, w)| f.is_finite() && *w > 0.0)
+                .map_or(0, |k| k + 1)
+        };
+        let modes_v = active_mode_span(bank_v);
+        let modes_h = active_mode_span(bank_h);
+        if modes_v > MAX_EXACT_STRAIN_MODES || modes_h > MAX_EXACT_STRAIN_MODES {
+            return Err("active modes exceed exact-strain basis capacity");
         }
-        self.gamma_h.fill(0.0);
-        for (dst, &src) in self.gamma_h.iter_mut().zip(gamma_h) {
-            *dst = if src.is_finite() && src >= 0.0 { src } else { 0.0 };
+        self.exact_g = g;
+        self.exact_grid_points = (4 * modes_v.max(modes_h)).max(128);
+        self.exact_h_grid = length_m / self.exact_grid_points as f64;
+        self.exact_modes_v = modes_v;
+        self.exact_modes_h = modes_h;
+        let norm = (2.0 / (linear_mass_kg_m * length_m)).sqrt();
+        self.exact_rx_v.fill(0.0);
+        self.exact_rx_h.fill(0.0);
+        for l in 0..self.exact_grid_points {
+            let xi = (l as f64 + 0.5) / self.exact_grid_points as f64;
+            for k in 0..self.exact_modes_v {
+                if bank_v.freq_hz[k].is_finite() && bank_v.omega_prewarped[k] > 0.0 {
+                    let n = (k + 1) as f64;
+                    self.exact_rx_v[l * MAX_EXACT_STRAIN_MODES + k] =
+                        norm * n * PI / length_m * (n * PI * xi).cos();
+                }
+            }
+            for k in 0..self.exact_modes_h {
+                if bank_h.freq_hz[k].is_finite() && bank_h.omega_prewarped[k] > 0.0 {
+                    let n = (k + 1) as f64;
+                    self.exact_rx_h[l * MAX_EXACT_STRAIN_MODES + k] =
+                        norm * n * PI / length_m * (n * PI * xi).cos();
+                }
+            }
         }
+        Ok(())
     }
 
-    /// Exact coupled quartic stretching potential `V(q_v, q_h) = (alpha / 4) * (S_v + S_h)^2` (`J`).
+    fn exact_strain_eval(
+        &self,
+        bank_v: &ModalBank,
+        bank_h: &ModalBank,
+        midpoint: bool,
+        mut grad_v: Option<&mut [f64]>,
+        mut grad_h: Option<&mut [f64]>,
+    ) -> f64 {
+        let qv = if midpoint { &bank_v.q_mid } else { &bank_v.q };
+        let qh = if midpoint { &bank_h.q_mid } else { &bank_h.q };
+        if let Some(g) = grad_v.as_deref_mut() {
+            g.fill(0.0);
+        }
+        if let Some(g) = grad_h.as_deref_mut() {
+            g.fill(0.0);
+        }
+        let nv = self.exact_modes_v;
+        let nh = self.exact_modes_h;
+        let mut xv = [0.0_f64; MAX_EXACT_STRAIN_MODES];
+        let mut xh = [0.0_f64; MAX_EXACT_STRAIN_MODES];
+        for k in 0..nv {
+            xv[k] = qv[k] * bank_v.inv_omega_prewarped[k];
+        }
+        for k in 0..nh {
+            xh[k] = qh[k] * bank_h.inv_omega_prewarped[k];
+        }
+        let level = bank_v.simd_level();
+        let mut v = 0.0;
+        for l in 0..self.exact_grid_points {
+            let row = l * MAX_EXACT_STRAIN_MODES;
+            let zv_l = simd::dot_f64(level, &self.exact_rx_v[row..row + nv], &xv[..nv]);
+            let zh_l = simd::dot_f64(level, &self.exact_rx_h[row..row + nh], &xh[..nh]);
+            let z2 = zv_l * zv_l + zh_l * zh_l;
+            let r = (1.0 + z2).sqrt();
+            let dr = z2 / (r + 1.0);
+            let stress = self.exact_g * dr / r;
+            v += 0.5 * self.exact_g * dr * dr;
+            if let Some(g) = grad_v.as_deref_mut() {
+                simd::axpy_f64(
+                    level,
+                    stress * zv_l * self.exact_h_grid,
+                    &self.exact_rx_v[row..row + nv],
+                    &mut g[..nv],
+                );
+            }
+            if let Some(g) = grad_h.as_deref_mut() {
+                simd::axpy_f64(
+                    level,
+                    stress * zh_l * self.exact_h_grid,
+                    &self.exact_rx_h[row..row + nh],
+                    &mut g[..nh],
+                );
+            }
+        }
+        v * self.exact_h_grid
+    }
+
+    /// Evaluates the exact-strain potential and its power-conjugate displacement gradients.
+    /// In Amphion's unit-energy coordinates `q_k = omega_tilde_k * x_k` and
+    /// `p_k = dx_k/dt`, these outputs satisfy `dV/dt = r * sum(g_k * p_k)` with
+    /// `r = sqrt(2 * (V + C_0))` and `g_k = (dV/dx_k) / r`.
+    /// Returns an error when either output buffer is shorter than its active basis.
+    pub fn exact_strain_power_gradient(
+        &self,
+        bank_v: &ModalBank,
+        bank_h: &ModalBank,
+        grad_v: &mut [f64],
+        grad_h: &mut [f64],
+    ) -> Result<f64, &'static str> {
+        if grad_v.len() < self.exact_modes_v || grad_h.len() < self.exact_modes_h {
+            return Err("exact-strain gradient buffers must cover all active modes");
+        }
+        let v = self.exact_strain_eval(bank_v, bank_h, false, Some(grad_v), Some(grad_h));
+        let inv_r = 1.0 / (2.0 * (v + self.shift_c0)).max(1.0e-30).sqrt();
+        for g in grad_v.iter_mut().take(self.exact_modes_v) {
+            *g *= inv_r;
+        }
+        for g in grad_h.iter_mut().take(self.exact_modes_h) {
+            *g *= inv_r;
+        }
+        Ok(v)
+    }
+
+    /// Coupled exact transverse-strain potential (`J`).
     #[inline]
     pub fn potential(&self, bank_v: &ModalBank, bank_h: &ModalBank) -> f64 {
-        let s_v = self.strain_sum(&bank_v.q, &bank_v.inv_omega_prewarped, &self.gamma_v);
-        let s_h = self.strain_sum(&bank_h.q, &bank_h.inv_omega_prewarped, &self.gamma_h);
-        0.25 * self.alpha * (s_v + s_h) * (s_v + s_h)
+        self.exact_strain_eval(bank_v, bank_h, false, None, None)
     }
 
     /// Recomputes `r_sav = sqrt(2 * (V(q_v, q_h) + shift_c0))` from current bank states.
@@ -913,17 +1145,6 @@ impl CoupledQuarticSav {
         0.5 * self.r_sav * self.r_sav
     }
 
-    #[inline]
-    fn strain_sum(&self, q: &[f64], inv_omega: &[f64], gamma: &[f64]) -> f64 {
-        let n = q.len().min(inv_omega.len()).min(gamma.len());
-        let mut s = 0.0_f64;
-        for k in 0..n {
-            let x = q[k] * inv_omega[k];
-            s += gamma[k] * x * x;
-        }
-        s
-    }
-
     /// Evaluates coupled SAV gradients at the already-predicted linear midpoints `(q_mid, p_mid)`
     /// into internal scratch buffers, returning `(r_old, s0, m_gg, delta_kc)`.
     pub(crate) fn prepare_midpoint_gradients(
@@ -932,43 +1153,52 @@ impl CoupledQuarticSav {
         bank_h: &ModalBank,
         dt: f64,
     ) -> (f64, f64, f64, f64) {
-        let nv = bank_v.padded_len.min(self.gamma_v.len());
-        let nh = bank_h.padded_len.min(self.gamma_h.len());
-        let s_v = self.strain_sum(&bank_v.q_mid[..nv], &bank_v.inv_omega_prewarped[..nv], &self.gamma_v[..nv]);
-        let s_h = self.strain_sum(&bank_h.q_mid[..nh], &bank_h.inv_omega_prewarped[..nh], &self.gamma_h[..nh]);
-        let s_tot = s_v + s_h;
-        let v_pot = 0.25 * self.alpha * s_tot * s_tot;
-        let coeff = self.alpha * s_tot;
-        let denom_e = (2.0 * (v_pot + self.shift_c0)).max(1e-30).sqrt();
-        let inv_denom_e = 1.0 / denom_e;
+        let nv = bank_v.padded_len.min(self.g_v_scratch.len());
+        let nh = bank_h.padded_len.min(self.g_h_scratch.len());
+        let (inv_denom_e, reg_scale) = {
+            let mut exact_gv = [0.0_f64; MAX_EXACT_STRAIN_MODES];
+            let mut exact_gh = [0.0_f64; MAX_EXACT_STRAIN_MODES];
+            let v = self.exact_strain_eval(
+                bank_v,
+                bank_h,
+                true,
+                Some(&mut exact_gv),
+                Some(&mut exact_gh),
+            );
+            let n_v = self
+                .exact_modes_v
+                .min(self.g_v_scratch.len())
+                .min(exact_gv.len());
+            let n_h = self
+                .exact_modes_h
+                .min(self.g_h_scratch.len())
+                .min(exact_gh.len());
+            self.g_v_scratch.fill(0.0);
+            self.g_h_scratch.fill(0.0);
+            self.g_v_scratch[..n_v].copy_from_slice(&exact_gv[..n_v]);
+            self.g_h_scratch[..n_h].copy_from_slice(&exact_gh[..n_h]);
+            let denom = (2.0 * (v + self.shift_c0)).max(1e-30).sqrt();
+            let level = bank_v.simd_level();
+            let reg = if self.drift_lambda > 0.0 {
+                let current = self.potential(bank_v, bank_h);
+                let eps = self.r_sav - (2.0 * (current + self.shift_c0)).max(1e-30).sqrt();
+                let norm = simd::dot_f64(level, &bank_v.p_mid[..nv], &bank_v.p_mid[..nv])
+                    + simd::dot_f64(level, &bank_h.p_mid[..nh], &bank_h.p_mid[..nh])
+                    + 1e-18;
+                -self.drift_lambda * eps / norm
+            } else {
+                0.0
+            };
+            (1.0 / denom, reg)
+        };
+        for k in 0..nv {
+            self.g_v_scratch[k] = self.g_v_scratch[k] * inv_denom_e + reg_scale * bank_v.p_mid[k];
+        }
+        for k in 0..nh {
+            self.g_h_scratch[k] = self.g_h_scratch[k] * inv_denom_e + reg_scale * bank_h.p_mid[k];
+        }
 
         let level = bank_v.simd_level();
-        let reg_scale = if self.drift_lambda > 0.0 {
-            let v_curr = self.potential(bank_v, bank_h);
-            let denom_curr = (2.0 * (v_curr + self.shift_c0)).max(1e-30).sqrt();
-            let eps_drift = self.r_sav - denom_curr;
-            let v_norm2 = simd::dot_f64(level, &bank_v.p_mid[..nv], &bank_v.p_mid[..nv])
-                + simd::dot_f64(level, &bank_h.p_mid[..nh], &bank_h.p_mid[..nh])
-                + 1e-18;
-            -self.drift_lambda * eps_drift / v_norm2
-        } else {
-            0.0
-        };
-
-        self.g_v_scratch.fill(0.0);
-        for k in 0..nv {
-            if bank_v.omega_prewarped[k] > 0.0 {
-                let raw = coeff * self.gamma_v[k] * (bank_v.q_mid[k] * bank_v.inv_omega_prewarped[k]);
-                self.g_v_scratch[k] = raw * inv_denom_e + reg_scale * bank_v.p_mid[k];
-            }
-        }
-        self.g_h_scratch.fill(0.0);
-        for k in 0..nh {
-            if bank_h.omega_prewarped[k] > 0.0 {
-                let raw = coeff * self.gamma_h[k] * (bank_h.q_mid[k] * bank_h.inv_omega_prewarped[k]);
-                self.g_h_scratch[k] = raw * inv_denom_e + reg_scale * bank_h.p_mid[k];
-            }
-        }
 
         let s0 = simd::dot_f64(level, &self.g_v_scratch[..nv], &bank_v.p_mid[..nv])
             + simd::dot_f64(level, &self.g_h_scratch[..nh], &bank_h.p_mid[..nh]);
@@ -1001,7 +1231,19 @@ impl CoupledQuarticSav {
         r_mid: f64,
         dt: f64,
     ) -> f64 {
-        self.r_sav = 2.0 * r_mid - self.r_sav;
+        let dr_mid = r_mid - self.r_sav;
+        self.commit_midpoint_scatter_with_dr(bank_v, bank_h, r_mid, dr_mid, dt)
+    }
+
+    fn commit_midpoint_scatter_with_dr(
+        &mut self,
+        bank_v: &mut ModalBank,
+        bank_h: &mut ModalBank,
+        r_mid: f64,
+        dr_mid: f64,
+        dt: f64,
+    ) -> f64 {
+        self.r_sav += 2.0 * dr_mid;
         bank_v.scatter_slice_midpoint_simd(&self.g_v_scratch, -r_mid, dt);
         bank_h.scatter_slice_midpoint_simd(&self.g_h_scratch, -r_mid, dt);
         self.steps_executed += 1;
@@ -1013,7 +1255,7 @@ impl CoupledQuarticSav {
         diss
     }
 
-    /// Advances one unforced coupled 2-polarization Kirchhoff–Carrier SAV midpoint step,
+    /// Advances one unforced coupled 2-polarization exact-strain SAV midpoint step,
     /// returning exact physical modal dissipation (`J`, `>= 0`).
     #[inline]
     pub fn step_dual_pol(
@@ -1025,13 +1267,9 @@ impl CoupledQuarticSav {
         self.step_dual_pol_with_lin_energy(bank_v, bank_h, dt).0
     }
 
-    /// Same as [`Self::step_dual_pol`], also returning post-step linear modal energy (`J`)
-    /// accumulated in registers during Pass 3 (zero extra memory pass for sleep gating).
-    ///
-    /// Fuses linear midpoint prediction, strain-energy summation, DAFx25 drift regulation,
-    /// gradient scatter, cancellation-free midpoint reflection (`q + 2*hw*p_mid`,
-    /// `p - 2*(hw*q_mid + dt*sigma*p_mid + h*r_mid*g)`), physical dissipation, and linear
-    /// energy into 3 branchless `fearless_simd` passes under a single runtime SIMD dispatch.
+    /// Same as [`Self::step_dual_pol`], also returning post-step linear modal energy (`J`).
+    /// Uses the banks' SIMD prediction, scatter and reflection operations, shared SIMD
+    /// reductions and the pointwise exact-strain gradient with power-balanced drift regulation.
     pub fn step_dual_pol_with_lin_energy(
         &mut self,
         bank_v: &mut ModalBank,
@@ -1041,298 +1279,14 @@ impl CoupledQuarticSav {
         debug_assert!(bank_v.nonlinear.is_none() && bank_h.nonlinear.is_none());
         debug_assert_ne!(bank_v.discretization, ModalDiscretization::ExactZoh);
         debug_assert_ne!(bank_h.discretization, ModalDiscretization::ExactZoh);
-        let level = bank_v.simd_level();
-        let (diss, lin_e) = dispatch!(level, simd => self.step_dual_pol_simd(simd, bank_v, bank_h, dt));
-        (diss, lin_e)
-    }
-
-    #[simd]
-    fn step_dual_pol_simd<S: Simd>(
-        &mut self,
-        simd: S,
-        bank_v: &mut ModalBank,
-        bank_h: &mut ModalBank,
-        dt: f64,
-    ) -> (f64, f64) {
+        bank_v.predict_midpoint_simd(dt);
+        bank_h.predict_midpoint_simd(dt);
         let h = 0.5 * dt;
-        let nv = bank_v.padded_len.min(self.gamma_v.len());
-        let nh = bank_h.padded_len.min(self.gamma_h.len());
-        let need_drift = self.drift_lambda > 0.0;
-        let v_h = S::f64s::splat(simd, h);
-        let v_two = S::f64s::splat(simd, 2.0);
-        let v_dt = S::f64s::splat(simd, dt);
-
-        #[inline(always)]
-        fn predict_and_strain_simd<S: Simd>(
-            simd: S,
-            bank: &mut ModalBank,
-            gamma: &[f64],
-            n: usize,
-            h: f64,
-            v_h: S::f64s,
-            need_drift: bool,
-        ) -> (f64, f64, f64) {
-            let lanes = S::f64s::LEN;
-            let vec_end = (n / lanes) * lanes;
-            let mut sm = S::f64s::splat(simd, 0.0);
-            let mut sc = S::f64s::splat(simd, 0.0);
-            let mut pn = S::f64s::splat(simd, 0.0);
-            let mut i = 0;
-            while i < vec_end {
-                let hw = v_h * S::f64s::from_slice(simd, &bank.omega_prewarped[i..i + lanes]);
-                let inv_d = S::f64s::from_slice(simd, &bank.inv_mid_denom[i..i + lanes]);
-                let qk = S::f64s::from_slice(simd, &bank.q[i..i + lanes]);
-                let pk = S::f64s::from_slice(simd, &bank.p[i..i + lanes]);
-                let pm = (pk - hw * qk) * inv_d;
-                let qm = qk + hw * pm;
-                qm.store_slice(&mut bank.q_mid[i..i + lanes]);
-                pm.store_slice(&mut bank.p_mid[i..i + lanes]);
-                let iw = S::f64s::from_slice(simd, &bank.inv_omega_prewarped[i..i + lanes]);
-                let g = S::f64s::from_slice(simd, &gamma[i..i + lanes]);
-                let xm = qm * iw;
-                sm += g * xm * xm;
-                if need_drift {
-                    let xc = qk * iw;
-                    sc += g * xc * xc;
-                    pn += pm * pm;
-                }
-                i += lanes;
-            }
-            let mut s_mid: f64 = sm.as_slice().iter().copied().sum();
-            let mut s_cur: f64 = sc.as_slice().iter().copied().sum();
-            let mut p_norm: f64 = pn.as_slice().iter().copied().sum();
-            while i < n {
-                let hw = h * bank.omega_prewarped[i];
-                let qk = bank.q[i];
-                let pk = bank.p[i];
-                let pm = (pk - hw * qk) * bank.inv_mid_denom[i];
-                let qm = qk + hw * pm;
-                bank.q_mid[i] = qm;
-                bank.p_mid[i] = pm;
-                let iw = bank.inv_omega_prewarped[i];
-                let g = gamma[i];
-                let xm = qm * iw;
-                s_mid += g * xm * xm;
-                if need_drift {
-                    let xc = qk * iw;
-                    s_cur += g * xc * xc;
-                    p_norm += pm * pm;
-                }
-                i += 1;
-            }
-            (s_mid, s_cur, p_norm)
-        }
-
-        // Pass 1: fused linear midpoint prediction + strain sums + velocity norm.
-        let (sv_mid, sv_cur, pv_norm2) =
-            predict_and_strain_simd(simd, bank_v, &self.gamma_v, nv, h, v_h, need_drift);
-        let (sh_mid, sh_cur, ph_norm2) =
-            predict_and_strain_simd(simd, bank_h, &self.gamma_h, nh, h, v_h, need_drift);
-
-        let s_tot = sv_mid + sh_mid;
-        let v_pot = 0.25 * self.alpha * s_tot * s_tot;
-        let coeff = self.alpha * s_tot;
-        let inv_denom_e = 1.0 / (2.0 * (v_pot + self.shift_c0)).max(1e-30).sqrt();
-        let reg_scale = if need_drift {
-            let s_cur = sv_cur + sh_cur;
-            let v_curr = 0.25 * self.alpha * s_cur * s_cur;
-            let denom_curr = (2.0 * (v_curr + self.shift_c0)).max(1e-30).sqrt();
-            -self.drift_lambda * (self.r_sav - denom_curr) / (pv_norm2 + ph_norm2 + 1e-18)
-        } else {
-            0.0
-        };
-        let c_grad = coeff * inv_denom_e;
-        let v_cgrad = S::f64s::splat(simd, c_grad);
-        let v_reg = S::f64s::splat(simd, reg_scale);
-
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_grad_bank_simd<S: Simd>(
-            simd: S,
-            bank: &ModalBank,
-            gamma: &[f64],
-            g_out: &mut [f64],
-            n: usize,
-            c_grad: f64,
-            reg_scale: f64,
-            v_cgrad: S::f64s,
-            v_reg: S::f64s,
-        ) -> (f64, f64) {
-            let lanes = S::f64s::LEN;
-            let vec_end = (n / lanes) * lanes;
-            let mut s_acc = S::f64s::splat(simd, 0.0);
-            let mut m_acc = S::f64s::splat(simd, 0.0);
-            let mut i = 0;
-            while i < vec_end {
-                let pm = S::f64s::from_slice(simd, &bank.p_mid[i..i + lanes]);
-                let qm = S::f64s::from_slice(simd, &bank.q_mid[i..i + lanes]);
-                let iw = S::f64s::from_slice(simd, &bank.inv_omega_prewarped[i..i + lanes]);
-                let g = S::f64s::from_slice(simd, &gamma[i..i + lanes]);
-                let inv_d = S::f64s::from_slice(simd, &bank.inv_mid_denom[i..i + lanes]);
-                let gk = v_cgrad * g * (qm * iw) + v_reg * pm;
-                gk.store_slice(&mut g_out[i..i + lanes]);
-                s_acc += gk * pm;
-                m_acc += gk * gk * inv_d;
-                i += lanes;
-            }
-            let mut s0: f64 = s_acc.as_slice().iter().copied().sum();
-            let mut m_gg: f64 = m_acc.as_slice().iter().copied().sum();
-            while i < n {
-                let pm = bank.p_mid[i];
-                let gk = c_grad * gamma[i] * (bank.q_mid[i] * bank.inv_omega_prewarped[i])
-                    + reg_scale * pm;
-                g_out[i] = gk;
-                s0 += gk * pm;
-                m_gg += gk * gk * bank.inv_mid_denom[i];
-                i += 1;
-            }
-            (s0, m_gg)
-        }
-
-        // Pass 2: fused branchless SAV gradients + s0 + m_gg (culled modes have iw == 0 and pm == 0).
-        let (sv0, mv_gg) = eval_grad_bank_simd(
-            simd,
-            bank_v,
-            &self.gamma_v,
-            &mut self.g_v_scratch,
-            nv,
-            c_grad,
-            reg_scale,
-            v_cgrad,
-            v_reg,
-        );
-        let (sh0, mh_gg) = eval_grad_bank_simd(
-            simd,
-            bank_h,
-            &self.gamma_h,
-            &mut self.g_h_scratch,
-            nh,
-            c_grad,
-            reg_scale,
-            v_cgrad,
-            v_reg,
-        );
-        let s0 = sv0 + sh0;
-        let m_gg = mv_gg + mh_gg;
-
-        let r_old = self.r_sav;
-        let r_mid = (r_old + h * s0) / (1.0 + h * h * m_gg);
-        self.r_sav = 2.0 * r_mid - r_old;
-        let h_neg_r = -h * r_mid;
-        let dt_r = dt * r_mid;
-        let lossless = bank_v.lossless_audit && bank_h.lossless_audit;
-        let v_h_neg_r = S::f64s::splat(simd, h_neg_r);
-        let v_dt_r = S::f64s::splat(simd, dt_r);
-
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn scatter_reflect_bank_simd<S: Simd>(
-            simd: S,
-            bank: &mut ModalBank,
-            g_buf: &[f64],
-            n: usize,
-            h: f64,
-            dt: f64,
-            h_neg_r: f64,
-            dt_r: f64,
-            v_h: S::f64s,
-            v_two: S::f64s,
-            v_dt: S::f64s,
-            v_h_neg_r: S::f64s,
-            v_dt_r: S::f64s,
-            lossless: bool,
-        ) -> (f64, f64) {
-            let lanes = S::f64s::LEN;
-            let vec_end = (n / lanes) * lanes;
-            let mut d_acc = S::f64s::splat(simd, 0.0);
-            let mut e_acc = S::f64s::splat(simd, 0.0);
-            let mut i = 0;
-            while i < vec_end {
-                let hw = v_h * S::f64s::from_slice(simd, &bank.omega_prewarped[i..i + lanes]);
-                let gk = S::f64s::from_slice(simd, &g_buf[i..i + lanes]);
-                let inv_d = S::f64s::from_slice(simd, &bank.inv_mid_denom[i..i + lanes]);
-                let dp = v_h_neg_r * gk * inv_d;
-                let qm = S::f64s::from_slice(simd, &bank.q_mid[i..i + lanes]) + dp * hw;
-                let pm = S::f64s::from_slice(simd, &bank.p_mid[i..i + lanes]) + dp;
-                let qk = S::f64s::from_slice(simd, &bank.q[i..i + lanes]);
-                let pk = S::f64s::from_slice(simd, &bank.p[i..i + lanes]);
-                // Cancellation-free midpoint reflection: preserves exact < 1e-14 conservation on low bass modes.
-                let qn = qk + v_two * hw * pm;
-                let pn = if lossless {
-                    pk - (v_two * hw * qm + v_dt_r * gk)
-                } else {
-                    let sig = S::f64s::from_slice(simd, &bank.sigma_eff[i..i + lanes]);
-                    d_acc += sig * pm * pm;
-                    pk - (v_two * (hw * qm + v_dt * sig * pm) + v_dt_r * gk)
-                };
-                qn.store_slice(&mut bank.q[i..i + lanes]);
-                pn.store_slice(&mut bank.p[i..i + lanes]);
-                e_acc += qn * qn + pn * pn;
-                i += lanes;
-            }
-            let mut diss_sum: f64 = d_acc.as_slice().iter().copied().sum();
-            let mut e_sum: f64 = e_acc.as_slice().iter().copied().sum();
-            while i < n {
-                let hw = h * bank.omega_prewarped[i];
-                let gk = g_buf[i];
-                let dp = h_neg_r * gk * bank.inv_mid_denom[i];
-                let qm = bank.q_mid[i] + dp * hw;
-                let pm = bank.p_mid[i] + dp;
-                let qn = bank.q[i] + 2.0 * hw * pm;
-                let pn = if lossless {
-                    bank.p[i] - (2.0 * hw * qm + dt_r * gk)
-                } else {
-                    let sig = bank.sigma_eff[i];
-                    diss_sum += sig * pm * pm;
-                    bank.p[i] - (2.0 * (hw * qm + dt * sig * pm) + dt_r * gk)
-                };
-                bank.q[i] = qn;
-                bank.p[i] = pn;
-                e_sum += qn * qn + pn * pn;
-                i += 1;
-            }
-            (diss_sum, e_sum)
-        }
-
-        // Pass 3: fused gradient scatter + cancellation-free reflection + dissipation + energy.
-        let (dv, ev2) = scatter_reflect_bank_simd(
-            simd,
-            bank_v,
-            &self.g_v_scratch,
-            nv,
-            h,
-            dt,
-            h_neg_r,
-            dt_r,
-            v_h,
-            v_two,
-            v_dt,
-            v_h_neg_r,
-            v_dt_r,
-            lossless,
-        );
-        let (dh, eh2) = scatter_reflect_bank_simd(
-            simd,
-            bank_h,
-            &self.g_h_scratch,
-            nh,
-            h,
-            dt,
-            h_neg_r,
-            dt_r,
-            v_h,
-            v_two,
-            v_dt,
-            v_h_neg_r,
-            v_dt_r,
-            lossless,
-        );
-        self.steps_executed += 1;
-        bank_v.steps_executed += 1;
-        bank_h.steps_executed += 1;
-        bank_v.sav_steps_executed += 1;
-        bank_h.sav_steps_executed += 1;
-        let diss = if lossless { 0.0 } else { 2.0 * dt * (dv + dh) };
-        (diss, 0.5 * (ev2 + eh2))
+        let (r_old, s0, m_gg, delta) = self.prepare_midpoint_gradients(bank_v, bank_h, dt);
+        let dr_mid = (h * s0 - h * h * m_gg * r_old) / delta;
+        let r_mid = r_old + dr_mid;
+        let diss = self.commit_midpoint_scatter_with_dr(bank_v, bank_h, r_mid, dr_mid, dt);
+        let lin_e = bank_v.hamiltonian_energy_j() + bank_h.hamiltonian_energy_j();
+        (diss, lin_e)
     }
 }

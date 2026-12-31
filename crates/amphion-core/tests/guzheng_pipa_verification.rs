@@ -47,7 +47,10 @@ fn guzheng_lossless_conservation_power_balance_and_isolated_left_hand_bend() {
         gz.process_block(&mut l, &mut r);
     }
     let e0 = gz.energy_ledger().total_j();
-    assert!(e0.is_finite() && e0 > 1e-10, "guzheng lossless energy too small: {e0:.3e}");
+    assert!(
+        e0.is_finite() && e0 > 1e-10,
+        "guzheng lossless energy too small: {e0:.3e}"
+    );
     let mut max_rel_drift = 0.0_f64;
     for _ in 0..32 {
         gz.process_block(&mut l, &mut r);
@@ -143,7 +146,10 @@ fn pipa_lossless_conservation_power_balance_lunzhi_and_sealed_body_signature() {
         pipa.process_block(&mut l, &mut r);
     }
     let e0 = pipa.energy_ledger().total_j();
-    assert!(e0.is_finite() && e0 > 1e-10, "pipa lossless energy too small: {e0:.3e}");
+    assert!(
+        e0.is_finite() && e0 > 1e-10,
+        "pipa lossless energy too small: {e0:.3e}"
+    );
     let mut max_rel_drift = 0.0_f64;
     for _ in 0..32 {
         pipa.process_block(&mut l, &mut r);
@@ -286,7 +292,11 @@ fn modal_rayleigh_3d_spatial_imaging_guzheng_and_pipa_sealed_array() {
     pp.note_on(57, 0.85);
     for _ in 0..256 {
         let _ = pp.step_frame_f64();
-        assert_eq!(pp.last_cavity_rad(), 0.0, "sealed Pipa emitted soundhole cavity radiation");
+        assert_eq!(
+            pp.last_cavity_rad(),
+            0.0,
+            "sealed Pipa emitted soundhole cavity radiation"
+        );
     }
     let (pl, pr) = measure_lr(&mut pp, 60, 0.25);
     assert!(pl > 1e-4 && pr > 1e-4 && pl.is_finite() && pr.is_finite());
@@ -329,13 +339,23 @@ fn raw_close_mic_levels_smoke_check() {
     measure(
         "guzheng_f",
         &mut gz,
-        &[(0, 50, 0.78), (60, 57, 0.74), (120, 62, 0.80), (180, 69, 0.76)],
+        &[
+            (0, 50, 0.78),
+            (60, 57, 0.74),
+            (120, 62, 0.80),
+            (180, 69, 0.76),
+        ],
     );
     let mut pp = Pipa::new(SR_48K).expect("build Pipa");
     measure(
         "pipa_f",
         &mut pp,
-        &[(0, 45, 0.80), (60, 52, 0.76), (120, 57, 0.82), (180, 62, 0.78)],
+        &[
+            (0, 45, 0.80),
+            (60, 52, 0.76),
+            (120, 57, 0.82),
+            (180, 62, 0.78),
+        ],
     );
 }
 
@@ -352,7 +372,10 @@ fn assert_energy_theorems(label: &str, inst: &mut dyn Instrument, note: u8, bend
         inst.process_block(&mut l, &mut r);
     }
     let e0 = inst.energy_ledger().total_j();
-    assert!(e0.is_finite() && e0 > 1e-10, "{label}: lossless energy too small ({e0:.3e})");
+    assert!(
+        e0.is_finite() && e0 > 1e-10,
+        "{label}: lossless energy too small ({e0:.3e})"
+    );
     let mut max_g2_drift = 0.0_f64;
     for _ in 0..32 {
         inst.process_block(&mut l, &mut r);
@@ -614,8 +637,17 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
         let (base_l, base_r) = render_phrase(inst);
         let baseline = get_base(inst).expect("body_bptt_baseline");
         assert_eq!(baseline.n_modes(), 128, "{label}: expected 128 top modes");
-        assert_eq!(baseline.fdn_channels(), 16, "{label}: expected 16 FDN channels");
-        assert!(baseline.sigma_s_inv.iter().all(|&s| s.is_finite() && s > 0.0));
+        assert_eq!(
+            baseline.fdn_channels(),
+            16,
+            "{label}: expected 16 FDN channels"
+        );
+        assert!(
+            baseline
+                .sigma_s_inv
+                .iter()
+                .all(|&s| s.is_finite() && s > 0.0)
+        );
 
         // 1. Identity BPTT preset must reproduce baseline output bit-identically in f32.
         let id_preset = PassiveBodyBpttPreset::identity(
@@ -632,7 +664,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             .iter()
             .zip(&id_l)
             .chain(base_r.iter().zip(&id_r))
-            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+            .fold(0.0_f64, |acc, (&a, &b)| {
+                acc.max((f64::from(a) - f64::from(b)).abs())
+            });
         assert!(
             max_id_diff < 1e-6,
             "{label}: identity BPTT preset differed from baseline by {max_id_diff:.3e}"
@@ -672,7 +706,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             .iter()
             .zip(&mod1_l)
             .chain(base_r.iter().zip(&mod1_r))
-            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+            .fold(0.0_f64, |acc, (&a, &b)| {
+                acc.max((f64::from(a) - f64::from(b)).abs())
+            });
         assert!(
             max_mod_diff > 1e-4,
             "{label}: non-trivial BPTT preset had negligible effect ({max_mod_diff:.3e})"
@@ -685,7 +721,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             .iter()
             .zip(&mod2_l)
             .chain(mod1_r.iter().zip(&mod2_r))
-            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+            .fold(0.0_f64, |acc, (&a, &b)| {
+                acc.max((f64::from(a) - f64::from(b)).abs())
+            });
         assert!(
             max_repeat_diff == 0.0,
             "{label}: repeated BPTT application drifted by {max_repeat_diff:.3e}"
@@ -714,7 +752,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             .iter()
             .zip(&dyn_mod_l)
             .chain(mod1_r.iter().zip(&dyn_mod_r))
-            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+            .fold(0.0_f64, |acc, (&a, &b)| {
+                acc.max((f64::from(a) - f64::from(b)).abs())
+            });
         assert!(
             dyn_match_diff == 0.0,
             "{label}: dyn apply_body_bptt_preset(Some) differed from inherent call by {dyn_match_diff:.3e}"
@@ -740,7 +780,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
             .iter()
             .zip(&cleared_l)
             .chain(base_r.iter().zip(&cleared_r))
-            .fold(0.0_f64, |acc, (&a, &b)| acc.max((f64::from(a) - f64::from(b)).abs()));
+            .fold(0.0_f64, |acc, (&a, &b)| {
+                acc.max((f64::from(a) - f64::from(b)).abs())
+            });
         assert!(
             max_clear_diff < 1e-7,
             "{label}: dyn apply_body_bptt_preset(None) failed to restore Stage-1 output (diff={max_clear_diff:.3e})"
@@ -815,8 +857,14 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
         };
         let (dry_l, dry_r, dry_wave) = render(inst, 0.0);
         let (wet_l, wet_r, wet_wave) = render(inst, 0.5);
-        assert_eq!(dry_wave, 0.0, "{label}: room_mix=0.0 leaked FDN wave energy {dry_wave:.3e}");
-        assert!(wet_wave > 0.0, "{label}: room_mix=0.5 produced zero FDN wave energy");
+        assert_eq!(
+            dry_wave, 0.0,
+            "{label}: room_mix=0.0 leaked FDN wave energy {dry_wave:.3e}"
+        );
+        assert!(
+            wet_wave > 0.0,
+            "{label}: room_mix=0.5 produced zero FDN wave energy"
+        );
 
         let mut dry_sq = 0.0_f64;
         let mut diff_sq = 0.0_f64;
@@ -838,7 +886,9 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
         }
         let wet_dry_db = 10.0 * (diff_sq / dry_sq.max(1e-24)).log10();
         let corr = lr / (ll * rr).sqrt().max(1e-24);
-        eprintln!("{label}: wet-dry={wet_dry_db:.2} dB, stereo_corr={corr:.3}, dry_wave={dry_wave:.1e}");
+        eprintln!(
+            "{label}: wet-dry={wet_dry_db:.2} dB, stereo_corr={corr:.3}, dry_wave={dry_wave:.1e}"
+        );
         assert!(
             wet_dry_db > -24.0,
             "{label}: studio FDN too quiet at room_mix=0.5 (wet-dry={wet_dry_db:.2} dB <= -24 dB)"
@@ -846,9 +896,17 @@ fn guzheng_and_pipa_stage2_bptt_overlay_and_studio_fdn_contract() {
     };
 
     let mut gz_fdn = Guzheng::new(SR_48K).expect("build Guzheng");
-    measure_fdn("guzheng", &mut gz_fdn, &[(0, 50, 0.80), (80, 62, 0.78), (160, 69, 0.82)]);
+    measure_fdn(
+        "guzheng",
+        &mut gz_fdn,
+        &[(0, 50, 0.80), (80, 62, 0.78), (160, 69, 0.82)],
+    );
     let mut pp_fdn = Pipa::new(SR_48K).expect("build Pipa");
-    measure_fdn("pipa", &mut pp_fdn, &[(0, 45, 0.82), (80, 52, 0.78), (160, 57, 0.84)]);
+    measure_fdn(
+        "pipa",
+        &mut pp_fdn,
+        &[(0, 45, 0.82), (80, 52, 0.78), (160, 57, 0.84)],
+    );
 }
 
 fn measure_initial_pluck_polarization(
@@ -859,9 +917,15 @@ fn measure_initial_pluck_polarization(
     expect_positive_angle: bool,
 ) {
     if expect_positive_angle {
-        assert!(angle > 0.0, "{label}: expected positive angle, got {angle:.4}");
+        assert!(
+            angle > 0.0,
+            "{label}: expected positive angle, got {angle:.4}"
+        );
     } else {
-        assert!(angle < 0.0, "{label}: expected negative angle, got {angle:.4}");
+        assert!(
+            angle < 0.0,
+            "{label}: expected negative angle, got {angle:.4}"
+        );
     }
     assert!(
         angle.cos() > 0.0,
@@ -915,7 +979,10 @@ fn assert_technique_g2_g3_and_zero_alloc(
         assert!(l.iter().chain(&r).all(|v| v.is_finite()));
     }
     let e0 = inst.energy_ledger().total_j();
-    assert!(e0.is_finite() && e0 > 1e-10, "{label}: lossless energy too small ({e0:.3e})");
+    assert!(
+        e0.is_finite() && e0 > 1e-10,
+        "{label}: lossless energy too small ({e0:.3e})"
+    );
     let mut max_g2_drift = 0.0_f64;
     for _ in 0..32 {
         inst.process_block(&mut l, &mut r);
@@ -960,7 +1027,7 @@ fn assert_technique_g2_g3_and_zero_alloc(
 
 #[test]
 fn signed_pluck_polarizations_and_master_techniques_conservation() {
-    // (a1) Pipa 弹 (seq 1, index +1) vs 挑 (seq 2, thumb -1) on open A3 (string 3, MIDI 57).
+    // (a1) Pipa pluck direction A (seq 1, index +1) vs direction B (seq 2, thumb -1) on open A3 (string 3, MIDI 57).
     let mut pp_tan = Pipa::new(SR_48K).expect("build Pipa tan");
     pp_tan.note_on(57, 0.85);
     assert!(pp_tan.strings()[3].pluck.engaged);
@@ -980,10 +1047,10 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     let mut r = [0.0_f32; 128];
     pp_tiao.note_on(45, 0.50); // Consume seq 1 on string 0
     for _ in 0..20 {
-        // Advance ~53 ms (> 38 ms saofu window) so seq 2 tests normal 弹挑 alternation.
+        // Advance ~53 ms (> 38 ms saofu window) so seq 2 tests normal direction alternation alternation.
         pp_tiao.process_block(&mut l, &mut r);
     }
-    pp_tiao.note_on(57, 0.85); // seq 2 (even -> thumb 挑 inward, -1.0) on open string 3
+    pp_tiao.note_on(57, 0.85); // seq 2 (even -> thumb inward, -1.0) on open string 3
     for _ in 0..80 {
         if pp_tiao.strings()[3].pluck.engaged {
             break;
@@ -991,25 +1058,35 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
         let _ = pp_tiao.step_frame_f64();
     }
     let st_tiao_pre = &pp_tiao.strings()[3];
-    assert!(st_tiao_pre.pluck.engaged, "pipa_tiao failed to engage after sympathetic plant");
+    assert!(
+        st_tiao_pre.pluck.engaged,
+        "pipa_tiao failed to engage after sympathetic plant"
+    );
     let ang_tiao = st_tiao_pre.pluck.pluck_angle_rad;
-    let vv_tiao_pre = st_tiao_pre.vert_bank.gather_port_velocity(&st_tiao_pre.pluck_v_acc);
-    let vh_tiao_pre = st_tiao_pre.horiz_bank.gather_port_velocity(&st_tiao_pre.pluck_h_acc);
+    let vv_tiao_pre = st_tiao_pre
+        .vert_bank
+        .gather_port_velocity(&st_tiao_pre.pluck_v_acc);
+    let vh_tiao_pre = st_tiao_pre
+        .horiz_bank
+        .gather_port_velocity(&st_tiao_pre.pluck_h_acc);
     let pv0_tiao_pre = st_tiao_pre.vert_bank.p[0];
     let ph0_tiao_pre = st_tiao_pre.horiz_bank.p[0];
     let _ = pp_tiao.step_frame_f64();
     let st_tiao = &pp_tiao.strings()[3];
     let dvv_tiao = st_tiao.vert_bank.gather_port_velocity(&st_tiao.pluck_v_acc) - vv_tiao_pre;
-    let dvh_tiao = st_tiao.horiz_bank.gather_port_velocity(&st_tiao.pluck_h_acc) - vh_tiao_pre;
+    let dvh_tiao = st_tiao
+        .horiz_bank
+        .gather_port_velocity(&st_tiao.pluck_h_acc)
+        - vh_tiao_pre;
     let dpv0_tiao = st_tiao.vert_bank.p[0] - pv0_tiao_pre;
     let dph0_tiao = st_tiao.horiz_bank.p[0] - ph0_tiao_pre;
     measure_initial_pluck_polarization("pipa_tiao", dvv_tiao, dvh_tiao, ang_tiao, false);
     assert!(
         pv0_tan > 0.0 && dpv0_tiao > 0.0 && ph0_tan * dph0_tiao < 0.0,
-        "pipa 弹/挑 modal momentum sign mismatch: pv=({pv0_tan:.3e}, {dpv0_tiao:.3e}), ph=({ph0_tan:.3e}, {dph0_tiao:.3e})"
+        "pipa pluck direction modal momentum sign mismatch: pv=({pv0_tan:.3e}, {dpv0_tiao:.3e}), ph=({ph0_tan:.3e}, {dph0_tiao:.3e})"
     );
 
-    // Verify 5-finger 轮指 authentic order 食(+) -> 中(+) -> 名(+) -> 小(+) -> 大(-).
+    // Verify five-finger alternating pluck order with positive-positive-positive-positive-negative signs.
     let mut pp_lz = Pipa::new(SR_48K).expect("build Pipa lunzhi");
     let mut lz_signs = Vec::new();
     for _ in 0..5 {
@@ -1025,7 +1102,10 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
             }
             let _ = pp_lz.step_frame_f64();
         }
-        assert!(pp_lz.strings()[s_idx].pluck.engaged, "lunzhi pluck failed to engage");
+        assert!(
+            pp_lz.strings()[s_idx].pluck.engaged,
+            "lunzhi pluck failed to engage"
+        );
         lz_signs.push(pp_lz.strings()[s_idx].pluck.pluck_angle_rad.signum());
         for _ in 0..4 {
             pp_lz.process_block(&mut l, &mut r);
@@ -1033,7 +1113,7 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     }
     assert_eq!(lz_signs, vec![1.0, 1.0, 1.0, 1.0, -1.0]);
 
-    // (a2) Guzheng 托 (+1) vs 劈 (-1) during 摇指 on A4 (string 13, MIDI 69).
+    // (a2) Guzheng direction A (+1) vs direction B (-1) during tremolo on A4 (string 13, MIDI 69).
     let mut gz = Guzheng::new(SR_48K).expect("build Guzheng");
     gz.note_on(69, 0.85);
     let ang_tuo = gz.strings()[13].pluck.pluck_angle_rad;
@@ -1047,23 +1127,26 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     let pv0_tuo = st_tuo.vert_bank.p[0];
     measure_initial_pluck_polarization("guzheng_tuo", vv_tuo, vh_tuo, ang_tuo, true);
 
-    // Trigger fortissimo 劈 (-1) following a pianissimo 托 (+1) inside the 135 ms 摇指 window
-    // so the 36x stronger negative horizontal 劈 draw unambiguously dominates residual vibration.
+    // Trigger fortissimo direction B (-1) following a pianissimo direction A (+1) inside the 135 ms tremolo window
+    // so the 36x stronger negative horizontal direction-B draw unambiguously dominates residual vibration.
     let mut gz_pi = Guzheng::new(SR_48K).expect("build Guzheng pi");
-    gz_pi.note_on(69, 0.05); // pianissimo 托 (+1)
+    gz_pi.note_on(69, 0.05); // pianissimo direction A (+1)
     for _ in 0..2 {
         gz_pi.process_block(&mut l, &mut r);
     }
-    gz_pi.note_on(69, 1.0); // fortissimo 劈 (-1)
+    gz_pi.note_on(69, 1.0); // fortissimo direction B (-1)
     for _ in 0..40 {
         if gz_pi.strings()[13].pluck.engaged {
             break;
         }
         let _ = gz_pi.step_frame_f64();
     }
-    assert!(gz_pi.strings()[13].pluck.engaged, "guzheng 劈 failed to engage after plant contact");
+    assert!(
+        gz_pi.strings()[13].pluck.engaged,
+        "guzheng direction B failed to engage after plant contact"
+    );
     let ang_pi = gz_pi.strings()[13].pluck.pluck_angle_rad;
-    // Step 16 frames (~0.33 ms) so the approaching 劈 nail catches up to the recoiling A4 string
+    // Step 16 frames (~0.33 ms) so the approaching direction-B nail catches up to the recoiling A4 string
     // and builds unmistakable positive vertical + negative horizontal draw momentum.
     for _ in 0..16 {
         let _ = gz_pi.step_frame_f64();
@@ -1076,10 +1159,10 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     measure_initial_pluck_polarization("guzheng_pi", vv_pi, vh_pi, ang_pi, false);
     assert!(
         pv0_tuo > 0.0 && pv0_pi > 0.0 && ph0_tuo * ph0_pi < 0.0,
-        "guzheng 托/劈 modal momentum sign mismatch: pv=({pv0_tuo:.3e}, {pv0_pi:.3e}), ph=({ph0_tuo:.3e}, {ph0_pi:.3e})"
+        "guzheng direction momentum sign mismatch: pv=({pv0_tuo:.3e}, {pv0_pi:.3e}), ph=({ph0_tuo:.3e}, {ph0_pi:.3e})"
     );
 
-    // (a3) Verify 刮奏 ascending (+1) vs descending (-1) and 扫拂 ascending (+1) vs descending (-1).
+    // (a3) Verify ascending vs descending glissando and outward vs inward sweep directions.
     let mut gz_gz = Guzheng::new(SR_48K).expect("build Guzheng guazou");
     gz_gz.note_on(62, 0.78); // s_idx 10
     for _ in 0..5 {
@@ -1094,7 +1177,7 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     let gz_dn_ang = gz_gz.strings()[9].pluck.pluck_angle_rad;
     assert!(
         gz_up_ang > 0.0 && gz_dn_ang < 0.0,
-        "guzheng 刮奏 direction signs wrong: up={gz_up_ang:.4}, down={gz_dn_ang:.4}"
+        "guzheng glissando direction signs wrong: up={gz_up_ang:.4}, down={gz_dn_ang:.4}"
     );
 
     let mut pp_sf = Pipa::new(SR_48K).expect("build Pipa saofu");
@@ -1102,16 +1185,16 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     for _ in 0..4 {
         pp_sf.process_block(&mut l, &mut r);
     }
-    pp_sf.note_on(57, 0.80); // s_idx 3 (> 0, dt_any ~10.7 ms < 38 ms -> 扫 outward +1)
+    pp_sf.note_on(57, 0.80); // s_idx 3 (> 0, dt_any ~10.7 ms < 38 ms -> outward +1)
     let sf_up_ang = pp_sf.strings()[3].pluck.pluck_angle_rad;
     for _ in 0..4 {
         pp_sf.process_block(&mut l, &mut r);
     }
-    pp_sf.note_on(52, 0.80); // s_idx 2 (< 3, fresh string, dt_any ~10.7 ms < 38 ms -> 拂 inward -1)
+    pp_sf.note_on(52, 0.80); // s_idx 2 (< 3, fresh string, dt_any ~10.7 ms < 38 ms -> inward -1)
     let sf_dn_ang = pp_sf.strings()[2].pluck.pluck_angle_rad;
     assert!(
         sf_up_ang > 0.0 && sf_dn_ang < 0.0,
-        "pipa 扫拂 direction signs wrong: up={sf_up_ang:.4}, down={sf_dn_ang:.4}"
+        "pipa sweep direction signs wrong: up={sf_up_ang:.4}, down={sf_dn_ang:.4}"
     );
 
     // (b) Exact G2 (< 1e-12), G3 (< 1e-13), finiteness, and zero-alloc for all 4 techniques.
@@ -1119,13 +1202,28 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     assert_technique_g2_g3_and_zero_alloc(
         "pipa_lunzhi",
         &mut pp,
-        &[(0, 64, 0.84), (4, 64, 0.82), (8, 64, 0.85), (12, 64, 0.80), (16, 64, 0.88), (20, 64, 0.83)],
+        &[
+            (0, 64, 0.84),
+            (4, 64, 0.82),
+            (8, 64, 0.85),
+            (12, 64, 0.80),
+            (16, 64, 0.88),
+            (20, 64, 0.83),
+        ],
         48,
     );
     assert_technique_g2_g3_and_zero_alloc(
         "pipa_saofu",
         &mut pp,
-        &[(0, 45, 0.86), (3, 50, 0.84), (6, 52, 0.85), (9, 57, 0.88), (13, 52, 0.82), (16, 50, 0.80), (19, 45, 0.83)],
+        &[
+            (0, 45, 0.86),
+            (3, 50, 0.84),
+            (6, 52, 0.85),
+            (9, 57, 0.88),
+            (13, 52, 0.82),
+            (16, 50, 0.80),
+            (19, 45, 0.83),
+        ],
         48,
     );
 
@@ -1133,13 +1231,28 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
     assert_technique_g2_g3_and_zero_alloc(
         "guzheng_yaozhi",
         &mut gz_tech,
-        &[(0, 69, 0.82), (4, 69, 0.80), (8, 69, 0.84), (12, 69, 0.78), (16, 69, 0.85), (20, 69, 0.81)],
+        &[
+            (0, 69, 0.82),
+            (4, 69, 0.80),
+            (8, 69, 0.84),
+            (12, 69, 0.78),
+            (16, 69, 0.85),
+            (20, 69, 0.81),
+        ],
         48,
     );
     assert_technique_g2_g3_and_zero_alloc(
         "guzheng_guazou",
         &mut gz_tech,
-        &[(0, 50, 0.80), (4, 52, 0.79), (8, 54, 0.81), (12, 57, 0.82), (16, 59, 0.83), (20, 57, 0.78), (24, 54, 0.77)],
+        &[
+            (0, 50, 0.80),
+            (4, 52, 0.79),
+            (8, 54, 0.81),
+            (12, 57, 0.82),
+            (16, 59, 0.83),
+            (20, 57, 0.78),
+            (24, 54, 0.77),
+        ],
         48,
     );
 }
@@ -1148,26 +1261,27 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
 fn pluck_fret_geometry_and_open_pipa_zero_fret_clipping() {
     use amphion_core::instruments::chordophones::ClassicalGuitar;
 
-    let check_static_fret_ratio = |label: &str, st: &amphion_core::instruments::chordophones::plucked::PluckedString| {
-        let (mut num, mut den) = (0.0_f64, 0.0_f64);
-        for k in 0..st.n_vert {
-            let w = st.vert_bank.omega_prewarped[k];
-            if w > 0.0 {
-                let inv_w2 = 1.0 / (w * w);
-                let pp = st.pluck_v_acc.phi[k];
-                let pf = st.fret_acc[0].phi[k];
-                num += pp * pf * inv_w2;
-                den += pp * pp * inv_w2;
+    let check_static_fret_ratio =
+        |label: &str, st: &amphion_core::instruments::chordophones::plucked::PluckedString| {
+            let (mut num, mut den) = (0.0_f64, 0.0_f64);
+            for k in 0..st.n_vert {
+                let w = st.vert_bank.omega_prewarped[k];
+                if w > 0.0 {
+                    let inv_w2 = 1.0 / (w * w);
+                    let pp = st.pluck_v_acc.phi[k];
+                    let pf = st.fret_acc[0].phi[k];
+                    num += pp * pf * inv_w2;
+                    den += pp * pp * inv_w2;
+                }
             }
-        }
-        assert!(den > 0.0);
-        let ratio = (num / den).abs();
-        eprintln!("{label}: static fret/pluck deflection ratio = {:.4}", ratio);
-        assert!(
-            ratio <= 0.15,
-            "{label}: fret sits too close to pluck point (ratio={ratio:.4} > 0.15)"
-        );
-    };
+            assert!(den > 0.0);
+            let ratio = (num / den).abs();
+            eprintln!("{label}: static fret/pluck deflection ratio = {:.4}", ratio);
+            assert!(
+                ratio <= 0.15,
+                "{label}: fret sits too close to pluck point (ratio={ratio:.4} > 0.15)"
+            );
+        };
 
     // Pipa open A2 (`beta ~ 0.091`) and extreme bridge-side pluck (`beta = 0.06`).
     let pp = Pipa::new(SR_48K).expect("build Pipa");
@@ -1216,7 +1330,11 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
     // Symmetric mode counts covering min(0.44*sr, 16 kHz) up to 192 modes (zero 16-mode BLIT cap).
     let f_cap = (0.44 * SR_48K).min(16_000.0);
     for st in gz.strings() {
-        assert_eq!(st.n_vert, st.n_horiz, "string MIDI {} n_vert != n_horiz", st.spec.open_midi);
+        assert_eq!(
+            st.n_vert, st.n_horiz,
+            "string MIDI {} n_vert != n_horiz",
+            st.spec.open_midi
+        );
         let expected = ((f_cap / st.spec.open_freq_hz).ceil() as usize)
             .next_multiple_of(8)
             .clamp(24, 192);
@@ -1237,11 +1355,12 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
     for (k, xk) in x_modes.iter_mut().enumerate() {
         *xk = 0.002 * (0.5 * mu * len).sqrt() / ((k + 1) as f64).powf(1.25);
     }
-    // Midpoint quadrature of int_0^L (dw/dx)^2 dx using mass-normalized phi_k'(x).
+    // Midpoint quadrature of the pointwise Green-Lagrange transverse strain potential.
     let n_quad = 4096_usize;
     let dx = len / n_quad as f64;
     let norm = (2.0 / (mu * len)).sqrt();
-    let mut slope_sq_int = 0.0_f64;
+    let g_exact = (ea_eff - st.spec.tension_n).max(0.0);
+    let mut v_continuum = 0.0_f64;
     for i in 0..n_quad {
         let x = (i as f64 + 0.5) * dx;
         let mut dw_dx = 0.0_f64;
@@ -1249,9 +1368,9 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
             let kn = (k + 1) as f64 * PI / len;
             dw_dx += norm * kn * (kn * x).cos() * xk;
         }
-        slope_sq_int += dw_dx * dw_dx * dx;
+        let r = (1.0 + dw_dx * dw_dx).sqrt();
+        v_continuum += 0.5 * g_exact * (r - 1.0) * (r - 1.0) * dx;
     }
-    let v_continuum = (ea_eff / (8.0 * len)) * slope_sq_int * slope_sq_int;
 
     let st_chk = &gz_chk.strings()[0];
     let mut bank_v = st_chk.vert_bank.clone();
@@ -1272,16 +1391,26 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
     kc.sync_from_state(&bank_v, &bank_h);
     let v_vert = kc.sav_energy_j() - shift_c0;
     let rel_v = (v_vert / v_continuum - 1.0).abs();
-    eprintln!("KC SAV vert: V_bank={v_vert:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_v:.3e}");
-    assert!(rel_v < 1e-9, "KC SAV vert mismatch vs continuum: rel_err={rel_v:.3e}");
+    eprintln!(
+        "Exact strain vert: V_bank={v_vert:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_v:.3e}"
+    );
+    assert!(
+        rel_v < 1e-9,
+        "Exact strain vert mismatch vs continuum: rel_err={rel_v:.3e}"
+    );
 
     bank_v.q.fill(0.0);
     populate(&mut bank_h, 1.0);
     kc.sync_from_state(&bank_v, &bank_h);
     let v_horiz = kc.sav_energy_j() - shift_c0;
     let rel_h = (v_horiz / v_continuum - 1.0).abs();
-    eprintln!("KC SAV horiz: V_bank={v_horiz:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_h:.3e}");
-    assert!(rel_h < 1e-9, "KC SAV horiz mismatch vs continuum: rel_err={rel_h:.3e}");
+    eprintln!(
+        "Exact strain horiz: V_bank={v_horiz:.6e} J, V_cont={v_continuum:.6e} J, rel_err={rel_h:.3e}"
+    );
+    assert!(
+        rel_h < 1e-9,
+        "Exact strain horiz mismatch vs continuum: rel_err={rel_h:.3e}"
+    );
 
     // Coupled 2-polarization continuum parity verifying exact (S_v + S_h)^2 = S_v^2 + 2 S_v S_h + S_h^2!
     let scale_h = 0.75_f64;
@@ -1289,17 +1418,25 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
     populate(&mut bank_h, scale_h);
     kc.sync_from_state(&bank_v, &bank_h);
     let v_coupled = kc.sav_energy_j() - shift_c0;
-    let v_coupled_cont = (ea_eff / (8.0 * len))
-        * (slope_sq_int * (1.0 + scale_h * scale_h)).powi(2);
+    let mut v_coupled_cont = 0.0_f64;
+    for i in 0..n_quad {
+        let x = (i as f64 + 0.5) * dx;
+        let mut dw_dx = 0.0_f64;
+        for (k, &xk) in x_modes.iter().enumerate() {
+            let kn = (k + 1) as f64 * PI / len;
+            dw_dx += norm * kn * (kn * x).cos() * xk;
+        }
+        let r = (1.0 + (1.0 + scale_h * scale_h) * dw_dx * dw_dx).sqrt();
+        v_coupled_cont += 0.5 * g_exact * (r - 1.0) * (r - 1.0) * dx;
+    }
     let rel_c = (v_coupled / v_coupled_cont - 1.0).abs();
-    let cross_expected = 2.0 * scale_h * scale_h * v_continuum;
-    let cross_actual = v_coupled - v_vert - scale_h.powi(4) * v_horiz;
     eprintln!(
-        "KC SAV 2-pol coupled: V={v_coupled:.6e} J, V_cont={v_coupled_cont:.6e} J, rel_err={rel_c:.3e}, cross_err={:.3e}",
-        (cross_actual / cross_expected - 1.0).abs()
+        "Exact strain 2-pol coupled: V={v_coupled:.6e} J, V_cont={v_coupled_cont:.6e} J, rel_err={rel_c:.3e}"
     );
-    assert!(rel_c < 1e-9, "KC SAV coupled 2-pol mismatch vs continuum: rel_err={rel_c:.3e}");
-    assert!((cross_actual / cross_expected - 1.0).abs() < 1e-9);
+    assert!(
+        rel_c < 1e-9,
+        "Exact strain coupled 2-pol mismatch vs continuum: rel_err={rel_c:.3e}"
+    );
 
     // 2. Measure realistic forte D2 pitch glide (3..60 cents) via upward zero-crossings of mode 1.
     gz.set_macros(&MacroParams {
@@ -1320,7 +1457,10 @@ fn kirchhoff_carrier_sav_continuum_parity_and_guzheng_d2_pitch_glide() {
                 crossings.push((i - 1) as f64 + frac);
             }
         }
-        assert!(crossings.len() >= 4, "insufficient crossings in [{lo}, {hi})");
+        assert!(
+            crossings.len() >= 4,
+            "insufficient crossings in [{lo}, {hi})"
+        );
         let periods = (crossings.len() - 1) as f64;
         let span_s = (crossings[crossings.len() - 1] - crossings[0]) / SR_48K;
         periods / span_s
@@ -1342,8 +1482,16 @@ fn plucked_zero_external_work_after_release() {
     let mut l = [0.0_f32; 128];
     let mut r = [0.0_f32; 128];
     for (label, mut inst, note) in [
-        ("guzheng_D3", Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>, 50_u8),
-        ("pipa_A2", Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>, 45_u8),
+        (
+            "guzheng_D3",
+            Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>,
+            50_u8,
+        ),
+        (
+            "pipa_A2",
+            Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>,
+            45_u8,
+        ),
     ] {
         // 1. Dry mode: strictly zero post-release external work and zero feed-forward room wave energy.
         inst.set_macros(&MacroParams {
@@ -1396,7 +1544,10 @@ fn plucked_zero_external_work_after_release() {
             let tot = led.total_j();
             let scale = prev_tot.max(tot).max(led.external_work_j.abs()).max(1e-12);
             let rel = (tot - prev_tot + led.dissipated_j - led.external_work_j).abs() / scale;
-            assert!(rel < 1e-12, "{label} (wet): ledger residual {rel:.3e} >= 1e-12");
+            assert!(
+                rel < 1e-12,
+                "{label} (wet): ledger residual {rel:.3e} >= 1e-12"
+            );
             prev_inst_e = inst_e;
             prev_tot = tot;
         }
@@ -1423,8 +1574,16 @@ fn hertz_reduced_radius_and_guzheng_pipa_macro_ledger() {
     let mut l = [0.0_f32; 128];
     let mut r = [0.0_f32; 128];
     for (label, mut inst, note) in [
-        ("guzheng_macro_g3", Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>, 67_u8),
-        ("pipa_macro_g3", Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>, 55_u8),
+        (
+            "guzheng_macro_g3",
+            Box::new(Guzheng::new(SR_48K).unwrap()) as Box<dyn Instrument>,
+            67_u8,
+        ),
+        (
+            "pipa_macro_g3",
+            Box::new(Pipa::new(SR_48K).unwrap()) as Box<dyn Instrument>,
+            55_u8,
+        ),
     ] {
         inst.note_on(note, 0.85);
         let mut prev_e = inst.energy_ledger().total_j();
@@ -1451,7 +1610,10 @@ fn hertz_reduced_radius_and_guzheng_pipa_macro_ledger() {
             prev_e = e;
         }
         eprintln!("{label}: max_rel={max_rel:.3e}");
-        assert!(max_rel < 1e-12, "{label}: G3 residual {max_rel:.3e} >= 1e-12");
+        assert!(
+            max_rel < 1e-12,
+            "{label}: G3 residual {max_rel:.3e} >= 1e-12"
+        );
     }
 }
 
@@ -1487,10 +1649,10 @@ fn guzheng_21_string_sympathetic_resonance_halo_and_gate_g2_g3() {
     }
     let wall_s = t0.elapsed().as_secs_f64();
     let e_d2 = max_e_by_str[0];
-    let e_d3 = max_e_by_str[5];  // D3 (2*f0, zone 0)
-    let e_a3 = max_e_by_str[8];  // A3 (3*f0, zone 1 — cross-zone soundboard!)
+    let e_d3 = max_e_by_str[5]; // D3 (2*f0, zone 0)
+    let e_a3 = max_e_by_str[8]; // A3 (3*f0, zone 1 — cross-zone soundboard!)
     let e_d4 = max_e_by_str[10]; // D4 (4*f0, zone 1 — cross-zone soundboard!)
-    let e_e2 = max_e_by_str[1];  // E2 (non-harmonic neighbor in zone 0)
+    let e_e2 = max_e_by_str[1]; // E2 (non-harmonic neighbor in zone 0)
     eprintln!(
         "guzheng sympathetic (1s wall={wall_s:.3}s): D2={e_d2:.3e}, D3={e_d3:.3e}, A3={e_a3:.3e}, D4={e_d4:.3e}, E2={e_e2:.3e}, G3={max_g3:.3e}"
     );
@@ -1498,9 +1660,18 @@ fn guzheng_21_string_sympathetic_resonance_halo_and_gate_g2_g3() {
         max_g3 < 1e-12,
         "guzheng sympathetic G3 residual {max_g3:.3e} >= 1e-12"
     );
-    assert!(e_d3 > 1e-12, "unplucked octave D3 failed to resonate sympathetically: {e_d3:.3e}");
-    assert!(e_a3 > 1e-12, "unplucked cross-zone fifth A3 failed to resonate sympathetically: {e_a3:.3e}");
-    assert!(e_d4 > 1e-12, "unplucked cross-zone 2-octave D4 failed to resonate sympathetically: {e_d4:.3e}");
+    assert!(
+        e_d3 > 1e-12,
+        "unplucked octave D3 failed to resonate sympathetically: {e_d3:.3e}"
+    );
+    assert!(
+        e_a3 > 1e-12,
+        "unplucked cross-zone fifth A3 failed to resonate sympathetically: {e_a3:.3e}"
+    );
+    assert!(
+        e_d4 > 1e-12,
+        "unplucked cross-zone 2-octave D4 failed to resonate sympathetically: {e_d4:.3e}"
+    );
     assert!(
         e_d3 > e_e2 * 2.0,
         "sympathetic D3 ({e_d3:.3e}) should out-ring non-harmonic neighbor E2 ({e_e2:.3e})"
@@ -1532,7 +1703,10 @@ fn guzheng_21_string_sympathetic_resonance_halo_and_gate_g2_g3() {
     for _ in 0..48 {
         gz.process_block(&mut l, &mut r);
         let led = gz.energy_ledger();
-        assert_eq!(led.external_work_j, 0.0, "unexpected lossless work after release");
+        assert_eq!(
+            led.external_work_j, 0.0,
+            "unexpected lossless work after release"
+        );
         let e = led.total_j();
         max_g2_blk = max_g2_blk.max((e - prev_g2).abs() / e0);
         max_g2 = max_g2.max((e - e0).abs() / e0);
@@ -1588,3 +1762,360 @@ fn guzheng_and_pipa_per_channel_mpe_pitch_bend_isolates_channels() {
     assert_eq!(ch4_unbent, 1, "ch 4 pipa string must remain unbent");
 }
 
+#[test]
+fn exact_strain_all_active_modes_and_basis_capacity() {
+    use amphion_core::phs::modal_bank::CoupledQuarticSav;
+    use amphion_core::phs::{ModalBank, ModalBankSpec, ModalDiscretization};
+
+    let make_bank = |frequencies: Vec<f64>| {
+        let count = frequencies.len();
+        ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: frequencies,
+                sigma_s_inv: vec![0.0; count],
+                inv_mass: vec![1.0; count],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            48_000.0,
+        )
+        .expect("modal bank")
+    };
+    let mut frequencies: Vec<_> = (1..=192).map(|n| n as f64 * 100.0).collect();
+    frequencies[3] = 30_000.0;
+    let mut valid = make_bank(frequencies.clone());
+    let mut horizontal = valid.clone();
+    let mut exact =
+        CoupledQuarticSav::new(1_000_001.0, 1.0, 1.0, 1.0, 1.0e-9, 0.0, &valid, &horizontal)
+            .expect("all 192 modal coordinates must fit");
+    valid.q[100] = 1.0;
+    assert!(
+        exact.potential(&valid, &horizontal) > 0.0,
+        "active modes above 5000 Hz must couple"
+    );
+    valid.q.fill(0.0);
+    horizontal.q.fill(0.0);
+    for k in 0..192 {
+        valid.q[k] = if k == 3 {
+            0.0
+        } else {
+            0.02 / ((k + 1) * (k + 1)) as f64
+        };
+        horizontal.q[k] = if k == 3 {
+            0.0
+        } else {
+            -0.013 / ((k + 1) * (k + 1)) as f64
+        };
+    }
+    assert_ne!(valid.q[191], 0.0);
+    assert_ne!(horizontal.q[191], 0.0);
+    let mut grad_v = [0.0; 192];
+    let mut grad_h = [0.0; 192];
+    let potential = exact
+        .exact_strain_power_gradient(&valid, &horizontal, &mut grad_v, &mut grad_h)
+        .expect("full active power gradient");
+    let reference: f64 = (0..2048)
+        .map(|l| {
+            let xi = (l as f64 + 0.5) / 2048.0;
+            let (zv, zh) = (0..192)
+                .filter(|&k| valid.omega_prewarped[k] > 0.0 && horizontal.omega_prewarped[k] > 0.0)
+                .fold((0.0, 0.0), |(zv, zh), k| {
+                    let rx = 2.0_f64.sqrt()
+                        * (k + 1) as f64
+                        * std::f64::consts::PI
+                        * (((k + 1) as f64 * std::f64::consts::PI * xi).cos());
+                    (
+                        zv + rx * valid.q[k] / valid.omega_prewarped[k],
+                        zh + rx * horizontal.q[k] / horizontal.omega_prewarped[k],
+                    )
+                });
+            let z2 = zv * zv + zh * zh;
+            let dr = z2 / ((1.0 + z2).sqrt() + 1.0);
+            0.5 * 1_000_000.0 * dr * dr / 2048.0
+        })
+        .sum();
+    let rel_err = (potential - reference).abs() / reference.abs().max(1.0e-30);
+    assert!(rel_err < 1.0e-11, "potential relative error {rel_err:e}");
+    let mut ref_gv = [0.0; 192];
+    let mut ref_gh = [0.0; 192];
+    for k in 0..192 {
+        if k == 3 {
+            continue;
+        }
+        for l in 0..2048 {
+            let xi = (l as f64 + 0.5) / 2048.0;
+            let (zv, zh) = (0..192)
+                .filter(|&j| valid.omega_prewarped[j] > 0.0 && horizontal.omega_prewarped[j] > 0.0)
+                .fold((0.0, 0.0), |(zv, zh), j| {
+                    let rx = 2.0_f64.sqrt()
+                        * (j + 1) as f64
+                        * std::f64::consts::PI
+                        * (((j + 1) as f64 * std::f64::consts::PI * xi).cos());
+                    (
+                        zv + rx * valid.q[j] / valid.omega_prewarped[j],
+                        zh + rx * horizontal.q[j] / horizontal.omega_prewarped[j],
+                    )
+                });
+            let z2 = zv * zv + zh * zh;
+            let r = (1.0 + z2).sqrt();
+            let dr = z2 / (r + 1.0);
+            let rxk = 2.0_f64.sqrt()
+                * (k + 1) as f64
+                * std::f64::consts::PI
+                * (((k + 1) as f64 * std::f64::consts::PI * xi).cos());
+            ref_gv[k] += 1_000_000.0 * (dr / r) * zv * rxk / 2048.0;
+            ref_gh[k] += 1_000_000.0 * (dr / r) * zh * rxk / 2048.0;
+        }
+    }
+    let r_ref = (2.0 * (reference + exact.shift_c0)).sqrt();
+    let mut err_v2 = 0.0;
+    let mut err_h2 = 0.0;
+    let mut ref_v2 = 0.0;
+    let mut ref_h2 = 0.0;
+    for k in 0..192 {
+        if k == 3 {
+            assert_eq!(grad_v[k], 0.0);
+            assert_eq!(grad_h[k], 0.0);
+            continue;
+        }
+        ref_gv[k] /= r_ref;
+        ref_gh[k] /= r_ref;
+        let ev = (grad_v[k] - ref_gv[k]).abs() / ref_gv[k].abs().max(1.0e-30);
+        let eh = (grad_h[k] - ref_gh[k]).abs() / ref_gh[k].abs().max(1.0e-30);
+        assert!(
+            ev < 5.0e-11 && eh < 5.0e-11,
+            "gradient mode {k}: {ev:e}, {eh:e}"
+        );
+        err_v2 += (grad_v[k] - ref_gv[k]).powi(2);
+        err_h2 += (grad_h[k] - ref_gh[k]).powi(2);
+        ref_v2 += ref_gv[k].powi(2);
+        ref_h2 += ref_gh[k].powi(2);
+    }
+    assert!(
+        (err_v2 / ref_v2).sqrt() < 1.0e-12,
+        "vertical gradient L2 error"
+    );
+    assert!(
+        (err_h2 / ref_h2).sqrt() < 1.0e-12,
+        "horizontal gradient L2 error"
+    );
+
+    frequencies[3] = 400.0;
+    frequencies[3] = 400.0;
+    frequencies.push(19_300.0);
+    let too_many = make_bank(frequencies);
+    let capacity_error = "active modes exceed exact-strain basis capacity";
+    for (bank_v, bank_h) in [
+        (&too_many, &horizontal),
+        (&valid, &too_many),
+        (&too_many, &too_many),
+    ] {
+        assert_eq!(
+            CoupledQuarticSav::new(1_000_001.0, 1.0, 1.0, 1.0, 1.0e-9, 0.0, bank_v, bank_h,).err(),
+            Some(capacity_error)
+        );
+        assert_eq!(
+            exact.set_exact_strain_geometry(2_000_001.0, 1.0, 1.0, 1.0, bank_v, bank_h),
+            Err(capacity_error)
+        );
+        assert_eq!(
+            exact.potential(&valid, &horizontal).to_bits(),
+            potential.to_bits(),
+            "rejected basis updates must preserve the previous geometry"
+        );
+    }
+}
+
+#[test]
+fn exact_strain_rejects_invalid_geometry_and_generates_spatial_intermodulation() {
+    use amphion_core::phs::modal_bank::CoupledQuarticSav;
+    use amphion_core::phs::{ModalBank, ModalBankSpec, ModalDiscretization, PassiveSubsystem};
+
+    let make_bank = || {
+        ModalBank::from_spec(
+            ModalBankSpec {
+                freq_hz: (0..72).map(|k| 100.0 + 50.0 * k as f64).collect(),
+                sigma_s_inv: vec![0.0; 72],
+                inv_mass: vec![1.0; 72],
+                discretization: ModalDiscretization::PrewarpedCayley,
+                nonlinear: None,
+            },
+            48_000.0,
+        )
+        .expect("modal bank")
+    };
+    let bank_v = make_bank();
+    let bank_h = make_bank();
+    for (ea, tension, mass, length, shift, drift) in [
+        (1.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+        (f64::NAN, 1.0, 1.0, 1.0, 1.0e-12, 0.0),
+        (0.5, 1.0, 1.0, 1.0, 1.0e-12, 0.0),
+        (1.0, 0.0, 1.0, 1.0, 1.0e-12, 0.0),
+        (1.0, -1.0, 1.0, 1.0, 1.0e-12, 0.0),
+        (1.0, 1.0, 0.0, 1.0, 1.0e-12, 0.0),
+        (1.0, 1.0, 1.0, 0.0, 1.0e-12, 0.0),
+        (1.0, 1.0, 1.0, 1.0, f64::INFINITY, 0.0),
+        (1.0, 1.0, 1.0, 1.0, 1.0e-12, -1.0),
+        (1.0, 1.0, 1.0, 1.0, 1.0e-12, f64::NAN),
+    ] {
+        assert!(
+            CoupledQuarticSav::new(ea, tension, mass, length, shift, drift, &bank_v, &bank_h,)
+                .is_err()
+        );
+    }
+    let mut exact =
+        CoupledQuarticSav::new(1_000_100.0, 100.0, 1.0, 1.0, 1.0e-12, 0.0, &bank_v, &bank_h)
+            .expect("exact strain");
+    assert!(
+        exact
+            .set_exact_strain_geometry(f64::NAN, 1.0, 1.0, 1.0, &bank_v, &bank_h)
+            .is_err()
+    );
+    assert!(
+        exact
+            .set_exact_strain_geometry(0.5, 1.0, 1.0, 1.0, &bank_v, &bank_h)
+            .is_err()
+    );
+
+    let mut ev = bank_v.clone();
+    let mut eh = bank_h.clone();
+    ev.set_lossless_audit(true);
+    eh.set_lossless_audit(true);
+    for k in 0..72 {
+        ev.q[k] = if k == 0 { 0.01 } else { 0.01 / (k + 1) as f64 };
+        eh.q[k] = 0.007 / (k + 1) as f64;
+    }
+    ev.p[0] = 0.02;
+    exact
+        .set_exact_strain_geometry(1_000_100.0, 100.0, 1.0, 1.0, &ev, &eh)
+        .expect("exact strain");
+    let mut probe = ev.clone();
+    probe.q[2] += 1.0e-6;
+    let vp = exact.potential(&probe, &eh);
+    probe.q[2] -= 2.0e-6;
+    let vm = exact.potential(&probe, &eh);
+    let mut grad_v = vec![0.0; 72];
+    let mut grad_h = vec![0.0; 72];
+    assert!(
+        exact
+            .exact_strain_power_gradient(&ev, &eh, &mut [], &mut grad_h)
+            .is_err()
+    );
+    assert!(
+        exact
+            .exact_strain_power_gradient(&ev, &eh, &mut grad_v, &mut [])
+            .is_err()
+    );
+    let v_now = exact
+        .exact_strain_power_gradient(&ev, &eh, &mut grad_v, &mut grad_h)
+        .expect("exact power gradient");
+    let r_now = (2.0 * (v_now + exact.shift_c0)).sqrt();
+    for &(horizontal, k) in &[(false, 0_usize), (false, 2), (true, 0), (true, 2)] {
+        let eps = 1.0e-5;
+        let central = |h: f64| {
+            let mut plus_v = ev.clone();
+            let mut minus_v = ev.clone();
+            let mut plus_h = eh.clone();
+            let mut minus_h = eh.clone();
+            if horizontal {
+                plus_h.q[k] += h * eh.omega_prewarped[k];
+                minus_h.q[k] -= h * eh.omega_prewarped[k];
+            } else {
+                plus_v.q[k] += h * ev.omega_prewarped[k];
+                minus_v.q[k] -= h * ev.omega_prewarped[k];
+            }
+            (exact.potential(&plus_v, &plus_h) - exact.potential(&minus_v, &minus_h))
+                / (2.0 * h * r_now)
+        };
+        let fd = (4.0 * central(0.5 * eps) - central(eps)) / 3.0;
+        let analytic = if horizontal { grad_h[k] } else { grad_v[k] };
+        let rel = (analytic - fd).abs() / fd.abs().max(1.0e-20);
+        assert!(
+            rel < 1.0e-8,
+            "power gradient mismatch at mode {k}: analytic={analytic:.12e}, fd={fd:.12e}, rel={rel:.3e}"
+        );
+    }
+    let mut conv_v = ev.clone();
+    let mut conv_h = eh.clone();
+    for k in 0..72 {
+        let decay = (k + 1) as f64;
+        conv_v.q[k] = 1.0e-4 / decay.powi(3);
+        conv_h.q[k] = 7.0e-5 / decay.powi(3);
+    }
+    let v_grid = exact.potential(&conv_v, &conv_h);
+    let mut v_512 = 0.0;
+    let norm = (2.0_f64).sqrt();
+    for l in 0..512 {
+        let xi = (l as f64 + 0.5) / 512.0;
+        let mut zv = 0.0;
+        let mut zh = 0.0;
+        for k in 0..72 {
+            let n = (k + 1) as f64;
+            let rx = norm * n * std::f64::consts::PI * (n * std::f64::consts::PI * xi).cos();
+            zv += rx * conv_v.q[k] * conv_v.omega_prewarped[k].recip();
+            zh += rx * conv_h.q[k] * conv_h.omega_prewarped[k].recip();
+        }
+        let z2 = zv * zv + zh * zh;
+        let dr = z2 / ((1.0 + z2).sqrt() + 1.0);
+        v_512 += 0.5 * 1_000_000.0 * dr * dr / 512.0;
+    }
+    assert!(
+        (v_grid / v_512 - 1.0).abs() < 2.0e-5,
+        "strain quadrature did not converge to 512-point reference"
+    );
+    ev.q[0] = 0.1;
+    exact.sync_from_state(&ev, &eh);
+    let e0 = ev.hamiltonian_energy_j() + eh.hamiltonian_energy_j() + exact.sav_energy_j();
+    for _ in 0..64 {
+        exact.step_dual_pol(&mut ev, &mut eh, 1.0 / 48_000.0);
+    }
+    let e1 = ev.hamiltonian_energy_j() + eh.hamiltonian_energy_j() + exact.sav_energy_j();
+    assert!((e1 - e0).abs() / e0.max(1.0e-30) < 1.0e-11);
+    assert!(
+        (vp - vm).abs() > 1.0e-20,
+        "exact strain potential is insensitive to the third mode"
+    );
+    assert!(
+        ev.q[2].abs() > 1.0e-16,
+        "exact strain did not excite the third spatial partial"
+    );
+
+    // Section 7 approved oracle revision preserves the retired fourth-order KC
+    // potential locally as an independent comparison for spatial intermodulation.
+    let kc_potential = |bank: &ModalBank| {
+        let strain: f64 = (0..4)
+            .map(|k| ((k + 1) as f64).powi(2) * (bank.q[k] / bank.omega_prewarped[k]).powi(2))
+            .sum();
+        0.25 * 100.0 * strain * strain
+    };
+    let mut kv = bank_v;
+    kv.q[0] = 0.01;
+    assert!(kc_potential(&kv) > 0.0);
+    kv.q[2] = 1.0e-6;
+    let kc_plus = kc_potential(&kv);
+    kv.q[2] = -1.0e-6;
+    let kc_minus = kc_potential(&kv);
+    assert_eq!(
+        kc_plus, kc_minus,
+        "rank-1 KC reference must have zero force in an unexcited mode"
+    );
+    let exact_minus = exact.potential(&kv, &bank_h);
+    kv.q[2] = 1.0e-6;
+    let exact_plus = exact.potential(&kv, &bank_h);
+    assert!(
+        (exact_plus - exact_minus).abs() > 1.0e-20,
+        "exact strain must exert third-mode force from a pure fundamental"
+    );
+    kv.q[2] = 0.0;
+    let mut kh = bank_h;
+    kv.set_lossless_audit(true);
+    kh.set_lossless_audit(true);
+    exact.sync_from_state(&kv, &kh);
+    for _ in 0..64 {
+        exact.step_dual_pol(&mut kv, &mut kh, 1.0 / 48_000.0);
+    }
+    assert!(
+        kv.q[2].abs() > 1.0e-16,
+        "exact strain did not generate an initially unexcited third mode"
+    );
+}
