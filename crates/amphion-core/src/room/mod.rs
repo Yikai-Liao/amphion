@@ -20,7 +20,7 @@
 use crate::phs::cavity_fdn::apply_unitary_mixer;
 use crate::phs::radiation::AirMedium;
 use crate::phs::{EnergyLedger, FdnMixerKind};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_4, PI};
 
 /// Channel count of the late diffuse room scattering FDN.
 pub const ROOM_FDN_CHANNELS: usize = 16;
@@ -75,11 +75,7 @@ impl RoomSpec {
             rt60_high_s: 0.25,
             crossover_hz: 1_800.0,
             wall_reflection_coeff: sabine_wall_reflection(
-                width_m,
-                height_m,
-                depth_m,
-                rt60_low_s,
-                air.c_air,
+                width_m, height_m, depth_m, rt60_low_s, air.c_air,
             ),
             air,
         }
@@ -101,11 +97,7 @@ impl RoomSpec {
             rt60_high_s: 0.85,
             crossover_hz: 1_500.0,
             wall_reflection_coeff: sabine_wall_reflection(
-                width_m,
-                height_m,
-                depth_m,
-                rt60_low_s,
-                air.c_air,
+                width_m, height_m, depth_m, rt60_low_s, air.c_air,
             ),
             air,
         }
@@ -250,8 +242,7 @@ impl PassiveShelf1 {
         let b = self.a1.abs();
         let sgn = if self.a1 >= 0.0 { 1.0 } else { -1.0 };
         let diff = x - sgn * y_ap;
-        let diss =
-            0.5 * (1.0 - self.g_max * self.g_max) * x * x + 0.5 * self.a0 * b * diff * diff;
+        let diss = 0.5 * (1.0 - self.g_max * self.g_max) * x * x + 0.5 * self.a0 * b * diff * diff;
         (y, diss)
     }
 }
@@ -288,6 +279,8 @@ pub struct FeedForwardRoom {
     rad_l_w: [f64; ROOM_FDN_CHANNELS],
     rad_r_w: [f64; ROOM_FDN_CHANNELS],
     late_input_gain: f64,
+    hf_damping_ratio: f64,
+    coupling_angle_rad: f64,
     // Exact per-step & dry-flush telemetry.
     had_wet: bool,
     last_ledger: EnergyLedger,
@@ -371,11 +364,33 @@ impl FeedForwardRoom {
             rad_l_w,
             rad_r_w,
             late_input_gain: 1.0,
+            hf_damping_ratio: 1.0,
+            coupling_angle_rad: 0.0,
             had_wet: false,
             last_ledger: EnergyLedger::default(),
         };
         room.prepare(sample_rate_hz)?;
         Ok(room)
+    }
+
+    /// Configures passive high-frequency attenuation and orthogonal two-group coupling.
+    pub fn set_coupled_two_stage_config(
+        &mut self,
+        hf_damping_ratio: f64,
+        coupling_angle_rad: f64,
+    ) -> Result<(), &'static str> {
+        if !hf_damping_ratio.is_finite()
+            || !(0.0..=1.0).contains(&hf_damping_ratio)
+            || hf_damping_ratio == 0.0
+        {
+            return Err("hf_damping_ratio must be finite and in (0, 1]");
+        }
+        if !coupling_angle_rad.is_finite() || !(0.0..=FRAC_PI_4).contains(&coupling_angle_rad) {
+            return Err("coupling_angle_rad must be finite and in [0, pi/4]");
+        }
+        self.hf_damping_ratio = hf_damping_ratio;
+        self.coupling_angle_rad = coupling_angle_rad;
+        Ok(())
     }
 
     /// Re-discretizes image-source delays, coprime odd-prime FDN lengths, and 2-band
@@ -534,14 +549,22 @@ impl FeedForwardRoom {
             let idx = self.fdn_offsets[ch] + self.fdn_ptrs[ch];
             let x = self.fdn_buf[idx];
             let (filtered, diss) = self.shelves[ch].step(x);
-            dissipated_j += diss;
-            y[ch] = filtered;
-            late_l += self.rad_l_w[ch] * filtered;
-            late_r += self.rad_r_w[ch] * filtered;
+            let attenuated = filtered * self.hf_damping_ratio;
+            dissipated_j += diss + 0.5 * (filtered * filtered - attenuated * attenuated);
+            y[ch] = attenuated;
+            late_l += self.rad_l_w[ch] * attenuated;
+            late_r += self.rad_r_w[ch] * attenuated;
         }
 
         // Unitary 16x16 FWHT scattering matrix (||H_16||_2 == 1, preserves sum(y_i^2)).
         apply_unitary_mixer(FdnMixerKind::Fwht16, &mut y);
+        let (sin_theta, cos_theta) = self.coupling_angle_rad.sin_cos();
+        for i in 0..8 {
+            let a = y[i];
+            let b = y[i + 8];
+            y[i] = cos_theta * a - sin_theta * b;
+            y[i + 8] = sin_theta * a + cos_theta * b;
+        }
 
         let g_in = self.late_input_gain;
         let mut external_work_j = 0.0_f64;
@@ -622,7 +645,8 @@ impl FeedForwardRoom {
         for ch in 0..ROOM_FDN_CHANNELS {
             let frac = ch as f64 / (ROOM_FDN_CHANNELS - 1) as f64;
             let tau_s = min_tau_s * (max_tau_s / min_tau_s).powf(frac);
-            let target = ((tau_s * sr).round() as usize).max((MIN_ROOM_DELAY_S * sr).ceil() as usize);
+            let target =
+                ((tau_s * sr).round() as usize).max((MIN_ROOM_DELAY_S * sr).ceil() as usize);
             let min_allowed = if ch == 0 {
                 target
             } else {
@@ -656,8 +680,8 @@ impl FeedForwardRoom {
         // Sabine diffuse-to-direct RMS normalization (passive bounded input gain <= 0.85).
         let mean_tau = tau_sum / ROOM_FDN_CHANNELS as f64;
         let r0 = dist3(self.spec.source_pos_m, self.spec.listener_pos_m);
-        let a_sabine = (4.0 * 6.0 * 10.0_f64.ln() / self.spec.air.c_air) * self.spec.volume_m3()
-            / rt_low;
+        let a_sabine =
+            (4.0 * 6.0 * 10.0_f64.ln() / self.spec.air.c_air) * self.spec.volume_m3() / rt_low;
         let diffuse_ratio = (16.0 * PI * r0 * r0 / a_sabine.max(1.0)).clamp(0.05, 1.5);
         let energy_norm = (2.0 * 6.907_755_278_982_137 * mean_tau / rt_low).sqrt();
         self.late_input_gain = (energy_norm * diffuse_ratio.sqrt()).min(0.85);
@@ -704,7 +728,11 @@ fn fdn_delay_span_seconds(spec: &RoomSpec) -> (f64, f64) {
     (min_tau, max_tau)
 }
 
-fn build_early_tap(delay_samples: f64, gain: f64, ring_cap: usize) -> Result<EarlyTap, &'static str> {
+fn build_early_tap(
+    delay_samples: f64,
+    gain: f64,
+    ring_cap: usize,
+) -> Result<EarlyTap, &'static str> {
     let d = delay_samples.max(1.0);
     let idx = d.floor() as usize;
     if idx + 3 >= ring_cap {

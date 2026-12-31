@@ -2,7 +2,9 @@
 //! [`PhysicalCalibrator`] with `audit_instrument.py` v2 anti-overfitting perceptual penalties,
 //! and reusable Stage-2 passive modal/FDN BPTT calibration + central-FD verification.
 
-/// Reusable Stage-2 reverse-mode BPTT adjoint and passive body calibrator for `ModalBank` + `UnitaryFdnBank`.
+/// Maximum aggregate audio duration accepted by calibration (`s`).
+pub const MAX_CALIBRATION_AUDIO_SECONDS: f64 = 60.0;
+
 pub mod bptt_modal;
 /// Deterministic `SplitMix64` RNG and Hansen `(\mu/\mu_w, \lambda)`-CMA-ES.
 pub mod cma_es;

@@ -462,17 +462,9 @@ fn modal_rayleigh_array_matches_element_quadrature_and_modal_bank() {
     let sigma = 2.0;
 
     // Physical (x, v) ModalRayleighArray vs exact analytical acceleration in RayleighMicArray.
-    let mut mod_arr = ModalRayleighArray::new(
-        &[omega],
-        &[sigma],
-        &[elem],
-        &[1.0],
-        &[],
-        &mics,
-        air,
-        SR_48K,
-    )
-    .unwrap();
+    let mut mod_arr =
+        ModalRayleighArray::new(&[omega], &[sigma], &[elem], &[1.0], &[], &mics, air, SR_48K)
+            .unwrap();
     let mut elem_arr = RayleighMicArray::new(&[elem], &[], &mics, air, SR_48K).unwrap();
 
     let mut max_err = 0.0_f64;
@@ -526,10 +518,9 @@ fn modal_rayleigh_array_matches_element_quadrature_and_modal_bank() {
         0.5, 0.8, // mode 2
         -0.7, 0.4, // mode 3
     ];
-    let mut bank_rad = ModalRayleighArray::from_modal_bank(
-        &bank, &elems, &phi, &[], &mics, air, SR_48K, 96_000.0,
-    )
-    .unwrap();
+    let mut bank_rad =
+        ModalRayleighArray::from_modal_bank(&bank, &elems, &phi, &[], &mics, air, SR_48K, 96_000.0)
+            .unwrap();
     let mut out = [0.0_f64; 2];
     let mut peak = 0.0_f64;
     assert_no_alloc(|| {
@@ -540,6 +531,30 @@ fn modal_rayleigh_array_matches_element_quadrature_and_modal_bank() {
         }
     });
     assert!(peak.is_finite() && peak > 1e-4);
+}
+
+#[test]
+fn coupled_two_stage_room_configuration_is_validated_and_passive() {
+    let mut room = FeedForwardRoom::new(RoomSpec::studio_chamber(), SR_48K, 96_000.0).unwrap();
+    assert!(room.set_coupled_two_stage_config(f64::NAN, 0.1).is_err());
+    assert!(room.set_coupled_two_stage_config(0.0, 0.1).is_err());
+    assert!(room.set_coupled_two_stage_config(1.1, 0.1).is_err());
+    assert!(
+        room.set_coupled_two_stage_config(0.8, FRAC_PI_4 + 0.01)
+            .is_err()
+    );
+    room.set_coupled_two_stage_config(0.95, 0.2).unwrap();
+    room.process_stereo(1.0, -0.4, 0.3);
+    let mut previous = room.wave_energy_j();
+    for _ in 0..20_000 {
+        room.process_stereo(0.0, 0.0, 0.3);
+        let energy = room.wave_energy_j();
+        assert!(energy <= previous + 1e-12, "room tail energy increased");
+        previous = energy;
+    }
+    let _ = room.process_stereo(0.0, 0.0, 0.0);
+    assert!(room.wave_energy_j() <= 1e-15);
+    assert_eq!(room.last_step_energy().wave_j, 0.0);
 }
 
 #[test]
@@ -631,7 +646,11 @@ fn feedforward_room_t60_two_band_passivity_iacc_dry_exact_and_zero_alloc() {
     );
 
     // 5. Decorrelated stereo field: IACC_mid < 0.45 and S/M > -8 dB on late diffuse tail (80-1200 ms).
-    let room_iacc = iacc(&ir_l[tail_start..tail_end], &ir_r[tail_start..tail_end], SR_48K);
+    let room_iacc = iacc(
+        &ir_l[tail_start..tail_end],
+        &ir_r[tail_start..tail_end],
+        SR_48K,
+    );
     let room_sm = side_over_mid_db(&ir_l[tail_start..tail_end], &ir_r[tail_start..tail_end]);
     println!(
         "FeedForwardRoom metrics: T60_low={t60_low:.3}s (target {:.3}s), T60_high={t60_high:.3}s (target {:.3}s), IACC_late={room_iacc:.3}, S/M={room_sm:.2}dB, max_bal_err={max_balance_err:.2e}",
@@ -808,6 +827,8 @@ fn feedforward_room_set_rt60_preserves_shelf_state_and_modal_velocity_radiation_
         let (l, r) = arr.step_stereo_from_velocity(&[v], &[]);
         peak = peak.max(l.abs()).max(r.abs());
     }
-    assert!(peak > 100.0, "expected strong resonant pressure from dv/dt, got {peak}");
+    assert!(
+        peak > 100.0,
+        "expected strong resonant pressure from dv/dt, got {peak}"
+    );
 }
-

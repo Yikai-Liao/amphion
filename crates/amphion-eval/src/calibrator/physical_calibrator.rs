@@ -209,6 +209,16 @@ impl PhysicalCalibrator {
         if target.audio.is_empty() {
             return Err("calibration target audio is empty".into());
         }
+        let duration_s = target.audio.len() as f64 / target.audio.sample_rate_hz as f64;
+        if target.audio.sample_rate_hz < 48_000 {
+            return Err("calibration target sample rate must be at least 48000 Hz".into());
+        }
+        if !duration_s.is_finite()
+            || duration_s <= 0.0
+            || duration_s > super::MAX_CALIBRATION_AUDIO_SECONDS
+        {
+            return Err("calibration target duration must be in (0, 60] seconds".into());
+        }
         let t0 = Instant::now();
         let mut probe = make_instrument();
         let specs = probe.physical_param_specs().to_vec();
@@ -290,12 +300,11 @@ impl PhysicalCalibrator {
         let cma = CmaEs::new(cma_cfg, init_u).map_err(str::to_string)?;
 
         let max_batch = if self.config.generations > 0 {
-            cma.lambda()
-                .max(if self.config.polish_rounds > 0 {
-                    dim * 2
-                } else {
-                    1
-                })
+            cma.lambda().max(if self.config.polish_rounds > 0 {
+                dim * 2
+            } else {
+                1
+            })
         } else if self.config.polish_rounds > 0 {
             dim * 2
         } else {
@@ -325,10 +334,7 @@ impl PhysicalCalibrator {
                         let batch = {
                             let mut state = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
                             while !state.done && state.epoch == seen_epoch {
-                                state = pool
-                                    .work_cv
-                                    .wait(state)
-                                    .unwrap_or_else(|e| e.into_inner());
+                                state = pool.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
                             }
                             if state.done {
                                 break;
@@ -337,7 +343,9 @@ impl PhysicalCalibrator {
                             state.batch.clone()
                         };
                         if let Some(batch) = batch {
-                            self.run_batch_worker(&mut inst, specs, &batch, target, features, &pool);
+                            self.run_batch_worker(
+                                &mut inst, specs, &batch, target, features, &pool,
+                            );
                         }
                     }
                     abort_guard.disarm();
@@ -363,10 +371,7 @@ impl PhysicalCalibrator {
                     self.run_batch_worker(probe, specs, &batch, target, features, &pool);
                     let mut state = pool.lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !state.aborted && batch.remaining.load(Ordering::Acquire) > 0 {
-                        state = pool
-                            .done_cv
-                            .wait(state)
-                            .unwrap_or_else(|e| e.into_inner());
+                        state = pool.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
                     }
                     state.batch = None;
                     if state.aborted {
@@ -843,7 +848,7 @@ mod tests {
     }
 
     fn test_target() -> CalibrationTarget {
-        let sr = 16_000_u32;
+        let sr = 48_000_u32;
         let events = vec![MidiEvent {
             seconds: 0.0,
             channel: 0,
@@ -853,7 +858,7 @@ mod tests {
             },
         }];
         let mut gt = CountingOsc::new([0.7, 0.7]);
-        let audio = render_instrument_events(&mut gt, &events, sr, 4_000, 128).unwrap();
+        let audio = render_instrument_events(&mut gt, &events, sr, 48_000, 128).unwrap();
         CalibrationTarget::from_audio_and_events(audio, events)
     }
 
@@ -921,7 +926,10 @@ mod tests {
             .coordinate_polish(&TEST_BOUNDS, &mut best_u, &mut best_loss, &mut eval_batch)
             .unwrap();
         assert_eq!(evals, 6); // 2*D single-coordinate probes + 2 combo probes (full & 0.5x)
-        assert!(best_loss < 1e-12, "expected exact diagonal hit, got {best_loss}");
+        assert!(
+            best_loss < 1e-12,
+            "expected exact diagonal hit, got {best_loss}"
+        );
         assert!((best_u[0] - 0.3).abs() < 1e-12);
         assert!((best_u[1] - 0.3).abs() < 1e-12);
 
@@ -936,7 +944,10 @@ mod tests {
             .coordinate_polish(&TEST_BOUNDS, &mut best_u2, &mut best_loss2, &mut eval_ridge)
             .unwrap();
         assert_eq!(evals2, 6);
-        assert!(best_loss2 < 1e-12, "expected 0.5x combo hit, got {best_loss2}");
+        assert!(
+            best_loss2 < 1e-12,
+            "expected 0.5x combo hit, got {best_loss2}"
+        );
         assert!((best_u2[0] - 0.05).abs() < 1e-12);
         assert!((best_u2[1] - 0.05).abs() < 1e-12);
     }

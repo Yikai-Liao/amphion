@@ -237,6 +237,9 @@ impl ModalFdnBpttModel {
         mut fdn: Option<UnitaryFdnBank>,
         coupled_modes: Vec<usize>,
     ) -> Result<Self, &'static str> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz < 48_000.0 {
+            return Err("sample_rate_hz must be finite and at least 48000 Hz");
+        }
         if bank.discretization == ModalDiscretization::ExactZoh {
             return Err("ModalFdnBpttModel requires PrewarpedCayley or RationalCayley ModalBank");
         }
@@ -395,12 +398,18 @@ impl ModalFdnBpttModel {
                 rt60s.push(rt60);
             }
             let mixer = match tbl.mixer_kind {
-                FdnMixerKind::Fwht64 | FdnMixerKind::Fwht16 | FdnMixerKind::GivensDiffGfdn8 { .. } => {
-                    tbl.mixer_kind
-                }
+                FdnMixerKind::Fwht64
+                | FdnMixerKind::Fwht16
+                | FdnMixerKind::GivensDiffGfdn8 { .. } => tbl.mixer_kind,
             };
-            let mut fdn =
-                UnitaryFdnBank::new(mixer, &delays, &rt60s, 0.0, sample_rate_hz, sample_rate_hz.max(96_000.0))?;
+            let mut fdn = UnitaryFdnBank::new(
+                mixer,
+                &delays,
+                &rt60s,
+                0.0,
+                sample_rate_hz,
+                sample_rate_hz.max(96_000.0),
+            )?;
             for ch in 0..fc {
                 let base = ch * 5;
                 let fcos = f64::from(tbl.fdn_params_f32[base]);
@@ -922,18 +931,58 @@ impl ModalFdnBpttModel {
             }
             if !is_coupled[m] {
                 Self::reverse_uncoupled_single::<HAS_DRIVE_L, LOSSLESS>(
-                    t0, t1, nm, m, active[m], a_qq[m], a_qp[m], a_pq[m], a_pp[m], modal_rad[m],
-                    drive_v, drive_h, drive_l, dl_dy, q_step, p_step, adj_q, adj_p, d_sigma,
-                    d_bw_v, d_bw_h, d_bw_l, d_modal_rad,
+                    t0,
+                    t1,
+                    nm,
+                    m,
+                    active[m],
+                    a_qq[m],
+                    a_qp[m],
+                    a_pq[m],
+                    a_pp[m],
+                    modal_rad[m],
+                    drive_v,
+                    drive_h,
+                    drive_l,
+                    dl_dy,
+                    q_step,
+                    p_step,
+                    adj_q,
+                    adj_p,
+                    d_sigma,
+                    d_bw_v,
+                    d_bw_h,
+                    d_bw_l,
+                    d_modal_rad,
                 );
             }
             m += 1;
         }
         if m < nm && !is_coupled[m] {
             Self::reverse_uncoupled_single::<HAS_DRIVE_L, LOSSLESS>(
-                t0, t1, nm, m, active[m], a_qq[m], a_qp[m], a_pq[m], a_pp[m], modal_rad[m],
-                drive_v, drive_h, drive_l, dl_dy, q_step, p_step, adj_q, adj_p, d_sigma,
-                d_bw_v, d_bw_h, d_bw_l, d_modal_rad,
+                t0,
+                t1,
+                nm,
+                m,
+                active[m],
+                a_qq[m],
+                a_qp[m],
+                a_pq[m],
+                a_pp[m],
+                modal_rad[m],
+                drive_v,
+                drive_h,
+                drive_l,
+                dl_dy,
+                q_step,
+                p_step,
+                adj_q,
+                adj_p,
+                d_sigma,
+                d_bw_v,
+                d_bw_h,
+                d_bw_l,
+                d_modal_rad,
             );
         }
     }
@@ -1464,12 +1513,10 @@ impl<'a, L: Fn(&[f64]) -> (f64, Vec<f64>)> FdChecker<'a, L> {
     ) {
         let mut mp = self.model.clone();
         perturb(&mut mp, 1.0);
-        let (lp, _) =
-            (self.loss_and_dy)(&mp.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
+        let (lp, _) = (self.loss_and_dy)(&mp.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
         let mut mm = self.model.clone();
         perturb(&mut mm, -1.0);
-        let (lm, _) =
-            (self.loss_and_dy)(&mm.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
+        let (lm, _) = (self.loss_and_dy)(&mm.forward_3ch(self.drive_v, self.drive_h, self.drive_l));
         let central_fd = (lp - lm) / (2.0 * step_eps);
         let rel_err =
             (analytical - central_fd).abs() / analytical.abs().max(central_fd.abs()).max(1e-8);
@@ -1629,10 +1676,7 @@ impl TargetLossCache {
                 full_weights.fill(uniform);
             }
 
-            let k_start = full_weights
-                .iter()
-                .position(|&w| w > 0.0)
-                .unwrap_or(n_bins);
+            let k_start = full_weights.iter().position(|&w| w > 0.0).unwrap_or(n_bins);
             let k_end = full_weights
                 .iter()
                 .rposition(|&w| w > 0.0)
@@ -2176,6 +2220,39 @@ pub struct Stage2BpttResult {
     pub wall_time_s: f64,
 }
 
+fn validate_stage2_windows(
+    windows: &[Stage2BpttWindow<'_>],
+    sample_rate_hz: f64,
+) -> Result<f64, &'static str> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz < 48_000.0 {
+        return Err("Stage2BodyBpttCalibrator sample rate must be finite and at least 48000 Hz");
+    }
+    if windows.is_empty() {
+        return Err("Stage2BodyBpttCalibrator requires at least one training window");
+    }
+    let mut total_samples = 0_usize;
+    for win in windows {
+        let n = win.drive_v.len();
+        if n == 0
+            || win.drive_h.len() != n
+            || win.target.len() != n
+            || (!win.drive_l.is_empty() && win.drive_l.len() != n)
+            || (!win.aux_rad.is_empty() && win.aux_rad.len() != n)
+        {
+            return Err("BPTT window buffers must be nonempty and have matching lengths");
+        }
+        total_samples = total_samples.saturating_add(n);
+    }
+    let duration_s = total_samples as f64 / sample_rate_hz;
+    if !duration_s.is_finite()
+        || duration_s <= 0.0
+        || duration_s > super::MAX_CALIBRATION_AUDIO_SECONDS
+    {
+        return Err("aggregate calibration window duration must be in (0, 60] seconds");
+    }
+    Ok(duration_s)
+}
+
 /// Single time-window training slice for multi-register Stage-2 BPTT optimization.
 #[derive(Clone, Copy, Debug)]
 pub struct Stage2BpttWindow<'a> {
@@ -2227,6 +2304,11 @@ impl Stage2BodyBpttCalibrator {
         baseline: PassiveBodyBaseline,
         config: Stage2BpttConfig,
     ) -> Result<Self, &'static str> {
+        if !model.sample_rate_hz.is_finite() || model.sample_rate_hz < 48_000.0 {
+            return Err(
+                "Stage2BodyBpttCalibrator sample rate must be finite and at least 48000 Hz",
+            );
+        }
         if baseline.n_modes() != model.n_modes {
             return Err("Stage2BodyBpttCalibrator baseline n_modes must match model.n_modes");
         }
@@ -2269,7 +2351,11 @@ impl Stage2BodyBpttCalibrator {
             let mut t_sq_sum = 0.0_f64;
             let mut total_n = 0_usize;
             for win in windows {
-                let n = win.drive_v.len().min(win.drive_h.len()).min(win.target.len());
+                let n = win
+                    .drive_v
+                    .len()
+                    .min(win.drive_h.len())
+                    .min(win.target.len());
                 t_sq_sum += win.target[..n].iter().map(|&v| v * v).sum::<f64>();
                 total_n += n;
             }
@@ -2280,7 +2366,11 @@ impl Stage2BodyBpttCalibrator {
 
         let mut slots = Vec::with_capacity(windows.len());
         for &win in windows {
-            let win_n = win.drive_v.len().min(win.drive_h.len()).min(win.target.len());
+            let win_n = win
+                .drive_v
+                .len()
+                .min(win.drive_h.len())
+                .min(win.target.len());
             let t_scale = if use_shared_rms {
                 shared_t_scale
             } else if norm_rms && win_n > 0 {
@@ -2407,7 +2497,8 @@ impl Stage2BodyBpttCalibrator {
                     .map(|chunk| scope.spawn(move || run_phase1(chunk)))
                     .collect();
                 for h in handles {
-                    h.join().map_err(|_| "BPTT worker panicked in forward pass")??;
+                    h.join()
+                        .map_err(|_| "BPTT worker panicked in forward pass")??;
                 }
                 Ok::<(), &'static str>(())
             })?;
@@ -2499,7 +2590,8 @@ impl Stage2BodyBpttCalibrator {
                     .map(|chunk| scope.spawn(move || run_phase2(chunk)))
                     .collect();
                 for h in handles {
-                    h.join().map_err(|_| "BPTT worker panicked in STFT loss pass")?;
+                    h.join()
+                        .map_err(|_| "BPTT worker panicked in STFT loss pass")?;
                 }
                 Ok::<(), &'static str>(())
             })?;
@@ -2557,7 +2649,8 @@ impl Stage2BodyBpttCalibrator {
                         .map(|chunk| scope.spawn(move || run_phase3(chunk)))
                         .collect();
                     for h in handles {
-                        h.join().map_err(|_| "BPTT worker panicked in reverse pass")?;
+                        h.join()
+                            .map_err(|_| "BPTT worker panicked in reverse pass")?;
                     }
                     Ok::<(), &'static str>(())
                 })?;
@@ -2649,19 +2742,21 @@ impl Stage2BodyBpttCalibrator {
         preset: &PassiveBodyBpttPreset,
         windows: &[Stage2BpttWindow<'_>],
     ) -> Result<(f64, Vec<f64>), &'static str> {
-        if windows.is_empty() {
-            return Err("Stage2BodyBpttCalibrator requires at least one training window");
-        }
+        validate_stage2_windows(windows, self.model.sample_rate_hz)?;
         preset.validate()?;
         let ops = preset.project(&self.baseline);
         let flat = preset.to_flat_vec();
         let f_min_loss = preset.bounds.f_min_hz.clamp(40.0, 400.0);
         let mut slots = self.build_window_slots(f_min_loss, flat.len(), windows);
         let mut flat_g = vec![0.0_f64; flat.len()];
-        let total_loss = self.eval_slots_cached(preset, &ops, &flat, &mut slots, &mut flat_g, true)?;
+        let total_loss =
+            self.eval_slots_cached(preset, &ops, &flat, &mut slots, &mut flat_g, true)?;
         // Keep self.model synchronized to the evaluated preset as before.
-        self.model
-            .apply_projected_ops_with_long(&ops, &self.baseline, self.base_bw_l.as_deref())?;
+        self.model.apply_projected_ops_with_long(
+            &ops,
+            &self.baseline,
+            self.base_bw_l.as_deref(),
+        )?;
         Ok((total_loss, flat_g))
     }
 
@@ -2753,9 +2848,7 @@ impl Stage2BodyBpttCalibrator {
             probe_specs.push(("fdn_rad_log", i_frad, off + 2 * fc + i_frad));
         }
 
-        let g_inf = an_flat
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let g_inf = an_flat.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let floor = (1e-3 * g_inf).max(1e-8);
         let mut checks = Vec::with_capacity(probe_specs.len());
         let mut max_rel_err = 0.0_f64;
@@ -2830,9 +2923,7 @@ impl Stage2BodyBpttCalibrator {
         init_preset: &PassiveBodyBpttPreset,
         windows: &[Stage2BpttWindow<'_>],
     ) -> Result<Stage2BpttResult, String> {
-        if windows.is_empty() {
-            return Err("Stage2BodyBpttCalibrator requires at least one training window".into());
-        }
+        validate_stage2_windows(windows, self.model.sample_rate_hz).map_err(str::to_string)?;
         init_preset.validate().map_err(str::to_string)?;
         let t0 = Instant::now();
         let mut cur = init_preset.clone();
@@ -3312,9 +3403,12 @@ mod tests {
             let mut t_sq = 0.0;
             let mut total_n = 0_usize;
             for &win in windows {
-                let y = cal
-                    .model
-                    .forward_3ch_with_aux(win.drive_v, win.drive_h, win.drive_l, win.aux_rad);
+                let y = cal.model.forward_3ch_with_aux(
+                    win.drive_v,
+                    win.drive_h,
+                    win.drive_l,
+                    win.aux_rad,
+                );
                 let n = y.len().min(win.target.len());
                 p_sq += y[..n].iter().map(|&v| v * v).sum::<f64>();
                 t_sq += win.target[..n].iter().map(|&v| v * v).sum::<f64>();
@@ -3353,9 +3447,12 @@ mod tests {
                     .collect();
                 (0.0, ref_backward(&mut cal.model, win, &dl))
             } else {
-                let y = cal
-                    .model
-                    .forward_3ch_with_aux(win.drive_v, win.drive_h, win.drive_l, win.aux_rad);
+                let y = cal.model.forward_3ch_with_aux(
+                    win.drive_v,
+                    win.drive_h,
+                    win.drive_l,
+                    win.aux_rad,
+                );
                 let (wl, dl) = ref_mr_stft(&y, win.target, norm_rms);
                 (wl, ref_backward(&mut cal.model, win, &dl))
             };
@@ -3421,7 +3518,10 @@ mod tests {
         (spec_loss + reg_loss, flat_g)
     }
 
-    fn build_fixture(with_fdn: bool, with_long: bool) -> (ModalFdnBpttModel, PassiveBodyBaseline, Vec<f64>) {
+    fn build_fixture(
+        with_fdn: bool,
+        with_long: bool,
+    ) -> (ModalFdnBpttModel, PassiveBodyBaseline, Vec<f64>) {
         let sr = 48_000.0;
         let nm = 24_usize;
         // Include two modes above 0.44 * sr so Nyquist-culled mode masking is exercised!
@@ -3461,7 +3561,11 @@ mod tests {
         let rad_r: Vec<f64> = (0..nm)
             .map(|k| if k % 2 == 0 { 0.36 } else { -0.27 })
             .collect();
-        let modal_rad: Vec<f64> = rad_l.iter().zip(&rad_r).map(|(l, r)| 0.5 * (l + r)).collect();
+        let modal_rad: Vec<f64> = rad_l
+            .iter()
+            .zip(&rad_r)
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
         let (fdn, coupled) = if with_fdn {
             let delays: Vec<f64> = (0..8).map(|c| (17 + 7 * c) as f64 / sr).collect();
             let mut fdn = UnitaryFdnBank::new(
@@ -3525,7 +3629,9 @@ mod tests {
         let dl: Vec<f64> = (0..frames)
             .map(|t| 0.16 * (0.71 * t as f64).sin() * (1.39 * t as f64).cos())
             .collect();
-        let aux: Vec<f64> = (0..frames).map(|t| 0.02 * (0.06 * t as f64).sin()).collect();
+        let aux: Vec<f64> = (0..frames)
+            .map(|t| 0.02 * (0.06 * t as f64).sin())
+            .collect();
         let tgt1: Vec<f64> = (0..frames)
             .map(|t| 0.09 * (0.21 * t as f64).sin() + 0.03 * (0.93 * t as f64).cos())
             .collect();

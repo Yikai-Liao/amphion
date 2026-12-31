@@ -178,6 +178,35 @@ impl Instrument for ModalResonator {
 }
 
 #[test]
+fn calibration_duration_and_rate_boundaries_are_enforced() {
+    use amphion_eval::calibrator::MAX_CALIBRATION_AUDIO_SECONDS;
+    assert_eq!(MAX_CALIBRATION_AUDIO_SECONDS, 60.0);
+    let cal = PhysicalCalibrator::new(CalibrationConfig {
+        generations: 1,
+        population_size: 4,
+        max_threads: 1,
+        ..CalibrationConfig::default()
+    });
+    let run = |audio| {
+        cal.calibrate::<ModalResonator, _>(
+            "boundary",
+            || ModalResonator::new([220.0, 1.92, 14.0, 1.6], 48_000.0),
+            &CalibrationTarget::from_audio_and_events(audio, vec![]),
+        )
+    };
+    assert!(
+        run(AudioBuffer::from_mono(
+            vec![0.0; 60 * 48_000 + 4_800],
+            48_000
+        ))
+        .is_err()
+    );
+    assert!(run(AudioBuffer::from_mono(vec![], 48_000)).is_err());
+    assert!(run(AudioBuffer::from_mono(vec![0.0; 48_000], 44_100)).is_err());
+    assert!(run(AudioBuffer::from_mono(vec![0.0; 48_000], 48_000)).is_ok());
+}
+
+#[test]
 fn physical_calibrator_recovers_modal_bank_ground_truth_under_2s() {
     let sr = 48_000_u32;
     let frames = 14_400_usize; // 0.30 s @ 48 kHz
@@ -566,7 +595,11 @@ fn stage2_passive_body_bptt_central_fd_and_loss_reduction_smoke_test() {
     let rad_r: Vec<f64> = (0..n_modes)
         .map(|k| if k % 2 == 0 { 0.38 } else { -0.30 })
         .collect();
-    let modal_rad: Vec<f64> = rad_l.iter().zip(&rad_r).map(|(l, r)| 0.5 * (l + r)).collect();
+    let modal_rad: Vec<f64> = rad_l
+        .iter()
+        .zip(&rad_r)
+        .map(|(l, r)| 0.5 * (l + r))
+        .collect();
 
     let delays: Vec<f64> = (0..8).map(|c| (13 + 5 * c) as f64 / sr).collect();
     let mut fdn = UnitaryFdnBank::new(
@@ -705,8 +738,15 @@ fn stage2_passive_body_bptt_central_fd_and_loss_reduction_smoke_test() {
     let parsed: PassiveBodyBpttPreset = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.instrument, res.preset.instrument);
     assert_eq!(parsed.bounds, res.preset.bounds);
-    for (a, b) in parsed.to_flat_vec().iter().zip(res.preset.to_flat_vec().iter()) {
-        assert!((a - b).abs() < 1e-14, "JSON round-trip mismatch: {a} vs {b}");
+    for (a, b) in parsed
+        .to_flat_vec()
+        .iter()
+        .zip(res.preset.to_flat_vec().iter())
+    {
+        assert!(
+            (a - b).abs() < 1e-14,
+            "JSON round-trip mismatch: {a} vs {b}"
+        );
     }
 }
 
@@ -715,14 +755,9 @@ fn stage2_from_chordophone_gpu_tables_integration_smoke() {
     let sr = 48_000.0_f64;
     let violin = ConcertViolin::new(sr).unwrap();
     let tbl = violin.gpu_body_tables();
-    let (model, baseline) =
-        ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr, 64).unwrap();
+    let (model, baseline) = ModalFdnBpttModel::from_chordophone_gpu_tables(&tbl, sr, 64).unwrap();
     // Must span the full corpus spectrum (not truncate to only low modes below ~1.2 kHz!).
-    let max_f = baseline
-        .freq_hz
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
+    let max_f = baseline.freq_hz.iter().copied().fold(0.0_f64, f64::max);
     assert!(
         max_f > 8_000.0,
         "downsampled GPU body table truncated high-frequency modes: max_f={max_f:.1} Hz"
@@ -777,12 +812,18 @@ fn stage2_from_chordophone_gpu_tables_integration_smoke() {
 }
 
 #[test]
-fn bptt_modal_fdn_masks_32khz_culled_modes_and_preserves_high_rt60_baseline() {
-    let sr_32k = 32_000.0_f64;
+fn bptt_modal_fdn_masks_high_rate_culled_modes_and_preserves_high_rt60_baseline() {
+    let sr_32k = 48_000.0_f64;
     let nm = 16_usize;
-    // Mode 15 at 17 kHz is Nyquist-culled at 32 kHz (0.44 * 32k = 14.08 kHz).
+    // Mode 15 at 25 kHz is Nyquist-culled at 48 kHz (0.44 * 48k = 21.12 kHz).
     let freqs: Vec<f64> = (0..nm)
-        .map(|k| if k == 15 { 17_000.0 } else { 240.0 + 500.0 * k as f64 })
+        .map(|k| {
+            if k == 15 {
+                25_000.0
+            } else {
+                240.0 + 500.0 * k as f64
+            }
+        })
         .collect();
     let bank = ModalBank::from_spec(
         ModalBankSpec {
@@ -977,7 +1018,11 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
     let rad_r: Vec<f64> = (0..nm)
         .map(|k| if k % 2 == 0 { 0.36 } else { -0.28 })
         .collect();
-    let modal_rad: Vec<f64> = rad_l.iter().zip(&rad_r).map(|(l, r)| 0.5 * (l + r)).collect();
+    let modal_rad: Vec<f64> = rad_l
+        .iter()
+        .zip(&rad_r)
+        .map(|(l, r)| 0.5 * (l + r))
+        .collect();
     let delays: Vec<f64> = (0..8).map(|c| (13 + 5 * c) as f64 / sr_f).collect();
     let mut fdn = UnitaryFdnBank::new(
         FdnMixerKind::GivensDiffGfdn8 {
@@ -1075,14 +1120,15 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
     assert!(
         fd3.passed,
         "3ch Stage-2 preset central-FD failed (max_rel_err={:.3e}): {:?}",
-        fd3.max_rel_err,
-        fd3.checks
+        fd3.max_rel_err, fd3.checks
     );
 
     // Multi-window + live auxiliary Helmholtz A_0 radiation central-FD verification (< 1e-5)!
     use amphion_eval::calibrator::bptt_modal::Stage2BpttWindow;
-    let aux_rad: Vec<f64> = (0..frames).map(|t| 0.03 * (0.04 * t as f64).sin()).collect();
-    let drive_v2: Vec<f64> = (0..frames)
+    let aux_rad: Vec<f64> = (0..frames)
+        .map(|t| 0.03 * (0.04 * t as f64).sin())
+        .collect();
+    let drive_v_second: Vec<f64> = (0..frames)
         .map(|t| (-0.03 * t as f64).exp() * (0.41 * t as f64).cos())
         .collect();
     let target2: Vec<f64> = (0..frames)
@@ -1097,7 +1143,7 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
             target: &target,
         },
         Stage2BpttWindow {
-            drive_v: &drive_v2,
+            drive_v: &drive_v_second,
             drive_h: &drive_h,
             drive_l: &drive_l,
             aux_rad: &aux_rad,
@@ -1110,16 +1156,89 @@ fn objective_texture_hnr_detects_sterile_vs_noisy_and_stage2_3ch_central_fd() {
     assert!(
         fd_mw.passed,
         "multi-window + aux_rad Stage-2 preset central-FD failed (max_rel_err={:.3e}): {:?}",
-        fd_mw.max_rel_err,
-        fd_mw.checks
+        fd_mw.max_rel_err, fd_mw.checks
     );
 }
 
 #[test]
-fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central_fd() {
-    use amphion_eval::{
-        CalibrationProvenance, sha256_hex, utc_timestamp_iso8601_from_unix_secs,
+fn stage2_bptt_duration_and_rate_boundaries_are_enforced() {
+    let bank = ModalBank::from_spec(
+        ModalBankSpec {
+            freq_hz: vec![440.0],
+            sigma_s_inv: vec![2.0],
+            inv_mass: vec![1.0],
+            discretization: ModalDiscretization::PrewarpedCayley,
+            nonlinear: None,
+        },
+        48_000.0,
+    )
+    .unwrap();
+    let make = |sr| {
+        ModalFdnBpttModel::new(
+            bank.clone(),
+            1,
+            sr,
+            vec![0.1],
+            vec![0.1],
+            vec![0.1],
+            None,
+            vec![],
+        )
     };
+    assert!(make(f64::NAN).is_err());
+    assert!(make(44_100.0).is_err());
+    let bw = [0.1];
+    let baseline =
+        PassiveBodyBaseline::from_modal_and_fdn(&bank, 1, &bw, &bw, &bw, &bw, None).unwrap();
+    let preset = PassiveBodyBpttPreset::identity(
+        "boundary",
+        &baseline,
+        2,
+        0,
+        PassiveBodyBpttBounds::default(),
+    )
+    .unwrap();
+    let mut cal = Stage2BodyBpttCalibrator::new(
+        make(48_000.0).unwrap(),
+        baseline,
+        Stage2BpttConfig {
+            steps: 0,
+            fft_sizes: vec![64],
+            ..Stage2BpttConfig::default()
+        },
+    )
+    .unwrap();
+    let empty = amphion_eval::calibrator::bptt_modal::Stage2BpttWindow {
+        drive_v: &[],
+        drive_h: &[],
+        drive_l: &[],
+        aux_rad: &[],
+        target: &[],
+    };
+    assert!(cal.optimize_windows(&preset, &[empty]).is_err());
+    let long = vec![0.0; 60 * 48_000 + 1];
+    let oversized = amphion_eval::calibrator::bptt_modal::Stage2BpttWindow {
+        drive_v: &long,
+        drive_h: &long,
+        drive_l: &long,
+        aux_rad: &[],
+        target: &long,
+    };
+    assert!(cal.optimize_windows(&preset, &[oversized]).is_err());
+    let short = vec![0.0; 128];
+    let valid = amphion_eval::calibrator::bptt_modal::Stage2BpttWindow {
+        drive_v: &short,
+        drive_h: &short,
+        drive_l: &short,
+        aux_rad: &[],
+        target: &short,
+    };
+    assert!(cal.optimize_windows(&preset, &[valid]).is_ok());
+}
+
+#[test]
+fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central_fd() {
+    use amphion_eval::{CalibrationProvenance, sha256_hex, utc_timestamp_iso8601_from_unix_secs};
 
     // 1. Verify FIPS 180-4 SHA-256 test vectors and UTC ISO-8601 formatting for provenance.
     assert_eq!(
@@ -1242,12 +1361,11 @@ fn objective_v3_catches_muted_attack_chime_and_stage2_attack_loss_passes_central
         .collect();
     let rad_r: Vec<f64> = rad_l.clone();
     let modal_rad = rad_l.clone();
-    let baseline = PassiveBodyBaseline::from_modal_and_fdn(
-        &bank, nm, &bw_v, &bw_h, &rad_l, &rad_r, None,
-    )
-    .unwrap();
-    let model = ModalFdnBpttModel::new(bank, nm, sr_f, bw_v, bw_h, modal_rad, None, Vec::new())
-        .unwrap();
+    let baseline =
+        PassiveBodyBaseline::from_modal_and_fdn(&bank, nm, &bw_v, &bw_h, &rad_l, &rad_r, None)
+            .unwrap();
+    let model =
+        ModalFdnBpttModel::new(bank, nm, sr_f, bw_v, bw_h, modal_rad, None, Vec::new()).unwrap();
     let preset_s2 = PassiveBodyBpttPreset::identity(
         "marimba_att",
         &baseline,
@@ -1304,7 +1422,10 @@ fn weight_texture_hnr_is_explicit_and_decoupled_from_weight_stft() {
 
     // Backward-compatible serde deserialization when field is omitted from older configs.
     let mut json_val = serde_json::to_value(&default_cfg).unwrap();
-    json_val.as_object_mut().unwrap().remove("weight_texture_hnr");
+    json_val
+        .as_object_mut()
+        .unwrap()
+        .remove("weight_texture_hnr");
     let decoded: CalibrationConfig = serde_json::from_value(json_val).unwrap();
     assert!((decoded.weight_texture_hnr - 1.28).abs() < 1e-12);
 
