@@ -31,11 +31,12 @@ pub mod schur;
 pub mod string;
 
 pub use body::{
-    ContinuumParams, PluckedBodyProfile, PluckedBodyTuning, PluckedCavityKind,
-    PluckedContinuumZone, PluckedLowModeSpec, PluckedResonator, SoundboardShape,
-    SoundboardSurface3D, build_arched_soundboard_3d, build_figure8_soundboard_3d,
-    build_modal_shapes_3d, build_pear_soundboard_3d, build_studio_room,
-    compute_modal_rad_magnitudes, ordered_plate_mode_pairs, populate_plate_continuum,
+    ContinuumParams, PluckedBackModeSpec, PluckedBackPlateProfile, PluckedBodyProfile,
+    PluckedBodyTuning, PluckedCavityKind, PluckedContinuumZone, PluckedCoupledBackPlateConfig,
+    PluckedLowModeSpec, PluckedResonator, SoundboardShape, SoundboardSurface3D,
+    build_arched_soundboard_3d, build_figure8_soundboard_3d, build_modal_shapes_3d,
+    build_pear_soundboard_3d, build_studio_room, compute_modal_rad_magnitudes,
+    ordered_plate_mode_pairs, populate_plate_continuum,
 };
 pub use engine::{
     PluckedBridgeCoupling, PluckedEngine, PluckedEngineConfig, PluckedMacroMods,
