@@ -70,6 +70,47 @@ fn excite_bank(bank: &mut ModalBank, amp: f64) {
 }
 
 #[test]
+fn modal_midpoint_long_run_lossless_roundoff() {
+    for sample_rate in [44_100.0, SR_48K, SR_96K] {
+        for discretization in [
+            ModalDiscretization::PrewarpedCayley,
+            ModalDiscretization::RationalCayley,
+        ] {
+            let mut bank = ModalBank::from_spec(
+                ModalBankSpec {
+                    // D2 carrier used by the sympathetic lossless audit.
+                    freq_hz: vec![73.416_191_979_351_88],
+                    sigma_s_inv: vec![0.0],
+                    inv_mass: vec![1.0],
+                    discretization,
+                    nonlinear: None,
+                },
+                sample_rate,
+            )
+            .expect("lossless carrier");
+            bank.set_lossless_audit(true);
+            bank.q[0] = 0.1;
+            bank.p[0] = 0.035;
+            let e0 = bank.hamiltonian_energy_j();
+            let mut max_drift = 0.0_f64;
+            assert_no_alloc::assert_no_alloc(|| {
+                for _ in 0..375 {
+                    for _ in 0..128 {
+                        bank.predict_midpoint_simd(sample_rate.recip());
+                        bank.reflect_state_simd();
+                    }
+                    max_drift = max_drift.max((bank.hamiltonian_energy_j() - e0).abs() / e0);
+                }
+            });
+            assert!(
+                max_drift < 1.0e-12,
+                "midpoint roundoff drift {max_drift:.3e} at {sample_rate} Hz for {discretization:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn instrument_trait_object_is_thin_and_registry_populated() {
     assert_eq!(
         std::mem::size_of::<Box<dyn Instrument>>(),
@@ -1334,6 +1375,25 @@ fn bridge_slope_schur_ports_and_primitive_dissipation_exact_balance() {
         "bridge-slope Schur lossless drift {max_g2:.3e}"
     );
 
+    let mut direct = sample_modal_bank(4, ModalDiscretization::PrewarpedCayley, SR_48K, None);
+    direct.q[0] = 0.25;
+    direct.predict_midpoint_simd(dt);
+    let q_before = direct.q[0];
+    direct.q_mid[0] += 0.125;
+    let q_mid_after = direct.q_mid[0];
+    direct.scatter_and_reflect_simd(&ModalAccess::from_shapes(&[0.0; 4], &direct), 0.0, dt);
+    assert!((direct.q[0] - (2.0 * q_mid_after - q_before)).abs() < 1e-14);
+
+    let mut bridge = sample_modal_bank(4, ModalDiscretization::PrewarpedCayley, SR_48K, None);
+    bridge.q[0] = 0.25;
+    bridge.predict_midpoint_simd(dt);
+    let q_before = bridge.q[0];
+    let beta = [1.0; 4];
+    bridge.scatter_bridge_slope(&beta, 1.0, 0.3, dt);
+    let q_mid = bridge.q_mid[0];
+    bridge.reflect_state_simd();
+    assert!((bridge.q[0] - (2.0 * q_mid - q_before)).abs() < 1e-14);
+
     // Dissipative G3 test
     string_bank.set_lossless_audit(false);
     body_bank.set_lossless_audit(false);
@@ -1922,9 +1982,15 @@ fn thermal_elasto_plastic_compliant_hair_and_rosin_asperity_passivity_contracts(
         (f64::INFINITY, 0.1, 12.0, 1e-5),
     ] {
         let (ib, wb) = bound_passive_impulse(i_raw, v_pre, y_p, budget);
-        assert!(ib.is_finite() && wb.is_finite(), "non-finite output ({ib}, {wb})");
+        assert!(
+            ib.is_finite() && wb.is_finite(),
+            "non-finite output ({ib}, {wb})"
+        );
         if budget.is_finite() && budget >= 0.0 {
-            assert!(wb <= budget + 1e-15, "work {wb:.3e} exceeded budget {budget:.3e}");
+            assert!(
+                wb <= budget + 1e-15,
+                "work {wb:.3e} exceeded budget {budget:.3e}"
+            );
         }
         if i_raw.is_finite() {
             assert!(ib * i_raw >= 0.0, "impulse sign flipped");
@@ -1976,7 +2042,10 @@ fn thermal_elasto_plastic_compliant_hair_and_rosin_asperity_passivity_contracts(
             let sc = e1.max(e0).max(p.external_work_j.abs()).max(1e-9);
             max_zw_res = max_zw_res.max(res / sc);
         }
-        assert_eq!(b_zw.z[2], 0.0, "zero-weighted ribbon point accumulated phantom z[2]");
+        assert_eq!(
+            b_zw.z[2], 0.0,
+            "zero-weighted ribbon point accumulated phantom z[2]"
+        );
         assert!(
             max_zw_res < 1e-11,
             "zero-weighted ribbon point violated Theorem 2: {max_zw_res:.3e}"
@@ -2076,8 +2145,7 @@ fn pluck_exciter_smooth_c2_slip_off_spectrum_and_energy_conservation() {
     ] {
         let (mut bv, av) = make_string(1.0, lossless);
         let (mut bh, ah) = make_string(1.0008, lossless);
-        let mut pluck =
-            PluckExciter::new(k_stiff, c_damp, f_slip, angle).with_slip_width_m(slip_w);
+        let mut pluck = PluckExciter::new(k_stiff, c_damp, f_slip, angle).with_slip_width_m(slip_w);
         pluck.lossless_audit = lossless;
         pluck.trigger(pull_v, angle, f_slip);
 
@@ -2135,14 +2203,20 @@ fn pluck_exciter_smooth_c2_slip_off_spectrum_and_energy_conservation() {
             max_rel_err = max_rel_err.max(rel);
         }
 
-        assert!(saw_stored_energy, "PluckExciter reported zero stored energy during engagement");
+        assert!(
+            saw_stored_energy,
+            "PluckExciter reported zero stored energy during engagement"
+        );
         assert!(!pluck.engaged, "PluckExciter failed to disengage cleanly");
         assert_eq!(pluck.hamiltonian_energy_j(), 0.0);
         assert!(
             max_rel_err < 1e-12,
             "PluckExciter energy balance err {max_rel_err:.3e} >= 1e-12 (lossless={lossless}, pull_v={pull_v})"
         );
-        assert!(peak_abs_f > 0.9 * f_slip, "expected force to reach slip threshold");
+        assert!(
+            peak_abs_f > 0.9 * f_slip,
+            "expected force to reach slip threshold"
+        );
 
         if lossless && slip_w == 0.0008 && pull_v > 0.0 {
             let max_release_jump = forces[peak_idx..]
@@ -2482,7 +2556,11 @@ fn pluck_exciter_2d_polarization_rotation_and_mirror_symmetry() {
             min_a = min_a.min(unwrapped);
             max_a = max_a.max(unwrapped);
         }
-        (max_a - min_a, first_active.unwrap_or((0.0, 0.0)), max_str_rel)
+        (
+            max_a - min_a,
+            first_active.unwrap_or((0.0, 0.0)),
+            max_str_rel,
+        )
     };
 
     let (span_ll, f0_ll, err_ll) = run_trace(0.55, 1.2, true);
@@ -2565,7 +2643,10 @@ fn pluck_exciter_full_coupled_2x2_energy_balance_and_passivity() {
                 + bh.hamiltonian_energy_j()
                 + pluck.hamiltonian_energy_j();
             let (fv, fh) = pluck.step_dual_pol(&mut bv, &av, &mut bh, &ah, dt);
-            assert!(fv.is_finite() && fh.is_finite(), "{label} step {step}: non-finite force");
+            assert!(
+                fv.is_finite() && fh.is_finite(),
+                "{label} step {step}: non-finite force"
+            );
             if was_engaged && pluck.engaged {
                 let (d_exc, w_base) = pluck.last_step_energy_terms();
                 let d_str = if lossless {
@@ -2574,12 +2655,19 @@ fn pluck_exciter_full_coupled_2x2_energy_balance_and_passivity() {
                     bv.midpoint_dissipation_j(dt) + bh.midpoint_dissipation_j(dt)
                 };
                 let d_total = d_str + d_exc;
-                assert!(d_exc >= -1e-18, "{label} step {step}: negative exciter dissipation {d_exc:.3e}");
+                assert!(
+                    d_exc >= -1e-18,
+                    "{label} step {step}: negative exciter dissipation {d_exc:.3e}"
+                );
                 let e_after = bv.hamiltonian_energy_j()
                     + bh.hamiltonian_energy_j()
                     + pluck.hamiltonian_energy_j();
                 let residual = (e_after - e_before) + d_total - w_base;
-                let scale = e_before.max(e_after).max(w_base.abs()).max(d_total).max(1e-9);
+                let scale = e_before
+                    .max(e_after)
+                    .max(w_base.abs())
+                    .max(d_total)
+                    .max(1e-9);
                 max_rel_err = max_rel_err.max(residual.abs() / scale);
                 max_active_excess = max_active_excess.max(residual);
                 if f64::hypot(fv, fh) > 1e-4 {
@@ -2613,7 +2701,14 @@ fn pluck_exciter_continuous_slip_threshold_sweep_bass_and_treble() {
 
     for (label, f0, len_m, tension_n, inharm_b, string_r_m) in [
         ("guzheng_D2_bass", 73.416_192, 1.18, 112.0, 1.2e-5, 0.00058),
-        ("guzheng_D6_treble", 1_174.659_072, 0.24, 58.0, 6.24e-5, 0.00018),
+        (
+            "guzheng_D6_treble",
+            1_174.659_072,
+            0.24,
+            58.0,
+            6.24e-5,
+            0.00018,
+        ),
     ] {
         let c_wave = 2.0 * len_m * f0;
         let mu = tension_n / (c_wave * c_wave);
@@ -2625,7 +2720,9 @@ fn pluck_exciter_continuous_slip_threshold_sweep_bass_and_treble() {
                     freq_hz: (1..=n_modes)
                         .map(|k| f0 * detune * k as f64 * (1.0 + inharm_b * (k * k) as f64).sqrt())
                         .collect(),
-                    sigma_s_inv: (1..=n_modes).map(|k| 1.55 + 0.0024 * f0 * k as f64).collect(),
+                    sigma_s_inv: (1..=n_modes)
+                        .map(|k| 1.55 + 0.0024 * f0 * k as f64)
+                        .collect(),
                     inv_mass: vec![1.0; n_modes],
                     discretization: ModalDiscretization::PrewarpedCayley,
                     nonlinear: None,
@@ -2708,19 +2805,50 @@ fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_coupl
         b
     };
 
-    let gamma_v: Vec<f64> = (0..n).map(|k| ((k + 1) as f64).powi(2) * 0.5).collect();
-    let gamma_h: Vec<f64> = (0..n).map(|k| ((k + 1) as f64).powi(2) * 0.5).collect();
-    let alpha = 2.5e7;
     let shift_c0 = 1.0e-6;
-    let mut kc = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
-    assert!(CoupledQuarticSav::new(-1.0, shift_c0, 0.0, &gamma_v, &gamma_h).is_err());
-    assert!(CoupledQuarticSav::new(alpha, 0.0, 0.0, &gamma_v, &gamma_h).is_err());
-    assert!(CoupledQuarticSav::new(alpha, shift_c0, 0.0, &[f64::NAN], &gamma_h).is_err());
+    let tension_n = 100.0;
+    // Preserve the original integrated modal slope weights n^2 / 2 at L = 1 m.
+    let linear_mass_kg_m = 2.0 * PI * PI;
+    let ea_eff = 5.0e7 + tension_n;
+    let make_sav = |bv: &ModalBank, bh: &ModalBank| {
+        CoupledQuarticSav::new(
+            ea_eff,
+            tension_n,
+            linear_mass_kg_m,
+            1.0,
+            shift_c0,
+            30.0,
+            bv,
+            bh,
+        )
+        .unwrap()
+    };
 
-    // 1. Verify exact 2*S_v*S_h cross-polarization potential term at realistic ~3 mm deflection
+    // 1. Verify strong cross-polarization potential at realistic ~3 mm deflection
     //    (at 110 Hz, omega ~= 691 rad/s so q ~= 2.1 corresponds to x = q/omega ~= 3 mm).
     let mut bv = make_bank(1.0);
     let mut bh = make_bank(1.0005);
+    let mut kc = make_sav(&bv, &bh);
+    assert!(
+        CoupledQuarticSav::new(
+            -1.0,
+            tension_n,
+            linear_mass_kg_m,
+            1.0,
+            shift_c0,
+            0.0,
+            &bv,
+            &bh,
+        )
+        .is_err()
+    );
+    assert!(
+        CoupledQuarticSav::new(ea_eff, tension_n, linear_mass_kg_m, 1.0, 0.0, 0.0, &bv, &bh,)
+            .is_err()
+    );
+    assert!(
+        CoupledQuarticSav::new(ea_eff, tension_n, f64::NAN, 1.0, shift_c0, 0.0, &bv, &bh,).is_err()
+    );
     bv.q[0] = 2.0;
     bv.p[1] = 0.3;
     bh.q[0] = 2.5;
@@ -2735,14 +2863,14 @@ fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_coupl
     let cross = v_both - v_v - v_h;
     assert!(
         cross > 0.25 * v_both.min(v_v + v_h),
-        "expected strong 2*S_v*S_h cross-polarization potential: v_both={v_both:.3e}, v_v={v_v:.3e}, v_h={v_h:.3e}"
+        "expected strong exact-strain cross-polarization potential: v_both={v_both:.3e}, v_v={v_v:.3e}, v_h={v_h:.3e}"
     );
 
     // 2. Lossless coupled 2-polarization free evolution: < 1e-12 drift over 12,800 steps
     //    AND clear cross-polarization effect (whirling phase/frequency shift) vs decoupled h=0 run.
     let mut bv_dec = bv.clone();
     let mut bh_dec = make_bank(1.0005);
-    let mut kc_dec = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
+    let mut kc_dec = make_sav(&bv_dec, &bh_dec);
     kc.sync_from_state(&bv, &bh);
     kc_dec.sync_from_state(&bv_dec, &bh_dec);
     let e0 = bv.hamiltonian_energy_j() + bh.hamiltonian_energy_j() + kc.sav_energy_j();
@@ -2758,16 +2886,15 @@ fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_coupl
         max_drift < 1e-12,
         "CoupledQuarticSav lossless drift {max_drift:.3e} >= 1e-12"
     );
-    let vert_diff: f64 = bv
-        .q
-        .iter()
-        .zip(&bv_dec.q)
-        .map(|(a, b)| (a - b) * (a - b))
-        .sum::<f64>()
-        .sqrt();
+    let vert_diff: f64 =
+        bv.q.iter()
+            .zip(&bv_dec.q)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
     assert!(
         vert_diff > 1e-2,
-        "CoupledQuarticSav cross-polarization 2*S_v*S_h had negligible effect on vert state: {vert_diff:.3e}"
+        "CoupledQuarticSav exact-strain cross-polarization had negligible effect on vert state: {vert_diff:.3e}"
     );
     assert_eq!(kc.steps_executed, AUDIT_STEPS as u64);
     assert_eq!(bv.usage_counters().modal_sav_steps, AUDIT_STEPS as u64);
@@ -2780,7 +2907,7 @@ fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_coupl
     let mut bh_f = make_bank(1.0005);
     excite_bank(&mut bv_f, 0.35);
     excite_bank(&mut bh_f, 0.25);
-    let mut kc_f = CoupledQuarticSav::new(alpha, shift_c0, 30.0, &gamma_v, &gamma_h).unwrap();
+    let mut kc_f = make_sav(&bv_f, &bh_f);
     kc_f.sync_from_state(&bv_f, &bh_f);
     let fret_shapes: Vec<f64> = (0..n)
         .map(|k| 2.0 * (PI * (k + 1) as f64 * 0.22).sin())
@@ -2860,6 +2987,9 @@ fn theorem1_coupled_quartic_sav_and_barrier_conserve_hamiltonian_and_cross_coupl
     pluck.friction_mu_static = f64::NAN;
     for _ in 0..256 {
         let (fv, fh) = pluck.step_dual_pol(&mut bv_nan, &acc_v, &mut bh_nan, &acc_h, dt);
-        assert!(fv.is_finite() && fh.is_finite(), "NaN friction leaked non-finite force");
+        assert!(
+            fv.is_finite() && fh.is_finite(),
+            "NaN friction leaked non-finite force"
+        );
     }
 }
