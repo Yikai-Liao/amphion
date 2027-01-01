@@ -635,6 +635,15 @@ impl ModalBank {
         }
         self.pitch_ratio = clamped;
         self.rebuild_discrete_tables();
+        self.sync_sav_from_state();
+    }
+
+    /// Retunes all modal frequencies by continuous multiplier `ratio` and returns the exact
+    /// mechanical stretching/stopping work (`J`) performed on ringing modes.
+    pub fn set_pitch_ratio_work_j(&mut self, ratio: f64) -> f64 {
+        let e_before = self.hamiltonian_energy_j();
+        self.set_pitch_ratio(ratio);
+        self.hamiltonian_energy_j() - e_before
     }
 
     /// Updates a single mode's continuous frequency in hertz and re-discretizes without allocating.
@@ -722,6 +731,11 @@ impl ModalBank {
             0.5 * w0 * dt
         };
         let om = if prewarp { (2.0 / dt) * a } else { w0 };
+        let w_old = self.omega_prewarped[k];
+        if w_old > 0.0 && om > 0.0 && om != w_old {
+            // Preserve physical displacement x[k] = q[k] / omega[k] across frequency changes.
+            self.q[k] *= om / w_old;
+        }
         self.omega_prewarped[k] = om;
         self.inv_omega_prewarped[k] = if om > 0.0 { 1.0 / om } else { 0.0 };
         self.diss_weight[k] = if sig > 0.0 {

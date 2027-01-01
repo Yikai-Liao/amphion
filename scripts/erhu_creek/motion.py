@@ -146,6 +146,26 @@ def shape(u, p):
     )
 
 
+RISE_MIN, RISE_MAX = 0.21, 0.55
+
+
+def same_bow_profiles(fitted, archived):
+    """Compare measured statistics and all identifiable parameters at recorded precision."""
+
+    def canonical(rows):
+        result = {}
+        for name, row in rows.items():
+            a, rise, knee, power, mass = row["params"]
+            # In shape(), zero attack cancels the entire rise term. Different
+            # least-squares backends can then return any admissible rise time.
+            if a == 0 and RISE_MIN <= rise <= RISE_MAX:
+                rise = None
+            result[name] = {**row, "params": [a, rise, knee, power, mass]}
+        return result
+
+    return canonical(fitted) == canonical(archived)
+
+
 def trends(save=None):
     data = json.loads((INPUTS / "arc-dynamics.json").read_text())
     u = (np.arange(20) + 0.5) / 20.0
@@ -166,7 +186,10 @@ def trends(save=None):
         result = least_squares(
             err,
             [0.36, 0.35, 0.415, 2.0, 2.8],
-            bounds=([0.0, 0.21, 0.32, 1.35, 1.45], [0.66, 0.55, 0.61, 3.1, 4.1]),
+            bounds=(
+                [0.0, RISE_MIN, 0.32, 1.35, 1.45],
+                [0.66, RISE_MAX, 0.61, 3.1, 4.1],
+            ),
         )
         p = result.x.round(5).tolist()
         out[g] = {

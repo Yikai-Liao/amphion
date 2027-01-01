@@ -80,7 +80,7 @@ python scripts/erhu_creek/portable.py target/erhu-creek/reference-all --page v62
 
 ### 版本和常见问题
 
-- `reference` 默认从本地 Git 历史读出 [e5c3ec3](https://github.com/Yikai-Liao/amphion/commit/e5c3ec350945d0fe10e6b0cc78337e006f7f58bb)，在 `target/erhu-creek/cache/` 隔离构建。原工作区和当前分支不变。主线合并时修改了房间反馈耦合。想比较当前源码可以加 `--engine checkout`，两种模式的带房间声输出可能不同。
+- `reference` 默认从本地 Git 历史读出 [e5c3ec3](https://github.com/Yikai-Liao/amphion/commit/e5c3ec350945d0fe10e6b0cc78337e006f7f58bb)，在 `target/erhu-creek/cache/` 隔离构建。原工作区和当前分支不变。`--engine checkout` 使用当前源码；主线后来改了房间耦合、弓弦摩擦和变调时的位移连续性，干湿轨都可能不同。此模式仍按历史 WAV 打分，`different` 会返回非零并保留渲染和报告。若在写出报告前提示 `invalid ledger`，则是动力学能量收支失败，不是参考差异。
 - GitHub 的 Download ZIP 不含历史。请用 `git clone` 获取仓库。浅克隆先运行 `git fetch --unshallow origin`。只用源码包时可以试 `--engine checkout --take long-soft`。钢琴和历史 MIDI 对照始终需要对应的 Git 提交。
 - 二胡使用随附的琴体参数与拾音参数。直接加载上游的 `erhu_calibrated.json` 时，旧值 `skin.sigma0_s_inv=135` 可能触发上限 120 的检查。此处保留原件，`midi` 对照明确使用最初能读取它的版本。复现独奏时不要手动替换参数或自行改上限。
 - 参考环境为 Windows x64 GNU、Rust 1.101.0、Python 3.12.14。不同平台的数学库、浮点指令与优化器可能引入差异。先看 `report.json` 中的动作哈希，再对原始浮点 WAV、24 位 WAV 分步核对。`--offline` 要求本地 Git 对象和 Cargo 依赖都已缓存。
@@ -107,7 +107,7 @@ python scripts/erhu_creek/portable.py target/compare --out target/Creek-Listen.h
 
 The optional second command creates a standalone HTML player with embedded 16-bit FLAC, downloadable tracks and a local verification report. Keep the raw and PCM24 files until packing finishes. On an all-takes render, `portable.py target/erhu-creek/reference-all --page v62 --strict` checks the 18 modeled entries from the historical V6.2 listening page. The layouts are new. External performances and comparison recordings are excluded.
 
-Only the MIDI baseline uses the old stock preset. The session rebuilds the score, 1 kHz motion, body, observer, receiver geometry, bow and room settings before rendering. `--engine checkout` uses your local erhu code instead of the historical render engine. The piano and MIDI baseline always use their recorded revisions. All builds are isolated and leave the working tree intact. For `--take all` allow several GB and tens of minutes. FFmpeg is optional for `--mp3`.
+Only the MIDI baseline uses the old stock preset. The session rebuilds the score, 1 kHz motion, body, observer, receiver geometry, bow and room settings before rendering. `--engine checkout` uses your local erhu code instead of the historical render engine. A `different` verdict still returns a nonzero exit status and preserves the completed comparison: both dry and wet takes can change with the model. The piano and MIDI baseline always use their recorded revisions. All builds are isolated and leave the working tree intact. For `--take all` allow several GB and tens of minutes. FFmpeg is optional for `--mp3`.
 
 For the five dry soundbox takes use `--take window-276 window-503 window-720 test-touch test-seat1`. The middle opening is a deliberate copy of the `long-dry` configuration. The two trial takes use a separate soundbox fitted to two pressure peaks. Run `python scripts/erhu_creek/resonator.py` for the independent receiver paths, eight opening fractions and bare-body impulse tests. Open `target/erhu-creek/resonator-all/index.html`. Use the whole, skin, wall and rear paths at their recorded levels. The wall monitor has extra gain for listening only.
 

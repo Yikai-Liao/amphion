@@ -128,6 +128,34 @@ fn erhu_lossless_conservation_and_13port_schur_power_balance() {
 }
 
 #[test]
+fn erhu_continuous_motion_balances_left_hand_work_per_millisecond() {
+    use amphion_core::instruments::chordophones::erhu::ErhuMotion;
+
+    let mut erhu = Erhu::new(SR_48K).unwrap();
+    let spec = erhu.physical_spec();
+    let mut motion = ErhuMotion {
+        velocity_m_s: 0.21,
+        load_n: 0.3,
+        contact_m: 0.1 * spec.string_length_m,
+        speaking_m: [spec.string_length_m; 2],
+        tension_n: [spec.tension_d4_n, spec.tension_a4_n],
+        damp: false,
+    };
+    let initial_length = motion.speaking_m[0];
+    for ms in 0..80 {
+        // Establish a ringing string before a continuous slide and its return.
+        let travel = (20.0 - (ms as f64 - 50.0).abs()).max(0.0);
+        motion.speaking_m[0] = initial_length * (1.0 - 0.002 * travel);
+        let before = erhu.energy_ledger().total_j();
+        erhu.process_motion(&[motion; 48], &mut [0.0; 48], &mut [0.0; 48])
+            .unwrap();
+        let ledger = erhu.energy_ledger();
+        let residual = ledger.total_j() - before + ledger.dissipated_j - ledger.external_work_j;
+        assert!(residual.abs() < 1e-10, "at {ms} ms: {residual:e} J");
+    }
+}
+
+#[test]
 fn erhu_stopped_strings_maintain_helmholtz_harmonics_without_sine_collapse() {
     // Regression guard: stopped notes on both inner D4 (G4=67) and outer A4 (D5=74) must
     // sustain rich Helmholtz bowed overtones (H2 and H3), never collapsing to pure sine waves.

@@ -26,8 +26,8 @@ def check(binary, folder, workers):
     """Verify the current physical settings and rescore historical measurements separately."""
     report = {}
     motion.trends(folder / "archParameters.json")
-    report["bow_profiles"] = read_json(folder / "archParameters.json") == read_json(
-        INPUTS / "archParameters.json"
+    report["bow_profiles"] = motion.same_bow_profiles(
+        read_json(folder / "archParameters.json"), read_json(INPUTS / "archParameters.json")
     )
     pads = read_json(CAL / "pad.json")
     selected = pads["candidates"][pads["selected"]]

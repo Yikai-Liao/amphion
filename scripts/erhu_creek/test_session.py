@@ -222,12 +222,15 @@ class Creek(unittest.TestCase):
             self.assertLess(float(np.max(abs(trace[:, 1]))), 1.35)
 
     def test_measured_bow_profiles(self):
-        fitted = motion.trends()
+        path = self.folder / "archParameters.json"
+        motion.trends(path)
+        fitted = json.loads(path.read_text())
         original = json.loads((INPUTS / "archParameters.json").read_text())
-        for name, parameters in fitted.items():
-            np.testing.assert_allclose(
-                parameters, original[name]["params"], atol=2.0e-5
-            )
+        self.assertTrue(motion.same_bow_profiles(fitted, original))
+        fitted["quick"]["params"][1] = 0.35
+        self.assertTrue(motion.same_bow_profiles(fitted, original))
+        fitted["slow"]["params"][1] = 0.25
+        self.assertFalse(motion.same_bow_profiles(fitted, original))
 
 
 if __name__ == "__main__":
