@@ -1,18 +1,20 @@
 //! Single-authority axisymmetric shallow-shell B20 bronze tam-tam eigenmodes,
-//! mallet spatial weights, stereo radiation vectors, and Kolmogorov-Zakharov
-//! wave-turbulence Airy-stress CSR (`N_m = 256, N_phi = 64`).
+//! mallet spatial weights, stereo radiation vectors, and true Galerkin Airy-stress CSR
+//! (`N_m = 256, N_phi = 64`).
 //!
 //! # Information Hiding & Contract
-//! - **Hides**: Hand-hammered circular shallow-shell modal distribution, scale-invariant
-//!   Monge-Ampere wavenumber scaling `Gamma_{p,jk} ~ C_nl * (omega_j * omega_k)^alpha`,
-//!   and axisymmetric `m_p = |m_j +/- m_k|` multi-stage + cross-band Airy wave-turbulence
-//!   cascade from deep 70 Hz bronze body into shimmering 500 Hz - 9 kHz metallic bloom.
+//! - **Hides**: Circular Bessel radial eigenfunctions, deterministic radial quadrature,
+//!   cylindrical Monge-Ampere overlap integrals, and axisymmetric selection rules.
 //! - **Contract**: Both CPU [`crate::phs::ModalBank`] (`FactoredAiryShell`) and
 //!   GPU [`GongAiryGpuExport`] (consumed by `amphion-gpu::AiryFvkGpuEngine`) are
 //!   generated from [`ShellModalDesign`], guaranteeing exact parameter authority.
 //! - **Failure**: Returns `Err(&'static str)` only if `ModalBank::from_spec` fails.
 
-use super::params::BronzeGongParams;
+use super::params::{BronzeGongParams, GONG_RADIUS_M};
+use crate::math::shell_fem::{
+    ShellAiryMode, ShellFlexuralMode, ShellPhysicalParameters, build_galerkin_tables,
+    generate_shallow_shell_modes_below,
+};
 use crate::phs::radiation::{AirMedium, Element3D, MicArrayPreset, ModalRayleighArray};
 use crate::phs::{
     FdnMixerKind, ModalAccess, ModalBank, ModalBankSpec, ModalDiscretization, ModalNonlinearity,
@@ -38,29 +40,11 @@ pub const GONG_SHELL_SHIFT_C0: f64 = 1.0e-3;
 /// SAV positivity shift for the plush fleece mallet contact potential (J).
 pub const GONG_MALLET_SHIFT_C0: f64 = 1.0e-3;
 
-/// Nominal 28" tam-tam shell radius (m) for physical baffled acoustic radiation efficiency.
-const GONG_RADIUS_M: f64 = 0.355;
-
-/// Deterministic hand-hammered B20 bronze tam-tam low-cluster modal ratios relative to `f0 ~ 70 Hz`.
-/// Anchors ~70 Hz and ~125-360 Hz bronze body modes without filling the acoustic dipole valley at 80-115 Hz.
-const LOW_CLUSTER_RATIOS: [f64; 20] = [
-    1.000, 1.055, 1.720, 1.805, 1.895, 2.010, 2.150, 2.310, 2.490, 2.680, 2.860, 3.040, 3.240,
-    3.450, 3.670, 3.910, 4.160, 4.430, 4.710, 5.000,
-];
-
-/// Overlapping frequency-band partitions `[start, end)` for multi-stage wave-turbulence cascade:
-/// Lengths `[48, 64, 64, 48, 32]` are all coprime to primes `5, 7, 11, 13, 17, 19, 23, 29`.
-const BANDS: [(usize, usize); 5] = [
-    (0, GONG_STRUCK_MODES),
-    (GONG_STRUCK_MODES, 112),
-    (112, 176),
-    (176, 224),
-    (224, GONG_MODES),
-];
-
 /// Complete single-authority modal & sparse Airy-stress design for [`super::BronzeGong`].
 #[derive(Clone, Debug)]
 pub struct ShellModalDesign {
+    /// Parameter cutoff above which modes are inert in the modal bank.
+    pub max_mode_hz: f64,
     /// Continuous modal frequencies `f_i` (`Hz`, len `GONG_MODES`).
     pub freq_hz: Vec<f64>,
     /// Modal amplitude decay rates `sigma_i` (`s^-1`, len `GONG_MODES`).
@@ -164,13 +148,21 @@ pub fn build_shell_design(
     bright_scale: f64,
     decay_scale: f64,
     stereo_width: f64,
-) -> ShellModalDesign {
-    let (freq_hz, m_azimuth) = build_modal_spectrum(params);
+) -> Result<ShellModalDesign, &'static str> {
+    let flexural = build_modal_spectrum(params)?;
+    let active_modes = flexural
+        .iter()
+        .take_while(|mode| mode.frequency_hz > 0.0)
+        .count();
+    let freq_hz: Vec<f64> = flexural.iter().map(|mode| mode.frequency_hz).collect();
+    let m_azimuth: Vec<usize> = flexural.iter().map(|mode| mode.azimuthal_m).collect();
     let sigma_s_inv = build_modal_damping(params, &freq_hz, decay_scale);
     let phi_mallet = build_mallet_weights(params, &freq_hz, &m_azimuth, strike_pos);
     let (rad_l, rad_r) = build_radiation_vectors(params, &freq_hz, bright_scale, stereo_width);
-    let csr = build_axisymmetric_csr(params, &freq_hz, &m_azimuth, nonlin_scale);
-    ShellModalDesign {
+    let nonlinear_modes = GONG_STRUCK_MODES.min(active_modes).min(flexural.len());
+    let csr = build_axisymmetric_csr(params, &flexural[..nonlinear_modes], nonlin_scale)?;
+    Ok(ShellModalDesign {
+        max_mode_hz: params.max_mode_hz,
         freq_hz,
         sigma_s_inv,
         m_azimuth,
@@ -185,41 +177,28 @@ pub fn build_shell_design(
         curv_ptr: csr.curv_ptr,
         curv_mode: csr.curv_mode,
         curv_val: csr.curv_val,
-    }
+    })
 }
 
-fn build_modal_spectrum(params: &BronzeGongParams) -> (Vec<f64>, Vec<usize>) {
-    let mut freq_hz = Vec::with_capacity(GONG_MODES);
-    let mut m_azimuth = Vec::with_capacity(GONG_MODES);
-    let f0 = params.fundamental_hz;
-    for (i, &ratio) in LOW_CLUSTER_RATIOS.iter().enumerate() {
-        let jitter = 1.0 + 0.010 * det_signed(0x100 + i as u64);
-        freq_hz.push(f0 * ratio * jitter);
-        m_azimuth.push(if i < 4 { i % 3 } else { (i * 5) % 8 });
-    }
-    // Modes 20..48 bridge 355 Hz -> ~650 Hz densely (lower-mid struck bronze cluster)
-    let f_mid_s = f0 * 5.05;
-    let f_mid_e = (f0 * 9.2).min(660.0);
-    for idx in LOW_CLUSTER_RATIOS.len()..GONG_STRUCK_MODES {
-        let u = (idx - LOW_CLUSTER_RATIOS.len()) as f64
-            / (GONG_STRUCK_MODES - LOW_CLUSTER_RATIOS.len() - 1) as f64;
-        let base_f = f_mid_s * (f_mid_e / f_mid_s).powf(u);
-        let jitter = 1.0 + 0.005 * det_signed(0x180 + idx as u64);
-        freq_hz.push(base_f * jitter);
-        m_azimuth.push((idx * 5 + 1) % 12);
-    }
-    // Modes 48..256 span ~620 Hz -> max_mode_hz (purely excited via nonlinear Airy-FvK bloom!)
-    let f_start = f_mid_e * 1.02;
-    let f_end = params.max_mode_hz.max(f_start + 800.0);
-    let span = (GONG_MODES - GONG_STRUCK_MODES - 1) as f64;
-    for idx in GONG_STRUCK_MODES..GONG_MODES {
-        let u = (idx - GONG_STRUCK_MODES) as f64 / span;
-        let base_f = f_start * (f_end / f_start).powf(u.powf(0.95));
-        let hammer_jitter = 1.0 + 0.005 * det_signed(0x200 + idx as u64);
-        freq_hz.push((base_f * hammer_jitter).min(13_500.0));
-        m_azimuth.push((idx * 7 + 3) % 12);
-    }
-    (freq_hz, m_azimuth)
+fn build_modal_spectrum(params: &BronzeGongParams) -> Result<Vec<ShellFlexuralMode>, &'static str> {
+    let physical = ShellPhysicalParameters {
+        radius_m: GONG_RADIUS_M,
+        thickness_m: params.shell_thickness_m,
+        curvature_radius_m: params.shell_curvature_radius_m,
+        youngs_modulus_pa: params.shell_youngs_modulus_pa,
+        poisson_ratio: 0.34,
+        density_kg_m3: 8_600.0,
+    };
+    let mut modes = generate_shallow_shell_modes_below(physical, GONG_MODES, params.max_mode_hz)?;
+    modes.resize(
+        GONG_MODES,
+        ShellFlexuralMode {
+            azimuthal_m: 0,
+            radial_n: 0,
+            frequency_hz: 0.0,
+        },
+    );
+    Ok(modes)
 }
 
 fn build_modal_damping(params: &BronzeGongParams, freq_hz: &[f64], decay_scale: f64) -> Vec<f64> {
@@ -250,6 +229,9 @@ pub(crate) fn build_mallet_weights_into(
     let pos = strike_pos.clamp(0.12, 0.88);
     out_phi.fill(0.0);
     for i in 0..GONG_STRUCK_MODES.min(out_phi.len()).min(freq_hz.len()) {
+        if freq_hz[i] <= 0.0 || freq_hz[i] > params.max_mode_hz {
+            continue;
+        }
         let x = freq_hz[i] / fc;
         // Plush fleece beater footprint rolls off smoothly without over-pumping 400 Hz
         let env = 1.0 / (1.0 + x * x).powf(0.92);
@@ -359,9 +341,11 @@ pub(crate) fn build_gong_rayleigh(
                 let uy = dy / r_em;
                 let uz = dz / r_em;
                 let cos_phi = uz.max(0.0);
-                let cos_theta = -(mic.aim_unit[0] * ux + mic.aim_unit[1] * uy + mic.aim_unit[2] * uz);
+                let cos_theta =
+                    -(mic.aim_unit[0] * ux + mic.aim_unit[1] * uy + mic.aim_unit[2] * uz);
                 let directivity = mic.pattern.gain(cos_theta);
-                let coeff = (air.rho_air * elem.area_m2 / (2.0 * PI * r_em)) * directivity * cos_phi;
+                let coeff =
+                    (air.rho_air * elem.area_m2 / (2.0 * PI * r_em)) * directivity * cos_phi;
                 let d_tau = (r_em - r_bulk) / air.c_air;
                 let (sn, cs) = (-w * d_tau).sin_cos();
                 let amp = coeff * raw[e];
@@ -410,6 +394,11 @@ pub(crate) fn build_radiation_vectors(
     let mut rad_l = Vec::with_capacity(GONG_MODES);
     let mut rad_r = Vec::with_capacity(GONG_MODES);
     for (i, &f) in freq_hz.iter().enumerate() {
+        if f <= 0.0 || f > params.max_mode_hz {
+            rad_l.push(0.0);
+            rad_r.push(0.0);
+            continue;
+        }
         let kr = (TAU * f / C_AIR) * GONG_RADIUS_M;
         // Free-hanging unbaffled circular plate acoustic dipole cancellation below f ~ 130 Hz:
         // front and back waves cancel as (kR)^2.1 when wavelength >> gong diameter!
@@ -439,78 +428,74 @@ struct AiryCsrData {
     curv_val: Vec<f64>,
 }
 
-/// Computes physical scale-invariant Monge-Ampere coupling:
-/// `Gamma_{p,jk} = c_nl * w_ref^2 * ((f_j/f_ref)*(f_k/f_ref))^alpha`.
-/// For `alpha = 1`, `Gamma_{p,jk} * x_j * x_k = c_nl * q_j * q_k` across all octaves!
-#[inline]
-fn monge_ampere_gamma(c_nl: f64, f_ref: f64, alpha: f64, fj: f64, fk: f64) -> f64 {
-    let w_ref = TAU * f_ref;
-    let freq_scale = ((fj / f_ref) * (fk / f_ref)).powf(alpha);
-    c_nl * w_ref * w_ref * freq_scale
-}
-
 fn build_axisymmetric_csr(
     params: &BronzeGongParams,
-    freq_hz: &[f64],
-    m_azimuth: &[usize],
+    flexural: &[ShellFlexuralMode],
     nonlin_scale: f64,
-) -> AiryCsrData {
-    let c_nl = params.airy_gamma_scale * nonlin_scale.max(0.0);
-    let c_curv = params.shell_curv_scale * nonlin_scale.max(0.0);
-    let f_ref = params.fundamental_hz.max(40.0);
-    let alpha = params.airy_freq_exponent;
-    let mut mu_p = Vec::with_capacity(GONG_AIRY_MODES);
-    let mut row_ptr = Vec::with_capacity(GONG_AIRY_MODES + 1);
-    let (mut col_j, mut col_k, mut gamma_val) = (Vec::new(), Vec::new(), Vec::new());
-    let mut curv_ptr = Vec::with_capacity(GONG_AIRY_MODES + 1);
-    let (mut curv_mode, mut curv_val) = (Vec::new(), Vec::new());
-    row_ptr.push(0_u32);
-    curv_ptr.push(0_u32);
+) -> Result<AiryCsrData, &'static str> {
+    let airy: Vec<ShellAiryMode> = (0..GONG_AIRY_MODES)
+        .map(|index| ShellAiryMode {
+            azimuthal_m: index % 12,
+            radial_n: index / 12 + 1,
+        })
+        .collect();
+    let tables = build_galerkin_tables(
+        ShellPhysicalParameters {
+            radius_m: GONG_RADIUS_M,
+            thickness_m: params.shell_thickness_m,
+            curvature_radius_m: params.shell_curvature_radius_m,
+            youngs_modulus_pa: params.shell_youngs_modulus_pa,
+            poisson_ratio: 0.34,
+            density_kg_m3: 8_600.0,
+        },
+        flexural,
+        &airy,
+        1.0e-10,
+    )?;
+    let mut row_ptr = vec![0_u32];
+    // The exposed modal overlaps are normalized displacement integrals; the shallow-shell
+    // FvK strain map contributes the dimensionless thickness-to-radius factor h/R.
+    let physical_scale = params.shell_thickness_m / GONG_RADIUS_M;
 
+    let mut col_j = Vec::new();
+    let mut col_k = Vec::new();
+    let mut gamma_val = Vec::new();
     for p in 0..GONG_AIRY_MODES {
-        // 4 wave-turbulence cascade bands across 64 Airy modes:
-        // p=0..20: Band 0->1, p=20..40: Band 0/1->2, p=40..54: Band 1/2->3, p=54..64: Band 2/3->4
-        let stage = if p < 20 {
-            0
-        } else if p < 40 {
-            1
-        } else if p < 54 {
-            2
-        } else {
-            3
-        };
-        mu_p.push(1.0 + 0.02 * (p as f64));
-        push_cascade_stage_row(
-            p,
-            stage,
-            c_nl,
-            f_ref,
-            alpha,
-            freq_hz,
-            m_azimuth,
-            &mut col_j,
-            &mut col_k,
-            &mut gamma_val,
-        );
-        row_ptr.push(col_j.len() as u32);
-        // Gentle shallow spherical shell linear curvature ONLY on struck modes (< GONG_STRUCK_MODES)
-        // using strictly coprime strides against GONG_STRUCK_MODES=48 (gcd(5,48)=gcd(7,48)=1).
-        if p < 48 {
-            let k0 = (p * 5) % GONG_STRUCK_MODES;
-            let k1 = (p * 7 + 11) % GONG_STRUCK_MODES;
-            curv_mode.push(k0 as u16);
-            curv_val.push(c_curv * (TAU * freq_hz[k0]) * if p % 2 == 0 { 1.0 } else { -0.85 });
-            if k1 != k0 {
-                curv_mode.push(k1 as u16);
-                curv_val.push(
-                    c_curv * 0.55 * (TAU * freq_hz[k1]) * det_signed(0x600 + p as u64).signum(),
-                );
+        for &(row, j, k, value) in tables.quadratic.iter().filter(|entry| {
+            entry.0 == p
+                && flexural[entry.1].frequency_hz <= params.max_mode_hz
+                && flexural[entry.2].frequency_hz <= params.max_mode_hz
+        }) {
+            let scaled = value * nonlin_scale.max(0.0) * physical_scale;
+            col_j.push(j as u16);
+            col_k.push(k as u16);
+            gamma_val.push(scaled);
+            if j < k {
+                col_j.push(k as u16);
+                col_k.push(j as u16);
+                gamma_val.push(scaled);
             }
+            debug_assert_eq!(row, p);
+        }
+        row_ptr.push(col_j.len() as u32);
+    }
+    let mut curv_ptr = vec![0_u32];
+    let mut curv_mode = Vec::new();
+    let mut curv_val = Vec::new();
+    for p in 0..GONG_AIRY_MODES {
+        for &(row, mode, value) in tables.curvature.iter().filter(|entry| {
+            entry.0 == p
+                && entry.1 < GONG_STRUCK_MODES
+                && flexural[entry.1].frequency_hz <= params.max_mode_hz
+        }) {
+            curv_mode.push(mode as u16);
+            curv_val.push(value * nonlin_scale.max(0.0) * physical_scale);
+            debug_assert_eq!(row, p);
         }
         curv_ptr.push(curv_mode.len() as u32);
     }
-    AiryCsrData {
-        mu_p,
+    Ok(AiryCsrData {
+        mu_p: tables.mu_p,
         row_ptr,
         col_j,
         col_k,
@@ -518,118 +503,7 @@ fn build_axisymmetric_csr(
         curv_ptr,
         curv_mode,
         curv_val,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_cascade_stage_row(
-    p: usize,
-    stage: usize,
-    c_nl: f64,
-    f_ref: f64,
-    alpha: f64,
-    freq_hz: &[f64],
-    m_azimuth: &[usize],
-    col_j: &mut Vec<u16>,
-    col_k: &mut Vec<u16>,
-    gamma_val: &mut Vec<f64>,
-) {
-    let mp = p % 12;
-    let (src_s, src_e) = BANDS[stage];
-    let (dst_s, dst_e) = BANDS[stage + 1];
-    let src_len = src_e - src_s;
-    let dst_len = dst_e - dst_s;
-    let s0 = if p % 2 == 0 { 1.0 } else { -1.0 };
-
-    // 1. Always include 2 energetic Band-0 low-mode drivers using strictly coprime strides
-    //    (5, 7, 11, 13, 17, 19, 23 are all coprime to 48, 64, and 32).
-    let lo_a = (p * 5 + 1) % GONG_STRUCK_MODES;
-    let lo_b = (p * 7 + 5) % GONG_STRUCK_MODES;
-    let lo_pump = if stage == 0 { 1.05 } else { 0.80 };
-    col_j.push(lo_a as u16);
-    col_k.push(lo_b as u16);
-    gamma_val.push(lo_pump * s0 * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[lo_a], freq_hz[lo_b]));
-
-    // 2. Source-band pumping pair (src, src) -> drives eta_p at 2*f_src for exact 3x cascade!
-    let a0 = src_s + (p * 5 + 3) % src_len;
-    let b0 = src_s + (p * 7 + 5) % src_len;
-    col_j.push(a0 as u16);
-    col_k.push(b0 as u16);
-    gamma_val.push(-0.98 * s0 * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[a0], freq_hz[b0]));
-
-    // 3. Direct cross-band bridge (Band 0, src) for stages >= 1 so cascade never stalls at x^9!
-    if stage >= 1 {
-        let lo_c = (p * 11 + 7) % GONG_STRUCK_MODES;
-        let src_c = src_s + (p * 13 + 3) % src_len;
-        col_j.push(lo_c as u16);
-        col_k.push(src_c as u16);
-        gamma_val.push(
-            0.85 * s0 * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[lo_c], freq_hz[src_c]),
-        );
-    }
-
-    // 4. Ten resonant forward-cascade links (src, dst) obeying m_p = |m_j +/- m_k|!
-    //    High modal connectivity ensures every mode participates in 6+ Airy rows, preventing
-    //    isolated 3-mode parametric lasing spikes at 2.5-4 kHz.
-    let mut added = 0_usize;
-    for step in 0..140 {
-        if added >= 10 {
-            break;
-        }
-        let j = src_s + (p * 5 + step * 7) % src_len;
-        let k = dst_s + (p * 11 + step * 13) % dst_len;
-        if obeys_axisymmetric_rule(mp, m_azimuth[j], m_azimuth[k]) {
-            let sign = det_signed(0x700 + (p * 64 + step) as u64).signum();
-            let g = 0.62 * sign * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[j], freq_hz[k]);
-            col_j.push(j as u16);
-            col_k.push(k as u16);
-            gamma_val.push(g);
-            added += 1;
-        }
-    }
-    while added < 10 {
-        let j = src_s + (p * 7 + added * 11) % src_len;
-        let k = dst_s + (p * 13 + added * 17) % dst_len;
-        let sign = det_signed(0x800 + (p * 16 + added) as u64).signum();
-        col_j.push(j as u16);
-        col_k.push(k as u16);
-        gamma_val.push(0.62 * sign * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[j], freq_hz[k]));
-        added += 1;
-    }
-
-    // 5. Two direct low-to-destination shimmer links (Band 0, dst) + four intra-destination
-    //    wave-turbulence thermalization links (dst_a, dst_b) so energy spreads smoothly across
-    //    all neighboring bronze modes instead of locking onto one resonant triad!
-    for t in 0..2 {
-        let lo_d = (p * 17 + t * 11 + 3) % GONG_STRUCK_MODES;
-        let d_hi = dst_s + (p * 7 + t * 19 + 5) % dst_len;
-        let sign = if (p + t) % 2 == 0 { -1.0 } else { 1.0 };
-        col_j.push(lo_d as u16);
-        col_k.push(d_hi as u16);
-        gamma_val.push(
-            0.58 * sign * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[lo_d], freq_hz[d_hi]),
-        );
-    }
-    for t in 0..4 {
-        let d1 = dst_s + (p * 11 + t * 7 + 2) % dst_len;
-        let d2 = dst_s + (p * 13 + t * 17 + 9) % dst_len;
-        let d2_safe = if d2 == d1 {
-            dst_s + (d2 - dst_s + 1) % dst_len
-        } else {
-            d2
-        };
-        let sign = det_signed(0x900 + (p * 8 + t) as u64).signum();
-        col_j.push(d1 as u16);
-        col_k.push(d2_safe as u16);
-        gamma_val.push(
-            0.52 * sign * monge_ampere_gamma(c_nl, f_ref, alpha, freq_hz[d1], freq_hz[d2_safe]),
-        );
-    }
-}
-
-#[inline]
-fn obeys_axisymmetric_rule(mp: usize, mj: usize, mk: usize) -> bool {
-    mp == mj.abs_diff(mk) || mp == (mj + mk) % 12
+    })
 }
 
 impl ShellModalDesign {

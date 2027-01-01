@@ -9,6 +9,9 @@ pub mod geometry;
 /// Adaptive-width `fearless_simd` vector kernels spanning SSE2, AVX2, AVX-512, and NEON.
 pub mod simd;
 
+/// Deterministic radial finite-element shell Galerkin compiler.
+pub mod shell_fem;
+
 /// Padding granularity (lanes) shared with `phs::SIMD_PAD`.
 pub const SIMD_PAD_LANES: usize = 8;
 

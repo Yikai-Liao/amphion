@@ -93,7 +93,7 @@ impl BronzeGong {
     ) -> Result<Self, &'static str> {
         validate_sr(sample_rate_hz)?;
         let macros = MacroParams::default();
-        let design = build_shell_design(&params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72);
+        let design = build_shell_design(&params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72)?;
         let substep_sr = sample_rate_hz * (GONG_OVERSAMPLE as f64);
         let bank = design.build_modal_bank(substep_sr)?;
         let mallet_access = design.build_mallet_access(&bank);
@@ -105,8 +105,12 @@ impl BronzeGong {
         );
         mallet.shift_c0 = GONG_MALLET_SHIFT_C0;
         mallet.reset();
-        let (rayleigh, base_rad) =
-            build_gong_rayleigh(&design, &bank, sample_rate_hz, sample_rate_hz.max(MAX_SR_HZ))?;
+        let (rayleigh, base_rad) = build_gong_rayleigh(
+            &design,
+            &bank,
+            sample_rate_hz,
+            sample_rate_hz.max(MAX_SR_HZ),
+        )?;
         let hall = FeedForwardRoom::new(
             build_gong_room_spec(),
             sample_rate_hz,
@@ -158,6 +162,26 @@ impl BronzeGong {
             .to_gpu_export(&self.params, self.sample_rate_hz, frames, oversample)
     }
 
+    /// Evaluates the compiled Airy-FvK potential and its exact modal gradient at a probe state.
+    /// This cold-path oracle shares the same SAV CSR consumer as the audio-thread stepper.
+    pub fn airy_sav_energy_gradient(&self, q: &[f64]) -> Result<(f64, Vec<f64>), &'static str> {
+        if q.len() > self.bank.padded_len {
+            return Err("probe state exceeds modal bank length");
+        }
+        let mut probe = self.bank.clone();
+        probe.q.fill(0.0);
+        probe.q[..q.len()].copy_from_slice(q);
+        probe.sync_sav_from_state();
+        let inv_omega = probe.inv_omega_prewarped[..q.len()].to_vec();
+        let (potential, gradient, r_sav) = probe
+            .eval_sav_gradient()
+            .ok_or("gong has no Airy-FvK nonlinearity")?;
+        let mut out = vec![0.0_f64; q.len()];
+        for (index, (dst, &value)) in out.iter_mut().zip(&gradient[..q.len()]).enumerate() {
+            *dst = value * r_sav * inv_omega[index];
+        }
+        Ok((potential, out))
+    }
     /// Returns active mode count below Nyquist culling cutoff.
     #[inline]
     pub fn active_modes(&self) -> usize {
@@ -168,7 +192,7 @@ impl BronzeGong {
     /// bank/mallet/Rayleigh tables. Macro modulations are applied solely inside
     /// `apply_control_mods_no_alloc()` called at the end of `apply_physical_params()`.
     fn rebuild_in_place(&mut self) -> Result<(), &'static str> {
-        self.design = build_shell_design(&self.params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72);
+        self.design = build_shell_design(&self.params, BASE_STRIKE_POS, 1.0, 1.0, 1.0, 0.72)?;
         let n = GONG_MODES.min(self.bank.padded_len);
         for k in 0..n {
             self.bank.freq_hz[k] = self.design.freq_hz[k];
@@ -250,7 +274,8 @@ impl BronzeGong {
             self.rad_ratio_live[k] = rel.powf(base_exp - live_exp).clamp(0.05, 20.0);
         }
         // Linear M/S width factor (`1.0` at default macro `0.5` preserves pure ORTF stereo).
-        self.stereo_width_scale = (0.35 + 1.30 * self.macros.resonator_detune_stereo).clamp(0.0, 2.0);
+        self.stereo_width_scale =
+            (0.35 + 1.30 * self.macros.resonator_detune_stereo).clamp(0.0, 2.0);
 
         let hardness = 0.40 + 1.20 * self.macros.exciter_hardness;
         self.mallet.stiffness_k = self.params.mallet_stiffness_k * hardness * hardness;
@@ -500,16 +525,8 @@ impl Instrument for BronzeGong {
             block_diss += d;
             block_work += w;
         }
-        self.last_dissipated_j = if self.lossless_audit {
-            0.0
-        } else {
-            block_diss
-        };
-        self.last_external_work_j = if self.lossless_audit {
-            0.0
-        } else {
-            block_work
-        };
+        self.last_dissipated_j = if self.lossless_audit { 0.0 } else { block_diss };
+        self.last_external_work_j = if self.lossless_audit { 0.0 } else { block_work };
     }
 
     fn set_lossless_audit(&mut self, enabled: bool) {

@@ -390,11 +390,8 @@ fn physical_param_specs_enforce_format_units_and_ban_toy_hack_names() {
         ("marimba", "mallet.core_exponent_p"),
         ("marimba", "tube.mouth_rad_efficiency"),
         ("marimba", "room.fdn_wet_gain"),
-        // bronze_gong (6)
+        // bronze_gong (3)
         ("bronze_gong", "shell.damp_exponent"),
-        ("bronze_gong", "airy.gamma_scale"),
-        ("bronze_gong", "airy.freq_exponent"),
-        ("bronze_gong", "airy.shell_curv_scale"),
         ("bronze_gong", "mallet.velocity_curve"),
         ("bronze_gong", "rad.rolloff_exp"),
     ];
@@ -823,7 +820,8 @@ fn anti_backdoor_bans_dissipated_backsolve_duplicate_solvers_and_core_sanitize()
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let is_erhu_frozen = rel.starts_with("crates/amphion-core/src/instruments/chordophones/erhu/");
+        let is_erhu_frozen =
+            rel.starts_with("crates/amphion-core/src/instruments/chordophones/erhu/");
         let txt = fs::read_to_string(&path).expect("read core rs");
         let lines: Vec<&str> = txt.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
@@ -851,14 +849,20 @@ fn anti_backdoor_bans_dissipated_backsolve_duplicate_solvers_and_core_sanitize()
                 && rel != "crates/amphion-core/src/math/geometry.rs"
                 && !is_erhu_frozen
             {
-                panic!("duplicate fn bessel_j outside math::geometry at {rel}:{}", idx + 1);
+                panic!(
+                    "duplicate fn bessel_j outside math::geometry at {rel}:{}",
+                    idx + 1
+                );
             }
             // 3. Ban duplicate `fn solve_3x3(` outside phs/junction.rs (erhu/ frozen allowlist).
             if code.contains("fn solve_3x3(")
                 && rel != "crates/amphion-core/src/phs/junction.rs"
                 && !is_erhu_frozen
             {
-                panic!("duplicate fn solve_3x3 outside phs::junction at {rel}:{}", idx + 1);
+                panic!(
+                    "duplicate fn solve_3x3 outside phs::junction at {rel}:{}",
+                    idx + 1
+                );
             }
             // 4. Ban `.sanitize(` backdoor usage inside instruments/ (use strict validation).
             if rel.starts_with("crates/amphion-core/src/instruments/")
