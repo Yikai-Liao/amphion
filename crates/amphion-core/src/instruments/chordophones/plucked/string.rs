@@ -258,17 +258,6 @@ impl PluckedString {
 
         let zv = vec![0.0; nv];
         let zh = vec![0.0; nh];
-        let (fret_enabled, fret_clear, fret_k, fret_x) = match params.fret_barrier {
-            Some((c, k, x)) => (
-                true,
-                c.clamp(2.0e-3, 0.020),
-                k.clamp(1.0e4, 4.0e7),
-                x.clamp(0.02, 0.25),
-            ),
-            None => (false, 0.015, 1.0e6, 0.06),
-        };
-        let mut fret_bed = UnilateralBarrierBedSav::new(1, fret_k, 1.8, 0.25);
-        fret_bed.clearance_m[0] = fret_clear;
 
         let mut st = Self {
             spec,
@@ -292,9 +281,10 @@ impl PluckedString {
             plant_damp_s_inv: 1_400.0,
             pending_pluck: None,
             draw_steps_remaining: 0,
-            fret_bed,
-            fret_enabled,
-            fret_x_ratio: fret_x,
+            // tune_fretted installs the same barrier geometry at construction and on retune.
+            fret_bed: UnilateralBarrierBedSav::new(1, 0.0, 1.8, 0.25),
+            fret_enabled: false,
+            fret_x_ratio: 0.0,
             fret_disp_bound: 0.0,
             pluck_v_acc: ModalAccess::from_normalized(&zv, nv.next_multiple_of(8)),
             pluck_h_acc: ModalAccess::from_normalized(&zh, nh.next_multiple_of(8)),
@@ -435,7 +425,8 @@ impl PluckedString {
 
         if let Some((c, k, x)) = params.fret_barrier {
             self.fret_enabled = true;
-            self.fret_bed.clearance_m[0] = c.clamp(2.0e-3, 0.020);
+            // The instrument owns the clearance range: a low-action pipa can be below 2 mm.
+            self.fret_bed.clearance_m[0] = c.max(0.0);
             self.fret_bed.stiffness_k[0] = k.clamp(1.0e4, 4.0e7);
             self.fret_x_ratio = x.clamp(0.02, 0.25);
         } else {

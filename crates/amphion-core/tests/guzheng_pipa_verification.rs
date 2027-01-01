@@ -1258,6 +1258,27 @@ fn signed_pluck_polarizations_and_master_techniques_conservation() {
 }
 
 #[test]
+fn pipa_fret_clearance_follows_the_calibrated_action() {
+    let mut pipa = Pipa::new(SR_48K).unwrap();
+    let bounds = pipa.physical_param_specs();
+    let index = bounds
+        .iter()
+        .position(|p| p.name == "fret.clearance_m")
+        .unwrap();
+    let mut theta: Vec<_> = bounds.iter().map(|p| p.default_value).collect();
+    let min = bounds[index].min;
+    let max = bounds[index].max;
+    for clearance in [theta[index], min, max] {
+        theta[index] = clearance;
+        pipa.apply_physical_params(&theta).unwrap();
+        pipa.note_on(46, 0.7);
+        for string in pipa.strings() {
+            assert_eq!(string.fret_bed.clearance_m[0], clearance);
+        }
+    }
+}
+
+#[test]
 fn pluck_fret_geometry_and_open_pipa_zero_fret_clipping() {
     use amphion_core::instruments::chordophones::ClassicalGuitar;
 
@@ -1900,11 +1921,25 @@ fn exact_strain_all_active_modes_and_basis_capacity() {
         "horizontal gradient L2 error"
     );
 
-    frequencies[3] = 400.0;
+    // Mode 4 was culled at construction. A bend can reactivate it without
+    // rebuilding or reallocating the spatial basis. Only the vertical bank bends.
+    let mut bent = valid.clone();
+    let mut silent = horizontal.clone();
+    bent.q.fill(0.0);
+    silent.q.fill(0.0);
+    bent.set_pitch_ratio(0.5);
+    assert!(bent.is_mode_active(3) && !silent.is_mode_active(3));
+    bent.q[3] = 1.0;
+    let restored = exact
+        .exact_strain_power_gradient(&bent, &silent, &mut grad_v, &mut grad_h)
+        .unwrap();
+    assert!(restored > 0.0 && grad_v[3] > 0.0);
+    assert_eq!(grad_h[3], 0.0);
+
     frequencies[3] = 400.0;
     frequencies.push(19_300.0);
     let too_many = make_bank(frequencies);
-    let capacity_error = "active modes exceed exact-strain basis capacity";
+    let capacity_error = "modes exceed exact-strain basis capacity";
     for (bank_v, bank_h) in [
         (&too_many, &horizontal),
         (&valid, &too_many),

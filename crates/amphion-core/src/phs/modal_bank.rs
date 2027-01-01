@@ -13,8 +13,10 @@ use std::f64::consts::{PI, TAU};
 pub use crate::phs::modal_sav::ModalNonlinearity;
 
 const MAX_EXACT_STRAIN_MODES: usize = 192;
-// Resolve the leading quartic strain energy of the highest supported spatial mode.
-const MAX_EXACT_STRAIN_GRID: usize = 4 * MAX_EXACT_STRAIN_MODES;
+
+fn exact_strain_grid_points(order: usize) -> usize {
+    (4 * order).max(128)
+}
 
 /// Continuous physical specification used to construct a [`ModalBank`].
 #[derive(Clone, Debug)]
@@ -882,7 +884,7 @@ impl PassiveSubsystem for ModalBank {
 /// Integrates `V = (EA_eff - T_0) / 2 * integral (sqrt(1 + z_v^2 + z_h^2) - 1)^2 dx`
 /// using midpoint spatial quadrature, where `z_b` is the displacement slope. Every active
 /// finite-frequency coordinate with positive prepared omega participates, including
-/// coordinates retaining zero basis columns. The `N`-point midpoint rule on `[0, 1]` integrates
+/// those reactivated by a bend or a sample-rate change. The `N`-point midpoint rule on `[0, 1]` integrates
 /// `cos(2 * r * pi * xi)` without aliasing for `1 <= r < N` (odd harmonics vanish by
 /// symmetry). Thus `N >= 4 * M` de-aliases the strain Taylor series through sextic order
 /// (`r_max = 3 * M < 4 * M`) for all `M <= 192`, and converges the full non-polynomial
@@ -900,7 +902,7 @@ impl PassiveSubsystem for ModalBank {
 /// # Failure semantics
 /// [`Self::new`] rejects non-finite parameters, `EA_eff < T_0`, non-positive tension,
 /// mass density, length or energy shift, negative drift gain, and active coordinates
-/// beyond the exact-strain basis capacity.
+/// beyond the exact-strain basis capacity, even if temporarily Nyquist-culled.
 #[derive(Clone, Debug)]
 pub struct CoupledQuarticSav {
     /// Strict positivity shift `C_0 > 0` (`J`).
@@ -914,8 +916,9 @@ pub struct CoupledQuarticSav {
     exact_grid_points: usize,
     exact_modes_v: usize,
     exact_modes_h: usize,
-    exact_rx_v: Box<[f64]>,
-    exact_rx_h: Box<[f64]>,
+    // Both polarizations differentiate the same spatial sine basis. Their
+    // distinct frequency masks belong to the live banks, not this table.
+    exact_rx: Box<[f64]>,
     /// Single shared scalar auxiliary variable `r_sav = sqrt(2 * (V + C_0))`.
     pub r_sav: f64,
     /// Step execution counter for Gate G9 primitive verification.
@@ -944,6 +947,10 @@ impl CoupledQuarticSav {
         {
             return Err("exact-strain SAV requires finite shift_c0 > 0 and drift_lambda >= 0");
         }
+        let order = bank_v
+            .padded_len
+            .max(bank_h.padded_len)
+            .min(MAX_EXACT_STRAIN_MODES);
         let mut sav = Self {
             shift_c0,
             drift_lambda,
@@ -956,10 +963,7 @@ impl CoupledQuarticSav {
             exact_grid_points: 0,
             exact_modes_v: 0,
             exact_modes_h: 0,
-            exact_rx_v: vec![0.0; MAX_EXACT_STRAIN_GRID * MAX_EXACT_STRAIN_MODES]
-                .into_boxed_slice(),
-            exact_rx_h: vec![0.0; MAX_EXACT_STRAIN_GRID * MAX_EXACT_STRAIN_MODES]
-                .into_boxed_slice(),
+            exact_rx: vec![0.0; order * exact_strain_grid_points(order)].into_boxed_slice(),
             r_sav: (2.0 * shift_c0).sqrt(),
             steps_executed: 0,
         };
@@ -975,8 +979,9 @@ impl CoupledQuarticSav {
     }
 
     /// Updates pointwise geometrically exact transverse strain from validated SI geometry.
-    /// Builds the spatial basis in place and rejects excess active modal order before
-    /// changing geometry. Inactive coordinates preserve their original spatial indices.
+    /// Builds the spatial basis in place, rejecting orders beyond the original
+    /// allocation before changing geometry. A temporarily culled mode keeps its
+    /// spatial index; the banks' live inverse frequencies mask its contribution.
     pub fn set_exact_strain_geometry(
         &mut self,
         ea_eff: f64,
@@ -1003,41 +1008,31 @@ impl CoupledQuarticSav {
                 "exact-strain geometry requires finite non-negative G and positive SI geometry/shift",
             );
         }
-        let active_mode_span = |bank: &ModalBank| {
+        let mode_span = |bank: &ModalBank| {
             bank.freq_hz
                 .iter()
-                .zip(&bank.omega_prewarped)
-                .rposition(|(f, w)| f.is_finite() && *w > 0.0)
+                .rposition(|f| f.is_finite() && *f > 0.0)
                 .map_or(0, |k| k + 1)
         };
-        let modes_v = active_mode_span(bank_v);
-        let modes_h = active_mode_span(bank_h);
-        if modes_v > MAX_EXACT_STRAIN_MODES || modes_h > MAX_EXACT_STRAIN_MODES {
-            return Err("active modes exceed exact-strain basis capacity");
+        let modes_v = mode_span(bank_v);
+        let modes_h = mode_span(bank_h);
+        let order = modes_v.max(modes_h);
+        if order > MAX_EXACT_STRAIN_MODES
+            || order * exact_strain_grid_points(order) > self.exact_rx.len()
+        {
+            return Err("modes exceed exact-strain basis capacity");
         }
         self.exact_g = g;
-        self.exact_grid_points = (4 * modes_v.max(modes_h)).max(128);
+        self.exact_grid_points = exact_strain_grid_points(order);
         self.exact_h_grid = length_m / self.exact_grid_points as f64;
         self.exact_modes_v = modes_v;
         self.exact_modes_h = modes_h;
         let norm = (2.0 / (linear_mass_kg_m * length_m)).sqrt();
-        self.exact_rx_v.fill(0.0);
-        self.exact_rx_h.fill(0.0);
         for l in 0..self.exact_grid_points {
             let xi = (l as f64 + 0.5) / self.exact_grid_points as f64;
-            for k in 0..self.exact_modes_v {
-                if bank_v.freq_hz[k].is_finite() && bank_v.omega_prewarped[k] > 0.0 {
-                    let n = (k + 1) as f64;
-                    self.exact_rx_v[l * MAX_EXACT_STRAIN_MODES + k] =
-                        norm * n * PI / length_m * (n * PI * xi).cos();
-                }
-            }
-            for k in 0..self.exact_modes_h {
-                if bank_h.freq_hz[k].is_finite() && bank_h.omega_prewarped[k] > 0.0 {
-                    let n = (k + 1) as f64;
-                    self.exact_rx_h[l * MAX_EXACT_STRAIN_MODES + k] =
-                        norm * n * PI / length_m * (n * PI * xi).cos();
-                }
+            for k in 0..order {
+                let n = (k + 1) as f64;
+                self.exact_rx[l * order + k] = norm * n * PI / length_m * (n * PI * xi).cos();
             }
         }
         Ok(())
@@ -1072,9 +1067,9 @@ impl CoupledQuarticSav {
         let level = bank_v.simd_level();
         let mut v = 0.0;
         for l in 0..self.exact_grid_points {
-            let row = l * MAX_EXACT_STRAIN_MODES;
-            let zv_l = simd::dot_f64(level, &self.exact_rx_v[row..row + nv], &xv[..nv]);
-            let zh_l = simd::dot_f64(level, &self.exact_rx_h[row..row + nh], &xh[..nh]);
+            let row = l * nv.max(nh);
+            let zv_l = simd::dot_f64(level, &self.exact_rx[row..row + nv], &xv[..nv]);
+            let zh_l = simd::dot_f64(level, &self.exact_rx[row..row + nh], &xh[..nh]);
             let z2 = zv_l * zv_l + zh_l * zh_l;
             let r = (1.0 + z2).sqrt();
             let dr = z2 / (r + 1.0);
@@ -1084,7 +1079,7 @@ impl CoupledQuarticSav {
                 simd::axpy_f64(
                     level,
                     stress * zv_l * self.exact_h_grid,
-                    &self.exact_rx_v[row..row + nv],
+                    &self.exact_rx[row..row + nv],
                     &mut g[..nv],
                 );
             }
@@ -1092,9 +1087,18 @@ impl CoupledQuarticSav {
                 simd::axpy_f64(
                     level,
                     stress * zh_l * self.exact_h_grid,
-                    &self.exact_rx_h[row..row + nh],
+                    &self.exact_rx[row..row + nh],
                     &mut g[..nh],
                 );
+            }
+        }
+        for (gradient, bank) in [(grad_v, bank_v), (grad_h, bank_h)] {
+            if let Some(g) = gradient {
+                for (value, &inv_w) in g.iter_mut().zip(&bank.inv_omega_prewarped) {
+                    if inv_w == 0.0 {
+                        *value = 0.0;
+                    }
+                }
             }
         }
         v * self.exact_h_grid
@@ -1104,7 +1108,7 @@ impl CoupledQuarticSav {
     /// In Amphion's unit-energy coordinates `q_k = omega_tilde_k * x_k` and
     /// `p_k = dx_k/dt`, these outputs satisfy `dV/dt = r * sum(g_k * p_k)` with
     /// `r = sqrt(2 * (V + C_0))` and `g_k = (dV/dx_k) / r`.
-    /// Returns an error when either output buffer is shorter than its active basis.
+    /// Returns an error when either output buffer is shorter than its spatial basis.
     pub fn exact_strain_power_gradient(
         &self,
         bank_v: &ModalBank,
@@ -1113,7 +1117,7 @@ impl CoupledQuarticSav {
         grad_h: &mut [f64],
     ) -> Result<f64, &'static str> {
         if grad_v.len() < self.exact_modes_v || grad_h.len() < self.exact_modes_h {
-            return Err("exact-strain gradient buffers must cover all active modes");
+            return Err("exact-strain gradient buffers must cover the spatial basis");
         }
         let v = self.exact_strain_eval(bank_v, bank_h, false, Some(grad_v), Some(grad_h));
         let inv_r = 1.0 / (2.0 * (v + self.shift_c0)).max(1.0e-30).sqrt();
