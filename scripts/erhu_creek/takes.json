@@ -1,0 +1,352 @@
+{
+  "default": "long-soft",
+  "sample_rate_hz": 48000,
+  "frames": 4104624,
+  "master_lufs": -19.8,
+  "piano_lufs": -25.5,
+  "geometry": {
+    "bow_start_m": 0.10961,
+    "receiver": [
+      27,
+      0.45,
+      0.075
+    ],
+    "axial_transfer": 0.035,
+    "hair": [
+      220,
+      0.1
+    ],
+    "wall_m": 0.0052
+  },
+  "profiles": {
+    "v62": {
+      "foot": [
+        0.007,
+        0.0085,
+        0.0015
+      ],
+      "felt": [
+        0.035,
+        0.028,
+        0.0035,
+        180,
+        275800
+      ],
+      "stop": [
+        0.00038,
+        4.95,
+        640.0
+      ]
+    },
+    "rigid": {
+      "foot": [
+        0.007,
+        0.0085,
+        0.0015
+      ],
+      "felt": [
+        0.035,
+        0.028,
+        0.0035,
+        180,
+        275800
+      ]
+    },
+    "v61": {
+      "foot": [
+        0.007,
+        0.0085,
+        0.0015
+      ]
+    },
+    "v60": {}
+  },
+  "takes": {
+    "long-soft": {
+      "output": "Creek-V6.2-LongBow-Soft",
+      "motion": "swell1",
+      "source": "swellSoft-stage",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0.45
+    },
+    "long-soft-dry": {
+      "output": "Creek-V6.2-LongBow-Soft-Dry",
+      "motion": "swell1",
+      "source": "swellSoft-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0
+    },
+    "long": {
+      "output": "Creek-V6.2-LongBow",
+      "motion": "swell1",
+      "source": "swell1-stage",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0.45
+    },
+    "long-dry": {
+      "output": "Creek-V6.2-LongBow-Dry",
+      "motion": "swell1",
+      "source": "swell1-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "soft": {
+      "output": "Creek-V6.2-Soft",
+      "motion": "silk1",
+      "source": "roomtest0-stage",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0.45
+    },
+    "soft-dry": {
+      "output": "Creek-V6.2-Soft-Dry",
+      "motion": "silk1",
+      "source": "roomtest0-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0
+    },
+    "legato": {
+      "output": "Creek-V6.2-Legato",
+      "motion": "silk1",
+      "source": "silk1-stage",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0.45
+    },
+    "legato-dry": {
+      "output": "Creek-V6.2-Legato-Dry",
+      "motion": "silk1",
+      "source": "silk1-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "v62": {
+      "output": "Creek-V6.2",
+      "motion": "common62",
+      "source": "reed-stage",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0.45
+    },
+    "v62-dry": {
+      "output": "Creek-V6.2-Dry",
+      "motion": "common62",
+      "source": "reed-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "v61": {
+      "output": "Creek-V6.1",
+      "motion": "ending2",
+      "source": "elm-stage",
+      "profile": "v61",
+      "body": "box3",
+      "radiation": "seat1",
+      "room": 0.45
+    },
+    "v61-dry": {
+      "output": "Creek-V6.1-Dry",
+      "motion": "ending2",
+      "source": "elm-dry",
+      "profile": "v61",
+      "body": "box3",
+      "radiation": "seat1",
+      "room": 0
+    },
+    "v60": {
+      "output": "Creek-V6",
+      "motion": "wrist",
+      "source": "proof-stage",
+      "profile": "v60",
+      "body": "box3",
+      "radiation": "hall4",
+      "room": 0.45
+    },
+    "v60-dry": {
+      "output": "Creek-V6-Dry",
+      "motion": "wrist",
+      "source": "proof-dry",
+      "profile": "v60",
+      "body": "box3",
+      "radiation": "hall4",
+      "room": 0
+    },
+    "fixed": {
+      "output": "Creek-fixed",
+      "motion": "silk1",
+      "source": "silk1-fixed",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "wall_m": 0
+    },
+    "rigid-finger": {
+      "output": "Creek-rigid-finger",
+      "motion": "silk1",
+      "source": "hard62-dry",
+      "profile": "rigid",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "separate": {
+      "output": "Creek-separate",
+      "motion": "separate62",
+      "source": "split-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "front": {
+      "output": "Creek-front",
+      "motion": "silk1",
+      "source": "near62-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "receiver": [
+        0,
+        0.45,
+        0
+      ]
+    },
+    "far": {
+      "output": "Creek-far",
+      "motion": "silk1",
+      "source": "far62-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "receiver": [
+        28,
+        0.91,
+        0.35
+      ]
+    },
+    "v61-fixed": {
+      "output": "Creek-v61-fixed",
+      "motion": "ending2",
+      "source": "elm-fixed",
+      "profile": "v61",
+      "body": "box3",
+      "radiation": "seat1",
+      "room": 0,
+      "wall_m": 0
+    },
+    "v61-wrist": {
+      "output": "Creek-v61-wrist",
+      "motion": "wrist",
+      "source": "chest-dry",
+      "profile": "v61",
+      "body": "box3",
+      "radiation": "seat1",
+      "room": 0
+    },
+    "v61-old-bridge": {
+      "output": "Creek-v61-old-bridge",
+      "motion": "wrist",
+      "source": "pivot0-dry",
+      "profile": "v60",
+      "body": "box3",
+      "radiation": "seat1",
+      "room": 0
+    },
+    "v60-fixed": {
+      "output": "Creek-V6-Fixed",
+      "motion": "wrist",
+      "source": "proof-fixed",
+      "profile": "v60",
+      "body": "box3",
+      "radiation": "hall4",
+      "room": 0,
+      "wall_m": 0
+    },
+    "window-276": {
+      "output": "Creek-V6.2-Window276",
+      "motion": "swell1",
+      "source": "rear276-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "window-276"
+    },
+    "window-503": {
+      "output": "Creek-V6.2-Window503",
+      "motion": "swell1",
+      "source": "rear503-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0
+    },
+    "window-720": {
+      "output": "Creek-V6.2-Window720",
+      "motion": "swell1",
+      "source": "rear720-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "window-720"
+    },
+    "test-touch": {
+      "output": "Creek-V6.2-Test-touch",
+      "motion": "swell1",
+      "source": "probe-touch-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "touch",
+      "room": 0,
+      "variant": "two-peak"
+    },
+    "test-seat1": {
+      "output": "Creek-V6.2-Test-seat1",
+      "motion": "swell1",
+      "source": "probe-seat1-dry",
+      "profile": "v62",
+      "body": "cloud",
+      "radiation": "seat1",
+      "room": 0,
+      "variant": "two-peak"
+    }
+  },
+  "duets": {
+    "duo": "legato",
+    "v61-duo": "v61",
+    "v60-duo": "v60"
+  },
+  "body_variants": {
+    "window-276": {
+      "cavity.window_open_frac": 0.276
+    },
+    "window-720": {
+      "cavity.window_open_frac": 0.72
+    },
+    "two-peak": {
+      "skin.tension_n_m": 3619.642127,
+      "cavity.window_open_frac": 0.600137
+    }
+  }
+}

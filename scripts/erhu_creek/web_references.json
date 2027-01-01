@@ -1,0 +1,68 @@
+{
+  "pages": {
+    "v60": {
+      "stage": "v60",
+      "dry": "v60-dry",
+      "fixed": "v60-fixed",
+      "stock": "midi",
+      "piano": "piano"
+    },
+    "v61": {
+      "stage": "v61",
+      "dry": "v61-dry",
+      "fixed": "v61-fixed",
+      "earlier": "v60",
+      "earlierDry": "v60-dry",
+      "arm": "v61-wrist",
+      "foot": "v61-old-bridge",
+      "stock": "midi",
+      "piano": "piano"
+    },
+    "v62": {
+      "stage": "legato",
+      "dry": "legato-dry",
+      "fixed": "fixed",
+      "long": "long",
+      "longDry": "long-dry",
+      "warm": "long-soft",
+      "warmDry": "long-soft-dry",
+      "soft": "soft",
+      "softDry": "soft-dry",
+      "earlier": "v61",
+      "earlierDry": "v61-dry",
+      "arm": "rigid-finger",
+      "snap": "v62-dry",
+      "foot": "separate",
+      "front": "front",
+      "high": "far",
+      "stock": "midi",
+      "piano": "piano"
+    }
+  },
+  "flac16_sha256": {
+    "v60": "c9bd111febff49f045eb00179550bbe8f9044df033bdc3a8cdae501a4d0947c8",
+    "v60-dry": "5c56a0d707fb8b0fc613235923c4daa85c726fb6d68c38f977b163811788d04e",
+    "v60-fixed": "c901605c41851355c5344fe8e3418ad749d5c605ed96199d0bcb3c28424026ae",
+    "midi": "bc6bf5efa269ef5b1582fe09c8bf75189c998ae52415bf6da11058e8d59619cf",
+    "piano": "fc844125dff30184832df4c132a4d5d452ab828caa259afdff9c2f5c7cd185f2",
+    "v61": "702c2e7b3b3fdbf03a7feec038d8184d9113d2a71d034f9eda6d1d8ecfe1857e",
+    "v61-dry": "4205753242d63edf399baa7f5085e8c3efb3d493d4686f3d4adc20c29dd2d864",
+    "v61-fixed": "46066fa745ad7c1ab1ad2f99ee15168acb0ac726ce4871616cf1b9511f09ac84",
+    "v61-wrist": "9167c1fd5dd7292b6aacdcee62be47e037dbb735b2710b029f6d896582c98f79",
+    "v61-old-bridge": "732e4e8ab7049ef823020744f60882d552b86ff5a3d962a549142ec9dd47c4b2",
+    "legato": "a9fddc28aefcbe27f640962e9cc40fed6407437c9bd3f8ec3acb14279a3342af",
+    "legato-dry": "9b8cd2c5dac1e49f9e65d4907847ddc9759d0dc223201214c4a5f9433cda075a",
+    "fixed": "69c9f7d55db4cdb793cbda857d44ec97201dc65bde6455a960321b9d403620ac",
+    "long": "b363f659bc8e0dd9777816575eebe5b90053cb679c2c5e42daaca0b0f3ff14ac",
+    "long-dry": "9b4b31cfe1970db8f81428bed9f13987ba38fa192cbd8f64272c18fc63a1671d",
+    "long-soft": "fd17fc21e99c7f32a1fcffeb024c98f09ee3fa6a35dfd04f250659b2990f4898",
+    "long-soft-dry": "67707b3be12f8832b13181e0db2addc645cacf51fad1341cc80307f37594b389",
+    "soft": "b89d85c47806e1ca06855dd2f98391fb3a0c8e266b26d17502d742f56f166e86",
+    "soft-dry": "f003ea2b1e4c346f17a8db7cf1cbc05ac1464488cf33c70fd8037e927d2deeb3",
+    "rigid-finger": "5112006572a7f33a2b4e854fbde133f712384c835061f376e4d8464ddbef46f1",
+    "v62-dry": "8bd02f102e0f451575edbd6240e3ba086fd77e4e81814d591988f5113a5682fb",
+    "separate": "428d3cadd7e48a35fbf4f06dfe44c3f937b84194153acf51fc587882d9e12f6a",
+    "front": "33a2330ebef77034ac5e8255e14e0e0f89a05176c6f27957d89ca018e8391828",
+    "far": "2ff68ad11f3132daabd3f56d554f1a13f0dca77fc93bba036290ad76fac0dd2f"
+  }
+}

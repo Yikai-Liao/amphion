@@ -1,0 +1,133 @@
+{
+  "pad": [
+    35,
+    28,
+    3.5,
+    180,
+    275800
+  ],
+  "seed": 741026,
+  "sigma": 0.113,
+  "init": "box3",
+  "prior": "seat1",
+  "gens": 38,
+  "params": [
+    [
+      "skin.tension_n_m",
+      3000.0,
+      4500.0,
+      1
+    ],
+    [
+      "skin.orthotropy",
+      1.05,
+      1.28,
+      0
+    ],
+    [
+      "skin.bend_ratio",
+      0.003,
+      0.019,
+      1
+    ],
+    [
+      "skin.sigma0_s_inv",
+      35,
+      115,
+      1
+    ],
+    [
+      "skin.loss_factor",
+      0.041,
+      0.12,
+      1
+    ],
+    [
+      "bridge.mass_kg",
+      0.00033,
+      0.00068,
+      1
+    ],
+    [
+      "bridge.stiff_n_m",
+      145000.0,
+      650000.0,
+      1
+    ],
+    [
+      "bridge.damp_ns_m",
+      0.45,
+      4.2,
+      1
+    ],
+    [
+      "felt_pad.damp_ns_m",
+      0.42,
+      10.0,
+      1
+    ],
+    [
+      "bridge.offset_ratio",
+      0.087,
+      0.131,
+      0
+    ],
+    [
+      "bridge.rock_ratio",
+      0.62,
+      1.65,
+      0
+    ],
+    [
+      "cavity.volume_m3",
+      0.00074,
+      0.000955,
+      1
+    ],
+    [
+      "cavity.window_open_frac",
+      0.3,
+      0.523,
+      0
+    ],
+    [
+      "string.hf_loss",
+      0.35,
+      3.35,
+      1
+    ],
+    [
+      "radiation.dipole_weight",
+      1.26,
+      3.8,
+      1
+    ],
+    [
+      "radiation.window_weight",
+      0.3,
+      1.5,
+      1
+    ],
+    [
+      "bow.v_stribeck",
+      0.34,
+      0.57,
+      0
+    ],
+    [
+      "bridge.break_lever",
+      0.13,
+      0.21,
+      0
+    ],
+    [
+      "bow.sigma0_n_m",
+      5000.0,
+      11000.0,
+      1
+    ]
+  ],
+  "loss": 3.1484031893153377,
+  "generation": 37,
+  "control_sha256": "2f40e49554fb20243eab76b938dfef3c68c0df1b260f9d7be51bfc48580a13dc"
+}

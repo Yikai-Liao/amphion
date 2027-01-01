@@ -529,6 +529,7 @@ impl Erhu {
         let lossless = self.lossless_audit;
         let dt_sub = 0.5 * self.dt;
         let mut step_diss = 0.0_f64;
+        let mut tuning_work = 0.0;
         if self.sample_counter % 8 == 0 {
             let position_changed = (pos_beta - self.contact_ratio).abs() > 2e-6;
             for (s, &length) in length_ratios.iter().enumerate() {
@@ -550,7 +551,9 @@ impl Erhu {
                         }
                         st.finger.pressed = pressed;
                     }
-                    st.bank.set_pitch_ratio(g.pitch_ratios[s]);
+                    // Retuning preserves displacement, not energy. The left hand
+                    // supplies or absorbs this work separately from stop damping.
+                    tuning_work += st.bank.set_pitch_ratio_work_j(g.pitch_ratios[s]);
                     update_string_bow_accesses_stopped(
                         &mut st.bow_accesses,
                         &st.bank,
@@ -613,7 +616,7 @@ impl Erhu {
         );
         let (p_window, bore_diss_b) = self.step_cavity_bore_coupled(dt_sub);
         step_diss += tel_a.dissipated_j + tel_b.dissipated_j + bore_diss_a + bore_diss_b;
-        let step_work = tel_a.external_work_j + tel_b.external_work_j + position_work;
+        let step_work = tel_a.external_work_j + tel_b.external_work_j + position_work + tuning_work;
 
         // 3. Conservative 2-way Givens wave-port exchange: Python Skin <-> 16-ch Fwht16 FDN.
         // O(16) exact energy delta (only the 16 active delay taps & 16 coupled skin velocities change).

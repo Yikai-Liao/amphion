@@ -1,0 +1,318 @@
+{
+  "selected": 9,
+  "candidates": [
+    {
+      "index": 0,
+      "geometry": null,
+      "isolated_note_loss": 1.824
+    },
+    {
+      "index": 1,
+      "geometry": [
+        30,
+        25,
+        2.5,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.829
+    },
+    {
+      "index": 2,
+      "geometry": [
+        35,
+        28,
+        3.5,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.829
+    },
+    {
+      "index": 3,
+      "geometry": [
+        35,
+        20,
+        0.5,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.851
+    },
+    {
+      "index": 4,
+      "geometry": [
+        35,
+        20,
+        4.0,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.823
+    },
+    {
+      "index": 5,
+      "geometry": [
+        35,
+        28,
+        0.5,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.838
+    },
+    {
+      "index": 6,
+      "geometry": [
+        30,
+        25,
+        0.5,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.839
+    },
+    {
+      "index": 7,
+      "geometry": [
+        30,
+        25,
+        4.0,
+        0,
+        0
+      ],
+      "isolated_note_loss": 1.824
+    },
+    {
+      "index": 8,
+      "geometry": [
+        30,
+        25,
+        2.5,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.318
+    },
+    {
+      "index": 9,
+      "geometry": [
+        35,
+        28,
+        3.5,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.215
+    },
+    {
+      "index": 10,
+      "geometry": [
+        35,
+        20,
+        0.5,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.631
+    },
+    {
+      "index": 11,
+      "geometry": [
+        35,
+        20,
+        4.0,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.293
+    },
+    {
+      "index": 12,
+      "geometry": [
+        35,
+        28,
+        0.5,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.492
+    },
+    {
+      "index": 13,
+      "geometry": [
+        30,
+        25,
+        0.5,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.539
+    },
+    {
+      "index": 14,
+      "geometry": [
+        30,
+        25,
+        4.0,
+        180,
+        275800
+      ],
+      "isolated_note_loss": 2.223
+    },
+    {
+      "index": 15,
+      "geometry": [
+        30,
+        25,
+        2.5,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.272
+    },
+    {
+      "index": 16,
+      "geometry": [
+        35,
+        28,
+        3.5,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.217
+    },
+    {
+      "index": 17,
+      "geometry": [
+        35,
+        20,
+        0.5,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.417
+    },
+    {
+      "index": 18,
+      "geometry": [
+        35,
+        20,
+        4.0,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.307
+    },
+    {
+      "index": 19,
+      "geometry": [
+        35,
+        28,
+        0.5,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.313
+    },
+    {
+      "index": 20,
+      "geometry": [
+        30,
+        25,
+        0.5,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.352
+    },
+    {
+      "index": 21,
+      "geometry": [
+        30,
+        25,
+        4.0,
+        140,
+        105000
+      ],
+      "isolated_note_loss": 2.236
+    },
+    {
+      "index": 22,
+      "geometry": [
+        30,
+        25,
+        2.5,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.313
+    },
+    {
+      "index": 23,
+      "geometry": [
+        35,
+        28,
+        3.5,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.248
+    },
+    {
+      "index": 24,
+      "geometry": [
+        35,
+        20,
+        0.5,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.368
+    },
+    {
+      "index": 25,
+      "geometry": [
+        35,
+        20,
+        4.0,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.334
+    },
+    {
+      "index": 26,
+      "geometry": [
+        35,
+        28,
+        0.5,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.321
+    },
+    {
+      "index": 27,
+      "geometry": [
+        30,
+        25,
+        0.5,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.349
+    },
+    {
+      "index": 28,
+      "geometry": [
+        30,
+        25,
+        4.0,
+        105,
+        50000
+      ],
+      "isolated_note_loss": 2.27
+    }
+  ]
+}
